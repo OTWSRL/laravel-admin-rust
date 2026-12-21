@@ -8,7 +8,12 @@ export default defineConfig({
     testDir: 'e2e',
     workers: 1,
     reporter: 'list',
-    use: { baseURL: 'http://127.0.0.1:8765' },
+    use: {
+        baseURL: 'http://127.0.0.1:8765',
+        // One test visits the admin under a name that isn't this machine's own. No such name exists,
+        // so the browser is told where it leads.
+        launchOptions: { args: ['--host-resolver-rules=MAP admin.example.test 127.0.0.1'] },
+    },
     webServer: {
         command: './e2e/serve.sh',
         url: 'http://127.0.0.1:8765/admin/login',

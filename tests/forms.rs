@@ -289,7 +289,7 @@ async fn what_a_resource_is_given_is_what_its_fields_allow() -> laravel::Result<
             (key_form("Second", "pro", "two\nlines"), "secret"),
             (key_form("Second", "pro", "cut\u{0}short"), "secret"),
             (key_form("Seco\u{202E}nd", "pro", SECRET), "name"),
-            (key_form("Second\u{200B}", "pro", SECRET), "name"),
+            (key_form("Seco\u{2028}nd", "pro", SECRET), "name"),
         ] {
             let refused = app
                 .post("/admin/keys")

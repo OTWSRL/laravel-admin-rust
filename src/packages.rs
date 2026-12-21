@@ -100,9 +100,13 @@ fn entries(lock: &str) -> Vec<Entry<'_>> {
 fn source(source: Option<&str>) -> &'static str {
     match source {
         None => "local",
-        Some(source) if source.starts_with("registry+https://github.com/rust-lang/crates.io-index") => "crates.io",
+        Some("registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/") => {
+            "crates.io"
+        }
         Some(source) if source.starts_with("git+") => "git",
-        Some(_) => "registry",
+        Some(source) if source.starts_with("path+") => "local",
+        Some(source) if source.starts_with("registry+") || source.starts_with("sparse+") => "registry",
+        Some(_) => "other",
     }
 }
 
@@ -356,6 +360,29 @@ name = "not-a-package"
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_source_is_named_for_what_it_is_and_not_for_how_it_starts() {
+        for (written, shown) in [
+            (None, "local"),
+            (
+                Some("registry+https://github.com/rust-lang/crates.io-index"),
+                "crates.io",
+            ),
+            (Some("sparse+https://index.crates.io/"), "crates.io"),
+            // An address that begins as the public registry's does is another registry.
+            (
+                Some("registry+https://github.com/rust-lang/crates.io-index-evil"),
+                "registry",
+            ),
+            (Some("sparse+https://crates.example.test/index/"), "registry"),
+            (Some("git+https://example.test/crate.git#0123abc"), "git"),
+            (Some("path+file:///srv/crates/thing"), "local"),
+            (Some("something else"), "other"),
+        ] {
+            assert_eq!(source(written), shown, "{written:?}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,6 +60,7 @@ def call(session, method, path, form=None):
 
 def login(email):
     # The sign-in limits are kept in the cache table, and these rounds sign in more often than a person does.
+    # Signing in is also typing the password, which the Users screen asks for every quarter of an hour.
     sql("delete from cache")
     session = client()
     call(session, "GET", "/admin/login")
@@ -70,7 +72,6 @@ def login(email):
 def save(session, user, name, email, role, answers, key):
     answers[key] = call(session, "PUT", f"/admin/users/{user}/edit", {
         "values[name]": name, "values[email]": email, "values[password]": "", "values[role]": role,
-        "values[current_password]": "",
     })
 
 
@@ -116,6 +117,9 @@ ADA, CARA, GUS = 1, 3, 7
 PEOPLE = {ADA: ("Ada Admin", "admin@example.test"), CARA: ("Cara Cole", "cara@example.test"),
           GUS: ("Gus Gray", "gus@example.test")}
 MODEL = one("select model_type from model_has_roles where model_id = 1")
+# What an account that a round deleted is put back with. The hash is of the test password.
+HASH, STAFF = one("select password from accounts where id = 1"), one("select staff from accounts where id = 1")
+POSTGRES = "PostgreSQL" in one("select version()")
 
 
 def set_role(user, role):
@@ -126,11 +130,22 @@ def set_role(user, role):
 
 
 def put_back(user):
+    """Puts a deleted account back, from what was read at the start: a round that ends wrong may have
+    deleted every account there was to copy from."""
     if not there(user):
         name, email = PEOPLE[user]
-        source = CARA if user == ADA else ADA
+        staff = STAFF if POSTGRES else ("1" if STAFF in ("1", "t", "true") else "0")
         sql(f"insert into accounts (id, name, email, password, staff) "
-            f"select {user}, '{name}', '{email}', password, staff from accounts where id = {source}")
+            f"values ({user}, '{name}', '{email}', '{HASH}', '{staff}')")
+
+
+def demote_behind_the_lock(user, held):
+    """Takes the lock every change to users and roles takes, takes the user's roles away behind it, and
+    holds it for `held` seconds: as a change by someone else that is still being made."""
+    sleep = f"select pg_sleep({held})" if POSTGRES else f"select sleep({held})"
+    begin = "begin" if POSTGRES else "start transaction"
+    sql(f"{begin}; select id from roles where name = 'administrator' and guard_name = 'web' for update; "
+        f"delete from model_has_roles where model_id = {user}; {sleep}; commit")
 
 
 failures = []
@@ -178,21 +193,24 @@ for _ in range(rounds):
         wrong += left_behind() != 0 or answers["save"] not in (302, 303, 404)
 check("A user is made an administrator while being deleted: all of one, or all of the other", wrong, rounds)
 
-wrong, landed, refused = 0, 0, 0
-for _ in range(ROUNDS):
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
     put_back(GUS)
     set_role(ADA, "administrator"), set_role(CARA, "administrator"), set_role(GUS, None)
+    cara = login(PEOPLE[CARA][1])
     answers = {}
-    together(lambda: save(ada, CARA, *PEOPLE[CARA], "subscriber", answers, "demote"),
-             lambda: save(cara, GUS, *PEOPLE[GUS], "editor", answers, "change"))
-    if answers["change"] == 403:
-        refused += 1
-        wrong += roles_of(GUS) != []
-    else:
-        landed += 1
-        wrong += roles_of(GUS) != ["editor"]
-check(f"An administrator is demoted while changing someone else ({landed} changes landed first, {refused} were "
-      f"refused): refused means nothing written", wrong, ROUNDS)
+    # Cara's request arrives while the lock is held, as an administrator's: it passes every check made
+    # before the lock. Behind the lock she is one no longer, and what she asked for must not happen.
+    behind = threading.Thread(target=demote_behind_the_lock, args=(CARA, 1.5))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    save(cara, GUS, *PEOPLE[GUS], "administrator", answers, "change")
+    waited = time.monotonic() - began
+    behind.join()
+    # A request that didn't wait proves nothing about what it read behind the lock.
+    wrong += answers["change"] != 403 or roles_of(GUS) != [] or waited < 0.5
+check("An administrator loses the role while their change waits for the lock: the change is refused", wrong, rounds)
 
 put_back(ADA), put_back(CARA), put_back(GUS)
 set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, None)

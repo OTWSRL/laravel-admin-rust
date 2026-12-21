@@ -102,7 +102,13 @@ impl Resource for Accounts {
         let (mut deleted, mut kept) = (0_usize, 0_usize);
         for account in Account::query().filter(Account::id.is_in(ids)).get().await? {
             let grants = registrar.for_model(&account)?;
-            if !grants.roles().await?.is_empty() || !grants.get_direct_permissions().await?.is_empty() {
+            // Spatie is asked too, and not only its rows read: an application's own rule may let
+            // someone into the admin who holds no role and no grant.
+            let enters = otwdesign_admin::Access::for_user(&account)
+                .await?
+                .can(otwdesign_admin::capability::ACCESS_ADMIN)
+                .await?;
+            if enters || !grants.roles().await?.is_empty() || !grants.get_direct_permissions().await?.is_empty() {
                 kept += 1;
                 continue;
             }
@@ -113,7 +119,9 @@ impl Resource for Accounts {
         let kept = if kept == 0 {
             String::new()
         } else {
-            format!(" {kept} kept: an account with a role is deleted on the Users screen.")
+            format!(
+                " {kept} kept: an account that may enter the admin, or holds a role, is deleted on the Users screen."
+            )
         };
         if deleted == 0 {
             return Ok(Notice::error(format!("No accounts were deleted.{kept}")));

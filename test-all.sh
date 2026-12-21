@@ -40,17 +40,42 @@ if ! docker info >/dev/null 2>&1; then
     exit 1
 fi
 already_up=$($DATABASES ps -q)
+# The copies of the tests' database that the framework makes, one for each test running at once.
+drop_copies() {
+    for copy in $(docker exec admin-tests-postgres-1 psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
+        docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
+    done
+    for server in mysql mariadb; do
+        for copy in $(docker exec "admin-tests-$server-1" "$server" -uroot -N -B -e "SHOW DATABASES LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
+            docker exec "admin-tests-$server-1" "$server" -uroot -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
+        done
+    done
+}
 stop_databases() {
     if [ -n "${site:-}" ]; then kill "$site" 2>/dev/null || true; fi
-    if [ -z "$already_up" ]; then $DATABASES down --volumes >/dev/null 2>&1 || true; fi
+    if [ -z "$already_up" ]; then
+        $DATABASES down --volumes >/dev/null 2>&1 || true
+    else
+        drop_copies
+    fi
 }
 trap stop_databases EXIT
+# An interrupt ends the script through the same door, so nothing it started is left running.
+trap 'exit 130' INT TERM
 $DATABASES up -d --wait
+drop_copies
 for database in admin_tests admin_e2e; do
     docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
     docker exec admin-tests-mysql-1 mysql -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
     docker exec admin-tests-mariadb-1 mariadb -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
 done
+# The browser tests' application listens on 8765. Something else there would be taken for it, and
+# signed in to with the test accounts' password.
+port_is_free() { ! lsof -nP -iTCP:8765 -sTCP:LISTEN >/dev/null 2>&1; }
+if ! port_is_free; then
+    echo "Something is already listening on port 8765, which the browser tests' application uses. Stop it and run this again." >&2
+    exit 1
+fi
 
 step "Rust tests on SQLite"
 cargo test --workspace
@@ -70,17 +95,27 @@ while IFS='|' read -r name url sql <&3; do
     E2E_DATABASE_URL="$url/admin_e2e" npx playwright test
 
     step "Two administrators at once on $name"
+    if ! port_is_free; then
+        echo "Something is listening on port 8765, and it isn't this script's application." >&2
+        exit 1
+    fi
     E2E_DATABASE_URL="$url/admin_e2e" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>&1 &
     site=$!
     tries=0
     until curl -s -o /dev/null http://127.0.0.1:8765/admin/login; do
         tries=$((tries + 1))
-        if [ "$tries" -gt 600 ]; then
+        # Only the application this script started is waited for: once it is gone, whatever
+        # answers on the port is something else.
+        if [ "$tries" -gt 600 ] || ! kill -0 "$site" 2>/dev/null; then
             echo "The application didn't start on $name." >&2
             exit 1
         fi
         sleep 0.5
     done
+    if ! kill -0 "$site" 2>/dev/null; then
+        echo "The application stopped on $name before it could be checked." >&2
+        exit 1
+    fi
     status=0
     python3 tests/concurrency.py http://127.0.0.1:8765 "$sql" || status=$?
     # serve.sh ends by becoming the application, so this stops the application.

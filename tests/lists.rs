@@ -543,7 +543,8 @@ async fn the_accounts_list_leaves_users_of_the_admin_alone(app: Application) -> 
     let page = visit(&app, &done, "/admin/accounts").await;
     assert_eq!(
         page["props"]["admin"]["notice"]["message"],
-        "1 accounts deleted. 3 kept: an account with a role is deleted on the Users screen."
+        "1 accounts deleted. 3 kept: an account that may enter the admin, or holds a role, is deleted on the Users \
+         screen."
     );
     for kept in [ada.id, second.id, sam.id] {
         assert!(Account::find(kept).await?.is_some());

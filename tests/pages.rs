@@ -1,0 +1,116 @@
+//! Pages of the application's own inside the admin.
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::*;
+use laravel::http::{Middleware, Next};
+use laravel::prelude::*;
+use laravel::testing::prelude::*;
+use otwdesign_admin::RegistersAdmin;
+use spatie_permission::HasRoles;
+
+/// Whether the application's own rule for the admin lets requests through. One for each test
+/// that changes it would be tidier; one test changes it.
+static SECOND_FACTOR_PASSED: AtomicBool = AtomicBool::new(true);
+
+/// A rule of the application's own for the admin, such as a second factor.
+struct SecondFactor;
+
+impl Middleware for SecondFactor {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if !SECOND_FACTOR_PASSED.load(Ordering::SeqCst) {
+            laravel::abort!(451);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+async fn reports(request: Request) -> laravel::Result<&'static str> {
+    otwdesign_admin::authorize(&request, "see_reports").await?;
+
+    Ok("This month's takings.")
+}
+
+async fn save_report(request: Request) -> laravel::Result<&'static str> {
+    otwdesign_admin::authorize(&request, "see_reports").await?;
+
+    Ok("Saved.")
+}
+
+fn with_a_page_of_its_own() -> Application {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>().middleware(SecondFactor));
+        })
+        .with_services(|app| {
+            app.admin().capability("see_reports", "See reports");
+            app.admin().menu("Reports", "reports").capability("see_reports");
+            app.admin().routes(|route| {
+                route.get("/reports", reports);
+                route.post("/reports", save_report);
+            });
+        })
+        .create()
+}
+
+/// A page added with `routes` stands behind everything the admin's own pages do: the sign-in,
+/// the capability to enter, the application's own middleware, and the admin's headers.
+#[laravel::test(app = with_a_page_of_its_own)]
+async fn a_page_of_the_applications_own_is_behind_all_that_the_admins_are(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let eve = account("Eve", false).await?;
+    let sub = account_as("Sub", "subscriber").await?;
+    // Holds the page's own capability and may not enter the admin.
+    let out = account("Out", false).await?;
+    out.give_permission_to("see_reports").await?;
+
+    // A guest is sent to sign in, and returns to the page afterwards.
+    let guest = app.get("/admin/reports").await;
+    guest.assert_redirect_to("/admin/login");
+    app.post("/admin/login")
+        .with_cookies_from(&guest)
+        .form([("email", ada.email.as_str()), ("password", PASSWORD)])
+        .await
+        .assert_redirect_to("/admin/reports");
+    // Signed in is not enough, and neither is either capability alone.
+    app.get("/admin/reports").acting_as(&eve).await.assert_forbidden();
+    app.get("/admin/reports").acting_as(&sub).await.assert_forbidden();
+    app.get("/admin/reports").acting_as(&out).await.assert_forbidden();
+    // Both, and the page answers, with the admin's headers on it.
+    let shown = app.get("/admin/reports").acting_as(&ada).await;
+    shown.assert_ok();
+    assert_eq!(shown.text(), "This month's takings.");
+    for (name, expected) in [
+        ("cache-control", "no-store, private"),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "same-origin"),
+    ] {
+        assert_eq!(shown.header(name), Some(expected), "{name}");
+    }
+    assert!(shown.header("content-security-policy").is_some());
+    // A change from another site is refused, as on the admin's own routes.
+    app.post("/admin/reports")
+        .acting_as(&ada)
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_forbidden();
+    app.post("/admin/reports").acting_as(&ada).await.assert_ok();
+
+    // The application's own rule for the admin is asked here as on every admin page.
+    SECOND_FACTOR_PASSED.store(false, Ordering::SeqCst);
+    let dashboard = app.get("/admin").acting_as(&ada).await.status().as_u16();
+    let page = app.get("/admin/reports").acting_as(&ada).await.status().as_u16();
+    let change = app.post("/admin/reports").acting_as(&ada).await.status().as_u16();
+    SECOND_FACTOR_PASSED.store(true, Ordering::SeqCst);
+    assert_eq!((dashboard, page, change), (451, 451, 451));
+
+    Ok(())
+}

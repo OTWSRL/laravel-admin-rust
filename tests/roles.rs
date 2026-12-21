@@ -68,7 +68,6 @@ fn new_user_form(name: &str, role: &str) -> Vec<(&'static str, String)> {
         ("values[email]", format!("{}@example.test", name.to_lowercase())),
         ("values[password]", typed("a long password")),
         ("values[role]", role.to_owned()),
-        ("values[current_password]", typed(PASSWORD)),
     ]
 }
 
@@ -533,7 +532,7 @@ async fn nobody_changes_their_own_role(app: Application) -> laravel::Result<()> 
         let own = inertia(&app, &session, &format!("/admin/users/{id}/edit")).await;
         assert_eq!(
             keys(&own),
-            ["name", "email", "password", "direct_grants", "current_password"],
+            ["name", "email", "password", "direct_grants"],
             "{name} isn't offered a role"
         );
 
@@ -669,8 +668,9 @@ async fn an_administrator_who_can_manage_always_remains(app: Application) -> lar
     role_with("site-manager", &EVERYTHING).await?;
     account_as("Sia", "site-manager").await?;
     let sia = enter(&app, "Sia").await;
-    let only = "This is the only administrator. Make someone else an administrator first.";
-    let none_left = "That would leave no administrator, so nothing was deleted.";
+    let only =
+        "That would leave no administrator who can manage users and roles. Make someone else an administrator first.";
+    let none_left = "That would leave no administrator who can manage users and roles, so nothing was deleted.";
     let role_of = async |name: &str| named(name).await?.get_role_names().await;
 
     // Sia manages, and holds another role. Ada is the only administrator: she can't be given
@@ -885,7 +885,7 @@ async fn a_roles_name_is_plain_so_that_no_two_read_alike(app: Application) -> la
     let shape = "A role's name is lowercase letters, digits, `-` and `_`, starting with a letter, and at most 64 \
                  characters: `shop-manager`.";
     let taken = "A role with this name already exists.";
-    let hidden = "Name has characters that don't show and can't be used.";
+    let reordered = "Name has characters that change the direction text is read in, which can't be used.";
 
     for fine in ["shop-manager", "a1_b", "x", &"a".repeat(64)] {
         save_role(&app, &session, "/admin/roles", fine, &[])
@@ -906,8 +906,9 @@ async fn a_roles_name_is_plain_so_that_no_two_read_alike(app: Application) -> la
         // One more than the longest.
         (&*"a".repeat(65), "Name can be at most 64 characters."),
         // A character that doesn't show, and letters of another script that look like these.
-        ("administrator\u{200B}", hidden),
-        ("editor\u{202E}", hidden),
+        ("administrator\u{200B}", shape),
+        ("administrator\u{200D}", shape),
+        ("editor\u{202E}", reordered),
         ("\u{0430}dministrator", shape),
         ("admin\u{0131}strator", shape),
         ("shop.manager", shape),
@@ -1021,7 +1022,7 @@ async fn the_built_in_roles_keep_their_names_and_the_administrator_keeps_everyth
 /// The ids of the user the callback passes everywhere and of the one it refuses everywhere.
 /// The test fills them in once it has the accounts: on a database server ids keep counting
 /// from one test to the next, so they can't be written down ahead.
-static SUPER_USER: std::sync::Mutex<(String, String)> = std::sync::Mutex::new((String::new(), String::new()));
+static SUPER_USER: std::sync::Mutex<(String, Vec<String>)> = std::sync::Mutex::new((String::new(), Vec::new()));
 
 fn with_a_super_user() -> Application {
     bare()
@@ -1033,7 +1034,7 @@ fn with_a_super_user() -> Application {
                     let (passes, refused) = SUPER_USER.lock().unwrap().clone();
                     Ok(if subject.id == passes {
                         Some(true)
-                    } else if subject.id == refused {
+                    } else if refused.contains(&subject.id) {
                         Some(false)
                     } else {
                         None
@@ -1048,7 +1049,7 @@ fn with_a_super_user() -> Application {
 async fn spaties_before_callback_decides_in_the_admin_as_it_does_elsewhere(app: Application) -> laravel::Result<()> {
     let passes = account("Root", false).await?;
     let refused = account("Banned", true).await?;
-    *SUPER_USER.lock().unwrap() = (passes.id.to_string(), refused.id.to_string());
+    *SUPER_USER.lock().unwrap() = (passes.id.to_string(), vec![refused.id.to_string()]);
     let ada = account("Ada", true).await?;
 
     // The super-user holds no role and no permission, and passes everywhere.
@@ -1095,14 +1096,14 @@ async fn spaties_before_callback_decides_in_the_admin_as_it_does_elsewhere(app: 
     let refused = inertia(&app, &tried, &format!("/admin/users/{}/edit", ada.id)).await;
     assert_eq!(
         errors(&refused)["role"],
-        "This is the only administrator. Make someone else an administrator first."
+        "That would leave no administrator who can manage users and roles. Make someone else an administrator first."
     );
     assert_eq!(named("Ada").await?.get_role_names().await?, [ADMINISTRATOR]);
 
     let notice = delete_users(&app, &root, &[ada.id]).await;
     assert_eq!(
         notice["message"],
-        "That would leave no administrator, so nothing was deleted."
+        "That would leave no administrator who can manage users and roles, so nothing was deleted."
     );
     assert_eq!(Account::query().count().await?, 4);
 
@@ -1136,6 +1137,127 @@ impl Resource for Reports {
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
         Ok(Listing::default())
     }
+}
+
+/// The host's example list of accounts deletes none that may enter the admin. Someone the
+/// application's own rule lets in holds no role and no grant, so Spatie is asked, not its rows.
+#[laravel::test(app = with_a_super_user)]
+async fn a_list_of_the_applications_own_keeps_whoever_the_application_lets_in(app: Application) -> laravel::Result<()> {
+    let root = account("Root", false).await?;
+    *SUPER_USER.lock().unwrap() = (root.id.to_string(), Vec::new());
+    let plain = account("Plain", false).await?;
+    role_with("clerk", &["access_admin", "list_accounts", "delete_accounts"]).await?;
+    account_as("Cleo", "clerk").await?;
+    let cleo = enter(&app, "Cleo").await;
+
+    let done = app
+        .post("/admin/accounts/bulk")
+        .with_cookies_from(&cleo)
+        .form([
+            ("action", "delete".to_owned()),
+            ("ids[]", root.id.to_string()),
+            ("ids[]", plain.id.to_string()),
+        ])
+        .await;
+    done.assert_redirect_to("/admin/accounts");
+    assert!(Account::find(root.id).await?.is_some(), "the super-user was deleted");
+    assert!(Account::find(plain.id).await?.is_none());
+
+    Ok(())
+}
+
+/// The administrator who remains is looked for among all of them, however many the
+/// application's own rule turns away first.
+#[laravel::test(app = with_a_super_user)]
+async fn the_administrator_who_remains_may_be_the_last_one_asked(app: Application) -> laravel::Result<()> {
+    let passes = account("Root", false).await?;
+    let mut refused = Vec::new();
+    for number in 0..26 {
+        refused.push(account(&format!("Banned{number}"), true).await?.id.to_string());
+    }
+    *SUPER_USER.lock().unwrap() = (passes.id.to_string(), refused);
+    let last = account("Last", true).await?;
+    let ada = account("Ada", true).await?;
+    let root = enter(&app, "Root").await;
+
+    // Twenty-six administrators the rule turns away come first by key. Last is the twenty-
+    // seventh, and is one who can manage: Ada may go.
+    save_user(&app, &root, ada.id, "Ada", EDITOR)
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", ada.id));
+    assert_eq!(named("Ada").await?.get_role_names().await?, [EDITOR]);
+    // And then Last is the only one, whatever the count of holders says.
+    let tried = save_user(&app, &root, last.id, "Last", EDITOR).await;
+    let page = inertia(&app, &tried, &format!("/admin/users/{}/edit", last.id)).await;
+    assert_eq!(
+        errors(&page)["role"],
+        "That would leave no administrator who can manage users and roles. Make someone else an administrator first."
+    );
+
+    Ok(())
+}
+
+/// Someone may manage without the Administrator role: by a role that holds everything it
+/// holds, or by direct grants. Where nobody holds the Administrator role, any of them could
+/// take the last manager's standing away, so nothing is taken from anyone until someone does.
+#[laravel::test(app = create)]
+async fn where_nobody_is_an_administrator_nothing_is_taken_from_anyone(app: Application) -> laravel::Result<()> {
+    role_with("site-manager", &EVERYTHING).await?;
+    account_as("Sia", "site-manager").await?;
+    let tom = account_as("Tom", "site-manager").await?;
+    let uma = account_as("Uma", EDITOR).await?;
+    uma.give_permission_to("list_users").await?;
+    let sia = enter(&app, "Sia").await;
+    let nobody = "That would leave no administrator who can manage users and roles. Make someone else an administrator \
+                  first.";
+    let managers = role_id("site-manager").await?;
+    let role_page = format!("/admin/roles/{managers}/edit");
+    let all_but_one: Vec<&str> = EVERYTHING.into_iter().filter(|name| *name != "list_packages").collect();
+    let refused_on = async |tried: TestResponse, path: String, field: &str| {
+        inertia(&app, &tried, &path).await["props"]["errors"][field].clone()
+    };
+
+    // A role taken, a role's capability taken, direct grants taken, a user deleted.
+    let tried = save_user(&app, &sia, tom.id, "Tom", EDITOR).await;
+    assert_eq!(
+        refused_on(tried, format!("/admin/users/{}/edit", tom.id), "role").await,
+        nobody
+    );
+    let tried = save_role(&app, &sia, &role_page, "site-manager", &all_but_one).await;
+    let page = inertia(&app, &tried, &role_page).await;
+    assert!(errors(&page).to_string().contains(nobody), "{}", errors(&page));
+    let mut strip = user_form("Uma", EDITOR);
+    strip.push(("values[remove_direct_grants]", "1".to_owned()));
+    let path = format!("/admin/users/{}/edit", uma.id);
+    let tried = app.put(&path).with_cookies_from(&sia).form(strip.clone()).await;
+    assert_eq!(refused_on(tried, path.clone(), "remove_direct_grants").await, nobody);
+    let notice = delete_users(&app, &sia, &[uma.id]).await;
+    assert_eq!(
+        notice["message"],
+        "That would leave no administrator who can manage users and roles, so nothing was deleted."
+    );
+    assert_eq!(named("Tom").await?.get_role_names().await?, ["site-manager"]);
+    assert_eq!(held_by_role("site-manager").await?.len(), EVERYTHING.len());
+    assert_eq!(named("Uma").await?.get_permission_names().await?, ["list_users"]);
+
+    // Giving is taking nothing: Tom is made an administrator, and then the rest can be done.
+    save_user(&app, &sia, tom.id, "Tom", ADMINISTRATOR)
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", tom.id));
+    app.put(&path)
+        .with_cookies_from(&sia)
+        .form(strip)
+        .await
+        .assert_redirect_to(&path);
+    assert!(named("Uma").await?.get_permission_names().await?.is_empty());
+    // Sia takes a capability from her own role, and with it her own standing. Tom remains.
+    save_role(&app, &sia, &role_page, "site-manager", &all_but_one)
+        .await
+        .assert_redirect_to(&role_page);
+    assert_eq!(held_by_role("site-manager").await?.len(), EVERYTHING.len() - 1);
+    app.get("/admin/roles").with_cookies_from(&sia).await.assert_forbidden();
+
+    Ok(())
 }
 
 #[laravel::test]

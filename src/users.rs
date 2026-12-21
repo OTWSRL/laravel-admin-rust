@@ -6,9 +6,8 @@ use std::marker::PhantomData;
 use laravel::db::{self, Builder};
 use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
-use laravel::rate_limit::{self, Limit};
 use serde_json::Value;
-use spatie_permission::{GrantModel, Scope};
+use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
 use crate::access::{Access, lock_management, manager_now, registrar};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
@@ -20,7 +19,7 @@ use crate::user::{AdminUser, NewUser, UserChanges, UserColumn};
 /// The fewest characters a password set on the Users screen may have.
 const MIN_PASSWORD: usize = 8;
 
-/// How many administrators are asked whether they can still manage, when one is about to go.
+/// How many administrators are read at a time, to ask each whether they can still manage.
 const ASKED: u64 = 25;
 
 /// The key of the field that shows what a user holds apart from their role.
@@ -28,9 +27,6 @@ const DIRECT: &str = "direct_grants";
 
 /// The key of the tick box that takes those away.
 const REMOVE_DIRECT: &str = "remove_direct_grants";
-
-/// The key of the field for the person's own password.
-const CURRENT_PASSWORD: &str = "current_password";
 
 /// The role field's value for "no role". The field is required, so a form that leaves the role
 /// out is refused, and never read as taking the role away.
@@ -68,10 +64,6 @@ struct Person<U> {
 impl<U: AdminUser> Person<U> {
     fn id(&self) -> String {
         self.user.auth_id().to_string()
-    }
-
-    fn is_administrator(&self) -> bool {
-        self.roles.iter().any(|role| role == ADMINISTRATOR)
     }
 
     /// The capabilities given to this user directly, for a person to read.
@@ -121,8 +113,15 @@ async fn find<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
 
 /// Whether someone other than `leaving` holds the Administrator role and can still manage
 /// users and roles. Each is asked through Spatie, so an administrator that the application's
-/// own rules turn away doesn't count as the one who remains.
-async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[String]) -> laravel::Result<bool> {
+/// own rules turn away doesn't count as the one who remains. The first who can is enough, so
+/// on most sites one is asked.
+///
+/// Whatever takes something away from anyone needs this: a role changed, direct grants removed,
+/// a user deleted, a capability taken from a role, a role deleted. Someone may manage without
+/// the Administrator role, by another role or by direct grants, and any of those changes could
+/// be the one that ends it. With an administrator who remains, nothing can leave the site
+/// without anyone to manage it.
+pub(crate) async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[String]) -> laravel::Result<bool> {
     let registrar = registrar().await?;
     let guard = registrar.config().default_guard.clone();
     let scope = Scope {
@@ -134,24 +133,60 @@ async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[String]) -> la
         return Ok(false);
     };
     let leaving: Vec<U::Key> = leaving.iter().filter_map(|id| key::<U>(id)).collect();
-    let others = registrar
-        .query_role(&scope, &[ADMINISTRATOR.into()], false, U::admin_users())
-        .await?
-        .filter(U::META.key.is_not_in(leaving))
-        .order_by(U::META.key.asc())
-        .limit(ASKED);
-    let others: Vec<U> = Builder::<U>::get(&others).await?;
-    for other in others {
-        if Access::for_user(&other)
+    let mut page = 1;
+    loop {
+        let others = registrar
+            .query_role(&scope, &[ADMINISTRATOR.into()], false, U::admin_users())
             .await?
-            .holds_all(&administrator.capabilities)
-            .await?
-        {
-            return Ok(true);
+            .filter(U::META.key.is_not_in(leaving.clone()))
+            .order_by(U::META.key.asc())
+            .for_page(page, ASKED);
+        let others: Vec<U> = Builder::<U>::get(&others).await?;
+        let last = (others.len() as u64) < ASKED;
+        for other in others {
+            if Access::for_user(&other)
+                .await?
+                .holds_all(&administrator.capabilities)
+                .await?
+            {
+                return Ok(true);
+            }
         }
+        if last {
+            return Ok(false);
+        }
+        page += 1;
+    }
+}
+
+/// What is said when a change would leave nobody who holds the Administrator role and can manage.
+pub(crate) const NOBODY_LEFT: &str =
+    "That would leave no administrator who can manage users and roles. Make someone else an administrator first.";
+
+/// Takes away every role and direct grant kept under the user's key, in every guard. A new user
+/// starts with nothing: rows left behind by a user who was deleted without Spatie's knowledge
+/// are not inherited, whichever guard they were given in.
+async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()> {
+    let registrar = registrar().await?;
+    let mut guards: BTreeSet<String> = <Role as GrantModel>::query()
+        .distinct()
+        .pluck(Role::GUARD)
+        .await?
+        .into_iter()
+        .collect();
+    let of_permissions: Vec<String> = <Permission as GrantModel>::query()
+        .distinct()
+        .pluck(Permission::GUARD)
+        .await?;
+    guards.extend(of_permissions);
+    guards.insert(registrar.config().default_guard.clone());
+    for guard in guards {
+        let grants = registrar.user(Subject::for_model(user, &guard))?;
+        grants.sync_roles(None::<&str>).await?;
+        grants.sync_permissions(None::<&str>).await?;
     }
 
-    Ok(false)
+    Ok(())
 }
 
 /// The role the form asks for: `None` when the form has no role field, `Some(None)` for no role.
@@ -190,13 +225,19 @@ fn password(values: &Values) -> Result<Option<Password>, Invalid> {
     Ok(Some(Password::from(typed)))
 }
 
-/// Sign-in looks an address up in lowercase when the typed spelling isn't stored, so that is
-/// how the Users screen stores them.
-fn email(values: &Values) -> String {
-    values
-        .get("email")
-        .map(|email| email.to_lowercase())
-        .unwrap_or_default()
+/// The address to store for a new user, or for one whose address is being changed: plain ASCII,
+/// in lowercase. Sign-in looks an address up in lowercase when the typed spelling isn't stored,
+/// and takes plain addresses only.
+fn email(values: &Values) -> Result<String, Invalid> {
+    let typed = values.get("email").map(String::as_str).unwrap_or_default();
+    if !crate::form::looks_like_email(typed) {
+        return Err(Invalid::field(
+            "email",
+            "Enter an email address in plain letters and digits, such as name@example.com.",
+        ));
+    }
+
+    Ok(typed.to_lowercase())
 }
 
 fn name(values: &Values) -> String {
@@ -217,39 +258,6 @@ fn written<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>>
         ))),
         Err(error) => Err(error),
     }
-}
-
-/// Whether the person asking typed their own password. Setting a password or an address, for
-/// anyone, takes more than an open session: whoever sits down at an unlocked browser doesn't
-/// have it. Five tries a minute for each person, counted before the password is looked at.
-async fn confirmed<U: AdminUser>(actor: &U, values: &Values) -> laravel::Result<Result<(), Invalid>> {
-    let typed = values.get(CURRENT_PASSWORD).map(String::as_str).unwrap_or_default();
-    if typed.is_empty() {
-        return Ok(Err(Invalid::field(
-            CURRENT_PASSWORD,
-            "Type your own password to add a user, or to change a password or an email address.",
-        )));
-    }
-    let tries = format!("admin-confirm:{}", actor.auth_id().to_string());
-    if rate_limit::attempt(&tries, Limit::per_minute(5)).await?.is_err() {
-        return Ok(Err(Invalid::field(
-            CURRENT_PASSWORD,
-            "Too many tries. Wait a minute, then type your password again.",
-        )));
-    }
-    let theirs = match actor.auth_password() {
-        Some(hash) => laravel::hash::check(typed, hash.as_str()).await,
-        None => false,
-    };
-    if !theirs {
-        tracing::warn!(actor = %actor.auth_id().to_string(), "Admin: a wrong password was typed to confirm a change to a user");
-        return Ok(Err(Invalid::field(CURRENT_PASSWORD, "That isn't your password.")));
-    }
-    // Only wrong tries are held against someone: a person who adds six users in a minute typed
-    // their password right six times.
-    rate_limit::clear(&tries).await?;
-
-    Ok(Ok(()))
 }
 
 /// What a save found once it had the lock and had read everything again.
@@ -314,6 +322,11 @@ impl<U: AdminUser> Resource for Users<U> {
         true
     }
 
+    /// Who may do what is decided here, so an open session alone isn't enough.
+    fn confirms_password(&self) -> bool {
+        true
+    }
+
     /// One view for each role.
     async fn views(&self, request: &Request) -> laravel::Result<Vec<View>> {
         let Some(access) = Access::of(request) else {
@@ -328,8 +341,8 @@ impl<U: AdminUser> Resource for Users<U> {
             .collect())
     }
 
-    /// Name, email, password and role, and the person's own password to confirm what touches a
-    /// password or an address. Nobody chooses their own role. Only a manager sees the form.
+    /// Name, email, password and role. Nobody chooses their own role. Only a manager sees the
+    /// form.
     async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
@@ -360,20 +373,14 @@ impl<U: AdminUser> Resource for Users<U> {
             fields.push(Field::select("role", "Role", options).required().initial(initial));
         }
         if id.is_some() {
-            fields.push(
-                Field::text(DIRECT, "Capabilities given directly")
-                    .disabled()
-                    .help("Given to this user in Spatie, apart from their role. A role change leaves them in place."),
-            );
+            fields.push(Field::text(DIRECT, "Capabilities given directly").disabled().help(
+                "Given to this user in Spatie, apart from their role, in the guard the admin uses. A role \
+                         change leaves them in place.",
+            ));
             if !own {
                 fields.push(Field::checkbox(REMOVE_DIRECT, "Remove the capabilities given directly"));
             }
         }
-        fields.push(
-            Field::password(CURRENT_PASSWORD, "Your password")
-                .optional()
-                .help("Needed to add a user, or to change a password or an email address."),
-        );
 
         Ok(fields)
     }
@@ -460,16 +467,17 @@ impl<U: AdminUser> Resource for Users<U> {
                     "No users were deleted."
                 }));
             }
-            if going.iter().any(Person::is_administrator) {
-                let leaving: Vec<String> = going.iter().map(Person::id).collect();
-                if !a_manager_remains::<U>(&now, &leaving).await? {
-                    return Ok(Err("That would leave no administrator, so nothing was deleted."));
-                }
+            let leaving: Vec<String> = going.iter().map(Person::id).collect();
+            if !a_manager_remains::<U>(&now, &leaving).await? {
+                return Ok(Err(
+                    "That would leave no administrator who can manage users and roles, so nothing was deleted.",
+                ));
             }
             let deleted = going.len();
             for person in going {
-                tracing::info!(actor = %me, user = %person.id(), "Admin: a user was deleted");
+                let id = person.id();
                 person.user.admin_delete().await?;
+                tracing::info!(actor = %me, user = %id, "Admin: a user was deleted");
             }
 
             Ok(Ok((deleted, own)))
@@ -523,9 +531,13 @@ impl<U: AdminUser> Resource for Users<U> {
             Err(invalid) => return Ok(Err(invalid)),
         };
         let role = asked_role(values).flatten();
+        let email = match email(values) {
+            Ok(email) => email,
+            Err(invalid) => return Ok(Err(invalid)),
+        };
         let new = NewUser {
             name: name(values),
-            email: email(values),
+            email,
             password,
         };
         let created = db::transaction(async |_| {
@@ -537,16 +549,10 @@ impl<U: AdminUser> Resource for Users<U> {
             {
                 return Ok(Err(Invalid::field("role", "Choose one of the options for Role.")));
             }
-            if let Err(invalid) = confirmed(&actor, values).await? {
-                return Ok(Err(invalid));
-            }
             let user = U::admin_create(new).await?;
-            // A new user starts with the role chosen here and nothing else. Rows left behind
-            // under this key, by a user deleted without Spatie's knowledge, are not inherited.
-            let registrar = registrar().await?;
-            let grants = registrar.for_model(&user)?;
-            grants.sync_roles(role).await?;
-            grants.sync_permissions(None::<&str>).await?;
+            // A new user starts with the role chosen here and nothing else.
+            forget_grants(&user).await?;
+            registrar().await?.for_model(&user)?.sync_roles(role).await?;
             tracing::info!(actor = %actor.auth_id().to_string(), user = %user.auth_id().to_string(), "Admin: a user was added");
 
             Ok(Ok(user))
@@ -572,11 +578,7 @@ impl<U: AdminUser> Resource for Users<U> {
             Ok(password) => password,
             Err(invalid) => return Ok(Some(Err(invalid))),
         };
-        let changes = UserChanges {
-            name: name(values),
-            email: email(values),
-            password,
-        };
+        let typed_email = values.get("email").cloned().unwrap_or_default();
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
         let saved = db::transaction(async |_| {
@@ -605,13 +607,6 @@ impl<U: AdminUser> Resource for Users<U> {
                         "Choose one of the options for Role.",
                     )));
                 }
-                let demoted = person.is_administrator() && asked != Some(ADMINISTRATOR);
-                if demoted && !a_manager_remains::<U>(&now, &[person.id()]).await? {
-                    return Ok(Saved::Refused(Invalid::field(
-                        "role",
-                        "This is the only administrator. Make someone else an administrator first.",
-                    )));
-                }
             }
             let strips = ticked(values, REMOVE_DIRECT) && !person.direct.is_empty();
             if strips && own {
@@ -620,10 +615,32 @@ impl<U: AdminUser> Resource for Users<U> {
                     "You can't take away your own capabilities.",
                 )));
             }
-            let credentials = changes.password.is_some() || changes.email != person.user.admin_email();
-            if credentials && let Err(invalid) = confirmed(&actor, values).await? {
-                return Ok(Saved::Refused(invalid));
+            // Making someone an administrator takes nothing from them, and neither does a first
+            // role. Any other change of role might.
+            let takes_away =
+                strips || (!person.roles.is_empty() && role.is_some_and(|asked| asked != Some(ADMINISTRATOR)));
+            if takes_away && !a_manager_remains::<U>(&now, &[person.id()]).await? {
+                let field = if role.is_some() { "role" } else { REMOVE_DIRECT };
+                return Ok(Saved::Refused(Invalid::field(field, NOBODY_LEFT)));
             }
+            // An address that is left as it is stored stays as it is stored, whatever its
+            // spelling. A new one is held to what the Users screen stores.
+            let stored_email = person.user.admin_email();
+            let email = if typed_email == stored_email {
+                stored_email.clone()
+            } else {
+                match email(values) {
+                    Ok(email) => email,
+                    Err(invalid) => return Ok(Saved::Refused(invalid)),
+                }
+            };
+            let changes = UserChanges {
+                name: name(values),
+                email,
+                password: password.clone(),
+            };
+            let (password_changed, email_changed) = (changes.password.is_some(), changes.email != stored_email);
+            let user = person.id();
             let registrar = registrar().await?;
             let grants = registrar.for_model(&person.user)?;
             if let Some(asked) = role {
@@ -632,16 +649,17 @@ impl<U: AdminUser> Resource for Users<U> {
             if strips {
                 grants.sync_permissions(None::<&str>).await?;
             }
+            person.user.admin_update(changes).await?;
+            // Said once it is done: a write that fails leaves no record of a change.
             tracing::info!(
                 actor = %me,
-                user = %person.id(),
-                password_changed = changes.password.is_some(),
-                email_changed = changes.email != person.user.admin_email(),
+                user = %user,
+                password_changed,
+                email_changed,
                 role_changed = role.is_some(),
                 direct_grants_removed = strips,
                 "Admin: a user was changed"
             );
-            person.user.admin_update(changes).await?;
 
             Ok(Saved::Done)
         })

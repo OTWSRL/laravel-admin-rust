@@ -1,8 +1,10 @@
 //! What the application and other packages add to the admin while it starts.
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::container::Registrar;
+use laravel::routing::Router;
 use serde::Serialize;
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
@@ -10,7 +12,7 @@ use crate::packages::Packages;
 use crate::resource::{Action, AnyResource, Resource};
 
 /// The admin's own pages, which a resource can't be named after.
-const RESERVED: [&str; 2] = ["login", "logout"];
+const RESERVED: [&str; 3] = ["login", "logout", "confirm"];
 
 /// One item of the admin's menu.
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +62,32 @@ pub struct Admin {
     resources: Vec<Arc<dyn AnyResource>>,
     capabilities: Vec<Capability>,
     packages: Packages,
+    routes: Pages,
+}
+
+/// Routes of the application's own, to be registered inside the admin.
+type Routes = Box<dyn FnOnce(&mut Router) + Send>;
+
+/// The routes added with [`Admin::routes`], kept until the admin registers its own.
+#[derive(Clone, Default)]
+pub(crate) struct Pages(Arc<Mutex<Vec<Routes>>>);
+
+impl fmt::Debug for Pages {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+
+        formatter.debug_tuple("Pages").field(&waiting).finish()
+    }
+}
+
+impl Pages {
+    /// Registers the routes that were added, each once.
+    pub(crate) fn register(&self, route: &mut Router) {
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        for routes in waiting {
+            routes(route);
+        }
+    }
 }
 
 impl Admin {
@@ -85,6 +113,38 @@ impl Admin {
         self.resources.push(resource);
 
         self.menu(label, slug).capability(needed)
+    }
+
+    /// Adds pages of the application's own inside the admin: routes under the admin's path, such
+    /// as `{admin}/reports` for `/reports`, behind everything the admin's own pages are behind.
+    /// That is the session, the application's middleware for the admin
+    /// ([`AdminServiceProvider::middleware`](crate::AdminServiceProvider::middleware)), the
+    /// sign-in, the capability to enter, and the admin's headers. What more a page asks, such
+    /// as a capability of its own, it asks itself with [`authorize`](crate::authorize).
+    ///
+    /// ```ignore
+    /// app.admin().menu("Reports", "reports").capability("see_reports");
+    /// app.admin().routes(|route| {
+    ///     route.get("/reports", reports);
+    /// });
+    ///
+    /// async fn reports(request: Request) -> laravel::Result<View> {
+    ///     otwdesign_admin::authorize(&request, "see_reports").await?;
+    ///     // …
+    /// }
+    /// ```
+    pub fn routes(&mut self, routes: impl FnOnce(&mut Router) + Send + 'static) -> &mut Self {
+        self.routes
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(routes));
+        self
+    }
+
+    /// The routes added so far and from here on, for the admin to register with its own.
+    pub(crate) fn pages(&self) -> Pages {
+        self.routes.clone()
     }
 
     /// Registers a capability: a Spatie permission named `name`, which the Roles screen shows

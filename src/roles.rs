@@ -13,6 +13,7 @@ use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES, MANAGE_ROLES, is_built_in
 use crate::registry::Admin;
 use crate::resource::{Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values};
 use crate::user::AdminUser;
+use crate::users::{NOBODY_LEFT, a_manager_remains};
 
 /// The longest name a role may be given, in characters.
 const MAX_NAME: usize = 64;
@@ -140,6 +141,11 @@ impl<U: AdminUser> Resource for Roles<U> {
     }
 
     fn editable(&self) -> bool {
+        true
+    }
+
+    /// What a role holds decides what its holders may do, so an open session alone isn't enough.
+    fn confirms_password(&self) -> bool {
         true
     }
 
@@ -296,6 +302,11 @@ impl<U: AdminUser> Resource for Roles<U> {
                 }
             }
             let wanted = ticked(&now, values, &known.capabilities).await?;
+            // Someone may manage by this role alone. Taking a capability from it could leave
+            // nobody who does, unless an administrator remains.
+            if !wanted.take.is_empty() && !a_manager_remains::<U>(&now, &[]).await? {
+                return Ok(Some(Err(Invalid::form(NOBODY_LEFT))));
+            }
             let registrar = registrar().await?;
             let guard = registrar.config().default_guard.clone();
             if renamed {

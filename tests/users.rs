@@ -155,16 +155,8 @@ fn typed(password: &str) -> String {
     }
 }
 
-/// The user form as the page sends it, with the person's own password to confirm it.
+/// The user form as the page sends it.
 fn user_form(name: &str, email: &str, password: &str) -> Vec<(&'static str, String)> {
-    let mut form = unconfirmed(name, email, password);
-    form.push(("values[current_password]", typed(PASSWORD)));
-
-    form
-}
-
-/// The same form with the person's own password left out.
-fn unconfirmed(name: &str, email: &str, password: &str) -> Vec<(&'static str, String)> {
     vec![
         ("values[name]", name.to_owned()),
         ("values[email]", email.to_owned()),
@@ -201,9 +193,8 @@ async fn the_add_screen_adds_a_user_who_can_sign_in_and_nothing_more(app: Applic
         .iter()
         .map(|field| field["key"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["name", "email", "password", "role", "current_password"]);
+    assert_eq!(keys, ["name", "email", "password", "role"]);
     assert_eq!(page["props"]["fields"][2]["type"], "password");
-    assert_eq!(page["props"]["fields"][4]["type"], "password");
     let list = visit(&app, &session, "/admin/users").await;
     assert_eq!(list["props"]["resource"]["creatable"], true);
     assert_eq!(list["props"]["resource"]["editable"], true);
@@ -358,7 +349,6 @@ async fn the_edit_screen_shows_a_user_without_the_password_and_saves_changes(app
             "role": "_none",
             "direct_grants": "None",
             "remove_direct_grants": "",
-            "current_password": "",
         })
     );
     assert!(
@@ -585,166 +575,12 @@ async fn adding_and_editing_users_is_only_for_those_who_may_enter_and_only_from_
     Ok(())
 }
 
-const NEEDED: &str = "Type your own password to add a user, or to change a password or an email address.";
-const WRONG: &str = "That isn't your password.";
-const TOO_MANY: &str = "Too many tries. Wait a minute, then type your password again.";
-
 /// Sends `form` to a user's edit screen and returns the messages it came back with, by field.
 async fn tried(app: &Application, session: &TestResponse, path: &str, form: Vec<(&'static str, String)>) -> Value {
     let sent = app.put(path).with_cookies_from(session).form(form).await;
     sent.assert_redirect_to(path);
 
     visit(app, &sent, path).await["props"]["errors"].clone()
-}
-
-#[laravel::test(app = create)]
-async fn setting_a_password_or_an_address_takes_the_persons_own_password(app: Application) -> laravel::Result<()> {
-    people().await?;
-    let session = sign_in(&app, "ada@example.test").await;
-    let (ada, bob) = (by_name("Ada").await?, by_name("Bob").await?);
-    let path = format!("/admin/users/{}/edit", bob.id);
-    let own = format!("/admin/users/{}/edit", ada.id);
-
-    // A name or a role alone needs no more than the session.
-    let saved = tried(&app, &session, &path, unconfirmed("Robert", "bob@example.test", "")).await;
-    assert_eq!(saved, json!({}));
-    assert_eq!(by_name("Robert").await?.id, bob.id);
-    let form = with(unconfirmed("Robert", "bob@example.test", ""), "values[role]", EDITOR);
-    assert_eq!(tried(&app, &session, &path, form).await, json!({}));
-    assert_eq!(by_name("Robert").await?.get_role_names().await?, [EDITOR]);
-
-    // An address: not without the person's own password, and not with a wrong one.
-    let moved = || with(unconfirmed("Robert", "mine@evil.test", ""), "values[role]", EDITOR);
-    let refused = tried(&app, &session, &path, moved()).await;
-    assert_eq!(refused, json!({ "current_password": NEEDED }));
-    let wrong = with(moved(), "values[current_password]", &typed("not-her-password"));
-    assert_eq!(
-        tried(&app, &session, &path, wrong).await,
-        json!({ "current_password": WRONG })
-    );
-    assert_eq!(by_name("Robert").await?.email, "bob@example.test");
-    let confirmed = with(moved(), "values[current_password]", &typed(PASSWORD));
-    assert_eq!(tried(&app, &session, &path, confirmed).await, json!({}));
-    assert_eq!(by_name("Robert").await?.email, "mine@evil.test");
-
-    // A password: the same.
-    let before = by_name("Robert").await?.password.as_str().to_owned();
-    let reset = || {
-        with(
-            unconfirmed("Robert", "mine@evil.test", "a password of mine"),
-            "values[role]",
-            EDITOR,
-        )
-    };
-    assert_eq!(
-        tried(&app, &session, &path, reset()).await,
-        json!({ "current_password": NEEDED })
-    );
-    let wrong = with(reset(), "values[current_password]", &typed("not-her-password"));
-    assert_eq!(
-        tried(&app, &session, &path, wrong).await,
-        json!({ "current_password": WRONG })
-    );
-    assert_eq!(by_name("Robert").await?.password.as_str(), before);
-    let confirmed = with(reset(), "values[current_password]", &typed(PASSWORD));
-    assert_eq!(tried(&app, &session, &path, confirmed).await, json!({}));
-    assert_ne!(by_name("Robert").await?.password.as_str(), before);
-
-    // Her own address and her own password are no different.
-    let hers = ada.password.as_str().to_owned();
-    assert_eq!(
-        tried(&app, &session, &own, unconfirmed("Ada", "ada@evil.test", "")).await,
-        json!({ "current_password": NEEDED })
-    );
-    assert_eq!(
-        tried(
-            &app,
-            &session,
-            &own,
-            unconfirmed("Ada", "ada@example.test", "a password of mine")
-        )
-        .await,
-        json!({ "current_password": NEEDED })
-    );
-    let ada = by_name("Ada").await?;
-    assert_eq!(
-        (ada.email.as_str(), ada.password.as_str()),
-        ("ada@example.test", hers.as_str())
-    );
-    assert_eq!(
-        tried(
-            &app,
-            &session,
-            &own,
-            unconfirmed("Ada Lovelace", "ada@example.test", "")
-        )
-        .await,
-        json!({}),
-        "her name alone needs none"
-    );
-
-    // Adding a user sets a password and an address, so it needs it too.
-    let added = app
-        .post("/admin/users")
-        .with_cookies_from(&session)
-        .form(unconfirmed("Zoe", "zoe@example.test", "a long password"))
-        .await;
-    added.assert_redirect_to("/admin/users/new");
-    let page = visit(&app, &added, "/admin/users/new").await;
-    assert_eq!(page["props"]["errors"], json!({ "current_password": NEEDED }));
-    assert_eq!(Account::query().count().await?, 4);
-
-    // Five wrong tries in a minute, and the sixth isn't looked at, right or wrong.
-    for _ in 0..5 {
-        let wrong = with(reset(), "values[current_password]", &typed("a guess"));
-        assert_eq!(
-            tried(&app, &session, &path, wrong).await,
-            json!({ "current_password": WRONG })
-        );
-    }
-    let before = by_name("Robert").await?;
-    let late = with(
-        with(
-            unconfirmed("Robert", "late@evil.test", "another of mine"),
-            "values[role]",
-            EDITOR,
-        ),
-        "values[current_password]",
-        &typed(PASSWORD),
-    );
-    assert_eq!(
-        tried(&app, &session, &path, late).await,
-        json!({ "current_password": TOO_MANY })
-    );
-    let after = by_name("Robert").await?;
-    assert_eq!(
-        (after.email.as_str(), after.password.as_str()),
-        (before.email.as_str(), before.password.as_str())
-    );
-
-    Ok(())
-}
-
-#[laravel::test(app = create)]
-async fn typing_the_password_right_is_never_held_against_someone(app: Application) -> laravel::Result<()> {
-    people().await?;
-    let session = sign_in(&app, "ada@example.test").await;
-
-    // Eight users in a row: more than the wrong tries a minute allows.
-    for number in 0..8 {
-        app.post("/admin/users")
-            .with_cookies_from(&session)
-            .form(user_form(
-                &format!("New{number}"),
-                &format!("new{number}@example.test"),
-                "a long password",
-            ))
-            .await
-            .assert_redirect_to("/admin/users");
-    }
-    assert_eq!(Account::query().count().await?, 12);
-
-    Ok(())
 }
 
 #[laravel::test(app = create)]
@@ -871,17 +707,36 @@ async fn a_new_user_holds_the_role_chosen_and_nothing_left_under_their_key(app: 
     let model_type = registrar.for_model(&ada)?.subject().model_type.clone();
     let administrator = registrar.find_role(ADMINISTRATOR, "web", None).await?;
     let manage_roles = registrar.find_permission("manage_roles", "web").await?;
+    // The same in another guard, which the admin doesn't use and the application may.
+    let api_administrator = registrar.find_or_create_role(ADMINISTRATOR, "api", None).await?;
+    let api_rule_all = registrar.find_or_create_permission("rule_all", "api").await?;
+    let left_under = async |key: i64| {
+        let roles = db::table("model_has_roles")
+            .filter(db::col("model_id").eq(key))
+            .count()
+            .await?;
+        let grants = db::table("model_has_permissions")
+            .filter(db::col("model_id").eq(key))
+            .count()
+            .await?;
+        laravel::Result::<_>::Ok((roles, grants))
+    };
 
     // Rows a user left behind: deleted by a query, which tells Spatie nothing. Whoever gets
-    // the key next must not get the role and the grant with it.
+    // the key next must not get the role and the grant with it, in any guard.
     for (name, role, holds) in [("Zoe", EDITOR, vec![EDITOR]), ("Yan", "_none", vec![])] {
         let next = Account::query().order_by(Account::id.desc()).first().await?.unwrap().id + 1;
-        db::table("model_has_roles")
-            .insert(db::values! { role_id: administrator.id, model_type: model_type.clone(), model_id: next })
-            .await?;
-        db::table("model_has_permissions")
-            .insert(db::values! { permission_id: manage_roles.id, model_type: model_type.clone(), model_id: next })
-            .await?;
+        for role in [administrator.id, api_administrator.id] {
+            db::table("model_has_roles")
+                .insert(db::values! { role_id: role, model_type: model_type.clone(), model_id: next })
+                .await?;
+        }
+        for permission in [manage_roles.id, api_rule_all.id] {
+            db::table("model_has_permissions")
+                .insert(db::values! { permission_id: permission, model_type: model_type.clone(), model_id: next })
+                .await?;
+        }
+        assert_eq!(left_under(next).await?, (2, 2));
 
         let form = with(
             user_form(
@@ -902,6 +757,11 @@ async fn a_new_user_holds_the_role_chosen_and_nothing_left_under_their_key(app: 
         assert_eq!(added.id, next, "{name} got the key the rows were left under");
         assert_eq!(added.get_role_names().await?, holds, "{name}");
         assert!(direct_grants(&added).await?.is_empty(), "{name}");
+        assert_eq!(
+            left_under(next).await?,
+            (holds.len() as u64, 0),
+            "{name} holds the role chosen and nothing else, in any guard"
+        );
     }
 
     Ok(())
@@ -939,7 +799,7 @@ async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Applicat
     assert_eq!(field("remove_direct_grants").unwrap()["type"], "checkbox");
 
     // A role change alone leaves them in place.
-    let mut form = with(unconfirmed("Eve", "eve@example.test", ""), "values[role]", SUBSCRIBER);
+    let mut form = with(user_form("Eve", "eve@example.test", ""), "values[role]", SUBSCRIBER);
     form.push(("values[direct_grants]", "manage_roles".to_owned()));
     assert_eq!(tried(&app, &session, &path, form).await, json!({}));
     let eve = by_name("Eve").await?;
@@ -950,7 +810,7 @@ async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Applicat
 
     // The tick box takes them away, through Spatie, and leaves the role.
     let form = with(
-        with(unconfirmed("Eve", "eve@example.test", ""), "values[role]", SUBSCRIBER),
+        with(user_form("Eve", "eve@example.test", ""), "values[role]", SUBSCRIBER),
         "values[remove_direct_grants]",
         "1",
     );
@@ -979,14 +839,63 @@ async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Applicat
         .iter()
         .map(|field| field["key"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["name", "email", "password", "direct_grants", "current_password"]);
+    assert_eq!(keys, ["name", "email", "password", "direct_grants"]);
     let form = with(
-        unconfirmed("Ada", "ada@example.test", ""),
+        user_form("Ada", "ada@example.test", ""),
         "values[remove_direct_grants]",
         "1",
     );
     assert_eq!(tried(&app, &session, &own, form).await, json!({}));
     assert_eq!(direct_grants(&by_name("Ada").await?).await?, ["list_packages"]);
+
+    Ok(())
+}
+
+/// The application may store an address the Users screen wouldn't: with capitals, or in another
+/// script. Left as it is, it stays as it is. Changed, it is held to what the screen stores.
+#[laravel::test(app = create)]
+async fn an_address_the_application_stored_is_kept_until_it_is_changed(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let plain = "Enter an email address in plain letters and digits, such as name@example.com.";
+
+    for stored in ["Zoë@Example.test", "CAPS@Example.test"] {
+        let mut bob = by_name("Bob").await?;
+        update!(bob { email: stored }).await?;
+        let path = format!("/admin/users/{}/edit", bob.id);
+        let shown = visit(&app, &session, &path).await;
+        assert_eq!(shown["props"]["values"]["email"], stored);
+
+        // The form as it was shown, with another name and role.
+        let form = with(user_form("Robert", stored, ""), "values[role]", EDITOR);
+        assert_eq!(tried(&app, &session, &path, form).await, json!({}), "{stored}");
+        let saved = by_name("Robert").await?;
+        assert_eq!(saved.email, stored);
+        assert_eq!(saved.get_role_names().await?, [EDITOR]);
+
+        // Another address that isn't plain is not taken in its place.
+        let form = user_form("Robert", "Zoé@Example.test", "");
+        assert_eq!(
+            tried(&app, &session, &path, form).await,
+            json!({ "email": plain }),
+            "{stored}"
+        );
+        assert_eq!(by_name("Robert").await?.email, stored);
+        // A plain one is, in lowercase.
+        let form = user_form("Bob", "Bob@Example.test", "");
+        assert_eq!(tried(&app, &session, &path, form).await, json!({}), "{stored}");
+        assert_eq!(by_name("Bob").await?.email, "bob@example.test");
+    }
+
+    // A new user's address is held to the same.
+    let added = app
+        .post("/admin/users")
+        .with_cookies_from(&session)
+        .form(user_form("Zoë", "zoë@example.test", "a long password"))
+        .await;
+    added.assert_redirect_to("/admin/users/new");
+    let page = visit(&app, &added, "/admin/users/new").await;
+    assert_eq!(page["props"]["errors"], json!({ "email": plain }));
 
     Ok(())
 }

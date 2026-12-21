@@ -14,9 +14,7 @@ use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
 use crate::http::{NOTICE, settings};
 use crate::registry::Admin;
-use crate::resource::{
-    Action, AnyResource, BulkAction, Column, ListQuery, MAX_ID, MAX_PER_PAGE, Notice, Row, Sort, View,
-};
+use crate::resource::{Action, AnyResource, BulkAction, Column, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View};
 
 /// The longest search the admin passes on, in characters.
 const MAX_SEARCH: usize = 200;
@@ -218,7 +216,7 @@ fn refusal(action: &str, ids: &[String]) -> Option<&'static str> {
     if ids.is_empty() {
         return Some("Select at least one row first.");
     }
-    let bounded = ids.len() <= MAX_PER_PAGE as usize && ids.iter().all(|id| !id.is_empty() && id.len() <= MAX_ID);
+    let bounded = ids.len() <= MAX_PER_PAGE as usize && ids.iter().all(|id| crate::form::bounded(id));
 
     (!bounded).then_some("That selection can't be used. Reload the page and try again.")
 }
@@ -245,6 +243,9 @@ pub async fn bulk(
         None => {
             // The action is one of the resource's own, so its capability is a registered one.
             authorize(&request, resource.capability(Action::Bulk(&action))).await?;
+            if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug))? {
+                return Ok(confirm);
+            }
             resource.bulk(&request, &action, &ids).await?
         }
     };
@@ -257,7 +258,7 @@ pub async fn bulk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource::{Listing, Resource};
+    use crate::resource::{Listing, MAX_ID, Resource};
 
     struct Things;
 

@@ -59,9 +59,12 @@ test('an administrator changes a role, and never their own', async ({ page, brow
     await expect(dev.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
     await expect(menu(dev).getByRole('link', { name: 'Roles' })).toBeVisible();
 
-    // The notice of the first save is still on the page, so the list is what says this one landed.
+    // The notice of the first save is still on the page, so the save's own answer is what says this
+    // one landed. Leaving the page before it would leave the save unsent.
+    const saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await page.locator('#field-role').selectOption('Subscriber');
     await page.getByRole('button', { name: 'Update User' }).click();
+    await saved;
     await page.getByRole('link', { name: 'All Users' }).click();
     await page.getByRole('searchbox', { name: 'Search Users' }).fill('dev das');
     await page.getByRole('button', { name: 'Search Users' }).click();
@@ -69,6 +72,20 @@ test('an administrator changes a role, and never their own', async ({ page, brow
     await dev.goto('/admin/users');
     await expect(dev.getByRole('heading', { name: 'Sorry, you are not allowed to access this page.' })).toBeVisible();
     await theirs.close();
+});
+
+test('users and roles are for those who manage them, whatever else someone may do', async ({ page }) => {
+    // Cara is an editor: she may enter, and has no part in users or roles.
+    await signIn(page, 'cara@example.test');
+    await expect(menu(page).getByRole('link', { name: 'Users' })).toHaveCount(0);
+    await expect(menu(page).getByRole('link', { name: 'Roles' })).toHaveCount(0);
+    for (const path of ['/admin/users', '/admin/users/new', '/admin/users/1/edit', '/admin/roles', '/admin/roles/new']) {
+        await page.goto(path);
+        await expect(
+            page.getByRole('heading', { name: 'Sorry, you are not allowed to access this page.' }),
+            path,
+        ).toBeVisible();
+    }
 });
 
 test('a role is added with its capabilities, edited and deleted', async ({ page }) => {
@@ -127,4 +144,56 @@ test('a role is added with its capabilities, edited and deleted', async ({ page 
     await page.getByRole('button', { name: 'Apply' }).click();
     await expect(page.getByRole('status')).toHaveText("1 role deleted. Built-in roles can't be deleted.");
     await expect(page.locator('.wp-list-table tbody td.column-name .row-title')).toHaveCount(5);
+});
+
+test('holding every capability for users and roles is still not managing them', async ({ page, browser }) => {
+    const capabilities = [
+        'Enter the admin',
+        'See the list of users',
+        'Add users',
+        'Edit users',
+        'Delete users',
+        "Change users' roles",
+        'Add, edit and delete roles',
+    ];
+    const refused = 'Sorry, you are not allowed to access this page.';
+
+    // Ada makes a role that holds all of them, short of what the Administrator role holds, and gives it to Fay.
+    await signIn(page, 'admin@example.test');
+    await menu(page).getByRole('link', { name: 'Roles' }).click();
+    await page.getByRole('link', { name: 'Add Role' }).click();
+    await page.getByLabel('Name').fill('helpers');
+    for (const capability of capabilities) await page.getByLabel(capability, { exact: true }).check();
+    await page.getByRole('button', { name: 'Add Role' }).click();
+    await expect(page.getByRole('status')).toHaveText('Role added.');
+    await menu(page).getByRole('link', { name: 'Users' }).click();
+    await page.getByRole('link', { name: 'Edit Fay Fox' }).click();
+    let saved = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await page.locator('#field-role').selectOption('helpers');
+    await page.getByRole('button', { name: 'Update User' }).click();
+    await saved;
+
+    // Fay sees the list of users, which that capability alone opens, and nothing that changes anyone.
+    const theirs = await browser.newContext();
+    const fay = await theirs.newPage();
+    await signIn(fay, 'fay@example.test');
+    await fay.goto('/admin/users');
+    await expect(fay.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+    for (const path of ['/admin/users/new', '/admin/users/1/edit', '/admin/roles', '/admin/roles/new', '/admin/roles/1/edit']) {
+        await fay.goto(path);
+        await expect(fay.getByRole('heading', { name: refused }), path).toBeVisible();
+    }
+    await theirs.close();
+
+    // Left as it was found: Fay with no role, and the role gone.
+    saved = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await page.locator('#field-role').selectOption('_none');
+    await page.getByRole('button', { name: 'Update User' }).click();
+    await saved;
+    await menu(page).getByRole('link', { name: 'Roles' }).click();
+    await page.getByRole('checkbox', { name: 'Select helpers' }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('status')).toHaveText('1 role deleted.');
 });

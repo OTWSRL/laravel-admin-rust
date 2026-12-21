@@ -31,7 +31,8 @@ test('a user is added, with problems shown beside their fields', async ({ page }
     await expect(page.locator('#adminmenu').getByRole('link', { name: 'Users' })).toHaveAttribute('aria-current', 'page');
 
     const password = page.locator('#field-password');
-    const mine = page.locator('#field-current_password');
+    // Signing in was typing the password, so the form doesn't ask for it again so soon.
+    await expect(page.locator('#field-current_password')).toHaveCount(0);
 
     // An address in use, and a password that is too short.
     await page.getByLabel('Name').fill('Zed Zulu');
@@ -44,21 +45,13 @@ test('a user is added, with problems shown beside their fields', async ({ page }
     await expect(page.getByLabel('Name')).toHaveValue('Zed Zulu');
     await expect(page).toHaveURL('/admin/users/new');
 
-    // Adding a user takes the administrator's own password.
     await password.fill(THEIRS);
-    await page.getByRole('button', { name: 'Add User' }).click();
-    await expect(page.locator('#field-current_password-error')).toHaveText(
-        'Type your own password to add a user, or to change a password or an email address.',
-    );
-    await password.fill(THEIRS);
-    await mine.fill(PASSWORD);
     await page.getByRole('button', { name: 'Add User' }).click();
     await expect(page.locator('#field-email-error')).toHaveText('A user with this email address already exists.');
     await expect(page.locator('#field-password-error')).toHaveCount(0);
 
     await page.getByLabel('Email').fill('Zed@Example.test');
     await password.fill(THEIRS);
-    await mine.fill(PASSWORD);
     await page.getByRole('button', { name: 'Add User' }).click();
     await expect(page).toHaveURL('/admin/users');
     await expect(page.getByRole('status')).toHaveText('User added.');
@@ -77,13 +70,11 @@ test('a user is edited, and a new password is the one that signs in', async ({ p
     await expect(page.getByLabel('Name')).toHaveValue('Zed Zulu');
     await expect(page.getByLabel('Email')).toHaveValue('zed@example.test');
     const password = page.locator('#field-password');
-    const mine = page.locator('#field-current_password');
     await expect(password).toHaveValue('');
     await expect(password).toHaveAttribute('autocomplete', 'new-password');
     await expect(page.locator('#field-direct_grants')).toHaveValue('None');
     await expect(page.locator('#field-direct_grants')).toBeDisabled();
 
-    // A name changes without the administrator's password. A password doesn't.
     await page.getByLabel('Name').fill('Zed Zulu II');
     await page.getByRole('button', { name: 'Update User' }).click();
     await expect(page.getByRole('status')).toHaveText('User updated.');
@@ -97,15 +88,10 @@ test('a user is edited, and a new password is the one that signs in', async ({ p
     await expect(visitor.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
     await expect(visitor.locator('#adminmenu').getByRole('link', { name: 'Users' })).toHaveCount(0);
 
+    const saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await password.fill(`${THEIRS}-changed`);
     await page.getByRole('button', { name: 'Update User' }).click();
-    await expect(page.locator('#field-current_password-error')).toHaveText(
-        'Type your own password to add a user, or to change a password or an email address.',
-    );
-    await password.fill(`${THEIRS}-changed`);
-    await mine.fill(PASSWORD);
-    await page.getByRole('button', { name: 'Update User' }).click();
-    await expect(page.locator('#field-current_password-error')).toHaveCount(0);
+    await saved;
     await expect(page.getByLabel('Name')).toHaveValue('Zed Zulu II');
     await expect(password).toHaveValue('');
 
@@ -131,7 +117,6 @@ test('text from the database is shown as text, wherever it is listed', async ({ 
     await page.getByLabel('Name').fill(planted);
     await page.getByLabel('Email').fill('planted@example.test');
     await page.locator('#field-password').fill(THEIRS);
-    await page.locator('#field-current_password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Add User' }).click();
     await expect(page.getByRole('status')).toHaveText('User added.');
 
@@ -161,6 +146,8 @@ test('a user is deleted after a question, and never the one deleting', async ({ 
     await openUsers(page);
     await page.getByRole('searchbox', { name: 'Search Users' }).fill('example.test');
     await page.getByRole('button', { name: 'Search Users' }).click();
+    // The list the search brings is a new page, and a tick or a choice made before it lands is lost with the old one.
+    await expect(page).toHaveURL('/admin/users?s=example.test');
 
     await page.getByRole('checkbox', { name: 'Select Ada Admin' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
@@ -173,6 +160,8 @@ test('a user is deleted after a question, and never the one deleting', async ({ 
 
     await page.getByRole('searchbox', { name: 'Search Users' }).fill('zed');
     await page.getByRole('button', { name: 'Search Users' }).click();
+    await expect(page).toHaveURL('/admin/users?s=zed');
+    await expect(page.locator('.wp-list-table tbody tr')).toHaveCount(1);
     await page.getByRole('checkbox', { name: 'Select Zed Zulu II' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
     page.once('dialog', (dialog) => void dialog.accept());

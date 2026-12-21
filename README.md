@@ -118,9 +118,14 @@ cargo run -- permission:assign-role administrator 1      # Spatie's own command:
 `admin:install` can run any number of times. Run it again after adding a package that brings capabilities.
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
-`subscriber`, the first `admin:install` stops and names them: installing would give everyone who holds them the
-admin's capabilities. Rename them, or run `admin:install --adopt-existing-roles` when their holders are meant to
-have them.
+`subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`
+stops and names them. Installing would make them the admin's own: whoever holds such a role would get the admin's
+capabilities, and whoever holds such a permission would be let in by it. Rename them, or run
+`admin:install --adopt-existing` when their holders are meant to have them.
+
+The installer knows what it made by a mark it leaves: a permission named `otwdesign_admin_installed`, which nobody
+holds and no screen shows. An application that installed a version before this mark existed runs
+`admin:install --adopt-existing` once.
 
 The admin signs users in through the application's own session guard (`auth.session::<model::Users<User>>()`), so
 the site and its admin share one user type and one session. The application needs no Node: the admin's script and
@@ -174,12 +179,22 @@ another guard) that such a list doesn't show. Give the Administrator role, or a 
 to people who may do anything to any user.
 
 - Nobody changes their own role, deletes their own account or removes their own direct grants.
-- An administrator who can manage must remain: the last one can't be deleted or given another role. Each remaining
-  administrator is asked of Spatie, so one that the application's own rules turn away doesn't count.
-- Adding a user, or changing anyone's password or email address (your own too), asks for your own password.
-- A new user holds the role chosen for them and nothing else.
+- An administrator who can manage must remain. Whatever takes something away from anyone (a role changed, direct
+  grants removed, a user deleted, a capability taken from a role) is refused unless someone else who holds the
+  Administrator role, and can manage, is left. Each one is asked of Spatie, so an administrator that the
+  application's own rules turn away doesn't count. Someone may also manage by another role or by direct grants;
+  where nobody holds the Administrator role, make someone an administrator before taking anything away.
+- The forms of both screens, and every change they make, ask for your password again when you haven't typed it in
+  the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
+  no role. Five wrong passwords in a row end the session. `ADMIN_CONFIRM_PASSWORD=false` switches this off, for an
+  application whose users sign in without a password.
+- A new user holds the role chosen for them and nothing else, in any guard.
+- A new or changed address is plain ASCII and stored in lowercase. One the application stored otherwise stays as it
+  is until someone changes it. On PostgreSQL and SQLite two addresses that differ in capitals are two addresses,
+  as they are to Laravel; a unique index on the lowercase address is the application's to add.
 - Capabilities given to a user directly in Spatie, apart from their role, show in the list and on the user's form,
-  where a tick box removes them. Changing a role leaves them in place.
+  where a tick box removes them. Changing a role leaves them in place. The list, the form and the tick box are
+  about the guard the admin uses; what a user holds in another guard is the application's.
 - A role's name is lowercase letters, digits, `-` and `_`, starting with a letter.
 - The Administrator role can't be changed, the built-in roles can't be renamed or deleted, and a role that someone
   still has can't be deleted.
@@ -291,6 +306,7 @@ dependencies, not providers.
 | `ADMIN_NAME` | `OTW Admin` | The name shown in the admin. |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
+| `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 
 ## Security
 
@@ -308,23 +324,35 @@ providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSeco
 ```
 
 It runs on every admin route, the sign-in page included, once the session has started. Or set `ADMIN_LOGIN=/login`
-to send guests to the application's own sign-in page; the admin then has none.
+to send guests to the application's own sign-in page; the admin then has none. The page is outside the admin's
+path.
 
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
-admin: anyone else is refused with the message a wrong password gets. Only a plain ASCII address is looked up; an
-application whose users sign in with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited to
-five a minute for each address typed from each client, and twenty a minute for each client whatever it types (an IPv6
-client is its /64). There is no limit for one account across all clients, because that would let anyone lock an
-account out; for more than a password, use the middleware above. Sign-ins, refusals and every change to a user or a
-role are logged through `tracing`, with ids and never with what was typed.
+admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
+answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
+with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited to five a minute for each address
+typed from each client, right passwords that are refused included, and twenty a minute for each client whatever it
+types. A client is an IPv4 address, or an IPv6 `/48`. There is no limit for one account across all clients, because
+that would let anyone lock an account out; for more than a password, use the middleware above. Sign-ins, refusals
+and every change to a user or a role are logged through `tracing`, with ids and never with what was typed.
 
 **Behind a proxy.** The limits above count by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
-lets a visitor choose the address they are counted under.
+lets a visitor choose the address they are counted under. Until a proxy is named, every visitor arrives from the
+proxy's own address. The limit for one client is not applied to a loopback or private address, since there it
+would be one count for everyone, and the admin says so in the log the first time it sees one. The scheme comes
+from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for plain HTTP.
 
-**Headers.** Every answer from the admin says `Cache-Control: no-store`, refuses to be framed, and carries a
-content security policy that allows the admin's own files and nothing else. Pages are encrypted in the browser's
-history, and signing out throws the key away, so the Back button shows nothing afterwards.
+**Headers.** Every answer from the admin's routes, an unknown page under its path included, says
+`Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
+files and nothing else. The framework answers a wrong method, and a change sent to a page that isn't there, itself.
+The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
+
+**The browser afterwards.** Pages are encrypted in the browser's history, and the key is thrown away when someone
+signs out, when their session has ended, and when they are no longer let in: the Back button shows nothing
+afterwards. Signing out also loads the sign-in page as a new document, so the pages that were open are gone from
+the browser's memory. A browser can encrypt only over HTTPS, or on `localhost`. Over plain HTTP under any other
+name the admin works without it, and says so in the log: serve it over HTTPS.
 
 **Databases.** The admin runs on whatever database the application uses, and every test here runs on SQLite,
 PostgreSQL, MySQL and MariaDB. MySQL and MariaDB read `List_Users` and `list_users` as one name. The admin gives
@@ -335,6 +363,10 @@ a role or permission that the database reads as one of the admin's but that is s
 screen has rules a plain list doesn't: who may change whom, the last administrator, Spatie's rows. A user deleted
 by a query (`User::query().filter(..).delete()`) keeps their roles in Spatie's tables, because no model was
 deleted for Spatie to hear of; delete users as models.
+
+**What is compiled in.** `packages!` reads the whole `Cargo.lock` into the application's binary, where the
+Packages screen's list is made from it. Whoever can read the binary can read the lock file: the names, versions
+and sources of everything the application is built from, private registries and repositories included.
 
 ## Adding to the menu
 
@@ -347,21 +379,25 @@ app.admin().menu("Reports", "reports").icon("settings").order(60).capability("se
 ```
 
 Without `.capability(..)`, everyone who may enter the admin sees the item. The capability hides the item only. The
-admin has no way yet to put a page of your own behind its sign-in, so a page a menu item points at is the
-application's to protect, with the same two questions the admin asks:
+page it points at is added beside it:
 
 ```rust
-use otwdesign_admin::{Access, capability};
+app.admin().routes(|route| {
+    route.get("/reports", reports);        // {admin}/reports
+});
 
-async fn reports(auth: Auth<User>) -> laravel::Result<View> {
-    let Some(user) = auth.user().await? else { laravel::abort!(401) };
-    let access = Access::for_user(&user).await?;
-    if !access.can_all([capability::ACCESS_ADMIN, "see_reports"]).await? {
-        laravel::abort!(403);
-    }
+async fn reports(request: Request) -> laravel::Result<View> {
+    otwdesign_admin::authorize(&request, "see_reports").await?;
     // …
 }
 ```
+
+A route added this way is behind everything the admin's own pages are behind: the session, the middleware the
+application gave the admin, the sign-in, the capability to enter, the check that a change comes from this site,
+and the admin's headers. What more the page asks, it asks itself: `authorize` answers `403` to anyone without
+the capability. Don't put an admin page on a route of the `web` group and check by hand there: the application's
+own rules for the admin, such as a second factor, would not be asked. The admin's content security policy applies
+to the page, so its scripts and styles come from this site's own files.
 
 ## Adding a list of records
 
@@ -422,8 +458,15 @@ impl Resource for Posts {
 }
 ```
 
-The names of columns, fields, views and bulk actions are lowercase letters, digits and `_`, starting with a
-letter.
+The names of columns, fields and bulk actions are lowercase letters, digits and `_`, starting with a letter. The
+application doesn't start with a column or a bulk action named otherwise, and a form with such a field answers
+`500`. A view's key is a value, not a name: any text does, and the pages show it as text.
+
+A resource whose changes decide who may do what can ask for the person's password, as Users and Roles do:
+
+```rust
+fn confirms_password(&self) -> bool { true }
+```
 
 Register it where the menu is filled:
 
@@ -463,8 +506,11 @@ Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`. `val
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
-of the field's kind: an email is a plain ASCII address such as `name@host.example`, text holds no characters that
-don't show, a select is one of its options, a tick box is `1` or empty. A password field is required when adding and
+of the field's kind: an email has the shape of an address (`name@host.example`, in any script), text holds no
+character that changes the direction it is read in, a select is one of its options, a tick box is `1` or empty. A
+textarea takes 16,000 characters unless `.max(..)` says otherwise. The admin doesn't try to tell apart two texts
+that look alike: a name or a title is for people to read, and a resource that goes by one, as a key or to sign
+someone in, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, and a refused form goes back with messages only,
 never with what was typed.
 
@@ -476,8 +522,13 @@ What the admin checks before a resource is asked anything:
 - `query.sort` names one of the resource's sortable columns, `query.search` is trimmed and at most 200 characters,
   and `query.per_page` is the resource's own, at most 200. A page past the end redirects to the last page.
 - A bulk request names one of the resource's bulk actions, which the visitor may run, and carries between 1 and
-  200 ids, each at most 191 bytes. The ids come from the browser: the resource decides which of them may be acted
-  on, and does what `action` says and nothing else.
+  200 ids, each at most 191 bytes with no control character. The ids come from the browser: the resource decides
+  which of them may be acted on, and does what `action` says and nothing else.
+- An id in an address is at most 191 bytes, has no control character, and isn't `.` or `..`.
+
+An id is what the browser sent, not what the record is called. MySQL and MariaDB find the record `home` for the ids
+`HOME` and `hómé` too, and MariaDB for `home` with a space after it. A resource keyed by text that has a rule about
+one record applies it to the record it loaded, by that record's own key, and never to the id it was sent.
 
 Cells are plain text; the page shows them as text, never as HTML. The address uses WordPress's names: `s`,
 `orderby`, `order`, `paged`, and `view` for a view.
@@ -519,7 +570,9 @@ To look at the admin in a browser:
 E2E_PASSWORD='<a password you choose>' ./e2e/serve.sh
 ```
 
-Then open http://127.0.0.1:8765/admin and sign in as `admin@example.test` with that password.
+Then open http://127.0.0.1:8765/admin and sign in as `admin@example.test` with that password. The script empties
+the database it runs on. So it runs on its own SQLite file, or on a database named `admin_e2e` that
+`E2E_DATABASE_URL` names, and on nothing else, whatever the shell exports.
 
 ## License
 

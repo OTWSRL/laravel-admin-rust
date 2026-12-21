@@ -15,6 +15,7 @@ use serde::Serialize;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::authorize;
+use crate::confirm;
 use crate::http::{NOTICE, settings};
 use crate::list::resource;
 use crate::resource::{Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Values, is_key};
@@ -29,42 +30,33 @@ fn has_control(value: &str, allowed: &[char]) -> bool {
     value.chars().any(|c| c.is_control() && !allowed.contains(&c))
 }
 
-/// Characters that don't show, or that change the order text is read in. With one of them, two
-/// names that are different read the same, and text can be made to read as something it isn't.
-/// The joiners that some scripts and emoji are written with (U+200C, U+200D) are not among them.
-fn is_deceptive(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
+/// Characters that change the order text is read in: the embeddings, overrides and isolates of
+/// bidirectional text. With one of them, text can be made to read as something it isn't, such as
+/// a file's name with another ending.
+///
+/// Nothing here tries to tell apart two texts that look alike. Unicode has too many ways to make
+/// them, and a name or a title is something people read, not something the admin goes by. What
+/// it goes by is held to plain ASCII where it is typed: a role's name, an address to sign in by.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The line and paragraph separators, which break a line as a line feed does.
+fn breaks_line(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// The longest an email address may be, and the longest part before its `@`, in bytes.
 const MAX_EMAIL: usize = 254;
 const MAX_EMAIL_LOCAL: usize = 64;
 
-/// Whether `value` is an email address the admin takes: `name@host.example` in plain ASCII.
+/// Whether `value` is an email address the admin signs people in by: `name@host.example` in
+/// plain ASCII.
 ///
-/// Only what is known to be an address passes. The part before the `@` is letters, digits and
-/// the punctuation an address may carry, with dots only between them. The host is at least two
-/// labels of letters, digits and inner hyphens. An address in another script is written in its
-/// ASCII form. The resource has the last word.
+/// Only what is known to be an address passes. The part before the `@` starts with a letter or
+/// digit and is letters, digits, `_`, `+` and `-`, with dots only between them. The host is at
+/// least two labels of letters, digits and inner hyphens, and ends in a name, not a number. An
+/// address in another script is written in its ASCII form.
 pub(crate) fn looks_like_email(value: &str) -> bool {
     let Some((local, domain)) = value.rsplit_once('@') else {
         return false;
@@ -73,7 +65,7 @@ pub(crate) fn looks_like_email(value: &str) -> bool {
         !part.is_empty()
             && part
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~-".contains(c))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
     };
     let label = |part: &str| {
         !part.is_empty()
@@ -82,12 +74,34 @@ pub(crate) fn looks_like_email(value: &str) -> bool {
             && !part.ends_with('-')
             && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
+    // A top-level name is never a number, and never one character.
+    let top = domain.rsplit('.').next().unwrap_or_default();
 
     value.len() <= MAX_EMAIL
         && local.len() <= MAX_EMAIL_LOCAL
+        // A leading `-` would read as an option to a mail program handed the address.
+        && local.starts_with(|first: char| first.is_ascii_alphanumeric())
         && local.split('.').all(atom)
         && domain.split('.').count() >= 2
         && domain.split('.').all(label)
+        && top.len() >= 2
+        && top.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Whether `value` has the shape of an email address: a name, one `@`, and a host of at least
+/// two labels of letters, digits and hyphens, in any script. An email field takes that much. A
+/// resource that needs more of an address, as the Users screen does of one it signs people in
+/// by, asks for it itself.
+fn shaped_like_email(value: &str) -> bool {
+    value.rsplit_once('@').is_some_and(|(local, domain)| {
+        value.len() <= MAX_EMAIL
+            && !local.is_empty()
+            && !local.chars().any(|c| c.is_whitespace() || "\"(),:;<>@[\\]".contains(c))
+            && domain.split('.').count() >= 2
+            && domain
+                .split('.')
+                .all(|label| !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-'))
+    })
 }
 
 /// What is wrong with `value` as the field's value, if anything.
@@ -110,10 +124,13 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         FieldKind::Text | FieldKind::Email | FieldKind::Password if has_control(value, &[]) => {
             Some(format!("{label} has characters that can't be used."))
         }
-        FieldKind::Text | FieldKind::Textarea | FieldKind::Email if value.chars().any(is_deceptive) => {
-            Some(format!("{label} has characters that don't show and can't be used."))
+        FieldKind::Text | FieldKind::Email if value.chars().any(breaks_line) => {
+            Some(format!("{label} has characters that can't be used."))
         }
-        FieldKind::Email if !looks_like_email(value) => Some("Enter a valid email address.".to_owned()),
+        FieldKind::Text | FieldKind::Textarea | FieldKind::Email if value.chars().any(reorders) => Some(format!(
+            "{label} has characters that change the direction text is read in, which can't be used."
+        )),
+        FieldKind::Email if !shaped_like_email(value) => Some("Enter a valid email address.".to_owned()),
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
             Some(format!("Choose one of the options for {label}."))
         }
@@ -230,8 +247,10 @@ fn misshapen() -> Invalid {
 }
 
 /// An id from the address is passed on only when it is short enough to be one.
-fn bounded(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ID
+/// Whether `id` can be a record's id in an address: of a bounded length, with no control
+/// character, and not `.` or `..`, which an address reads as a step and not as a name.
+pub(crate) fn bounded(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID && id != "." && id != ".." && !id.chars().any(char::is_control)
 }
 
 /// A resource's own failure may be the framework's validation error. Passed on, it would keep
@@ -253,11 +272,14 @@ fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid
 }
 
 /// `GET {admin}/{resource}/new`: the screen that adds a record.
-pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Result<inertia::Page> {
+pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     authorize(&request, resource.capability(Action::Create)).await?;
     if !resource.creatable() {
         laravel::abort!(404);
+    }
+    if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+        return Ok(confirm.into_response());
     }
     let fields = fields_of(&*resource, &request, None).await?;
     let values: Values = fields
@@ -274,7 +296,8 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     Ok(inertia::render(
         "Edit",
         props! { resource => About::of(&slug, &*resource), fields => fields, values => values, id => None::<String> },
-    ))
+    )
+    .into_response())
 }
 
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened.
@@ -285,6 +308,9 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
         laravel::abort!(404);
     }
     let form = settings().url(&format!("{slug}/new"));
+    if let Some(confirm) = confirm::needed(&*resource, &request, &form)? {
+        return Ok(confirm);
+    }
     let Ok(sent) = request.parse::<Save>() else {
         return Ok(refuse(form, &misshapen()));
     };
@@ -314,11 +340,14 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
 }
 
 /// `GET {admin}/{resource}/{id}/edit`: the screen that edits a record.
-pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request) -> laravel::Result<inertia::Page> {
+pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     authorize(&request, resource.capability(Action::Edit)).await?;
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
+    }
+    if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+        return Ok(confirm.into_response());
     }
     let Some(found) = resource.find(&request, &id).await? else {
         laravel::abort!(404);
@@ -339,7 +368,8 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     Ok(inertia::render(
         "Edit",
         props! { resource => About::of(&slug, &*resource), fields => fields, values => values, id => Some(id) },
-    ))
+    )
+    .into_response())
 }
 
 /// `PUT {admin}/{resource}/{id}/edit`: saves a record, then shows its edit screen again.
@@ -348,6 +378,9 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, request: Reque
     authorize(&request, resource.capability(Action::Edit)).await?;
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
+    }
+    if let Some(confirm) = confirm::needed(&*resource, &request, &edit_address(&slug, &id))? {
+        return Ok(confirm);
     }
     // Whether the record is there, and this person's to edit, comes before anything is said
     // about the values.
@@ -481,6 +514,37 @@ mod tests {
             "x@y.test,z",
             "a@.b.test",
             "a@b..test",
+            // A character that doesn't show is no part of a host's name.
+            "admin@example.test\u{200B}",
+        ] {
+            assert_eq!(with("email", wrong), ["email"], "{wrong:?}");
+        }
+        // An email field takes an address in any script. What signs people in asks for more.
+        for right in [
+            "a@b.test",
+            "first.last+tag@sub.example.co",
+            "o'neil_1@xn--bcher-kva.example",
+            "zoë@bücher.example",
+        ] {
+            assert!(with("email", right).is_empty(), "{right}");
+        }
+        let long = format!("{}@b.test", "a".repeat(MAX_EMAIL));
+        assert_eq!(with("email", Box::leak(long.into_boxed_str())), ["email"]);
+    }
+
+    #[test]
+    fn an_address_to_sign_in_by_is_plain() {
+        for wrong in [
+            "plain",
+            "@b.test",
+            "a@",
+            "a b@c.test",
+            "a@b.test.",
+            "a@@b.test",
+            "a@b",
+            "x@y.test,z",
+            "a@.b.test",
+            "a@b..test",
             ".a@b.test",
             "a.@b.test",
             "a..b@c.test",
@@ -490,39 +554,57 @@ mod tests {
             "admin@example.test\u{200B}",
             "admin@ex\u{0430}mple.test",
             "\u{0430}dmin@example.test",
+            "zoë@example.test",
+            // What a mail program would read as an option, or as more than an address.
+            "-oQ/tmp/@x.yz",
+            "-a@c.test",
+            "+a@c.test",
+            "_a@c.test",
+            "a/b@c.test",
+            "o'neil@c.test",
+            // A host that ends in a number, or in one letter.
+            "a@1.2",
+            "a@b.12",
+            "a@b.c",
         ] {
-            assert_eq!(with("email", wrong), ["email"], "{wrong:?}");
+            assert!(!looks_like_email(wrong), "{wrong:?}");
         }
         for right in [
             "a@b.test",
             "first.last+tag@sub.example.co",
-            "o'neil_1@xn--bcher-kva.example",
+            "a_b-c@xn--bcher-kva.example",
+            "7@8.example",
         ] {
-            assert!(with("email", right).is_empty(), "{right}");
+            assert!(looks_like_email(right), "{right}");
         }
         let long_local = format!("{}@b.test", "a".repeat(MAX_EMAIL_LOCAL + 1));
-        assert_eq!(with("email", Box::leak(long_local.into_boxed_str())), ["email"]);
+        assert!(!looks_like_email(&long_local));
     }
 
     #[test]
-    fn text_that_reads_as_something_else_is_refused() {
+    fn text_that_changes_its_reading_order_is_refused() {
         let name = |value: &str| problems(&[("name", value), ("email", "a@b.test"), ("password", "\"x\"")], true);
 
-        for hidden in [
-            "Ada\u{200B}",
-            "Ada\u{202E}nimdA",
-            "Ada\u{2066}",
-            "A\u{2028}da",
-            "\u{FEFF}Ada",
+        for reordered in ["Ada\u{202E}nimdA", "Ada\u{2066}", "\u{202A}Ada", "Ada\u{2069}"] {
+            assert_eq!(name(reordered), ["name"], "{reordered:?}");
+        }
+        // A line of text has no line break in it, by any character that makes one.
+        for broken in ["A\u{2028}da", "A\u{2029}da", "A\u{85}da"] {
+            assert_eq!(name(broken), ["name"], "{broken:?}");
+        }
+        // Text in any script is text, with the marks and joiners it is written with. Nothing
+        // here tells look-alikes apart: a name is read by people, and nothing goes by it.
+        for written in [
+            "می\u{200C}خواهم",
+            "Zoë",
+            "李雷",
+            "👩\u{200D}🚀",
+            "שלום\u{200F}!",
             "Ad\u{00AD}a",
         ] {
-            assert_eq!(name(hidden), ["name"], "{hidden:?}");
-        }
-        // Scripts and emoji that are written with joiners are text like any other.
-        for written in ["می\u{200C}خواهم", "Zoë", "李雷", "👩\u{200D}🚀"] {
             assert!(name(written).is_empty(), "{written}");
         }
-        // A note of several lines is held to the same rule.
+        // A note of several lines is held to the same rule on reading order.
         let bio = problems(
             &[
                 ("name", "Ada"),
@@ -533,6 +615,17 @@ mod tests {
             true,
         );
         assert_eq!(bio, ["bio"]);
+    }
+
+    #[test]
+    fn an_id_in_an_address_is_a_plain_name() {
+        for id in ["7", "a b", "a/b", "é", "a.b", "..."] {
+            assert!(bounded(id), "{id:?}");
+        }
+        let long = "x".repeat(MAX_ID + 1);
+        for id in ["", ".", "..", "a\u{0}", "a\nb", long.as_str()] {
+            assert!(!bounded(id), "{id:?}");
+        }
     }
 
     #[test]

@@ -321,8 +321,14 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     Ok((actor, now))
 }
 
-/// The signed-in user's access, when they hold `capability`. Anyone else gets a `403`.
-pub(crate) async fn authorize(request: &Request, capability: &str) -> laravel::Result<Access> {
+/// The signed-in user's access, when they hold `capability`. Anyone else gets a `403`. It is
+/// for a handler on an admin route, such as one added with [`Admin::routes`](crate::Admin::routes).
+///
+/// # Errors
+///
+/// Fails with a `403` for a guest, on a route outside the admin, and for a user without the
+/// capability. Fails when Spatie's answer can't be read.
+pub async fn authorize(request: &Request, capability: &str) -> laravel::Result<Access> {
     let Some(access) = Access::of(request) else {
         laravel::abort!(403);
     };

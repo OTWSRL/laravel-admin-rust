@@ -22,6 +22,12 @@ pub struct AdminConfig {
     /// set.
     #[env("ADMIN_COOKIE_SESSIONS", default = false)]
     pub cookie_sessions: bool,
+    /// Whether the Users and Roles screens, and any screen that asks for it, take changes only
+    /// from someone who typed their password in the last fifteen minutes. Switch it off only
+    /// where users sign in without a password, and ask for whatever they sign in with instead,
+    /// in the middleware given to the admin.
+    #[env("ADMIN_CONFIRM_PASSWORD", default = true)]
+    pub confirm_password: bool,
 }
 
 /// First segments the framework serves itself. An admin under one of them would be hidden
@@ -50,6 +56,20 @@ impl AdminConfig {
         self.login
             .as_deref()
             .is_none_or(|login| login.strip_prefix('/').is_some_and(|rest| rest.split('/').all(plain)))
+    }
+
+    /// Whether the application's own sign-in page, when one is named, is outside the admin. A
+    /// page inside it would need a signed-in user, and a guest sent there would be sent on to it
+    /// again without end.
+    #[must_use]
+    pub fn has_login_outside(&self) -> bool {
+        let root = self.root();
+
+        self.login.as_deref().is_none_or(|login| {
+            login
+                .strip_prefix(&root)
+                .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('/'))
+        })
     }
 
     /// Where a guest signs in: the application's own page when one is named, or the admin's.
@@ -86,6 +106,7 @@ mod tests {
             name: "Test".to_owned(),
             login: login.map(str::to_owned),
             cookie_sessions: false,
+            confirm_password: true,
         }
     }
 
@@ -138,5 +159,18 @@ mod tests {
             assert!(!settings("admin", Some(refused)).has_plain_login(), "{refused}");
         }
         assert_eq!(settings("admin", None).sign_in(), "/admin/login");
+    }
+
+    #[test]
+    fn the_applications_own_sign_in_is_outside_the_admin() {
+        assert!(settings("admin", None).has_login_outside());
+        for outside in ["/login", "/administrator", "/admin-login", "/account/admin"] {
+            assert!(settings("admin", Some(outside)).has_login_outside(), "{outside}");
+        }
+        for inside in ["/admin", "/admin/login", "/admin/logout", "/admin/users/new"] {
+            assert!(!settings("admin", Some(inside)).has_login_outside(), "{inside}");
+        }
+        assert!(!settings("site/admin", Some("/site/admin/login")).has_login_outside());
+        assert!(settings("site/admin", Some("/site/login")).has_login_outside());
     }
 }

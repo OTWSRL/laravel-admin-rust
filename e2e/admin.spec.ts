@@ -83,14 +83,93 @@ test('after signing out, the Back button shows nothing of the admin', async ({ p
     await page.locator('#adminmenu').getByRole('link', { name: 'Accounts' }).click();
     await expect(page.locator('.wp-list-table')).toContainText('Bob Reader');
 
+    await page.evaluate(() => {
+        (window as unknown as { mark: string }).mark = 'kept';
+    });
     await page.getByRole('button', { name: /Howdy, Ada Admin/ }).click();
     await page.getByRole('button', { name: 'Log Out' }).click();
     await expect(page).toHaveURL('/admin/login');
+    await expect(page.getByLabel('Email Address')).toBeVisible();
+    // Signing out loads the sign-in page as a new document. The one that showed the lists is gone,
+    // and with it everything it held in memory.
+    expect(await page.evaluate(() => (window as unknown as { mark?: string }).mark)).toBeUndefined();
+    const left = await page.evaluate(() => document.documentElement.outerHTML);
+    expect(left).not.toContain('cara@example.test');
+    expect(left).not.toContain('Bob Reader');
 
     for (const _ of [1, 2, 3]) {
         await page.goBack();
         // Whatever the browser kept, it can't be read without the key that signing out threw away.
         await expect(page).toHaveURL('/admin/login');
+        await expect(page.locator('body')).not.toContainText('Howdy');
+        await expect(page.locator('body')).not.toContainText('cara@example.test');
+        await expect(page.locator('body')).not.toContainText('Bob Reader');
+    }
+});
+
+test('a session that never typed the password is asked for it before users and roles', async ({ page, context }) => {
+    await page.goto('/admin');
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByLabel('Remember Me').check();
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+
+    // The browser comes back another day: the session is gone, and the remember cookie opens a new one.
+    const remembered = (await context.cookies()).filter((cookie) => cookie.name.startsWith('remember_'));
+    expect(remembered).toHaveLength(1);
+    await context.clearCookies();
+    await context.addCookies(remembered);
+    await page.goto('/admin/users');
+    await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+
+    // Reading is open to it. The forms, and what they change, are not.
+    await page.getByRole('link', { name: 'Add User' }).click();
+    await expect(page).toHaveURL('/admin/confirm');
+    await expect(page.getByRole('heading', { name: 'Confirm your password', level: 1 })).toBeVisible();
+    await page.getByLabel('Your password').fill('not-the-password');
+    await page.getByRole('button', { name: 'Confirm' }).click();
+    await expect(page.locator('#confirm-password-error')).toHaveText("That isn't your password.");
+    await expect(page.getByLabel('Your password')).toHaveValue('');
+    await page.goto('/admin/roles/new');
+    await expect(page).toHaveURL('/admin/confirm');
+
+    // Typed, it leads to the form that was asked for, and the others open too.
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Confirm' }).click();
+    await expect(page).toHaveURL('/admin/roles/new');
+    await expect(page.getByRole('heading', { name: 'Add Role', level: 1 })).toBeVisible();
+    await page.goto('/admin/users/new');
+    await expect(page.getByRole('heading', { name: 'Add User', level: 1 })).toBeVisible();
+});
+
+test('the admin works over plain HTTP under a name of its own', async ({ page }) => {
+    // A browser gives a page the means to encrypt only over HTTPS or on this machine's own names.
+    // Asked to encrypt its history without them, the admin's page stopped at the sign-in form.
+    const problems: string[] = [];
+    page.on('pageerror', (error) => problems.push(error.message));
+    await page.goto('http://admin.example.test:8765/admin');
+    expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    await page.locator('#adminmenu').getByRole('link', { name: 'Users' }).click();
+    await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+    await expect(page).toHaveURL('http://admin.example.test:8765/admin/users');
+    await expect(page.locator('.wp-list-table')).toContainText('cara@example.test');
+    await page.locator('#adminmenu').getByRole('link', { name: 'Accounts' }).click();
+    await expect(page.locator('.wp-list-table')).toContainText('Bob Reader');
+    expect(problems).toEqual([]);
+
+    // Nothing is encrypted in the history here. Signing out still leaves nothing to go back to: it
+    // loads a new document, and every step back asks the server, which has no session to answer for.
+    await page.getByRole('button', { name: /Howdy, Ada Admin/ }).click();
+    await page.getByRole('button', { name: 'Log Out' }).click();
+    await expect(page).toHaveURL('http://admin.example.test:8765/admin/login');
+    for (const _ of [1, 2, 3]) {
+        await page.goBack();
+        await expect(page).toHaveURL('http://admin.example.test:8765/admin/login');
         await expect(page.locator('body')).not.toContainText('Howdy');
         await expect(page.locator('body')).not.toContainText('cara@example.test');
         await expect(page.locator('body')).not.toContainText('Bob Reader');

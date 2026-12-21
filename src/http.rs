@@ -1,11 +1,13 @@
 //! The admin's routes: signing in and out, the dashboard, and the middleware in front of them.
 
 use std::marker::PhantomData;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Once;
 
 use laravel::auth::Auth;
+use laravel::auth::events::{AttemptingLogin, LoginFailed, LoginThrottled};
 use laravel::cookie::EncryptCookies;
-use laravel::db;
+use laravel::db::{self, Builder};
 use laravel::hash::Password;
 use laravel::http::header::{self, HeaderValue};
 use laravel::http::middleware::PreventRequestForgery;
@@ -14,6 +16,7 @@ use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::StartSession;
+use laravel::time::ExactDuration;
 use laravel::validation::{InvalidInput, ValidRequest};
 use laravel::view::Html;
 
@@ -34,10 +37,15 @@ pub(crate) const NOTICE: &str = "admin.notice";
 /// kept is stored for a visitor who hasn't signed in.
 const MAX_INTENDED: usize = 512;
 
-/// How many sign-ins one client may try in a minute, whatever addresses it types. The framework
-/// counts five a minute for each typed address and client; this bounds a client that tries one
-/// password on many addresses, or spells one address many ways.
+/// How many sign-ins one client may try in a minute, whatever addresses it types. This bounds a
+/// client that tries one password on many addresses.
 const CLIENT_TRIES: u32 = 20;
+
+/// How many sign-ins one client may try in a minute on one address.
+const ACCOUNT_TRIES: u32 = 5;
+
+/// What a sign-in over either limit is told.
+const TOO_MANY: &str = "Too many login attempts. Please try again in a minute.";
 
 /// The header that tells the admin's page to load an address afresh.
 const INERTIA_LOCATION: &str = "x-inertia-location";
@@ -72,6 +80,7 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
         // Read once, here, so the pages' shared values and every check below see one answer.
         .with(LoadAccess::<U>::new())
         .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
+        .with(History)
 }
 
 /// What a browser may load and do on an admin page: the admin's own files and nothing else.
@@ -88,6 +97,7 @@ pub(crate) struct Headers;
 
 impl Middleware for Headers {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let origin = request.origin();
         let mut response = next.run(request).await;
         let headers = response.headers_mut();
         for (name, value) in [
@@ -109,6 +119,17 @@ impl Middleware for Headers {
             .and_then(|location| HeaderValue::from_str(local(location)).ok());
         if let Some(reload) = reload {
             headers.insert(INERTIA_LOCATION, reload);
+        }
+        // The same for a redirect to this site, such as the framework's own back to a form.
+        // One to another site, which only the application's middleware sends, is left alone.
+        let onward = headers
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| location.strip_prefix(&origin))
+            .filter(|path| path.is_empty() || path.starts_with('/'))
+            .and_then(|path| HeaderValue::from_str(if path.is_empty() { "/" } else { path }).ok());
+        if let Some(onward) = onward {
+            headers.insert(header::LOCATION, onward);
         }
 
         Ok(response)
@@ -145,7 +166,8 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     }
 
     /// Every page is encrypted in the browser's history, so that signing out, which throws the
-    /// key away, leaves nothing to read by pressing Back.
+    /// key away, leaves nothing to read by pressing Back. [`History`] turns it off where the
+    /// browser can't do it.
     fn configure(&self, config: inertia::Config) -> inertia::Config {
         config.encrypt_history(true)
     }
@@ -188,8 +210,46 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     }
 }
 
+/// Turns the encryption of pages in the browser's history off for a request whose page the
+/// browser won't call secure. Only a secure page is given the means to encrypt, and the admin's
+/// page stops working when it is asked to encrypt without them.
+pub(crate) struct History;
+
+impl Middleware for History {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if !browser_can_encrypt(request.is_secure(), &request.host()) {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    host = request.host(),
+                    "The admin is served over plain HTTP, so its pages aren't encrypted in the browser's history and \
+                     Back can show them after sign-out. Serve it over HTTPS; behind a proxy that does, name the proxy \
+                     so that the scheme it reports is believed."
+                );
+            });
+            inertia::encrypt_history(false)?;
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// Whether a browser calls a page at this address secure: one served over HTTPS, or by the
+/// machine the browser runs on.
+fn browser_can_encrypt(https: bool, host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+
+    https
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
 /// Lets through only a signed-in user who holds the capability to enter the admin. A guest
 /// goes to the admin's sign-in page, and a signed-in user without it gets a `403`.
+///
+/// Either refusal throws the browser's history key away. The browser may hold pages from before
+/// the session ended or the capability was taken, and this is where it learns of it.
 pub(crate) struct RequireAdmin;
 
 impl Middleware for RequireAdmin {
@@ -198,6 +258,7 @@ impl Middleware for RequireAdmin {
             return guest(&request);
         };
         if !access.can(ACCESS_ADMIN).await? {
+            inertia::clear_history()?;
             laravel::abort!(403);
         }
 
@@ -209,6 +270,7 @@ fn guest(request: &Request) -> laravel::Result<Response> {
     if request.expects_json() {
         laravel::abort!(401);
     }
+    inertia::clear_history()?;
     let settings = settings();
     if *request.method() == laravel::http::Method::GET
         && inside_admin(request.path(), &settings)
@@ -217,7 +279,14 @@ fn guest(request: &Request) -> laravel::Result<Response> {
         session.put(INTENDED, request.path());
     }
 
-    Ok(Redirect::to(settings.sign_in()).into_response())
+    leave(&settings.sign_in())
+}
+
+/// Sends the browser to `address` as a page loaded afresh. A visit made inside the open page
+/// would keep that page's document, and what it showed, in the browser's memory: a person who
+/// is signed out, or whose session has ended, leaves nothing of the admin behind them.
+pub(crate) fn leave(address: &str) -> laravel::Result<Response> {
+    Ok(inertia::location(address)?.into_response())
 }
 
 /// The part of an address after its scheme and host: `/vendor/admin/app.js?id=…`.
@@ -233,7 +302,7 @@ fn local(address: &str) -> &str {
 ///
 /// Only plain segments pass: letters, digits, `-`, `_`, `.` and `~`, never `.` or `..` alone.
 /// An encoded character could spell a way out that this text doesn't show, so `%` is refused.
-fn inside_admin(path: &str, settings: &AdminConfig) -> bool {
+pub(crate) fn inside_admin(path: &str, settings: &AdminConfig) -> bool {
     let root = settings.root();
     let Some(rest) = path.strip_prefix(&root) else {
         return false;
@@ -252,14 +321,75 @@ fn inside_admin(path: &str, settings: &AdminConfig) -> bool {
 }
 
 /// The part of a client's address that its owner can't change at will: all of an IPv4 address,
-/// and the first 64 bits of an IPv6 one, since a single connection is handed that whole range.
+/// and the first 48 bits of an IPv6 one. One customer is commonly handed a whole `/48` or `/56`,
+/// and can pick any address in it for each request.
+///
+/// An IPv4 client that reaches the site through an IPv6 translator, at the prefix `64:ff9b::/96`
+/// kept for that, is its IPv4 address: the translator's range holds every such client.
 fn client(address: IpAddr) -> String {
     match address.to_canonical() {
         IpAddr::V4(address) => address.to_string(),
-        IpAddr::V6(address) => {
-            let [a, b, c, d, ..] = address.segments();
-            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
-        }
+        IpAddr::V6(address) => match address.segments() {
+            [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                let [a, b] = high.to_be_bytes();
+                let [c, d] = low.to_be_bytes();
+                Ipv4Addr::new(a, b, c, d).to_string()
+            }
+            [a, b, c, ..] => format!("{a:x}:{b:x}:{c:x}::/48"),
+        },
+    }
+}
+
+/// Whether the address is one a visitor from the internet has. A loopback or private address is
+/// this machine, its own network, or a proxy the application hasn't named, which then stands for
+/// every visitor at once.
+fn public(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => !(address.is_loopback() || address.is_private() || address.is_link_local()),
+        IpAddr::V6(address) => !(address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()),
+    }
+}
+
+/// Counts a try against `limit`. Over it, the refusal is logged once a minute for the client,
+/// so a client that keeps trying can't fill the log.
+async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::Result<Result<(), ExactDuration>> {
+    let Err(over) = rate_limit::attempt(key, limit).await? else {
+        return Ok(Ok(()));
+    };
+    if rate_limit::attempt(&format!("{key}:said"), Limit::per_minute(1))
+        .await?
+        .is_ok()
+    {
+        tracing::warn!(client, "{said}");
+    }
+
+    Ok(Err(over.retry_after()))
+}
+
+/// Whether the account may enter the admin. When that can't be read the answer is no, and the
+/// reason goes to the log: an error here would tell whoever typed the password that it was right.
+async fn may_enter<U: AdminUser>(user: &U) -> bool {
+    let asked = async { Access::for_user(user).await?.can(ACCESS_ADMIN).await };
+
+    asked.await.unwrap_or_else(|error| {
+        tracing::error!(user = %user.auth_id().to_string(), %error, "Admin sign-in: the account's capabilities can't be read");
+        false
+    })
+}
+
+/// The id of the account with this address, for the log, or `unknown`.
+async fn account_id<U: AdminUser>(login: &str) -> laravel::Result<String> {
+    let with_address = U::admin_users().filter(db::col(U::LOGIN_FIELD).eq(login.to_owned()));
+    let user: Option<U> = Builder::<U>::first(&with_address).await?;
+
+    Ok(user.map_or_else(|| "unknown".to_owned(), |user| user.auth_id().to_string()))
+}
+
+/// Tells the application's listeners of a sign-in event, as the framework's own sign-in does. A
+/// listener that fails is logged, and doesn't decide the sign-in.
+async fn emit<E: Send + Sync + 'static>(event: E) {
+    if let Err(error) = laravel::event::dispatch(event).await {
+        tracing::error!(%error, "A listener for an admin sign-in event failed");
     }
 }
 
@@ -307,21 +437,41 @@ pub async fn show_login(request: Request) -> laravel::Result<Response> {
     Ok(inertia::render("Login", ()).into_response())
 }
 
-/// `POST {admin}/login`: signs the user in through the application's session guard, at most five
-/// tries a minute for each email address and client address, and twenty a minute for a client
-/// whatever it types. Only an account that may enter the admin is signed in here.
+/// `POST {admin}/login`: signs the user in through the application's session guard. A client
+/// gets five tries a minute on one address, and twenty a minute whatever it types.
+///
+/// Only an account that may enter the admin is signed in here. The password is checked without
+/// opening a session, and an account that may not enter is refused before one is opened, so its
+/// refusal is a wrong password's in every way: the same message, the same count, and no cookie.
 pub async fn login<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
     form: ValidRequest<Login>,
 ) -> laravel::Result<Redirect> {
     let (form, request) = form.into_parts();
-    let client = client(request.ip());
+    let address = request.ip();
+    let client = client(address);
     // Counted before anything is looked up or checked, so tries sent together are counted too.
-    let tries = rate_limit::attempt(&format!("admin-login-client:{client}"), Limit::per_minute(CLIENT_TRIES)).await?;
-    if tries.is_err() {
-        tracing::warn!(client, "Admin sign-in refused: too many tries from this client");
-        return Err(refused::<U>("Too many login attempts. Please try again in a minute."));
+    if public(address) {
+        let tries = within(
+            &format!("admin-login-client:{client}"),
+            Limit::per_minute(CLIENT_TRIES),
+            &client,
+            "Admin sign-in refused: too many tries from this client",
+        )
+        .await?;
+        if tries.is_err() {
+            return Err(refused::<U>(TOO_MANY));
+        }
+    } else {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                client,
+                "An admin sign-in came from a private address, so the limit for one client isn't applied to it. If a \
+                 proxy stands in front of this site, name it, so the admin sees each visitor's own address."
+            );
+        });
     }
     // Only a plain address is looked up. A database may read an address with an accent, or with a
     // character that doesn't show, as the plain one: each such spelling would be another way to
@@ -331,27 +481,49 @@ pub async fn login<U: AdminUser>(
         return Err(refused::<U>(REFUSED));
     }
     let login = stored_spelling::<U>(&form.email).await?;
-    let user = match auth
-        .attempt(&login, &form.password)
-        .remember(form.remember)
-        .throttle(Limit::per_minute(5))
-        .await
-    {
-        Ok(user) => user,
-        Err(error) => {
-            if error.downcast_ref::<InvalidInput>().is_some() {
-                tracing::warn!(client, "Admin sign-in refused");
+    let key = format!("admin-login:{}|{client}", login.to_lowercase());
+    let tries = within(
+        &key,
+        Limit::per_minute(ACCOUNT_TRIES),
+        &client,
+        "Admin sign-in refused: too many tries on one address from this client",
+    )
+    .await?;
+    if let Err(retry_after) = tries {
+        emit(LoginThrottled {
+            login,
+            ip: address,
+            retry_after,
+        })
+        .await;
+        return Err(refused::<U>(TOO_MANY));
+    }
+
+    emit(AttemptingLogin {
+        login: login.clone(),
+        remember: form.remember,
+    })
+    .await;
+    let user = match auth.validate(&login, &form.password).await? {
+        Some(user) if may_enter(&user).await => user,
+        user => {
+            match &user {
+                Some(user) => {
+                    tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
+                }
+                None => {
+                    let account = account_id::<U>(&login).await?;
+                    tracing::warn!(client, user = account, "Admin sign-in refused");
+                }
             }
-            return Err(error);
+            emit(LoginFailed { user, login }).await;
+            return Err(refused::<U>(REFUSED));
         }
     };
-    // The admin's sign-in opens the session the whole site shares. An account that may not
-    // enter the admin gets none from here, whatever the application's own sign-in asks of it.
-    if !Access::for_user(&user).await?.can(ACCESS_ADMIN).await? {
-        auth.logout().await?;
-        tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
-        return Err(refused::<U>(REFUSED));
-    }
+    auth.login(&user).remember(form.remember).await?;
+    rate_limit::clear(&key).await?;
+    // Signing in here is typing the password: the screens that ask for it again don't, for a while.
+    crate::confirm::typed_now(&session);
     tracing::info!(client, user = %user.auth_id().to_string(), "Admin sign-in");
 
     let settings = settings();
@@ -363,7 +535,7 @@ pub async fn login<U: AdminUser>(
 }
 
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.
-pub async fn logout<U: AdminUser>(auth: Auth<U>, inertia: Inertia) -> laravel::Result<Redirect> {
+pub async fn logout<U: AdminUser>(auth: Auth<U>, inertia: Inertia) -> laravel::Result<Response> {
     if let Some(user) = auth.user().await? {
         tracing::info!(user = %user.auth_id().to_string(), "Admin sign-out");
     }
@@ -371,12 +543,18 @@ pub async fn logout<U: AdminUser>(auth: Auth<U>, inertia: Inertia) -> laravel::R
     // Pages are encrypted in the browser's history; this throws their key away.
     inertia.clear_history();
 
-    Ok(Redirect::to(settings().sign_in()))
+    leave(&settings().sign_in())
 }
 
 /// `GET {admin}`: the dashboard.
 pub async fn dashboard() -> Page {
     inertia::render("Dashboard", ())
+}
+
+/// Any other page under the admin. It is a route so that the answer passes the admin's
+/// middleware like every other: a guest is sent to sign in, and nobody is told more than `404`.
+pub async fn unknown() -> laravel::Result<Response> {
+    laravel::abort!(404)
 }
 
 #[cfg(test)]
@@ -389,6 +567,7 @@ mod tests {
             name: "Test".to_owned(),
             login: None,
             cookie_sessions: false,
+            confirm_password: true,
         }
     }
 
@@ -446,10 +625,52 @@ mod tests {
 
         assert_eq!(client("203.0.113.7"), "203.0.113.7");
         assert_ne!(client("203.0.113.7"), client("203.0.113.8"));
-        // One /64 is one client, whichever of its addresses is used.
+        // One /48 is one client, whichever of its addresses, in whichever /64 of it, is used.
         assert_eq!(client("2001:db8:1:2::1"), client("2001:db8:1:2:ffff:ffff:ffff:ffff"));
-        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:1:3::1"));
+        assert_eq!(client("2001:db8:1:2::1"), client("2001:db8:1:ffff::9"));
+        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:2:2::1"));
         // An IPv4 address written as IPv6 is that IPv4 address.
         assert_eq!(client("::ffff:203.0.113.7"), "203.0.113.7");
+        // So is one that comes through a translator, which holds every such client in one range.
+        assert_eq!(client("64:ff9b::cb00:7107"), "203.0.113.7");
+        assert_ne!(client("64:ff9b::cb00:7107"), client("64:ff9b::cb00:7108"));
+    }
+
+    #[test]
+    fn only_an_address_from_the_internet_is_held_to_the_limit_for_one_client() {
+        let public = |address: &str| public(address.parse().unwrap());
+
+        for counted in ["203.0.113.7", "8.8.8.8", "2001:db8::1", "0.0.0.0"] {
+            assert!(public(counted), "{counted}");
+        }
+        for own in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.17.0.1",
+            "192.168.1.9",
+            "169.254.0.5",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(!public(own), "{own}");
+        }
+    }
+
+    #[test]
+    fn a_browser_encrypts_only_on_a_page_it_calls_secure() {
+        for (https, host) in [
+            (true, "admin.example.test"),
+            (false, "localhost"),
+            (false, "app.localhost"),
+            (false, "127.0.0.1"),
+            (false, "[::1]"),
+        ] {
+            assert!(browser_can_encrypt(https, host), "{host}");
+        }
+        for host in ["admin.example.test", "192.168.1.9", "localhost.example", "0.0.0.0"] {
+            assert!(!browser_can_encrypt(false, host), "{host}");
+        }
     }
 }

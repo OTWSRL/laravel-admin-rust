@@ -17,8 +17,9 @@ pub const MAX_PER_PAGE: u64 = 200;
 /// The longest id the admin passes on to a resource, in bytes.
 pub(crate) const MAX_ID: usize = 191;
 
-/// Whether `key` can name a column, a field, a view or a bulk action: lowercase letters, digits
-/// and `_`, starting with a letter. Keys are names in the address and in the page's own objects.
+/// Whether `key` can name a column, a field or a bulk action: lowercase letters, digits and `_`,
+/// starting with a letter. Keys are names in the address and in the page's own objects. A view's
+/// key is not held to this: it is a value, matched against the views there are and shown as text.
 ///
 /// Of the names every object in a browser already has, that alphabet leaves out all but
 /// `constructor` (`__proto__` starts with `_`, `toString` and the rest have a capital), so that
@@ -318,9 +319,10 @@ impl Field {
         field
     }
 
-    /// Several lines of text, up to 65,535 characters.
+    /// Several lines of text, up to 16,000 characters unless [`max`](Self::max) says otherwise.
+    /// That many fit a MySQL `TEXT` column, which holds 65,535 bytes, whatever the characters.
     pub fn textarea(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Self::new(key, label, FieldKind::Textarea, 65_535)
+        Self::new(key, label, FieldKind::Textarea, 16_000)
     }
 
     /// One of a few choices, as `(value, label)` pairs.
@@ -506,6 +508,14 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether the screen's forms and changes are only for someone who typed their password in
+    /// the last fifteen minutes. Anyone else is sent to type it first, and then back. It is for
+    /// screens that decide who may do what, where an open session alone shouldn't be enough:
+    /// the admin's own Users and Roles screens ask for it.
+    fn confirms_password(&self) -> bool {
+        false
+    }
+
     /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
     /// who is looking.
     fn list(&self, request: &Request, query: &ListQuery) -> impl Future<Output = laravel::Result<Listing>> + Send;
@@ -575,6 +585,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>>;
     fn creatable(&self) -> bool;
     fn editable(&self) -> bool;
+    fn confirms_password(&self) -> bool;
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
@@ -634,6 +645,10 @@ impl<R: Resource> AnyResource for R {
 
     fn editable(&self) -> bool {
         Resource::editable(self)
+    }
+
+    fn confirms_password(&self) -> bool {
+        Resource::confirms_password(self)
     }
 
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {

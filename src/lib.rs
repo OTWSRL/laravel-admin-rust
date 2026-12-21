@@ -14,6 +14,7 @@
 mod access;
 pub mod capability;
 mod config;
+pub mod confirm;
 mod form;
 pub mod http;
 mod install;
@@ -34,10 +35,10 @@ use laravel::foundation::{Providers, ServiceProvider};
 use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use spatie_permission::Role;
 
-pub use access::Access;
+pub use access::{Access, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
-pub use install::{Existing, Installed, RolesAlreadyThere, install, install_with};
+pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
@@ -129,6 +130,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             return;
         }
         let stack = http::stack::<U>(&self.middleware);
+        let pages = app.admin().pages();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
         app.routing().routes(move |route| {
@@ -140,12 +142,19 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 route.post("/logout", http::logout::<U>);
                 route.middleware(http::RequireAdmin).group(|route| {
                     route.get("/", http::dashboard);
+                    route.get("/confirm", confirm::show);
+                    route.post("/confirm", confirm::confirm::<U>);
+                    // The application's own pages, behind all that the admin's are behind.
+                    pages.register(route);
                     route.get("/{resource}", list::index);
                     route.post("/{resource}", form::create);
                     route.post("/{resource}/bulk", list::bulk);
                     route.get("/{resource}/new", form::new);
                     route.get("/{resource}/{id}/edit", form::edit);
                     route.put("/{resource}/{id}/edit", form::update);
+                    // A page under the admin that isn't there is answered through the admin's
+                    // middleware too, not by the framework's bare `404`.
+                    route.fallback(http::unknown);
                 });
             });
         });
@@ -166,14 +175,29 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 settings.login.as_deref().unwrap_or_default()
             )));
         }
+        if !settings.has_login_outside() {
+            return Err(laravel::Error::msg(format!(
+                "ADMIN_LOGIN is `{}`, a path inside the admin. With ADMIN_LOGIN set the admin has no sign-in page \
+                 of its own, so a guest would be sent round in a circle. Name the application's sign-in page, or \
+                 leave ADMIN_LOGIN unset to use the admin's.",
+                settings.login.as_deref().unwrap_or_default()
+            )));
+        }
         // Signing out has to end the session, and a cookie session can't be ended: a copy of the
         // cookie keeps working until it expires or the password changes.
-        if app.config().section::<Session>().driver == Driver::Cookie && !settings.cookie_sessions {
-            return Err(laravel::Error::msg(
-                "The admin needs sessions that signing out can end, and SESSION_DRIVER is `cookie`, the framework's \
-                 default. Set SESSION_DRIVER to `database`, `redis` or `file`. To run on cookie sessions anyway, and \
-                 accept that a copied cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true.",
-            ));
+        if app.config().section::<Session>().driver == Driver::Cookie {
+            if !settings.cookie_sessions {
+                return Err(laravel::Error::msg(
+                    "The admin needs sessions that signing out can end, and SESSION_DRIVER is `cookie`, the \
+                     framework's default. Set SESSION_DRIVER to `database`, `redis` or `file`. To run on cookie \
+                     sessions anyway, and accept that a copied cookie outlives sign-out, set \
+                     ADMIN_COOKIE_SESSIONS=true.",
+                ));
+            }
+            tracing::warn!(
+                "The admin runs on cookie sessions, as ADMIN_COOKIE_SESSIONS allows: a copied session cookie keeps \
+                 working after sign-out."
+            );
         }
         if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
             return Err(laravel::Error::msg(problem));

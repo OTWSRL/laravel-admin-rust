@@ -1,12 +1,12 @@
-//! `admin:install` beside roles the application already has.
+//! `admin:install` beside roles and permissions the application already has.
 
 mod common;
 
 use common::*;
 use laravel::db;
 use laravel::testing::prelude::*;
-use otwdesign_admin::capability::{ACCESS_ADMIN, ADMINISTRATOR, EDITOR, SUBSCRIBER};
-use otwdesign_admin::{Existing, Installed, RolesAlreadyThere};
+use otwdesign_admin::capability::{ACCESS_ADMIN, ADMINISTRATOR, EDITOR, LIST_USERS, SUBSCRIBER};
+use otwdesign_admin::{AlreadyThere, Existing, Installed};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
 /// What a command wrote, on one line: the console wraps what it prints.
@@ -21,6 +21,29 @@ async fn rows() -> laravel::Result<(u64, u64, u64)> {
         db::table("permissions").count().await?,
         db::table("role_has_permissions").count().await?,
     ))
+}
+
+/// What the installer found of the application's own, from its refusal.
+fn theirs(refused: &laravel::Error) -> &AlreadyThere {
+    refused
+        .downcast_ref::<AlreadyThere>()
+        .unwrap_or_else(|| panic!("another failure: {refused}"))
+}
+
+/// The permission the installer leaves to say it has been here.
+const MARK: &str = "otwdesign_admin_installed";
+
+async fn account_with_role(name: &str, role: &str) -> laravel::Result<Account> {
+    let account = laravel::model::create!(Account {
+        name: name,
+        email: format!("{}@example.test", name.to_lowercase()),
+        password: PASSWORD,
+        staff: false,
+    })
+    .await?;
+    account.assign_role(role).await?;
+
+    Ok(account)
 }
 
 /// The application's own roles, under names the admin would use: a shop's `administrator`, who
@@ -54,13 +77,12 @@ async fn roles_the_application_already_has_are_not_handed_the_admin(app: Applica
     let before = rows().await?;
 
     let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
-    let theirs = refused
-        .downcast_ref::<RolesAlreadyThere>()
-        .unwrap_or_else(|| panic!("another failure: {refused}"));
-    assert_eq!(theirs.0, [ADMINISTRATOR, EDITOR]);
+    let theirs = theirs(&refused);
+    assert_eq!(theirs.roles, [ADMINISTRATOR, EDITOR]);
+    assert!(theirs.permissions.is_empty(), "{theirs:?}");
     let said = refused.to_string();
-    assert!(said.contains("`administrator`, `editor`"), "{said}");
-    assert!(said.contains("--adopt-existing-roles"), "{said}");
+    assert!(said.contains("roles named `administrator`, `editor`, which"), "{said}");
+    assert!(said.contains("--adopt-existing"), "{said}");
 
     // Nothing was written: no role of the admin's, no capability, no grant.
     assert_eq!(rows().await?, before);
@@ -77,7 +99,7 @@ async fn roles_the_application_already_has_are_not_handed_the_admin(app: Applica
     command.assert_failed();
     let told = one_line(&format!("{} {}", command.output(), command.error_output()));
     assert!(told.contains("`administrator`, `editor`"), "{told}");
-    assert!(told.contains("--adopt-existing-roles"), "{told}");
+    assert!(told.contains("--adopt-existing"), "{told}");
     assert_eq!(rows().await?, before);
     app.get("/admin").acting_as(&clerk).await.assert_forbidden();
 
@@ -109,7 +131,7 @@ async fn the_console_command_adopts_roles_only_when_told_to(app: Application) ->
     app.command("admin:install").await.assert_failed();
     assert_eq!(held_by_role(ADMINISTRATOR).await?, ["open_the_till"]);
 
-    let adopted = app.command("admin:install --adopt-existing-roles").await;
+    let adopted = app.command("admin:install --adopt-existing").await;
     adopted.assert_successful();
     let told = one_line(&format!("{} {}", adopted.output(), adopted.error_output()));
     assert!(told.contains("3 roles and"), "{told}");
@@ -143,12 +165,7 @@ async fn any_of_the_five_names_counts(_app: Application) -> laravel::Result<()> 
     let before = rows().await?;
 
     let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
-    assert_eq!(
-        refused
-            .downcast_ref::<RolesAlreadyThere>()
-            .map(|theirs| theirs.0.clone()),
-        Some(vec![SUBSCRIBER.to_owned()])
-    );
+    assert_eq!(theirs(&refused).roles, [SUBSCRIBER]);
     assert_eq!(rows().await?, before);
 
     Ok(())
@@ -169,7 +186,7 @@ async fn a_role_under_another_spelling_is_never_taken_for_the_admins(_app: Appli
         if one_name {
             let refused = installed.expect_err("installing went ahead");
             assert!(refused.to_string().contains("`Editor`"), "{refused}");
-            assert!(refused.downcast_ref::<RolesAlreadyThere>().is_none(), "{refused}");
+            assert!(refused.downcast_ref::<AlreadyThere>().is_none(), "{refused}");
             assert_eq!(rows().await?, before);
         } else {
             installed?;
@@ -180,6 +197,163 @@ async fn a_role_under_another_spelling_is_never_taken_for_the_admins(_app: Appli
             );
         }
     }
+
+    Ok(())
+}
+
+/// An application whose own `administrator` role holds its own permission named `access_admin`
+/// looks, by those two names, as an installed admin would. It is still the application's.
+#[laravel::test(app = create)]
+async fn roles_and_permissions_that_look_like_an_install_are_still_the_applications(
+    app: Application,
+) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    registrar.find_or_create_permission(ACCESS_ADMIN, "web").await?;
+    for name in [ADMINISTRATOR, EDITOR, SUBSCRIBER] {
+        registrar.find_or_create_role(name, "web", None).await?;
+    }
+    let role = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+    registrar.role(&role).await?.give_permissions_to([ACCESS_ADMIN]).await?;
+    let before = rows().await?;
+
+    let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
+    let found = theirs(&refused);
+    assert_eq!(found.roles, [ADMINISTRATOR, EDITOR, SUBSCRIBER]);
+    assert_eq!(found.permissions, [ACCESS_ADMIN]);
+    let said = refused.to_string();
+    assert!(
+        said.contains("roles named `administrator`, `editor`, `subscriber` and permissions named `access_admin`,"),
+        "{said}"
+    );
+    assert_eq!(rows().await?, before);
+    assert_eq!(held_by_role(ADMINISTRATOR).await?, [ACCESS_ADMIN]);
+    app.command("admin:install").await.assert_failed();
+    assert_eq!(rows().await?, before);
+
+    Ok(())
+}
+
+/// A permission of the application's own under a capability's name would let its holders into
+/// the admin, whatever their role is called.
+#[laravel::test(app = create)]
+async fn permissions_the_application_already_has_are_not_taken_for_capabilities(
+    app: Application,
+) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let support = registrar.find_or_create_role("support", "web", None).await?;
+    for name in [ACCESS_ADMIN, LIST_USERS] {
+        registrar.find_or_create_permission(name, "web").await?;
+    }
+    registrar
+        .role(&support)
+        .await?
+        .give_permissions_to([ACCESS_ADMIN, LIST_USERS])
+        .await?;
+    let agent = account_with_role("Agent", "support").await?;
+    let before = rows().await?;
+
+    let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
+    let found = theirs(&refused);
+    assert!(found.roles.is_empty(), "{found:?}");
+    assert_eq!(found.permissions, [ACCESS_ADMIN, LIST_USERS]);
+    let said = refused.to_string();
+    assert!(
+        said.contains("hold permissions named `access_admin`, `list_users`, which"),
+        "{said}"
+    );
+    assert_eq!(rows().await?, before);
+
+    // Told to, the installer takes them for the admin's capabilities, and its own roles get
+    // theirs as on any first install: the admin's editor can enter.
+    otwdesign_admin::install_with(Existing::Adopt).await?;
+    assert!(held_by_role(EDITOR).await?.contains(&ACCESS_ADMIN.to_owned()));
+    assert!(held_by_role(ADMINISTRATOR).await?.contains(&LIST_USERS.to_owned()));
+    app.get("/admin").acting_as(&agent).await.assert_ok();
+    assert_eq!(otwdesign_admin::install().await?, Installed::default());
+
+    Ok(())
+}
+
+/// The installer's mark is a permission nobody holds and no screen shows.
+#[laravel::test(app = create)]
+async fn the_installers_mark_is_held_by_nobody_and_shown_nowhere(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+
+    assert_eq!(
+        db::table("permissions")
+            .filter(db::col("name").eq(MARK))
+            .count()
+            .await?,
+        1
+    );
+    for (role, _) in otwdesign_admin::capability::BUILT_IN_ROLES {
+        assert!(!held_by_role(role).await?.contains(&MARK.to_owned()), "{role}");
+    }
+    let session = enter(&app, "Ada").await;
+    for page in ["/admin/roles", "/admin/roles/new", "/admin/users", "/admin/users/new"] {
+        let shown = app.get(page).with_cookies_from(&session).await;
+        shown.assert_ok();
+        assert!(!shown.text().contains(MARK), "{page}");
+    }
+
+    Ok(())
+}
+
+/// Without the mark, what is there is not known to be the admin's, however complete it looks.
+/// This is also where an application that installed an earlier version stands.
+#[laravel::test(app = create)]
+async fn without_the_mark_nothing_is_taken_for_an_earlier_install(_app: Application) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    db::table("permissions")
+        .filter(db::col("name").eq(MARK))
+        .delete()
+        .await?;
+    laravel::resolve::<PermissionRegistrar>()
+        .await?
+        .forget_cached_permissions()
+        .await?;
+    let before = rows().await?;
+
+    let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
+    let found = theirs(&refused);
+    assert_eq!(found.roles.len(), 5, "{found:?}");
+    assert!(found.permissions.contains(&ACCESS_ADMIN.to_owned()), "{found:?}");
+    assert_eq!(rows().await?, before);
+
+    // Adopting says they are the admin's, and leaves the mark.
+    assert_eq!(
+        otwdesign_admin::install_with(Existing::Adopt).await?,
+        Installed::default()
+    );
+    assert_eq!(otwdesign_admin::install().await?, Installed::default());
+
+    Ok(())
+}
+
+/// After an install, a permission under a capability's name that the Administrator role doesn't
+/// hold was not made by the installer: every install gives that role every capability.
+#[laravel::test(app = create)]
+async fn after_an_install_a_permission_the_administrator_lacks_is_the_applications(
+    _app: Application,
+) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let administrator = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+    registrar
+        .role(&administrator)
+        .await?
+        .revoke_permission_to("list_accounts")
+        .await?;
+    let before = rows().await?;
+
+    let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
+    let found = theirs(&refused);
+    assert!(found.roles.is_empty(), "{found:?}");
+    assert_eq!(found.permissions, ["list_accounts"]);
+    assert_eq!(rows().await?, before);
+
+    otwdesign_admin::install_with(Existing::Adopt).await?;
+    assert!(held_by_role(ADMINISTRATOR).await?.contains(&"list_accounts".to_owned()));
 
     Ok(())
 }
