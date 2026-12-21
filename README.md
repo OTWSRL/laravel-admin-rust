@@ -121,6 +121,24 @@ The admin signs users in through the application's own session guard (`auth.sess
 the site and its admin share one user type and one session. The application needs no Node: the admin's script and
 stylesheet are built into the crate.
 
+### Compress responses
+
+The admin's script is 380 kB and its stylesheet 52 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 117 kB and 10 kB.
+A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
+
+A proxy in front of the application (Caddy, nginx, Cloudflare) does it with no change here. Without one, add
+`tower-http` with its `compression-gzip` feature and Laravel's own layer middleware:
+
+```rust
+.with_middleware(|middleware, _| {
+    middleware.append(laravel::http::layer(tower_http::compression::CompressionLayer::new()));
+})
+```
+
+The layer compresses the admin's files and pages alike, on each request that isn't answered from the browser's
+cache.
+
 ## Roles and capabilities
 
 `admin:install` creates WordPress's five roles: `administrator`, `editor`, `author`, `contributor` and `subscriber`.
