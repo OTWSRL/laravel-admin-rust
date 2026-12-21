@@ -148,10 +148,23 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
         // enter. Said of an application's own roles, it would hand them the admin's capabilities.
         if existing == Existing::InstalledBefore && !marked {
             let mut as_installed = true;
+            // A name the database reads as one of the admin's is said first, as it is without
+            // this word: it is what has to be put right, whatever else is missing.
             for (name, _) in BUILT_IN_ROLES {
                 match registrar.find_role(name, &guard, None).await {
-                    Ok(found) => as_installed &= found.name == *name,
+                    Ok(found) if found.name != *name => return Err(respelled("role", &found.name, name)),
+                    Ok(_) => {}
                     Err(error) if missing(&error) => as_installed = false,
+                    Err(error) => return Err(error),
+                }
+            }
+            for capability in admin.capabilities() {
+                match registrar.find_permission(capability.name.as_str(), &guard).await {
+                    Ok(permission) if permission.grant_name() != capability.name => {
+                        return Err(respelled("permission", permission.grant_name(), &capability.name));
+                    }
+                    Ok(_) => {}
+                    Err(error) if missing(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
