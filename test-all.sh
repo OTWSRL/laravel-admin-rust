@@ -99,7 +99,11 @@ while IFS='|' read -r name url sql <&3; do
         echo "Something is listening on port 8765, and it isn't this script's application." >&2
         exit 1
     fi
-    E2E_DATABASE_URL="$url/admin_e2e" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>&1 &
+    # The application logs to stderr. The check reads the log for the line a change leaves. It is
+    # kept out of e2e/.run, which the application's start empties.
+    mkdir -p target
+    log="$PWD/target/e2e-serve.log"
+    E2E_DATABASE_URL="$url/admin_e2e" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>"$log" &
     site=$!
     tries=0
     until curl -s -o /dev/null http://127.0.0.1:8765/admin/login; do
@@ -117,7 +121,7 @@ while IFS='|' read -r name url sql <&3; do
         exit 1
     fi
     status=0
-    python3 tests/concurrency.py http://127.0.0.1:8765 "$sql" || status=$?
+    ADMIN_E2E_LOG="$log" python3 tests/concurrency.py http://127.0.0.1:8765 "$sql" || status=$?
     # serve.sh ends by becoming the application, so this stops the application.
     kill "$site" 2>/dev/null || true
     wait "$site" 2>/dev/null || true

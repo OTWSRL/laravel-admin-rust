@@ -245,7 +245,13 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
     assert_eq!(line.len(), 1, "{line:?}");
     assert!(line[0].contains(&format!("user={} ", bob.id)), "{line:?}");
 
-    // A client that leaves, wherever in the save it does.
+    // A client that leaves, wherever in the save it does. On a database server this can't be asked
+    // of a test's application: a query cut before its answer makes the framework throw away the
+    // test's connection and everything the test wrote. There a real client hangs up on a real
+    // server, in tests/concurrency.py.
+    if on_a_server() {
+        return Ok(());
+    }
     let own = cut_everywhere(
         "changed their own profile",
         |name| {

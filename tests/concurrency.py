@@ -7,13 +7,17 @@ up, sends two requests at once, and looks at what the database holds afterwards.
     python3 tests/concurrency.py <site url> '<command that runs one SQL statement>' [rounds]
 
 It runs against the browser tests' application (e2e/serve.sh) and exits 1 if any round ends
-wrong. `./test-all.sh` runs it on PostgreSQL, MySQL and MariaDB.
+wrong. `./test-all.sh` runs it on PostgreSQL, MySQL and MariaDB. With `ADMIN_E2E_LOG` naming the
+file the application's log is written to, the last scenario also looks for the line a change leaves.
 """
 import http.cookiejar
 import json
+import os
 import pathlib
 import re
 import shlex
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -44,7 +48,28 @@ def client():
         def redirect_request(self, *args, **kwargs):
             return None
 
-    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect)
+    jar = http.cookiejar.CookieJar()
+    session = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirect)
+    session.jar = jar
+    return session
+
+
+def hang_up(session, method, path, form, after):
+    """Sends a request and leaves `after` seconds later without waiting for the answer, as a client whose
+    connection drops does. The server stops that request's handler where it stands."""
+    data = urllib.parse.urlencode(form, doseq=True).encode()
+    request = urllib.request.Request(BASE + path, data=data, method=method)
+    session.jar.add_cookie_header(request)
+    address = urllib.parse.urlsplit(BASE)
+    head = (f"{method} {path} HTTP/1.1\r\nHost: {address.netloc}\r\nOrigin: {BASE}\r\n"
+            f"Sec-Fetch-Site: same-origin\r\nCookie: {request.get_header('Cookie')}\r\n"
+            f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(data)}\r\n\r\n")
+    connection = socket.create_connection((address.hostname, address.port))
+    connection.sendall(head.encode() + data)
+    time.sleep(after)
+    # Closed at once, with nothing left to wait for: the server sees the connection reset.
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    connection.close()
 
 
 def call(session, method, path, form=None):
@@ -330,6 +355,40 @@ for _ in range(rounds):
     wrong += one(f"select name from accounts where id = {CARA}") != "Cara by herself" or waited < 0.5
 check("A user changes their own account while a manager's save of an older form of it waits for its row: "
       "nothing of the older form is saved", wrong, rounds)
+sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+
+LOG = os.environ.get("ADMIN_E2E_LOG")
+
+
+def lines_since(start, what):
+    """How many lines saying `what` the application has logged since its log was `start` bytes long."""
+    with open(LOG, "rb") as log:
+        log.seek(start)
+        return log.read().decode(errors="replace").count(what)
+
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for round_ in range(rounds):
+    sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+    cara = login(PEOPLE[CARA][1])
+    start = os.path.getsize(LOG) if LOG else 0
+    # Cara's save waits for her row, and her connection drops while it waits. A change the client could stop
+    # by leaving is one it could also leave half done: made, and without the line that records it. So the
+    # save is carried out all the same, once the row is free, and leaves its line.
+    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 1.5, CARAS_ROW))
+    behind.start()
+    time.sleep(0.5)
+    hang_up(cara, "PUT", "/admin/profile", {"values[name]": f"Cara cut off {round_}", "values[password]": ""}, 0.3)
+    behind.join()
+    made = False
+    for _ in range(40):
+        made = one(f"select name from accounts where id = {CARA}") == f"Cara cut off {round_}"
+        if made and (not LOG or lines_since(start, "a user changed their own profile")):
+            break
+        time.sleep(0.1)
+    wrong += not made or (LOG is not None and lines_since(start, "a user changed their own profile") != 1)
+check("A client hangs up while its save waits for a lock: the save is carried out and "
+      + ("leaves its line in the log" if LOG else "(no log named: its line was not looked for)"), wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
 
 ROLE = one("select id from roles where name = 'author' and guard_name = 'web'")
