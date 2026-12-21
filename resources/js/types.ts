@@ -1,0 +1,67 @@
+/** One item of the admin's menu, as the server shares it. */
+export interface MenuItem {
+    label: string;
+    /** The path inside the admin; the empty path is the dashboard. */
+    path: string;
+    icon: string;
+    order: number;
+}
+
+/** What every admin page receives. A guest gets the name and the root only. */
+export interface AdminShared {
+    name: string;
+    root: string;
+    menu: MenuItem[];
+    user: { name: string } | null;
+    /** What the last action did, shown once at the top of the next screen. */
+    notice: { kind: 'success' | 'error'; message: string } | null;
+}
+
+/** A resource's list, as its screen receives it. */
+export interface ListResource {
+    slug: string;
+    label: string;
+    /** What one row and several rows are called. */
+    noun: [string, string];
+    columns: { key: string; label: string; sortable: boolean; numeric: boolean }[];
+    searchable: boolean;
+    bulk_actions: { key: string; label: string; confirm: string | null }[];
+    /** Whether the list has an "Add" button and each row an edit screen. */
+    creatable: boolean;
+    editable: boolean;
+    /** The ways of narrowing the list, shown as links above it. */
+    views: { key: string; label: string; count: number | null }[];
+}
+
+/** One field of a resource's add and edit screens. */
+export interface FormField {
+    key: string;
+    label: string;
+    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'checkbox';
+    /** A select's choices, as value and label. */
+    options?: [string, string][];
+    required: boolean;
+    max: number;
+    help: string | null;
+    /** Shown but not changeable. The server never reads a disabled field. */
+    disabled: boolean;
+}
+
+export interface ListRow {
+    id: string;
+    /** The text of each column, by the column's key. */
+    cells: Record<string, string>;
+}
+
+/** How a list is shown now: the search, the sort, the view and the page. */
+export interface ListShown {
+    s: string;
+    view: string | null;
+    orderby: string | null;
+    order: 'asc' | 'desc' | null;
+    page: number;
+    pages: number;
+    total: number;
+}
+
+export type SharedProps = { admin: AdminShared; errors: Record<string, string> };

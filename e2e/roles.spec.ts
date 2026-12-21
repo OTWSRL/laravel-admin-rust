@@ -1,0 +1,125 @@
+import { expect, test, type Page } from '@playwright/test';
+import { PASSWORD } from '../playwright.config';
+
+async function signIn(page: Page, email: string) {
+    await page.goto('/admin');
+    await page.getByLabel('Email Address').fill(email);
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+}
+
+const menu = (page: Page) => page.locator('#adminmenu');
+const roleOf = (page: Page, name: string) =>
+    page.locator('.wp-list-table tbody tr', { hasText: name }).locator('td.column-role');
+
+test('the users list shows each role and narrows to one', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await menu(page).getByRole('link', { name: 'Users' }).click();
+
+    await expect(roleOf(page, 'Ada Admin')).toHaveText('Administrator');
+    await expect(roleOf(page, 'Cara Cole')).toHaveText('Editor');
+    await expect(roleOf(page, 'Bob Reader')).toHaveText('—');
+
+    const views = page.getByRole('navigation', { name: 'Users views' });
+    await expect(views.getByRole('link', { name: 'All' })).toHaveAttribute('aria-current', 'page');
+    await views.getByRole('link', { name: 'Editor' }).click();
+    await expect(page).toHaveURL('/admin/users?view=editor');
+    await expect(page.locator('.wp-list-table tbody td.column-name .row-title')).toHaveText(['Cara Cole']);
+    await expect(views.getByRole('link', { name: 'Editor' })).toHaveAttribute('aria-current', 'page');
+});
+
+test('an administrator changes a role, and never their own', async ({ page, browser }) => {
+    await signIn(page, 'admin@example.test');
+    await menu(page).getByRole('link', { name: 'Users' }).click();
+
+    await page.getByRole('link', { name: 'Edit Ada Admin' }).click();
+    await expect(page.getByRole('heading', { name: 'Edit User', level: 1 })).toBeVisible();
+    await expect(page.locator('#field-role')).toHaveCount(0);
+
+    await page.getByRole('link', { name: 'All Users' }).click();
+    await page.getByRole('link', { name: 'Edit Dev Das' }).click();
+    await expect(page.locator('#field-role')).toHaveValue('subscriber');
+
+    // Dev is a subscriber: the admin opens for them, with nothing about users or roles in it.
+    const theirs = await browser.newContext();
+    const dev = await theirs.newPage();
+    await signIn(dev, 'dev@example.test');
+    await expect(menu(dev).getByRole('link')).toHaveText(['Dashboard']);
+    await dev.goto('/admin/users');
+    await expect(dev.getByRole('heading', { name: 'Sorry, you are not allowed to access this page.' })).toBeVisible();
+
+    await page.locator('#field-role').selectOption('Administrator');
+    await page.getByRole('button', { name: 'Update User' }).click();
+    await expect(page.getByRole('status')).toHaveText('User updated.');
+    await expect(page.locator('#field-role')).toHaveValue('administrator');
+
+    // The new role holds on Dev's next request, in the session they already had.
+    await dev.goto('/admin/users');
+    await expect(dev.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+    await expect(menu(dev).getByRole('link', { name: 'Roles' })).toBeVisible();
+
+    // The notice of the first save is still on the page, so the list is what says this one landed.
+    await page.locator('#field-role').selectOption('Subscriber');
+    await page.getByRole('button', { name: 'Update User' }).click();
+    await page.getByRole('link', { name: 'All Users' }).click();
+    await page.getByRole('searchbox', { name: 'Search Users' }).fill('dev das');
+    await page.getByRole('button', { name: 'Search Users' }).click();
+    await expect(roleOf(page, 'Dev Das')).toHaveText('Subscriber');
+    await dev.goto('/admin/users');
+    await expect(dev.getByRole('heading', { name: 'Sorry, you are not allowed to access this page.' })).toBeVisible();
+    await theirs.close();
+});
+
+test('a role is added with its capabilities, edited and deleted', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await menu(page).getByRole('link', { name: 'Roles' }).click();
+    await expect(page.getByRole('heading', { name: 'Roles', level: 1 })).toBeVisible();
+    await expect(page.locator('.wp-list-table tbody td.column-name .row-title')).toHaveText([
+        'Administrator',
+        'Editor',
+        'Author',
+        'Contributor',
+        'Subscriber',
+    ]);
+
+    // The administrator's role is shown, and nothing in it can be changed.
+    await page.getByRole('link', { name: 'Edit Administrator' }).click();
+    await expect(page.getByLabel('Name')).toBeDisabled();
+    await expect(page.getByLabel('Add, edit and delete roles')).toBeChecked();
+    await expect(page.getByLabel('Add, edit and delete roles')).toBeDisabled();
+    await page.getByRole('link', { name: 'All Roles' }).click();
+
+    await page.getByRole('link', { name: 'Add Role' }).click();
+    await page.getByLabel('Name').fill('Editor');
+    await page.getByLabel('Enter the admin').check();
+    await page.getByRole('button', { name: 'Add Role' }).click();
+    await expect(page.locator('#field-name-error')).toHaveText('A role with this name already exists.');
+
+    await page.getByLabel('Name').fill('Support');
+    await page.getByLabel('See the list of users').check();
+    await page.getByRole('button', { name: 'Add Role' }).click();
+    await expect(page.getByRole('status')).toHaveText('Role added.');
+    const support = page.locator('.wp-list-table tbody tr', { hasText: 'Support' });
+    await expect(support.locator('td.column-capabilities')).toHaveText('2');
+
+    await page.getByRole('link', { name: 'Edit Support' }).click();
+    await expect(page.getByLabel('See the list of users')).toBeChecked();
+    await expect(page.getByLabel('Delete users')).not.toBeChecked();
+    await page.getByLabel('See the list of users').uncheck();
+    await page.getByRole('button', { name: 'Update Role' }).click();
+    await expect(page.getByRole('status')).toHaveText('Role updated.');
+    await expect(page.getByLabel('See the list of users')).not.toBeChecked();
+
+    await page.getByRole('link', { name: 'All Roles' }).click();
+    await page.getByRole('checkbox', { name: 'Select Support' }).check();
+    await page.getByRole('checkbox', { name: 'Select Subscriber' }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    page.once('dialog', (dialog) => {
+        expect(dialog.message()).toBe("Delete the selected roles? This can't be undone.");
+        void dialog.accept();
+    });
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('status')).toHaveText("1 role deleted. Built-in roles can't be deleted.");
+    await expect(page.locator('.wp-list-table tbody td.column-name .row-title')).toHaveCount(5);
+});

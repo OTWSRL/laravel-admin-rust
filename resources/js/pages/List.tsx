@@ -1,0 +1,197 @@
+import { Head, router, usePage } from '@inertiajs/react';
+import { Button, ListTable, TableNav, Views, type Column } from '@otwdesign/admin-ui';
+import type { FormEvent } from 'react';
+import { AdminNotice } from '../layout';
+import type { ListResource, ListRow, ListShown, SharedProps } from '../types';
+
+interface Props {
+    resource: ListResource;
+    rows: ListRow[];
+    shown: ListShown;
+}
+
+/** The part of a list's address that says how it is shown. */
+interface Address {
+    view: string | null;
+    s: string;
+    orderby: string | null;
+    order: 'asc' | 'desc' | null;
+    paged: number;
+}
+
+/** A list's query string, with WordPress's names and only what differs from a plain visit. */
+function queryOf({ view, s, orderby, order, paged }: Address): string {
+    const query = new URLSearchParams();
+    if (view) query.set('view', view);
+    if (s) query.set('s', s);
+    if (orderby) {
+        query.set('orderby', orderby);
+        query.set('order', order ?? 'asc');
+    }
+    if (paged > 1) query.set('paged', String(paged));
+    const text = query.toString();
+
+    return text ? `?${text}` : '';
+}
+
+/** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
+export default function List({ resource, rows, shown }: Props) {
+    const { name, root } = usePage<SharedProps>().props.admin;
+    const base = `${root}/${resource.slug}`;
+    const here: Address = {
+        view: shown.view,
+        s: shown.s,
+        orderby: shown.orderby,
+        order: shown.order,
+        paged: shown.page,
+    };
+    const url = (change: Partial<Address>) => base + queryOf({ ...here, ...change });
+    const [primary] = resource.columns;
+    const editUrl = (row: ListRow) => `${base}/${encodeURIComponent(row.id)}/edit`;
+    const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
+
+    const columns: Column<ListRow>[] = resource.columns.map((column) => {
+        const current = shown.orderby === column.key ? (shown.order ?? 'asc') : undefined;
+        return {
+            key: column.key,
+            label: column.label,
+            numeric: column.numeric,
+            // A second click on the sorted column turns the order around. A new sort starts at page one.
+            sort: column.sortable
+                ? {
+                      url: url({ orderby: column.key, order: current === 'asc' ? 'desc' : 'asc', paged: 1 }),
+                      current,
+                  }
+                : undefined,
+            render: (row) => {
+                const text = row.cells[column.key] || '—';
+                if (column !== primary) return text;
+                return (
+                    <strong>
+                        {resource.editable ? (
+                            <a className="row-title" href={editUrl(row)} aria-label={`Edit ${text}`}>
+                                {text}
+                            </a>
+                        ) : (
+                            text
+                        )}
+                    </strong>
+                );
+            },
+        };
+    });
+
+    const search = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        const typed = String(new FormData(event.currentTarget).get('s') ?? '').trim();
+        router.get(url({ s: typed, paged: 1 }));
+    };
+
+    const runBulk = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const data = new FormData(form);
+        const action = String(data.get('action') ?? '');
+        const ids = data.getAll('ids').map(String);
+        const question = resource.bulk_actions.find((candidate) => candidate.key === action)?.confirm;
+        if (question && ids.length > 0 && !window.confirm(question)) return;
+
+        router.post(`${base}/bulk${queryOf(here)}`, { action, ids }, { preserveScroll: true, onFinish: () => form.reset() });
+    };
+
+    const nav = { total: shown.total, noun: resource.noun, page: shown.page, pages: shown.pages };
+    const pageUrl = (paged: number) => url({ paged });
+    const hasBulk = resource.bulk_actions.length > 0;
+
+    return (
+        <div className="wrap">
+            <Head title={`${resource.label} · ${name}`} />
+            <h1 className="wp-heading-inline">{resource.label}</h1>
+            {resource.creatable && (
+                <a className="page-title-action" href={`${base}/new`}>
+                    Add {singular}
+                </a>
+            )}
+            {shown.s && (
+                <span className="subtitle">
+                    Search results for: <strong>{shown.s}</strong>
+                </span>
+            )}
+            <hr className="wp-header-end" />
+            <AdminNotice />
+            {resource.views.length > 0 && (
+                <Views
+                    label={`${resource.label} views`}
+                    views={[
+                        // A view starts at its first page, and keeps the search and the order.
+                        { label: 'All', href: url({ view: null, paged: 1 }), current: shown.view === null },
+                        ...resource.views.map((view) => ({
+                            label: view.label,
+                            href: url({ view: view.key, paged: 1 }),
+                            count: view.count ?? undefined,
+                            current: shown.view === view.key,
+                        })),
+                    ]}
+                />
+            )}
+            {resource.searchable && (
+                <form className="search-form" role="search" onSubmit={search}>
+                    <p className="search-box">
+                        <label className="screen-reader-text" htmlFor="list-search">
+                            Search {resource.label}
+                        </label>
+                        {/* The key resets the box when the list is opened with another search. */}
+                        <input type="search" id="list-search" name="s" key={shown.s} defaultValue={shown.s} />
+                        <Button type="submit">Search {resource.label}</Button>
+                    </p>
+                </form>
+            )}
+            <form onSubmit={runBulk}>
+                <TableNav {...nav} pageUrl={pageUrl}>
+                    {hasBulk && (
+                        <>
+                            <label className="screen-reader-text" htmlFor="bulk-action">
+                                Select bulk action
+                            </label>
+                            <select id="bulk-action" name="action" defaultValue="">
+                                <option value="">Bulk actions</option>
+                                {resource.bulk_actions.map((action) => (
+                                    <option key={action.key} value={action.key}>
+                                        {action.label}
+                                    </option>
+                                ))}
+                            </select>
+                            <Button type="submit">Apply</Button>
+                        </>
+                    )}
+                </TableNav>
+                <ListTable
+                    caption={resource.label}
+                    columns={columns}
+                    rows={rows}
+                    rowKey={(row) => row.id}
+                    rowActions={(row) =>
+                        resource.editable
+                            ? [
+                                  <a key="edit" href={editUrl(row)}>
+                                      Edit
+                                  </a>,
+                              ]
+                            : []
+                    }
+                    select={
+                        hasBulk
+                            ? {
+                                  name: 'ids',
+                                  value: (row) => row.id,
+                                  label: (row) => (primary && row.cells[primary.key]) || row.id,
+                              }
+                            : undefined
+                    }
+                    empty={`No ${resource.noun[1]} found.`}
+                />
+                <TableNav {...nav} pageUrl={pageUrl} />
+            </form>
+        </div>
+    );
+}

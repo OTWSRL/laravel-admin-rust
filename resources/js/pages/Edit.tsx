@@ -1,0 +1,163 @@
+import { Head, useForm, usePage } from '@inertiajs/react';
+import { FormField as Row, FormTable, Notice, SubmitButton } from '@otwdesign/admin-ui';
+import type { FormEvent } from 'react';
+import { AdminNotice } from '../layout';
+import type { FormField, SharedProps } from '../types';
+
+interface Props {
+    resource: { slug: string; label: string; noun: [string, string] };
+    fields: FormField[];
+    /** Each field's value. A password's is always empty. */
+    values: Record<string, string>;
+    /** The record being edited, or null when adding one. */
+    id: string | null;
+}
+
+/** The key of a problem that belongs to the whole form and not to one field. */
+const FORM = '_form';
+
+function Control({
+    field,
+    value,
+    invalid,
+    describedBy,
+    onChange,
+}: {
+    field: FormField;
+    value: string;
+    invalid: boolean;
+    describedBy: string | undefined;
+    onChange(value: string): void;
+}) {
+    const shared = {
+        id: `field-${field.key}`,
+        name: field.key,
+        'aria-invalid': invalid || undefined,
+        'aria-describedby': describedBy,
+        disabled: field.disabled || undefined,
+    };
+    switch (field.type) {
+        case 'textarea':
+            return (
+                <textarea
+                    {...shared}
+                    className="large-text"
+                    rows={5}
+                    maxLength={field.max}
+                    value={value}
+                    onChange={(event) => onChange(event.target.value)}
+                />
+            );
+        case 'select':
+            return (
+                <select {...shared} value={value} onChange={(event) => onChange(event.target.value)}>
+                    {!field.required && <option value="">—</option>}
+                    {field.options?.map(([option, label]) => (
+                        <option key={option} value={option}>
+                            {label}
+                        </option>
+                    ))}
+                </select>
+            );
+        case 'checkbox':
+            return (
+                <input
+                    {...shared}
+                    type="checkbox"
+                    checked={value === '1'}
+                    onChange={(event) => onChange(event.target.checked ? '1' : '')}
+                />
+            );
+        default:
+            return (
+                <input
+                    {...shared}
+                    className="regular-text"
+                    type={field.type}
+                    maxLength={field.max}
+                    // A browser must not offer the administrator's own saved password for someone else.
+                    autoComplete={field.type === 'password' ? 'new-password' : 'off'}
+                    value={value}
+                    onChange={(event) => onChange(event.target.value)}
+                />
+            );
+    }
+}
+
+/** A resource's add or edit screen: WordPress's form table, one row for each field. */
+export default function Edit({ resource, fields, values, id }: Props) {
+    const { name, root } = usePage<SharedProps>().props.admin;
+    const form = useForm({ values });
+    const errors = form.errors as Record<string, string | undefined>;
+    const base = `${root}/${resource.slug}`;
+    const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
+    const title = id === null ? `Add ${singular}` : `Edit ${singular}`;
+
+    const submit = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        // Passwords leave the form once it is sent, whether or not it was accepted.
+        const forget = () => {
+            for (const field of fields) {
+                if (field.type === 'password') form.setData((data) => ({ values: { ...data.values, [field.key]: '' } }));
+            }
+        };
+        if (id === null) form.post(base, { onFinish: forget });
+        else form.put(`${base}/${encodeURIComponent(id)}/edit`, { preserveScroll: true, onFinish: forget });
+    };
+
+    return (
+        <div className="wrap">
+            <Head title={`${title} · ${name}`} />
+            <h1 className="wp-heading-inline">{title}</h1>
+            <a className="page-title-action" href={base}>
+                All {resource.label}
+            </a>
+            <hr className="wp-header-end" />
+            <AdminNotice />
+            {errors[FORM] && (
+                <Notice type="error" role="alert">
+                    {errors[FORM]}
+                </Notice>
+            )}
+            <form onSubmit={submit} noValidate>
+                <FormTable>
+                    {fields.map((field) => {
+                        const error = errors[field.key];
+                        const helpId = field.help ? `field-${field.key}-help` : undefined;
+                        const errorId = error ? `field-${field.key}-error` : undefined;
+                        return (
+                            <Row
+                                key={field.key}
+                                htmlFor={`field-${field.key}`}
+                                label={
+                                    <>
+                                        {field.label}
+                                        {field.required && <span className="description"> (required)</span>}
+                                    </>
+                                }
+                                description={field.help ?? undefined}
+                                descriptionId={helpId}
+                            >
+                                <Control
+                                    field={field}
+                                    value={form.data.values[field.key] ?? ''}
+                                    invalid={Boolean(error)}
+                                    describedBy={[errorId, helpId].filter(Boolean).join(' ') || undefined}
+                                    onChange={(value) =>
+                                        form.setData((data) => ({ values: { ...data.values, [field.key]: value } }))
+                                    }
+                                />
+                                {error && (
+                                    <p className="field-error" id={errorId} role="alert">
+                                        {error}
+                                    </p>
+                                )}
+                            </Row>
+                        );
+                    })}
+                </FormTable>
+                <SubmitButton disabled={form.processing}>{id === null ? title : `Update ${singular}`}</SubmitButton>
+            </form>
+        </div>
+    );
+}

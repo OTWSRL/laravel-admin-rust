@@ -1,0 +1,99 @@
+//! What this application adds to its admin: its accounts, as a list.
+
+use laravel::prelude::Request;
+use otwdesign_admin::{Action, BulkAction, Column, ListQuery, Listing, Notice, Resource, Row, Sort};
+
+use crate::models::Account;
+
+/// The accounts list: three to a page so the browser tests can page through a few rows.
+pub struct Accounts;
+
+impl Resource for Accounts {
+    fn slug(&self) -> &str {
+        "accounts"
+    }
+
+    fn label(&self) -> &str {
+        "Accounts"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("account", "accounts")
+    }
+
+    fn capability(&self, action: Action<'_>) -> &str {
+        match action {
+            Action::Bulk(_) => "delete_accounts",
+            _ => "list_accounts",
+        }
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![
+            Column::new("name", "Name").sortable(),
+            Column::new("email", "Email").sortable(),
+            Column::new("role", "Role"),
+        ]
+    }
+
+    fn searchable(&self) -> bool {
+        true
+    }
+
+    fn per_page(&self) -> u64 {
+        3
+    }
+
+    fn bulk_actions(&self) -> Vec<BulkAction> {
+        vec![BulkAction::new("delete", "Delete").confirm("Delete the selected accounts?")]
+    }
+
+    async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let mut accounts = Account::query();
+        if let Some(search) = &query.search {
+            accounts = accounts.filter(Account::name.contains(search) | Account::email.contains(search));
+        }
+        accounts = match &query.sort {
+            Some(Sort {
+                column,
+                descending: true,
+            }) if column == "email" => accounts.order_by(Account::email.desc()),
+            Some(Sort { column, .. }) if column == "email" => accounts.order_by(Account::email),
+            Some(Sort { descending: true, .. }) => accounts.order_by(Account::name.desc()),
+            Some(_) => accounts.order_by(Account::name),
+            None => accounts.order_by(Account::id),
+        };
+        let page = accounts.paginate(query.per_page).page(query.page).await?;
+        let total = page.total();
+        let rows = page
+            .into_items()
+            .into_iter()
+            .map(|account| {
+                Row::new(account.id)
+                    .cell("name", account.name)
+                    .cell("email", account.email)
+                    .cell("role", if account.staff { "Administrator" } else { "Reader" })
+            })
+            .collect();
+
+        Ok(Listing { rows, total })
+    }
+
+    /// Deletes the ticked accounts, except the one doing the deleting.
+    async fn bulk(&self, request: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+        let me: Option<Account> = request.user().await?;
+        let me = me.map(|account| account.id);
+        let ids: Vec<i64> = ids
+            .iter()
+            .filter_map(|id| id.parse().ok())
+            .filter(|id| Some(*id) != me)
+            .collect();
+        if ids.is_empty() {
+            return Ok(Notice::error("You can't delete your own account."));
+        }
+        let deleted = Account::query().filter(Account::id.is_in(ids)).delete().await?;
+        let noun = if deleted == 1 { "account" } else { "accounts" };
+
+        Ok(Notice::success(format!("{deleted} {noun} deleted.")))
+    }
+}

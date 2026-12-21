@@ -1,0 +1,38 @@
+import { Head, Link, router, usePage } from '@inertiajs/react';
+import type { SharedProps } from '../types';
+
+interface Props {
+    error: { status: number; message: string };
+}
+
+const TITLES: Record<number, string> = {
+    403: 'Sorry, you are not allowed to access this page.',
+    404: "This admin page doesn't exist.",
+};
+
+/** WordPress's wp_die() box. Inside the admin's frame it sits where the screen would. */
+export default function Error({ error }: Props) {
+    const { name, root, user } = usePage<SharedProps>().props.admin;
+    const title = TITLES[error.status] ?? 'Something went wrong.';
+    const box = (
+        <div className="cms-die">
+            <Head title={`${error.status} · ${name}`} />
+            <h1>{title}</h1>
+            {error.status === 403 && !user ? (
+                <p>
+                    Ask an administrator for access, or{' '}
+                    <button type="button" className="button-link" onClick={() => router.post(`${root}/logout`)}>
+                        log out
+                    </button>{' '}
+                    and sign in as someone else.
+                </p>
+            ) : (
+                <p>
+                    <Link href={root}>Go to the Dashboard</Link>
+                </p>
+            )}
+        </div>
+    );
+
+    return user ? box : <main className="cms-login">{box}</main>;
+}

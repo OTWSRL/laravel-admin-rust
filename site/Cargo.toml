@@ -1,0 +1,17 @@
+[package]
+name = "admin-site"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+publish = false
+
+# A Laravel application's library is always named `app`.
+[lib]
+name = "app"
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["inertia", "minijinja", "database-sqlite"] }
+otwdesign-laravel-admin = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+spatie-laravel-permission = "0.1.7"

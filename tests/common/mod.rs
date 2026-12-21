@@ -1,0 +1,341 @@
+//! A host application for the tests, with its own users table.
+#![allow(dead_code)]
+
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::db::{Builder, Condition, Order};
+use laravel::foundation::ApplicationBuilder;
+use laravel::hash::PasswordHash;
+use laravel::inertia::{self, Page, RootPage, props};
+use laravel::model::{self, create, model, update};
+use laravel::prelude::Request;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use laravel::view::Html;
+use otwdesign_admin::capability::ADMINISTRATOR;
+use otwdesign_admin::{
+    Action, AdminUser, BulkAction, Column, ListQuery, Listing, NewUser, Notice, RegistersAdmin, Resource, Row, Sort,
+    UserChanges, UserColumn,
+};
+use serde_json::Value;
+use spatie_permission::{HasRoles, PermissionRegistrar};
+
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
+pub const PASSWORD: &str = "correct-horse-battery";
+
+#[model(table = "accounts")]
+#[derive(Authenticatable)]
+pub struct Account {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+    /// The application's own mark, which the admin never reads.
+    pub staff: bool,
+}
+
+impl AdminUser for Account {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        create!(Account {
+            name: new.name,
+            email: new.email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await?;
+        if let Some(password) = changes.password {
+            update!(self { password: password }).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_users() -> Builder<Self> {
+        Self::query()
+    }
+
+    fn admin_search(search: &str) -> Option<Condition> {
+        Some(Self::name.contains(search) | Self::email.contains(search))
+    }
+
+    fn admin_order(column: UserColumn, descending: bool) -> Option<Order> {
+        Some(match (column, descending) {
+            (UserColumn::Name, false) => Self::name.asc(),
+            (UserColumn::Name, true) => Self::name.desc(),
+            (UserColumn::Email, false) => Self::email.asc(),
+            (UserColumn::Email, true) => Self::email.desc(),
+        })
+    }
+}
+
+/// An account. An administrator gets that role; anyone else gets none, and so can't enter.
+pub async fn account(name: &str, administrator: bool) -> laravel::Result<Account> {
+    otwdesign_admin::install().await?;
+    let account = create!(Account {
+        name: name,
+        email: format!("{}@example.test", name.to_lowercase()),
+        password: PASSWORD,
+        staff: administrator,
+    })
+    .await?;
+    if administrator {
+        account.assign_role(ADMINISTRATOR).await?;
+    }
+
+    Ok(account)
+}
+
+/// An account with the role `role`.
+pub async fn account_as(name: &str, role: &str) -> laravel::Result<Account> {
+    let account = account(name, false).await?;
+    account.assign_role(role).await?;
+
+    Ok(account)
+}
+
+/// The host's accounts as an admin list: three to a page, searched by name and email.
+pub struct Accounts;
+
+impl Resource for Accounts {
+    fn slug(&self) -> &str {
+        "accounts"
+    }
+
+    fn label(&self) -> &str {
+        "Accounts"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("account", "accounts")
+    }
+
+    fn capability(&self, action: Action<'_>) -> &str {
+        match action {
+            Action::Bulk(_) => "delete_accounts",
+            _ => "list_accounts",
+        }
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![
+            Column::new("name", "Name").sortable(),
+            Column::new("email", "Email").sortable(),
+            Column::new("role", "Role"),
+        ]
+    }
+
+    fn searchable(&self) -> bool {
+        true
+    }
+
+    fn per_page(&self) -> u64 {
+        3
+    }
+
+    fn bulk_actions(&self) -> Vec<BulkAction> {
+        vec![BulkAction::new("delete", "Delete").confirm("Delete the selected accounts?")]
+    }
+
+    async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let mut accounts = Account::query();
+        if let Some(search) = &query.search {
+            accounts = accounts.filter(Account::name.contains(search) | Account::email.contains(search));
+        }
+        accounts = match &query.sort {
+            Some(Sort {
+                column,
+                descending: true,
+            }) if column == "email" => accounts.order_by(Account::email.desc()),
+            Some(Sort { column, .. }) if column == "email" => accounts.order_by(Account::email),
+            Some(Sort { descending: true, .. }) => accounts.order_by(Account::name.desc()),
+            Some(_) => accounts.order_by(Account::name),
+            None => accounts.order_by(Account::id),
+        };
+        let page = accounts.paginate(query.per_page).page(query.page).await?;
+        let total = page.total();
+        let rows = page
+            .into_items()
+            .into_iter()
+            .map(|account| {
+                Row::new(account.id)
+                    .cell("name", account.name)
+                    .cell("email", account.email)
+                    .cell("role", if account.staff { "Administrator" } else { "Reader" })
+            })
+            .collect();
+
+        Ok(Listing { rows, total })
+    }
+
+    /// Deletes the ticked accounts, except the one doing the deleting.
+    async fn bulk(&self, request: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+        let me: Option<Account> = request.user().await?;
+        let me = me.map(|account| account.id);
+        let ids: Vec<i64> = ids
+            .iter()
+            .filter_map(|id| id.parse().ok())
+            .filter(|id| Some(*id) != me)
+            .collect();
+        if ids.is_empty() {
+            return Ok(Notice::error("You can't delete your own account."));
+        }
+        let deleted = Account::query().filter(Account::id.is_in(ids)).delete().await?;
+
+        Ok(Notice::success(format!("{deleted} accounts deleted.")))
+    }
+}
+
+/// A host with a database and nothing else. The caller names its users and adds the admin.
+pub fn base() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_migrations(migrations())
+        .refresh_database()
+}
+
+/// A role named `name` that holds `capabilities`, made through Spatie as an application would.
+pub async fn role_with(name: &str, capabilities: &[&str]) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_or_create_role(name, "web", None).await?;
+    registrar
+        .role(&role)
+        .await?
+        .give_permissions_to(capabilities.iter().copied())
+        .await
+}
+
+/// The names of the permissions the role `name` holds.
+pub async fn held_by_role(name: &str) -> laravel::Result<Vec<String>> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_role(name, "web", None).await?;
+    let held = registrar.role(&role).await?.permissions().await?;
+
+    Ok(held.iter().map(|permission| permission.name.clone()).collect())
+}
+
+/// The account named `name`.
+pub async fn named(name: &str) -> laravel::Result<Account> {
+    Ok(Account::query()
+        .filter(Account::name.eq(name))
+        .first()
+        .await?
+        .unwrap_or_else(|| panic!("no account named {name}")))
+}
+
+/// Signs in at the admin and returns the response whose cookies carry the session.
+pub async fn enter(app: &Application, name: &str) -> TestResponse {
+    app.post("/admin/login")
+        .form([
+            ("email", format!("{}@example.test", name.to_lowercase())),
+            ("password", PASSWORD.to_owned()),
+        ])
+        .await
+}
+
+/// An admin page as the Inertia client receives it.
+pub async fn inertia(app: &Application, session: &TestResponse, path: &str) -> Value {
+    let version = admin_version(app).await;
+    let response = app
+        .get(path)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .with_cookies_from(session)
+        .await;
+    response.assert_ok();
+
+    response.json()
+}
+
+/// The usual host: its users are accounts, and it adds two menu items and a list to the admin.
+pub fn bare() -> ApplicationBuilder {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .with_services(|app| {
+            app.admin().capability("list_accounts", "See accounts");
+            app.admin().capability("delete_accounts", "Delete accounts");
+            app.admin().menu("Reports", "reports").order(60);
+            app.admin().menu("Posts", "/posts/").order(10);
+            app.admin().resource(Accounts).icon("users").order(70);
+        })
+}
+
+pub fn create() -> Application {
+    bare().create()
+}
+
+struct HostInertia;
+
+impl inertia::Middleware for HostInertia {
+    fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
+        Ok(Html::raw(format!(
+            "<html><body>HOST ROOT {}</body></html>",
+            page.body()
+        )))
+    }
+
+    fn version(&self) -> Option<String> {
+        Some("host-9".to_owned())
+    }
+}
+
+async fn home() -> Page {
+    inertia::render("Home", props! { title => "Home" })
+}
+
+/// A host that runs its own Inertia middleware on the whole `web` group, as the starter does.
+pub fn with_host_inertia() -> Application {
+    bare()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/home", home);
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.web(|web| {
+                web.append(inertia::middleware(HostInertia));
+            });
+        })
+        .create()
+}
+
+/// The asset version an Inertia client of the admin sends, read from a first visit.
+pub async fn admin_version(app: &Application) -> String {
+    let first = app.get("/admin/login").await;
+    first.assert_ok();
+    let html = first.text();
+    let start = html.find("\"version\":\"").expect("the page object carries a version") + 11;
+    let end = html[start..].find('"').unwrap() + start;
+
+    html[start..end].replace("\\/", "/")
+}

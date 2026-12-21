@@ -1,0 +1,11 @@
+/target
+/node_modules
+.env
+/test-results
+/playwright-report
+
+# dist/ is committed so that an application builds the crate without Node. Only the two files the crate
+# embeds belong in git; anything else a build leaves there stays out.
+/dist/*
+!/dist/app.js
+!/dist/style.css

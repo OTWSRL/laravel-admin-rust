@@ -1,0 +1,37 @@
+/* What this admin adds to the stylesheet it shares with OTW CMS. */
+
+/* The admin owns its whole document, so the page's own margin goes. In OTW CMS the site's
+   global stylesheet does this. */
+body {
+    margin: 0;
+}
+
+/* The sign-in screen shows the admin's name where WordPress shows its logo. */
+.cms-login .login-title {
+    margin: 0 0 24px;
+    font-size: 24px;
+    font-weight: 400;
+    text-align: center;
+}
+
+.cms-login .login-remember {
+    margin: 0 0 16px;
+}
+
+/* A button that reads as a link, inside a sentence. */
+.button-link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--wp-highlight);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+/* What was searched for, beside a list's heading, as WordPress shows it. */
+.cms-admin .wrap .subtitle {
+    padding-left: 8px;
+    color: #50575e;
+    font-size: 14px;
+}

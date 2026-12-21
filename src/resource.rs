@@ -1,0 +1,647 @@
+//! Resources: the lists of records that the application and packages show in the admin.
+//!
+//! A resource says what its list looks like and fetches one page of it. The admin does the rest:
+//! the menu item, the route, the search box, sorting, paging and the bulk controls.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use laravel::prelude::Request;
+use serde::{Deserialize, Serialize};
+
+/// The most rows one page of a list may hold, whatever a resource asks for.
+pub const MAX_PER_PAGE: u64 = 200;
+
+/// The longest id the admin passes on to a resource, in bytes.
+pub(crate) const MAX_ID: usize = 191;
+
+/// One column of a resource's list.
+#[derive(Debug, Clone, Serialize)]
+pub struct Column {
+    /// The column's name: the key of its cell in each [`Row`], and its name in the address when
+    /// the list is sorted by it.
+    pub key: String,
+    /// The header shown.
+    pub label: String,
+    /// Whether the header sorts the list. The resource then honours [`ListQuery::sort`].
+    pub sortable: bool,
+    /// Right-aligned with tabular figures, for counts and totals.
+    pub numeric: bool,
+}
+
+impl Column {
+    /// A column named `key`, with the header `label`.
+    pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            sortable: false,
+            numeric: false,
+        }
+    }
+
+    /// Lets the header sort the list by this column.
+    #[must_use]
+    pub const fn sortable(mut self) -> Self {
+        self.sortable = true;
+        self
+    }
+
+    /// Right-aligns the column, for counts and totals.
+    #[must_use]
+    pub const fn numeric(mut self) -> Self {
+        self.numeric = true;
+        self
+    }
+}
+
+/// Something done to the rows ticked in a list, such as deleting them.
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkAction {
+    /// The action's name, as [`Resource::bulk`] receives it.
+    pub key: String,
+    /// The text shown in the list of actions.
+    pub label: String,
+    /// A question the admin asks before running the action. Without one it runs at once.
+    pub confirm: Option<String>,
+}
+
+impl BulkAction {
+    /// An action named `key`, shown as `label`.
+    pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            confirm: None,
+        }
+    }
+
+    /// Asks `question` before the action runs, for one that can't be undone.
+    #[must_use]
+    pub fn confirm(mut self, question: impl Into<String>) -> Self {
+        self.confirm = Some(question.into());
+        self
+    }
+}
+
+/// Something a person does with a resource. The resource names the capability each one needs,
+/// and the admin lets nobody through who doesn't hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action<'a> {
+    /// Seeing the list.
+    List,
+    /// Adding a record.
+    Create,
+    /// Opening a record's edit screen and saving it.
+    Edit,
+    /// Running the bulk action with this key.
+    Bulk(&'a str),
+}
+
+/// One way of narrowing a list, shown as a link above it: a role on the Users screen, a status
+/// on a list of posts.
+#[derive(Debug, Clone, Serialize)]
+pub struct View {
+    /// The view's name in the address.
+    pub key: String,
+    /// The text of its link.
+    pub label: String,
+    /// How many rows it holds, when the resource counts them.
+    pub count: Option<u64>,
+}
+
+impl View {
+    /// A view named `key`, shown as `label`.
+    pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            count: None,
+        }
+    }
+
+    /// Shows how many rows the view holds.
+    #[must_use]
+    pub const fn count(mut self, rows: u64) -> Self {
+        self.count = Some(rows);
+        self
+    }
+}
+
+/// How a list is sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sort {
+    /// The key of one of the resource's sortable columns.
+    pub column: String,
+    /// Highest first.
+    pub descending: bool,
+}
+
+/// The page of a list that was asked for. The admin has already checked every value against the
+/// resource: the sort names a sortable column, and the page size is the resource's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListQuery {
+    /// The text searched for, trimmed. `None` when nothing was typed or the resource isn't
+    /// searchable.
+    pub search: Option<String>,
+    /// The sort asked for. `None` leaves the order to the resource.
+    pub sort: Option<Sort>,
+    /// The key of the view asked for, one of the resource's [`views`](Resource::views). `None`
+    /// shows every row.
+    pub view: Option<String>,
+    /// The page, from 1.
+    pub page: u64,
+    /// How many rows a page holds.
+    pub per_page: u64,
+}
+
+impl ListQuery {
+    /// How many rows come before this page.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        (self.page - 1).saturating_mul(self.per_page)
+    }
+}
+
+/// One row of a list.
+#[derive(Debug, Clone, Serialize)]
+pub struct Row {
+    id: String,
+    cells: BTreeMap<String, String>,
+}
+
+impl Row {
+    /// A row for the record `id`. Bulk actions receive this value back.
+    pub fn new(id: impl ToString) -> Self {
+        Self {
+            id: id.to_string(),
+            cells: BTreeMap::new(),
+        }
+    }
+
+    /// Sets the text shown in the column named `key`. The admin shows it as plain text.
+    #[must_use]
+    pub fn cell(mut self, key: impl Into<String>, value: impl ToString) -> Self {
+        self.cells.insert(key.into(), value.to_string());
+        self
+    }
+}
+
+/// One page of a list, and how many rows the whole list has.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    /// The rows of the page asked for.
+    pub rows: Vec<Row>,
+    /// How many rows match the search, on every page together.
+    pub total: u64,
+}
+
+/// A message shown at the top of the next admin page, such as the result of a bulk action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    kind: NoticeKind,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NoticeKind {
+    Success,
+    Error,
+}
+
+impl Notice {
+    /// Says that something was done.
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Success,
+            message: message.into(),
+        }
+    }
+
+    /// Says that something was refused or went wrong, in words meant for the person reading.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Error,
+            message: message.into(),
+        }
+    }
+}
+
+/// How a field of an add or edit screen is filled in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", content = "options", rename_all = "lowercase")]
+pub enum FieldKind {
+    /// One line of text.
+    Text,
+    /// An email address. The admin checks that it has the shape of one.
+    Email,
+    /// A password. The admin never sends its value to the browser, and an edit screen may
+    /// leave it empty to keep the password as it is.
+    Password,
+    /// Several lines of text.
+    Textarea,
+    /// One of a few choices, as `(value, label)` pairs. The admin accepts only these values.
+    Select(Vec<(String, String)>),
+    /// A tick box. Its value is `1` when ticked and empty when not.
+    Checkbox,
+}
+
+/// One field of a resource's add and edit screens.
+#[derive(Debug, Clone, Serialize)]
+pub struct Field {
+    /// The field's name: the key of its value in [`Values`].
+    pub key: String,
+    /// The label shown beside it.
+    pub label: String,
+    /// How it is filled in.
+    #[serde(flatten)]
+    pub kind: FieldKind,
+    /// Whether it must be filled in. A required password is required when adding only.
+    pub required: bool,
+    /// The longest value the admin accepts, in characters.
+    pub max: usize,
+    /// A line of help shown under the field.
+    pub help: Option<String>,
+    /// Shown but not changeable. The admin never reads a disabled field from the form: its
+    /// value reaches the resource empty.
+    pub disabled: bool,
+    /// The value the add screen starts with.
+    pub initial: String,
+}
+
+impl Field {
+    fn new(key: impl Into<String>, label: impl Into<String>, kind: FieldKind, max: usize) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            kind,
+            required: false,
+            max,
+            help: None,
+            disabled: false,
+            initial: String::new(),
+        }
+    }
+
+    /// One line of text, up to 255 characters.
+    pub fn text(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::Text, 255)
+    }
+
+    /// An email address.
+    pub fn email(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::Email, 255)
+    }
+
+    /// A password. It is required when adding and may stay empty when editing.
+    pub fn password(key: impl Into<String>, label: impl Into<String>) -> Self {
+        let mut field = Self::new(key, label, FieldKind::Password, 255);
+        field.required = true;
+        field
+    }
+
+    /// Several lines of text, up to 65,535 characters.
+    pub fn textarea(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::Textarea, 65_535)
+    }
+
+    /// One of a few choices, as `(value, label)` pairs.
+    pub fn select<V: Into<String>, L: Into<String>>(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        options: impl IntoIterator<Item = (V, L)>,
+    ) -> Self {
+        let options = options
+            .into_iter()
+            .map(|(value, label)| (value.into(), label.into()))
+            .collect();
+        Self::new(key, label, FieldKind::Select(options), 255)
+    }
+
+    /// A tick box.
+    pub fn checkbox(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::Checkbox, 1)
+    }
+
+    /// Requires the field to be filled in.
+    #[must_use]
+    pub const fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    /// Sets the longest value the admin accepts, in characters.
+    #[must_use]
+    pub const fn max(mut self, characters: usize) -> Self {
+        self.max = characters;
+        self
+    }
+
+    /// Shows a line of help under the field.
+    #[must_use]
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    /// Shows the field without letting it be changed. What the browser sends for it is ignored.
+    #[must_use]
+    pub const fn disabled(mut self) -> Self {
+        self.disabled = true;
+        self
+    }
+
+    /// Sets the value the add screen starts with.
+    #[must_use]
+    pub fn initial(mut self, value: impl Into<String>) -> Self {
+        self.initial = value.into();
+        self
+    }
+}
+
+/// The values of a record's fields, by field key. A resource receives only the fields it gave
+/// for this request, each already checked against the field's kind, and a value for every one
+/// of them. A disabled field's value is always empty.
+pub type Values = BTreeMap<String, String>;
+
+/// What is wrong with the values that were sent, by field key, in words for the person filling
+/// in the form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Invalid(pub(crate) BTreeMap<String, String>);
+
+/// The key of a problem that belongs to the whole form and not to one field.
+pub(crate) const FORM: &str = "_form";
+
+impl Invalid {
+    /// A problem with the whole form, shown above it.
+    pub fn form(message: impl Into<String>) -> Self {
+        Self::field(FORM, message)
+    }
+
+    /// One field's problem.
+    pub fn field(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::default().and(key, message)
+    }
+
+    /// Adds another field's problem.
+    #[must_use]
+    pub fn and(mut self, key: impl Into<String>, message: impl Into<String>) -> Self {
+        self.0.insert(key.into(), message.into());
+        self
+    }
+}
+
+/// A list of records in the admin. Register one with
+/// [`Admin::resource`](crate::Admin::resource).
+///
+/// ```ignore
+/// struct Posts;
+///
+/// impl Resource for Posts {
+///     fn slug(&self) -> &str { "posts" }
+///     fn label(&self) -> &str { "Posts" }
+///     fn capability(&self, _: Action<'_>) -> &str { "edit_posts" }
+///     fn columns(&self) -> Vec<Column> {
+///         vec![Column::new("title", "Title").sortable(), Column::new("author", "Author")]
+///     }
+///
+///     async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+///         let page = Post::query().order_by(Post::title).paginate(query.per_page).page(query.page).await?;
+///         let total = page.total();
+///         let rows = page.into_items().into_iter()
+///             .map(|post| Row::new(post.id).cell("title", post.title).cell("author", post.author))
+///             .collect();
+///
+///         Ok(Listing { rows, total })
+///     }
+/// }
+/// ```
+pub trait Resource: Send + Sync + 'static {
+    /// The resource's name in addresses: `posts` lists it at `{admin}/posts`. Lowercase letters,
+    /// digits, `-` and `_`.
+    fn slug(&self) -> &str;
+
+    /// The name shown in the menu and as the list's heading, such as `Posts`.
+    fn label(&self) -> &str;
+
+    /// The capability a person needs for `action`, by the name it was registered with
+    /// ([`Admin::capability`](crate::Admin::capability)). The admin checks it on every request,
+    /// before the resource is asked for anything. It says what a person may do, not to which
+    /// records: a resource that keeps some records from some people does so itself, in
+    /// [`find`](Self::find), [`update`](Self::update) and [`bulk`](Self::bulk).
+    fn capability(&self, action: Action<'_>) -> &str;
+
+    /// What one row and several rows are called in the count under the list: `("post", "posts")`.
+    fn noun(&self) -> (&str, &str) {
+        ("item", "items")
+    }
+
+    /// The list's columns, in the order shown. The first carries each row's title.
+    fn columns(&self) -> Vec<Column>;
+
+    /// Whether the list has a search box. The resource then honours [`ListQuery::search`].
+    fn searchable(&self) -> bool {
+        false
+    }
+
+    /// How many rows a page holds, up to [`MAX_PER_PAGE`].
+    fn per_page(&self) -> u64 {
+        20
+    }
+
+    /// What can be done to the rows ticked in the list.
+    fn bulk_actions(&self) -> Vec<BulkAction> {
+        Vec::new()
+    }
+
+    /// The ways of narrowing the list, shown as links above it. The resource then honours
+    /// [`ListQuery::view`].
+    fn views(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<View>>> + Send {
+        let _ = request;
+        async { Ok(Vec::new()) }
+    }
+
+    /// The fields of the add screen (`id` is `None`) or of the record `id`'s edit screen, for
+    /// the person asking. The form is checked against the same fields when it comes back, so a
+    /// field left out here can't be set, and a select takes only the options given here.
+    fn fields(&self, request: &Request, id: Option<&str>) -> impl Future<Output = laravel::Result<Vec<Field>>> + Send {
+        let _ = (request, id);
+        async { Ok(Vec::new()) }
+    }
+
+    /// Whether records can be added: the list then has an "Add" button, and
+    /// [`create`](Self::create) is called with what was filled in.
+    fn creatable(&self) -> bool {
+        false
+    }
+
+    /// Whether records can be edited: each row then links to its edit screen, which
+    /// [`find`](Self::find) fills and [`update`](Self::update) saves.
+    fn editable(&self) -> bool {
+        false
+    }
+
+    /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
+    /// who is looking.
+    fn list(&self, request: &Request, query: &ListQuery) -> impl Future<Output = laravel::Result<Listing>> + Send;
+
+    /// Runs the bulk action `action` on the rows `ids`, and says what happened.
+    ///
+    /// `action` is one of [`bulk_actions`](Self::bulk_actions). The ids come from the browser:
+    /// they are text of a bounded length and count, and nothing more is known about them. The
+    /// resource decides which of them the person may act on.
+    fn bulk(
+        &self,
+        request: &Request,
+        action: &str,
+        ids: &[String],
+    ) -> impl Future<Output = laravel::Result<Notice>> + Send {
+        let _ = (request, ids);
+        let message = format!("{} can't do `{action}`.", self.label());
+        async move { Ok(Notice::error(message)) }
+    }
+
+    /// The current values of the record `id`, for its edit screen. `None` when there is no such
+    /// record, or it isn't this person's to edit: the admin then answers "not found". The id
+    /// comes from the address, so nothing is known about it but its length.
+    fn find(&self, request: &Request, id: &str) -> impl Future<Output = laravel::Result<Option<Values>>> + Send {
+        let _ = (request, id);
+        async { Ok(None) }
+    }
+
+    /// Adds a record from `values` and returns its id, or says which values it can't accept.
+    fn create(
+        &self,
+        request: &Request,
+        values: &Values,
+    ) -> impl Future<Output = laravel::Result<Result<String, Invalid>>> + Send {
+        let _ = (request, values);
+        let message = format!("{} can't be added to.", self.label());
+        async move { Err(laravel::Error::msg(message)) }
+    }
+
+    /// Saves `values` to the record `id`, or says which values it can't accept. A password
+    /// field left empty arrives empty: keep the password as it is. `Ok(None)` when there is no
+    /// such record, or it isn't this person's to edit.
+    fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> impl Future<Output = laravel::Result<Option<Result<(), Invalid>>>> + Send {
+        let _ = (request, id, values);
+        async { Ok(None) }
+    }
+}
+
+type Pending<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send + 'a>>;
+
+/// A [`Resource`] behind a pointer, so the registry can hold resources of different types.
+pub(crate) trait AnyResource: Send + Sync {
+    fn slug(&self) -> &str;
+    fn label(&self) -> &str;
+    fn noun(&self) -> (&str, &str);
+    fn columns(&self) -> Vec<Column>;
+    fn searchable(&self) -> bool;
+    fn per_page(&self) -> u64;
+    fn bulk_actions(&self) -> Vec<BulkAction>;
+    fn capability(&self, action: Action<'_>) -> &str;
+    fn views<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<View>>;
+    fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>>;
+    fn creatable(&self) -> bool;
+    fn editable(&self) -> bool;
+    fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
+    fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
+    fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
+    fn create<'a>(&'a self, request: &'a Request, values: &'a Values) -> Pending<'a, Result<String, Invalid>>;
+    fn update<'a>(
+        &'a self,
+        request: &'a Request,
+        id: &'a str,
+        values: &'a Values,
+    ) -> Pending<'a, Option<Result<(), Invalid>>>;
+}
+
+impl<R: Resource> AnyResource for R {
+    fn slug(&self) -> &str {
+        Resource::slug(self)
+    }
+
+    fn label(&self) -> &str {
+        Resource::label(self)
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        Resource::noun(self)
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        Resource::columns(self)
+    }
+
+    fn searchable(&self) -> bool {
+        Resource::searchable(self)
+    }
+
+    fn per_page(&self) -> u64 {
+        Resource::per_page(self).clamp(1, MAX_PER_PAGE)
+    }
+
+    fn bulk_actions(&self) -> Vec<BulkAction> {
+        Resource::bulk_actions(self)
+    }
+
+    fn capability(&self, action: Action<'_>) -> &str {
+        Resource::capability(self, action)
+    }
+
+    fn views<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<View>> {
+        Box::pin(Resource::views(self, request))
+    }
+
+    fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>> {
+        Box::pin(Resource::fields(self, request, id))
+    }
+
+    fn creatable(&self) -> bool {
+        Resource::creatable(self)
+    }
+
+    fn editable(&self) -> bool {
+        Resource::editable(self)
+    }
+
+    fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {
+        Box::pin(Resource::list(self, request, query))
+    }
+
+    fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>> {
+        Box::pin(Resource::find(self, request, id))
+    }
+
+    fn create<'a>(&'a self, request: &'a Request, values: &'a Values) -> Pending<'a, Result<String, Invalid>> {
+        Box::pin(Resource::create(self, request, values))
+    }
+
+    fn update<'a>(
+        &'a self,
+        request: &'a Request,
+        id: &'a str,
+        values: &'a Values,
+    ) -> Pending<'a, Option<Result<(), Invalid>>> {
+        Box::pin(Resource::update(self, request, id, values))
+    }
+
+    fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice> {
+        Box::pin(Resource::bulk(self, request, action, ids))
+    }
+}
+
+impl fmt::Debug for dyn AnyResource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Resource").field("slug", &self.slug()).finish()
+    }
+}

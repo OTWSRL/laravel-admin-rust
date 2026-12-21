@@ -1,0 +1,174 @@
+//! How many queries an admin page runs, that the number doesn't grow with the data, and that
+//! the one query for a user's grants says what Spatie says.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::*;
+use laravel::db;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use otwdesign_admin::Access;
+use spatie_permission::{GrantModel, HasRoles, Permission, PermissionRegistrar, Subject};
+
+/// Every query run since the last `take`.
+#[derive(Clone, Default)]
+struct Queries(Arc<Mutex<Vec<String>>>);
+
+impl Queries {
+    fn listen() -> Self {
+        let queries = Self::default();
+        let seen = queries.clone();
+        db::listen(move |query| {
+            seen.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(query.sql.clone());
+        });
+
+        queries
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// The queries one visit to `path` runs.
+async fn visit(app: &Application, session: &TestResponse, queries: &Queries, path: &str) -> Vec<String> {
+    queries.take();
+    inertia(app, session, path).await;
+
+    queries.take()
+}
+
+/// What each page may run. The signed-in user is one query and their grants are one more, on
+/// every page; the rest is the page's own. Raising a number here is a decision, not a fix.
+const BUDGET: [(&str, usize); 6] = [
+    ("/admin", 2),
+    ("/admin/packages", 2),
+    // Roles and what they hold: two.
+    ("/admin/roles", 4),
+    ("/admin/roles/2/edit", 4),
+    // Roles: two. The count: one. The page of users with their roles, through Spatie: five.
+    ("/admin/users", 10),
+    ("/admin/users/2/edit", 9),
+];
+
+async fn assert_within_budget(app: &Application, session: &TestResponse, queries: &Queries) {
+    for (path, budget) in BUDGET {
+        let ran = visit(app, session, queries, path).await;
+        assert_eq!(ran.len(), budget, "{path} ran:\n  {}", ran.join("\n  "));
+    }
+}
+
+#[laravel::test(app = create)]
+async fn a_page_runs_a_fixed_number_of_queries_however_much_there_is(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    account_as("Ben", "editor").await?;
+    let session = enter(&app, "Ada").await;
+    let queries = Queries::listen();
+
+    assert_within_budget(&app, &session, &queries).await;
+
+    // Thirty more users, six more roles and a direct grant: the same numbers.
+    for number in 0..6 {
+        role_with(
+            &format!("team_{number}"),
+            &["access_admin", "list_users", "list_accounts"],
+        )
+        .await?;
+    }
+    for number in 0..30 {
+        account_as(&format!("User{number}"), &format!("team_{}", number % 6)).await?;
+    }
+    named("Ben").await?.give_permission_to("delete_accounts").await?;
+
+    assert_within_budget(&app, &session, &queries).await;
+
+    Ok(())
+}
+
+/// What Spatie itself says `user` holds in its default guard.
+async fn spatie_says(user: &Account) -> laravel::Result<BTreeSet<String>> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let held = registrar.for_model(user)?.get_all_permissions().await?;
+
+    Ok(held.iter().map(|grant| grant.grant_name().to_owned()).collect())
+}
+
+#[laravel::test(app = create)]
+async fn the_one_query_for_grants_says_what_spatie_says(_app: Application) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let ada = account("Ada", true).await?;
+    let ben = account_as("Ben", "editor").await?;
+    let cara = account("Cara", false).await?;
+    let dev = account("Dev", false).await?;
+
+    // Ben: a role, a second role, and a grant of his own.
+    role_with("support", &["list_users", "list_accounts"]).await?;
+    ben.assign_role("support").await?;
+    ben.give_permission_to("delete_accounts").await?;
+    // Cara: no role, only grants of her own.
+    cara.give_permission_to("access_admin").await?;
+    cara.give_permission_to("list_packages").await?;
+
+    // Another guard's grants, under names the default guard has too, count for nothing here.
+    let elsewhere = registrar.find_or_create_role("administrator", "api", None).await?;
+    registrar
+        .role(&elsewhere)
+        .await?
+        .give_permission_to(registrar.find_or_create_permission("manage_roles", "api").await?.id)
+        .await?;
+    for user in [&ben, &dev] {
+        let there = registrar.user(Subject::for_model(user, "api"))?;
+        there.assign_role(elsewhere.id).await?;
+        there
+            .give_permission_to(registrar.find_or_create_permission("edit_users", "api").await?.id)
+            .await?;
+    }
+    // Nor does a permission of this guard that a row puts in the other guard's role: Spatie
+    // refuses to make such a row, and doesn't read one that is there.
+    let delete_users = registrar.find_permission("delete_users", "web").await?;
+    db::table("role_has_permissions")
+        .insert(db::values! { role_id: elsewhere.id, permission_id: delete_users.id })
+        .await?;
+    // Nor does a role held by another kind of model that has the same key.
+    let administrator = registrar.find_role("administrator", "web", None).await?;
+    db::table("model_has_roles")
+        .insert(db::values! { role_id: administrator.id, model_type: "visitor", model_id: dev.id })
+        .await?;
+
+    let every_name: BTreeSet<String> = Permission::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|permission| permission.name)
+        .chain(["nobody_holds_this".to_owned()])
+        .collect();
+    let mut holders = 0;
+    for user in [&ada, &ben, &cara, &dev] {
+        let expected = spatie_says(user).await?;
+        let access = Access::for_user(user).await?;
+        let mut answered = BTreeSet::new();
+        for name in &every_name {
+            if access.can(name).await? {
+                answered.insert(name.clone());
+            }
+        }
+        assert_eq!(answered, expected, "{} holds", user.name);
+        holders += usize::from(!expected.is_empty());
+    }
+    // The comparison had something to compare: three of the four hold something, and Dev,
+    // whose only grants are another guard's and another model's, holds nothing.
+    assert_eq!(holders, 3);
+    assert!(spatie_says(&dev).await?.is_empty());
+    assert_eq!(
+        spatie_says(&ben).await?,
+        BTreeSet::from(["access_admin", "list_users", "list_accounts", "delete_accounts"].map(str::to_owned))
+    );
+
+    Ok(())
+}

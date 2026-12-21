@@ -1,0 +1,350 @@
+//! The list page of a resource, and its bulk actions.
+//!
+//! The address uses WordPress's names: `s` for the search, `orderby` and `order` for the sort,
+//! `paged` for the page.
+
+use std::sync::Arc;
+
+use laravel::inertia::{self, props};
+use laravel::prelude::*;
+use laravel::validation::ValidRequest;
+use serde::Serialize;
+
+use crate::access::authorize;
+use crate::http::{NOTICE, settings};
+use crate::registry::Admin;
+use crate::resource::{
+    Action, AnyResource, BulkAction, Column, ListQuery, MAX_ID, MAX_PER_PAGE, Notice, Row, Sort, View,
+};
+
+/// The longest search the admin passes on, in characters.
+const MAX_SEARCH: usize = 200;
+
+/// What the address asks of a list. Anything that doesn't parse falls back to its default, so a
+/// stale bookmark still opens the list.
+#[laravel::query]
+pub struct ListParams {
+    #[default]
+    s: String,
+    #[default]
+    orderby: String,
+    #[default]
+    order: String,
+    #[default]
+    view: String,
+    #[default = 1]
+    #[validate(min_value(1))]
+    paged: u64,
+}
+
+/// The page of `resource` that `params` asks for, keeping only what the resource offers.
+fn list_query(resource: &dyn AnyResource, views: &[View], params: &ListParams) -> ListQuery {
+    let search = params.s.trim();
+    let search = (resource.searchable() && !search.is_empty()).then(|| search.chars().take(MAX_SEARCH).collect());
+    let sort = resource
+        .columns()
+        .into_iter()
+        .find(|column| column.sortable && column.key == params.orderby)
+        .map(|column| Sort {
+            column: column.key,
+            descending: params.order == "desc",
+        });
+
+    let view = views
+        .iter()
+        .find(|view| view.key == params.view)
+        .map(|view| view.key.clone());
+
+    ListQuery {
+        search,
+        sort,
+        view,
+        page: params.paged.max(1),
+        per_page: resource.per_page(),
+    }
+}
+
+/// The address of a list page, with only the values that differ from a plain visit.
+fn address(slug: &str, query: &ListQuery) -> String {
+    let mut pairs = form_urlencoded::Serializer::new(String::new());
+    if let Some(view) = &query.view {
+        pairs.append_pair("view", view);
+    }
+    if let Some(search) = &query.search {
+        pairs.append_pair("s", search);
+    }
+    if let Some(sort) = &query.sort {
+        pairs.append_pair("orderby", &sort.column);
+        pairs.append_pair("order", if sort.descending { "desc" } else { "asc" });
+    }
+    if query.page > 1 {
+        pairs.append_pair("paged", &query.page.to_string());
+    }
+    let pairs = pairs.finish();
+    let path = settings().url(slug);
+
+    if pairs.is_empty() {
+        path
+    } else {
+        format!("{path}?{pairs}")
+    }
+}
+
+pub(crate) async fn resource(slug: &str) -> laravel::Result<Arc<dyn AnyResource>> {
+    match laravel::resolve::<Admin>().await?.find(slug) {
+        Some(resource) => Ok(resource),
+        None => laravel::abort!(404),
+    }
+}
+
+/// What the list page knows about its resource.
+#[derive(Serialize)]
+struct About<'a> {
+    slug: &'a str,
+    label: &'a str,
+    noun: (&'a str, &'a str),
+    columns: Vec<Column>,
+    searchable: bool,
+    bulk_actions: Vec<BulkAction>,
+    creatable: bool,
+    editable: bool,
+    views: Vec<View>,
+}
+
+/// How the list is shown now, for the page to build its links from.
+#[derive(Serialize)]
+struct Shown {
+    s: String,
+    orderby: Option<String>,
+    order: Option<&'static str>,
+    view: Option<String>,
+    page: u64,
+    pages: u64,
+    total: u64,
+}
+
+/// `GET {admin}/{resource}`: one page of a resource's list.
+pub async fn index(
+    Params(slug): Params<String>,
+    Query(params): Query<ListParams>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let resource = resource(&slug).await?;
+    let access = authorize(&request, resource.capability(Action::List)).await?;
+    let views = resource.views(&request).await?;
+    let mut query = list_query(&*resource, &views, &params);
+    let listing = resource.list(&request, &query).await?;
+
+    // A page past the end, from an old link or after rows were deleted, shows the last page.
+    let pages = listing.total.div_ceil(query.per_page).max(1);
+    if query.page > pages {
+        query.page = pages;
+        // A bulk action that emptied the page leads here; what it said is for the page shown.
+        if let Ok(session) = request.session() {
+            session.keep([NOTICE]);
+        }
+        return Ok(Redirect::to(address(&slug, &query)).into_response());
+    }
+
+    let rows: Vec<Row> = listing.rows.into_iter().take(MAX_PER_PAGE as usize).collect();
+    // The page offers only what this person may do. Each of those routes checks for itself.
+    let mut bulk_actions = Vec::new();
+    for action in resource.bulk_actions() {
+        if access.can(resource.capability(Action::Bulk(&action.key))).await? {
+            bulk_actions.push(action);
+        }
+    }
+    let creatable = resource.creatable() && access.can(resource.capability(Action::Create)).await?;
+    let editable = resource.editable() && access.can(resource.capability(Action::Edit)).await?;
+    let about = About {
+        slug: &slug,
+        label: resource.label(),
+        noun: resource.noun(),
+        columns: resource.columns(),
+        searchable: resource.searchable(),
+        bulk_actions,
+        creatable,
+        editable,
+        views,
+    };
+    let shown = Shown {
+        s: query.search.clone().unwrap_or_default(),
+        orderby: query.sort.as_ref().map(|sort| sort.column.clone()),
+        order: query
+            .sort
+            .as_ref()
+            .map(|sort| if sort.descending { "desc" } else { "asc" }),
+        view: query.view.clone(),
+        page: query.page,
+        pages,
+        total: listing.total,
+    };
+
+    Ok(inertia::render("List", props! { resource => about, rows => rows, shown => shown }).into_response())
+}
+
+/// The bulk controls' form. The handler checks who is asking before it reads it.
+#[laravel::input]
+#[validate(anyone)]
+pub struct Bulk {
+    /// Absent when no action was chosen: the framework reads an empty field as none.
+    action: Option<String>,
+    ids: Option<Vec<String>>,
+}
+
+/// Why the admin won't pass a bulk request on to its resource, if it won't.
+fn refusal(actions: &[BulkAction], action: &str, ids: &[String]) -> Option<&'static str> {
+    if !actions.iter().any(|known| known.key == action) {
+        return Some("Choose an action first.");
+    }
+    if ids.is_empty() {
+        return Some("Select at least one row first.");
+    }
+    let bounded = ids.len() <= MAX_PER_PAGE as usize && ids.iter().all(|id| !id.is_empty() && id.len() <= MAX_ID);
+
+    (!bounded).then_some("That selection can't be used. Reload the page and try again.")
+}
+
+/// `POST {admin}/{resource}/bulk`: runs a bulk action on the ticked rows, then shows the list
+/// the person was on with what happened.
+pub async fn bulk(
+    Params(slug): Params<String>,
+    Query(params): Query<ListParams>,
+    form: ValidRequest<Bulk>,
+) -> laravel::Result<Redirect> {
+    let resource = resource(&slug).await?;
+    let (form, request) = form.into_parts();
+    // The bulk controls sit on the list, so they are for people who may see it.
+    authorize(&request, resource.capability(Action::List)).await?;
+    let (action, ids) = (form.action.unwrap_or_default(), form.ids.unwrap_or_default());
+    let notice = match refusal(&resource.bulk_actions(), &action, &ids) {
+        Some(refusal) => Notice::error(refusal),
+        None => {
+            // The action is one of the resource's own, so its capability is a registered one.
+            authorize(&request, resource.capability(Action::Bulk(&action))).await?;
+            resource.bulk(&request, &action, &ids).await?
+        }
+    };
+    request.session()?.flash(NOTICE, notice);
+    let views = resource.views(&request).await?;
+
+    Ok(Redirect::to(address(&slug, &list_query(&*resource, &views, &params))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::{Listing, Resource};
+
+    struct Things;
+
+    impl Resource for Things {
+        fn slug(&self) -> &str {
+            "things"
+        }
+
+        fn label(&self) -> &str {
+            "Things"
+        }
+
+        fn capability(&self, _: Action<'_>) -> &str {
+            "access_admin"
+        }
+
+        fn columns(&self) -> Vec<Column> {
+            vec![Column::new("name", "Name").sortable(), Column::new("secret", "Secret")]
+        }
+
+        fn searchable(&self) -> bool {
+            true
+        }
+
+        fn per_page(&self) -> u64 {
+            5_000
+        }
+
+        fn bulk_actions(&self) -> Vec<BulkAction> {
+            vec![BulkAction::new("delete", "Delete")]
+        }
+
+        async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+            Ok(Listing::default())
+        }
+    }
+
+    fn params(s: &str, orderby: &str, order: &str, paged: u64) -> ListParams {
+        ListParams {
+            s: s.to_owned(),
+            orderby: orderby.to_owned(),
+            order: order.to_owned(),
+            view: String::new(),
+            paged,
+        }
+    }
+
+    #[test]
+    fn a_plain_visit_asks_for_the_first_page_in_the_resources_own_order() {
+        let query = list_query(&Things, &[], &params("", "", "", 1));
+
+        assert_eq!(query.search, None);
+        assert_eq!(query.sort, None);
+        assert_eq!((query.page, query.offset()), (1, 0));
+    }
+
+    #[test]
+    fn the_page_size_is_capped() {
+        assert_eq!(list_query(&Things, &[], &params("", "", "", 1)).per_page, MAX_PER_PAGE);
+    }
+
+    #[test]
+    fn only_a_sortable_column_sorts_the_list() {
+        let sort = |orderby, order| list_query(&Things, &[], &params("", orderby, order, 1)).sort;
+
+        assert_eq!(
+            sort("name", "desc"),
+            Some(Sort {
+                column: "name".to_owned(),
+                descending: true
+            })
+        );
+        // Any other direction is ascending.
+        assert_eq!(sort("name", "sideways").map(|sort| sort.descending), Some(false));
+        for refused in ["secret", "password", "name; drop table things", ""] {
+            assert_eq!(sort(refused, "asc"), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_search_is_trimmed_and_bounded() {
+        let search = |s: &str| list_query(&Things, &[], &params(s, "", "", 1)).search;
+
+        assert_eq!(search("  ada  ").as_deref(), Some("ada"));
+        assert_eq!(search("   "), None);
+        assert_eq!(
+            search(&"é".repeat(500)).map(|search| search.chars().count()),
+            Some(MAX_SEARCH)
+        );
+    }
+
+    #[test]
+    fn a_far_page_does_not_overflow() {
+        let query = list_query(&Things, &[], &params("", "", "", u64::MAX));
+
+        assert_eq!(query.offset(), u64::MAX);
+    }
+
+    #[test]
+    fn a_bulk_request_needs_a_known_action_and_bounded_ids() {
+        let actions = Resource::bulk_actions(&Things);
+        let refused = |action: &str, ids: Vec<String>| refusal(&actions, action, &ids).is_some();
+        let one = || vec!["7".to_owned()];
+
+        assert!(!refused("delete", one()));
+        assert!(refused("", one()));
+        assert!(refused("promote", one()));
+        assert!(refused("delete", Vec::new()));
+        assert!(refused("delete", vec![String::new()]));
+        assert!(refused("delete", vec!["x".repeat(MAX_ID + 1)]));
+        assert!(refused("delete", vec!["7".to_owned(); MAX_PER_PAGE as usize + 1]));
+    }
+}

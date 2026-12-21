@@ -1,0 +1,29 @@
+# Everything here is what ./test-all.sh runs on a developer's machine.
+#
+# This repository is private, so the jobs don't run on GitHub unless switched on:
+#   gh variable set CI_ON_GITHUB -R <owner>/<repo> --body true    turns them on for every push
+#   gh variable delete CI_ON_GITHUB -R <owner>/<repo>             turns them off
+#   gh workflow run CI -R <owner>/<repo>                          runs them once
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    if: vars.CI_ON_GITHUB == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: npx playwright install --with-deps chromium
+      - run: ./test-all.sh
