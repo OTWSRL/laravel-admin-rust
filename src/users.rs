@@ -9,11 +9,11 @@ use laravel::prelude::Request;
 use serde_json::Value;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, lock_management, manager_now, registrar};
+use crate::access::{Access, lock_management, manager_now, registrar, to_the_end};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
-    seen,
+    seen, shown,
 };
 use crate::user::{AdminUser, NewUser, UserChanges, UserColumn};
 
@@ -125,14 +125,23 @@ async fn people<U: AdminUser>(users: Builder<U>) -> laravel::Result<Vec<Person<U
 /// The user `id` names, among the users the application lets the admin show. The id is the
 /// key's own spelling: `7`, never ` 7`, `07` or `+7`.
 async fn find<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
+    found(id, false).await
+}
+
+/// [`find`], holding the user's row until the transaction ends. A save holds it so that it and
+/// the user's own Profile save, which holds the same row, come one after the other.
+async fn find_and_hold<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
+    found(id, true).await
+}
+
+async fn found<U: AdminUser>(id: &str, hold: bool) -> laravel::Result<Option<Person<U>>> {
     let Some(key) = key::<U>(id) else {
         return Ok(None);
     };
+    let user = U::admin_users().filter(U::META.key.eq(key));
+    let user = if hold { user.lock_for_update() } else { user };
 
-    Ok(people(U::admin_users().filter(U::META.key.eq(key)))
-        .await?
-        .pop()
-        .filter(|person| person.id() == id))
+    Ok(people(user).await?.pop().filter(|person| person.id() == id))
 }
 
 /// Whether someone other than `leaving` holds the Administrator role and can still manage
@@ -485,49 +494,57 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         // Everything that decides is read here, behind the lock, and nowhere before it.
-        let outcome = db::transaction(async |_| {
-            lock_management().await?;
-            let (actor, now) = manager_now::<U>(&access).await?;
-            let me = actor.auth_id().to_string();
-            let mut own = false;
-            let mut going = Vec::new();
-            for person in people(U::admin_users().filter(U::META.key.is_in(keys))).await? {
-                if person.id() == me {
-                    own = true;
-                } else {
-                    going.push(person);
+        let outcome = to_the_end(async move {
+            let outcome = db::transaction(async |_| {
+                lock_management().await?;
+                let (actor, now) = manager_now::<U>(&access).await?;
+                let me = actor.auth_id().to_string();
+                let mut own = false;
+                let mut going = Vec::new();
+                for person in people(U::admin_users().filter(U::META.key.is_in(keys))).await? {
+                    if person.id() == me {
+                        own = true;
+                    } else {
+                        going.push(person);
+                    }
+                }
+                if going.is_empty() {
+                    return Ok(Err(if own {
+                        "You can't delete your own account."
+                    } else {
+                        "No users were deleted."
+                    }));
+                }
+                // Whoever is deleting stays, and is a manager. What could go is the last holder of
+                // the Administrator role.
+                let leaving: Vec<String> = going.iter().map(Person::id).collect();
+                if going.iter().any(Person::is_administrator) && !a_manager_remains::<U>(&now, &leaving).await? {
+                    return Ok(Err(
+                        "That would leave no administrator who can manage users and roles, so nothing was deleted.",
+                    ));
+                }
+                for person in going {
+                    person.user.admin_delete().await?;
+                }
+
+                Ok(Ok((me, leaving, own)))
+            })
+            .await?;
+            // Said once the deletion is kept, and by the task that made it: one that is taken
+            // back leaves no record, and one that is kept can't be left without.
+            if let Ok((me, gone, _)) = &outcome {
+                for user in gone {
+                    tracing::info!(actor = %me, user = %user, "Admin: a user was deleted");
                 }
             }
-            if going.is_empty() {
-                return Ok(Err(if own {
-                    "You can't delete your own account."
-                } else {
-                    "No users were deleted."
-                }));
-            }
-            // Whoever is deleting stays, and is a manager. What could go is the last holder of
-            // the Administrator role.
-            let leaving: Vec<String> = going.iter().map(Person::id).collect();
-            if going.iter().any(Person::is_administrator) && !a_manager_remains::<U>(&now, &leaving).await? {
-                return Ok(Err(
-                    "That would leave no administrator who can manage users and roles, so nothing was deleted.",
-                ));
-            }
-            for person in going {
-                person.user.admin_delete().await?;
-            }
 
-            Ok(Ok((me, leaving, own)))
+            Ok(outcome)
         })
         .await?;
-        let (me, gone, own) = match outcome {
-            Ok(done) => done,
+        let (gone, own) = match outcome {
+            Ok((_, gone, own)) => (gone, own),
             Err(refusal) => return Ok(Notice::error(refusal)),
         };
-        // Said once the deletion is kept: one that is taken back leaves no record of itself.
-        for user in &gone {
-            tracing::info!(actor = %me, user = %user, "Admin: a user was deleted");
-        }
         let deleted = gone.len();
         let noun = if deleted == 1 { "user" } else { "users" };
         let kept = if own { " Your own account was kept." } else { "" };
@@ -557,7 +574,7 @@ impl<U: AdminUser> Resource for Users<U> {
             Ok(None) => return Ok(Err(Invalid::field("password", "Password is required."))),
             Err(invalid) => return Ok(Err(invalid)),
         };
-        let role = asked_role(values).flatten();
+        let role = asked_role(values).flatten().map(str::to_owned);
         let email = match email(values) {
             Ok(email) => email,
             Err(invalid) => return Ok(Err(invalid)),
@@ -567,29 +584,36 @@ impl<U: AdminUser> Resource for Users<U> {
             email,
             password,
         };
-        let created = db::transaction(async |_| {
-            lock_management().await?;
-            let (actor, now) = manager_now::<U>(&access).await?;
-            // The roles there are now, not the ones the form was drawn with.
-            if let Some(role) = role
-                && !now.roles().await?.iter().any(|known| known.name() == role)
-            {
-                return Ok(Err(Invalid::field("role", "Choose one of the options for Role.")));
-            }
-            let user = U::admin_create(new).await?;
-            // A new user starts with the role chosen here and nothing else.
-            forget_grants(&user).await?;
-            registrar().await?.for_model(&user)?.sync_roles(role).await?;
+        let created = to_the_end(async move {
+            let role = role.as_deref();
+            let created = db::transaction(async |_| {
+                lock_management().await?;
+                let (actor, now) = manager_now::<U>(&access).await?;
+                // The roles there are now, not the ones the form was drawn with.
+                if let Some(role) = role
+                    && !now.roles().await?.iter().any(|known| known.name() == role)
+                {
+                    return Ok(Err(Invalid::field("role", "Choose one of the options for Role.")));
+                }
+                let user = U::admin_create(new).await?;
+                // A new user starts with the role chosen here and nothing else.
+                forget_grants(&user).await?;
+                registrar().await?.for_model(&user)?.sync_roles(role).await?;
 
-            Ok(Ok((actor.auth_id().to_string(), user)))
+                Ok(Ok((actor.auth_id().to_string(), user)))
+            })
+            .await?;
+            // Said once the user is kept, and by the task that added them.
+            if let Ok((actor, user)) = &created {
+                tracing::info!(actor = %actor, user = %user.auth_id().to_string(), "Admin: a user was added");
+            }
+
+            Ok(created)
         })
         .await;
 
         Ok(match written(created)? {
-            Ok(Ok((actor, user))) => {
-                tracing::info!(actor = %actor, user = %user.auth_id().to_string(), "Admin: a user was added");
-                Ok(U::META.key.get(&user).to_string())
-            }
+            Ok(Ok((_, user))) => Ok(U::META.key.get(&user).to_string()),
             Ok(Err(invalid)) | Err(invalid) => Err(invalid),
         })
     }
@@ -608,32 +632,35 @@ impl<U: AdminUser> Resource for Users<U> {
             Err(invalid) => return Ok(Some(Err(invalid))),
         };
         let typed_email = values.get("email").cloned().unwrap_or_default();
+        // What this person's form of this user shows, for the look behind the lock.
+        let fields = Resource::fields(self, request, Some(id)).await?;
+        let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
-        let saved = db::transaction(async |_| {
-            lock_management().await?;
-            let (actor, now) = manager_now::<U>(&access).await?;
-            let me = actor.auth_id().to_string();
-            let Some(person) = find::<U>(id).await? else {
-                return Ok(Saved::Gone);
-            };
-            // The form was drawn from this user as they were then. Saved as drawn, it would put
-            // back a role that someone has since taken away.
-            if seen(request).is_some_and(|seen| seen != fingerprint(&person.shown())) {
-                return Ok(Saved::Refused(Invalid::stale()));
-            }
-            let own = person.id() == me;
-            // The role changes only when the form had the field and asks for something else.
-            let current = person.roles.first().map(String::as_str);
-            let role = asked_role(values).filter(|asked| *asked != current || person.roles.len() > 1);
-            if let Some(asked) = role {
-                if own {
-                    return Ok(Saved::Refused(Invalid::field(
-                        "role",
-                        "You can't change your own role.",
-                    )));
+        let saved = to_the_end(async move {
+            let (values, id) = (&values, id.as_str());
+            let saved = db::transaction(async |_| {
+                lock_management().await?;
+                let (actor, now) = manager_now::<U>(&access).await?;
+                let me = actor.auth_id().to_string();
+                let Some(person) = find_and_hold::<U>(id).await? else {
+                    return Ok(Saved::Gone);
+                };
+                // The form was drawn from this user as they were then. Saved as drawn, it would put
+                // back a role that someone has since taken away.
+                if drawn
+                    .as_deref()
+                    .is_some_and(|seen| seen != fingerprint(&shown(&fields, &person.shown())))
+                {
+                    return Ok(Saved::Refused(Invalid::stale()));
                 }
-                if let Some(asked) = asked
+                // The role changes only when the form had the field and asks for something else.
+                // Nobody's own form has that field, or the tick box below: `fields` leaves both out
+                // for one's own account, and a value for a field the form doesn't have never
+                // arrives here. So nobody changes their own role or takes away their own grants.
+                let current = person.roles.first().map(String::as_str);
+                let role = asked_role(values).filter(|asked| *asked != current || person.roles.len() > 1);
+                if let Some(Some(asked)) = role
                     && !now.roles().await?.iter().any(|known| known.name() == asked)
                 {
                     return Ok(Saved::Refused(Invalid::field(
@@ -641,62 +668,53 @@ impl<U: AdminUser> Resource for Users<U> {
                         "Choose one of the options for Role.",
                     )));
                 }
-            }
-            let strips = ticked(values, REMOVE_DIRECT) && !person.direct.is_empty();
-            if strips && own {
-                return Ok(Saved::Refused(Invalid::field(
-                    REMOVE_DIRECT,
-                    "You can't take away your own capabilities.",
-                )));
-            }
-            // Whoever is saving stays, and is a manager. What could go is the last holder of
-            // the Administrator role.
-            let demoted = person.is_administrator() && role.is_some_and(|asked| asked != Some(ADMINISTRATOR));
-            if demoted && !a_manager_remains::<U>(&now, &[person.id()]).await? {
-                return Ok(Saved::Refused(Invalid::field("role", NOBODY_LEFT)));
-            }
-            // An address that is left as it is stored stays as it is stored, whatever its
-            // spelling. A new one is held to what the Users screen stores.
-            let stored_email = person.user.admin_email();
-            let email = if typed_email == stored_email {
-                stored_email.clone()
-            } else {
-                match email(values) {
-                    Ok(email) => email,
-                    Err(invalid) => return Ok(Saved::Refused(invalid)),
+                let strips = ticked(values, REMOVE_DIRECT) && !person.direct.is_empty();
+                // Whoever is saving stays, and is a manager. What could go is the last holder of
+                // the Administrator role.
+                let demoted = person.is_administrator() && role.is_some_and(|asked| asked != Some(ADMINISTRATOR));
+                if demoted && !a_manager_remains::<U>(&now, &[person.id()]).await? {
+                    return Ok(Saved::Refused(Invalid::field("role", NOBODY_LEFT)));
                 }
-            };
-            let changes = UserChanges {
-                name: name(values),
-                email,
-                password: password.clone(),
-            };
-            let change = Change {
-                actor: me,
-                user: person.id(),
-                password: changes.password.is_some(),
-                email: changes.email != stored_email,
-                role: role.is_some(),
-                direct_grants_removed: strips,
-            };
-            let registrar = registrar().await?;
-            let grants = registrar.for_model(&person.user)?;
-            if let Some(asked) = role {
-                grants.sync_roles(asked).await?;
-            }
-            if strips {
-                grants.sync_permissions(None::<&str>).await?;
-            }
-            person.user.admin_update(changes).await?;
+                // An address that is left as it is stored stays as it is stored, whatever its
+                // spelling. A new one is held to what the Users screen stores.
+                let stored_email = person.user.admin_email();
+                let email = if typed_email == stored_email {
+                    stored_email.clone()
+                } else {
+                    match email(values) {
+                        Ok(email) => email,
+                        Err(invalid) => return Ok(Saved::Refused(invalid)),
+                    }
+                };
+                let changes = UserChanges {
+                    name: name(values),
+                    email,
+                    password: password.clone(),
+                };
+                let change = Change {
+                    actor: me,
+                    user: person.id(),
+                    password: changes.password.is_some(),
+                    email: changes.email != stored_email,
+                    role: role.is_some(),
+                    direct_grants_removed: strips,
+                };
+                let registrar = registrar().await?;
+                let grants = registrar.for_model(&person.user)?;
+                if let Some(asked) = role {
+                    grants.sync_roles(asked).await?;
+                }
+                if strips {
+                    grants.sync_permissions(None::<&str>).await?;
+                }
+                person.user.admin_update(changes).await?;
 
-            Ok(Saved::Done(change))
-        })
-        .await;
-
-        Ok(match written(saved)? {
-            Ok(Saved::Done(change)) => {
-                // Said once the change is kept: a save that fails, or is taken back, leaves no
-                // record of a change.
+                Ok(Saved::Done(change))
+            })
+            .await?;
+            // Said once the change is kept, and by the task that made it: a save that fails or
+            // is taken back leaves no record, and one that is kept can't be left without.
+            if let Saved::Done(change) = &saved {
                 tracing::info!(
                     actor = %change.actor,
                     user = %change.user,
@@ -706,8 +724,14 @@ impl<U: AdminUser> Resource for Users<U> {
                     direct_grants_removed = change.direct_grants_removed,
                     "Admin: a user was changed"
                 );
-                Some(Ok(()))
             }
+
+            Ok(saved)
+        })
+        .await;
+
+        Ok(match written(saved)? {
+            Ok(Saved::Done(_)) => Some(Ok(())),
             Ok(Saved::Gone) => None,
             Ok(Saved::Refused(invalid)) | Err(invalid) => Some(Err(invalid)),
         })

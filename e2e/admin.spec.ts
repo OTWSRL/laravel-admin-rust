@@ -178,6 +178,24 @@ test('the admin works over plain HTTP under a name of its own', async ({ page, b
     }
 });
 
+test('a document the browser kept is loaded again when it is shown', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    // A browser may keep a whole document and show it again on a step back, without asking the server: after
+    // signing out, that would be the admin, shown to whoever sits down next. The test browser keeps none, so the
+    // event a browser sends with a kept document is sent by hand. The document must be thrown away for it.
+    await page.evaluate(() => {
+        (window as unknown as { kept: boolean }).kept = true;
+    });
+    const loaded = page.waitForEvent('load');
+    await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    await loaded;
+    expect(await page.evaluate(() => (window as unknown as { kept?: boolean }).kept)).toBeUndefined();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+});
+
 test("the admin's pages keep to their content security policy", async ({ page }) => {
     const refused: string[] = [];
     page.on('console', (message) => {

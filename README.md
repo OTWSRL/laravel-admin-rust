@@ -126,8 +126,9 @@ capabilities, and whoever holds such a permission would be let in by it. Rename 
 The installer knows what it made by a mark it leaves: a permission named `otwdesign_admin_installed`, which nobody
 holds and no screen shows. An application that installed a version from before this mark runs
 `admin:install --installed-before` once: it leaves every role and capability as it is, what the Roles screen
-changed since included, and leaves the mark. (`--adopt-existing` is for roles and permissions that were the
-application's own: it gives them the admin's capabilities, as a first install does.)
+changed since included, and leaves the mark. It is taken only where the tables look like an earlier install: the
+five roles are there and the Administrator role can enter the admin. (`--adopt-existing` is for roles and
+permissions that were the application's own: it gives them the admin's capabilities, as a first install does.)
 
 After an install, a permission that the Administrator role holds is the admin's. Give that role nothing of the
 application's own that might one day be a capability's name.
@@ -192,7 +193,9 @@ to people who may do anything to any user.
   left; the whole save is taken back.
 - A form saves the record as the form shows it. One opened before someone else changed the same user or role
   saves nothing: the person is told, and gets the form again as things are now. Without this, a role or a
-  capability that one manager took away would come back with the next save of another's open form.
+  capability that one manager took away would come back with the next save of another's open form. The admin's
+  page says with every save what its form showed. A save that doesn't say, from a script or from a page loaded
+  before this was added, is taken as it is.
 - The forms of both screens, and every change they make, ask for your password again when you haven't typed it in
   the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
   no role. A right password is always taken. A wrong one is counted against the person for an hour, in whatever
@@ -234,11 +237,21 @@ let enters = Access::for_user(&user).await?.can(capability::ACCESS_ADMIN).await?
 own name and password. Without it only a manager could, on the Users screen.
 
 It is a second door to the same account, and asks what the Users screen asks of the same change: a password typed
-in the last fifteen minutes, the same rules for a name and a password, the same lock, and a form that still shows
-the account as it is. It reads and changes the signed-in user's own account and nothing else: no role, no
-capability, no other user. A new password ends the sessions the old one opened, remembered browsers included, and
-the person who set it stays signed in. The form is drawn from the user the request already carries, so the page
-runs no query of its own.
+in the last fifteen minutes, the same rules for a name and a password, and a form that still shows the account as
+it is. It reads and changes the signed-in user's own account and nothing else: no role, no capability, no other
+user. The form is drawn from the user the request already carries, so the page runs no query of its own.
+
+A new password takes the current one, typed on the same form: this screen is everyone's, and a new password makes
+whoever sets it the account's owner for good, so a session alone doesn't set one. A wrong current password counts
+with the wrong ones typed at the confirmation. A new password ends the sessions the old one opened, remembered
+browsers included, and the person who set it stays signed in.
+
+A password reset is how a session is taken from someone who shouldn't hold it. A change that was already on its
+way when the account's password was reset, on Profile or by a manager on Users and Roles, finds the account is no
+longer the one it was let in as, and changes nothing.
+
+A name is for people to read. Two users may carry the same one, and a person may give themselves any: the address
+beside it in the list is what says who someone is.
 
 The email address is shown and can't be changed there. It is what the person signs in by, and what an application
 may take as proof of who they are, so someone who may only enter the admin doesn't name a new one unproved. A
@@ -360,12 +373,16 @@ admin. Anyone else is refused before a session is opened, and answered as a wron
 answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
 with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
 them: five a minute for each address typed from each client, right passwords that are refused included. A client is
-an IPv4 address, or an IPv6 `/48`. There is no limit for one client across the addresses it types, and none for one
-account across all clients: either would be a count shared by people who have nothing to do with each other,
-everyone behind one address or everyone who knows one, and would let any of them shut the others out. So one
-client can try a password on many accounts, and many clients can try many passwords on one. Where that matters,
-put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
-every change to a user or a role are logged through `tracing`, with ids and never with what was typed.
+one address, on IPv6 as on IPv4. There is no limit for a range of addresses, none for one client across the
+addresses it types, and none for one account across all clients: each would be a count shared by people who have
+nothing to do with each other, neighbours on a network or everyone who knows an address, and would let any of them
+shut the others out. So one client can try a password on many accounts, many clients can try many passwords on
+one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. Where that
+matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
+every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
+on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
+client that hangs up while its save is on its way stops neither. A resource of your own is stopped where it
+stands when its client leaves, as any handler is: what must follow a write goes into the same transaction.
 
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
@@ -377,7 +394,8 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else. The framework answers a wrong method, and a change sent to a page that isn't there, itself.
+files and nothing else, a `405` for a wrong method on one of the admin's addresses included. The framework answers
+a change sent to a page that isn't there itself, and a wrong method on a page an application added with `routes`.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
@@ -509,17 +527,23 @@ A resource whose changes decide who may do what can ask for the person's passwor
 fn confirms_password(&self) -> bool { true }
 ```
 
-An edit form carries a fingerprint of the values `find` gave it. Before `update` is called, the admin compares it
-with what `find` gives now, and a form opened before someone else's change saves nothing. A resource that reads
-its record again inside a transaction can compare once more there, where nothing can slip in between:
+An edit form carries a fingerprint of what it shows. Before `update` is called, the admin compares it with what
+the form would show now, and a form opened before someone else's change saves nothing. A resource that reads its
+record again inside a transaction can compare once more there, where nothing can slip in between:
 
 ```rust
-use otwdesign_admin::{fingerprint, seen, Invalid};
+use otwdesign_admin::{fingerprint, seen, shown, Invalid};
 
-if seen(request).is_some_and(|seen| seen != fingerprint(&values_as_find_gives_them)) {
+let fields = self.fields(request, Some(id)).await?;
+if seen(request).is_some_and(|seen| seen != fingerprint(&shown(&fields, &values_as_find_gives_them))) {
     return Ok(Some(Err(Invalid::stale())));
 }
 ```
+
+The fingerprint goes to the browser, and it is a plain hash, not a secret: whoever has one can try values against
+it for as long as they like. So it is made only of what that person's form shows, which `shown` gives: the fields
+`fields` gave them, and nothing for a password. `find` may hand back more than that. The other side of it: a change
+to a value a person isn't shown, a password included, doesn't make their open form an old one.
 
 Register it where the menu is filled:
 
@@ -567,8 +591,8 @@ judges it. Text that comes back from an edit form exactly as the record holds it
 from before a rule, or from outside the admin, can still be saved when something else on its form changes. The
 admin doesn't try to tell apart two texts that look alike: a name or a title is for people to read, and a resource
 that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
-may stay empty when editing; its value is never sent to the browser, and a refused form goes back with messages only,
-never with what was typed.
+may stay empty when editing; its value is never sent to the browser, in no form, and a refused form goes back with
+messages only, never with what was typed.
 
 What the admin checks before a resource is asked anything:
 

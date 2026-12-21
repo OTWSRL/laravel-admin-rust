@@ -19,7 +19,7 @@ use crate::confirm;
 use crate::http::{NOTICE, settings};
 use crate::list::resource;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Values, fingerprint, is_key,
+    Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Values, fingerprint, is_key, shown,
 };
 
 /// What a form sends: its fields' values, by field key.
@@ -359,19 +359,10 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     };
     let fields = fields_of(&*resource, &request, Some(&id)).await?;
     // Only the resource's fields reach the browser, and never a password's value.
-    let values: Values = fields
-        .iter()
-        .map(|field| {
-            let value = match field.kind {
-                FieldKind::Password => String::new(),
-                _ => found.get(&field.key).cloned().unwrap_or_default(),
-            };
-            (field.key.clone(), value)
-        })
-        .collect();
-
-    // What the form shows, for the save to say what it was looking at.
-    let seen = fingerprint(&found);
+    let values = shown(&fields, &found);
+    // What the form shows, for the save to say what it was looking at: made of the values
+    // sent with it and of nothing the person isn't shown.
+    let seen = fingerprint(&values);
 
     Ok(inertia::render(
         "Edit",
@@ -420,12 +411,15 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         return Ok(refuse(form, &misshapen()));
     };
     let noun = capitalised(resource.noun().0);
+    let fields = fields_of(&*resource, &request, Some(&id)).await?;
     // A form drawn before someone else changed the record would save the record as it was.
     let seen = sent.seen.filter(|seen| !seen.is_empty());
-    if seen.as_ref().is_some_and(|seen| *seen != fingerprint(&found)) {
+    if seen
+        .as_ref()
+        .is_some_and(|seen| *seen != fingerprint(&shown(&fields, &found)))
+    {
         return changed_since(&request, &noun, form);
     }
-    let fields = fields_of(&*resource, &request, Some(&id)).await?;
     let values = match clean(&fields, sent.values.unwrap_or_default(), false, Some(&found)) {
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
@@ -603,6 +597,25 @@ mod tests {
         pairs.push(("plan", "gone"));
         assert_eq!(saved(&pairs), ["plan"]);
         assert_eq!(problems(&as_stored, true), ["bio", "email", "name", "password"]);
+        // What one field stores says nothing for another: the bio's text, typed as a name, is
+        // held to the name's rule.
+        let mut pairs = as_stored.to_vec();
+        pairs.retain(|(key, _)| *key != "name");
+        pairs.push(("name", "left\u{202E}as it was"));
+        assert_eq!(saved(&pairs), ["name"]);
+    }
+
+    #[test]
+    fn nothing_stored_is_still_nothing_typed() {
+        // A required field that a record holds empty is still required: sent back empty, it is
+        // "as stored" and no less missing.
+        let stored = Values::from([("name".to_owned(), String::new()), ("email".to_owned(), String::new())]);
+        let sent = sent([("name", ""), ("email", ""), ("bio", "")]);
+        let Err(invalid) = clean(&fields(), sent, false, Some(&stored)) else {
+            panic!("an empty required field was taken");
+        };
+
+        assert_eq!(invalid.0.into_keys().collect::<Vec<_>>(), ["email", "name"]);
     }
 
     #[test]

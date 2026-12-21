@@ -107,6 +107,66 @@ async fn a_page_runs_a_fixed_number_of_queries_however_much_there_is(app: Applic
     Ok(())
 }
 
+/// What each save may run, the queries that let the request in included. A save reads again,
+/// behind its lock, everything that decides it, so these are larger than a page's: what is
+/// pinned is that they stay what they are. Raising a number here is a decision, not a fix.
+const SAVES: [(&str, usize); 3] = [
+    // The person's own row, held, and the write. No lock on users and roles.
+    ("/admin/profile", 6),
+    ("/admin/users/{user}/edit", 22),
+    ("/admin/roles/{role}/edit", 21),
+];
+
+#[laravel::test(app = create)]
+async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let ben = account_as("Ben", "editor").await?;
+    let editor = laravel::resolve::<PermissionRegistrar>()
+        .await?
+        .find_role("editor", "web", None)
+        .await?
+        .id;
+    let (adas, bens) = (enter(&app, "Ada").await, enter(&app, "Ben").await);
+    let queries = Queries::listen();
+    let forms: [(&TestResponse, Vec<(&str, &str)>); 3] = [
+        (&bens, vec![("values[name]", "Ben B"), ("values[password]", "")]),
+        (
+            &adas,
+            vec![
+                ("values[name]", "Benny"),
+                ("values[email]", "ben@example.test"),
+                ("values[password]", ""),
+                ("values[role]", "editor"),
+            ],
+        ),
+        (
+            &adas,
+            vec![
+                ("values[name]", "editor"),
+                ("values[can_access_admin]", "1"),
+                ("values[can_list_packages]", "1"),
+            ],
+        ),
+    ];
+
+    for ((path, budget), (session, form)) in SAVES.into_iter().zip(forms) {
+        let path = &path
+            .replace("{role}", &editor.to_string())
+            .replace("{user}", &ben.id.to_string());
+        queries.take();
+        app.put(path)
+            .with_cookies_from(session)
+            .form(form)
+            .await
+            .assert_redirect_to(path);
+        let ran = queries.take();
+        assert_eq!(ran.len(), budget, "a save at {path} ran:\n  {}", ran.join("\n  "));
+    }
+    assert_eq!(named("Benny").await?.id, ben.id, "the saves were made");
+
+    Ok(())
+}
+
 /// What Spatie itself says `user` holds in its default guard.
 async fn spatie_says(user: &Account) -> laravel::Result<BTreeSet<String>> {
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;

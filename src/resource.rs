@@ -403,12 +403,12 @@ pub(crate) const FORM: &str = "_form";
 pub(crate) const STALE: &str = "_stale";
 
 /// What an edit form showed when it was drawn, as the save that came from it says: the
-/// [`fingerprint`] of the values [`find`](Resource::find) gave then.
+/// [`fingerprint`] of the values the form [`shown`] the person.
 #[derive(Debug, Clone)]
 pub(crate) struct Seen(pub(crate) String);
 
-/// What the form behind this save showed when it was drawn: the [`fingerprint`] of the values
-/// [`find`](Resource::find) gave then. `None` when the request didn't say.
+/// What the form behind this save showed when it was drawn: the [`fingerprint`] of what it
+/// [`shown`] the person. `None` when the request didn't say.
 ///
 /// The admin compares it with the record before it calls [`update`](Resource::update), and sends
 /// the person back to a fresh form when they differ. A resource that reads the record again
@@ -419,9 +419,31 @@ pub fn seen(request: &Request) -> Option<&str> {
     request.extension::<Seen>().map(|seen| seen.0.as_str())
 }
 
+/// What an edit form shows of a record: a value for each of the `fields` this person was given,
+/// from what [`find`](Resource::find) gave, and nothing for a password. It is what the page is
+/// sent, and so what a form's [`fingerprint`] is made of.
+///
+/// The fingerprint goes to the browser, where anyone who has it can try values against it. So it
+/// is made only of what that person was shown anyway: never of a password, and never of a field
+/// the resource kept from them.
+#[must_use]
+pub fn shown(fields: &[Field], found: &Values) -> Values {
+    fields
+        .iter()
+        .map(|field| {
+            let value = match field.kind {
+                FieldKind::Password => String::new(),
+                _ => found.get(&field.key).cloned().unwrap_or_default(),
+            };
+            (field.key.clone(), value)
+        })
+        .collect()
+}
+
 /// A short text that is the same for the same values and differs when any of them does. An edit
-/// form carries the fingerprint of what it showed, so a save can tell whether the record is
-/// still what the person was looking at.
+/// form carries the fingerprint of what it [`shown`], so a save can tell whether the record is
+/// still what the person was looking at. It is no secret and keeps none: make it only of values
+/// the person may see.
 #[must_use]
 pub fn fingerprint(values: &Values) -> String {
     use std::hash::{Hash, Hasher};

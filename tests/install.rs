@@ -450,3 +450,53 @@ async fn a_permission_or_a_mark_under_another_spelling_is_never_taken_for_the_ad
 
     Ok(())
 }
+
+/// The refusal names two flags. The one for an earlier install, said of roles that are the
+/// application's own, changes nothing: the tables don't look like an install.
+#[laravel::test(app = create)]
+async fn the_word_for_an_earlier_install_is_not_taken_of_the_applications_own_roles(
+    app: Application,
+) -> laravel::Result<()> {
+    the_shops_own_roles().await?;
+    let before = rows().await?;
+
+    let refused = otwdesign_admin::install_with(Existing::InstalledBefore)
+        .await
+        .expect_err("installing went ahead");
+    assert!(refused.to_string().contains("this isn't one"), "{refused}");
+    assert!(refused.to_string().contains("--adopt-existing"), "{refused}");
+    assert_eq!(rows().await?, before);
+    assert_eq!(held_by_role(ADMINISTRATOR).await?, ["open_the_till"]);
+    app.command("admin:install --installed-before").await.assert_failed();
+    assert_eq!(rows().await?, before);
+
+    // All five names taken by the application, and still no install: its administrator can't
+    // enter the admin.
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    for (name, _) in otwdesign_admin::capability::BUILT_IN_ROLES {
+        registrar.find_or_create_role(name, "web", None).await?;
+    }
+    let before = rows().await?;
+    let refused = otwdesign_admin::install_with(Existing::InstalledBefore)
+        .await
+        .expect_err("installing went ahead");
+    assert!(refused.to_string().contains("this isn't one"), "{refused}");
+    assert_eq!(rows().await?, before);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn the_word_for_an_earlier_install_is_not_taken_of_a_clean_application(_app: Application) -> laravel::Result<()> {
+    let before = rows().await?;
+
+    let refused = otwdesign_admin::install_with(Existing::InstalledBefore)
+        .await
+        .expect_err("installing went ahead");
+    assert!(refused.to_string().contains("this isn't one"), "{refused}");
+    assert_eq!(rows().await?, before);
+    // The plain install is the one for it.
+    assert_eq!(otwdesign_admin::install().await?.roles, 5);
+
+    Ok(())
+}

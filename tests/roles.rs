@@ -1081,6 +1081,20 @@ async fn spaties_before_callback_decides_in_the_admin_as_it_does_elsewhere(app: 
         .assert_redirect_to("/admin/roles");
     assert_eq!(held_by_role("made-by-root").await?, ["access_admin"]);
 
+    // With a callback set, every question goes to Spatie, and its "no" is the admin's no: an
+    // editor the callback says nothing about holds what an editor holds and nothing more.
+    let eve = named("Eve").await?;
+    app.get("/admin").acting_as(&eve).await.assert_ok();
+    for path in [
+        "/admin/users",
+        "/admin/roles",
+        "/admin/packages",
+        "/admin/accounts",
+        "/admin/users/new",
+    ] {
+        app.get(path).acting_as(&eve).await.assert_forbidden();
+    }
+
     // The one the callback refuses is an administrator in Spatie's tables, and stays out: the
     // admin's sign-in doesn't take them, and a session from elsewhere opens nothing.
     enter(&app, "Banned").await.assert_guest();

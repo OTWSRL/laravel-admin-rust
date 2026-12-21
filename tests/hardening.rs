@@ -278,28 +278,82 @@ async fn a_right_password_starts_the_count_again(app: Application) -> laravel::R
     Ok(())
 }
 
-/// An IPv6 client is its /48: picking another address in it, or another /64 of it, with each
-/// try is still the one client.
+/// A client is its address, as Laravel's own sign-in counts it, on IPv6 as on IPv4. A neighbour,
+/// in the same /64, the same /48 or behind the same translator, is another client: no range is
+/// one count, because whoever shares it could use up another's tries.
 #[laravel::test(app = behind_a_proxy)]
-async fn an_ipv6_client_is_one_client_across_the_range_it_was_handed(app: Application) -> laravel::Result<()> {
+async fn a_neighbours_tries_are_not_held_against_anyone_else(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
 
-    for attempt in 0..5 {
-        let wrong = try_from(&app, &format!("2001:db8:7:{attempt:x}::1"), &ada.email, "a guess").await;
-        assert!(
-            refusal(&wrong).contains(LOOKED_AT),
-            "try {attempt}: {}",
-            refusal(&wrong)
-        );
+    for near in [
+        "2001:db8:7:1::1",
+        "64:ff9b::cb00:7132",
+        "2001:db8:64::cb00:7132",
+        "::ffff:203.0.113.60",
+    ] {
+        for attempt in 0..5 {
+            let wrong = try_from(&app, near, &ada.email, "a guess").await;
+            assert!(
+                refusal(&wrong).contains(LOOKED_AT),
+                "{near}, try {attempt}: {}",
+                refusal(&wrong)
+            );
+        }
+        let sixth = try_from(&app, near, &ada.email, PASSWORD).await;
+        sixth.assert_guest();
+        assert!(refusal(&sixth).contains(TOO_MANY), "{near}: {}", refusal(&sixth));
     }
-    let sixth = try_from(&app, "2001:db8:7:ffff::1", &ada.email, PASSWORD).await;
-    sixth.assert_guest();
-    assert!(refusal(&sixth).contains(TOO_MANY), "{}", refusal(&sixth));
-    // Another /48 is another client.
-    try_from(&app, "2001:db8:8::1", &ada.email, PASSWORD)
-        .await
-        .assert_redirect_to("/admin")
-        .assert_authenticated_as(&ada);
+    // The address next to each of those is nobody's but its own.
+    for next in [
+        "2001:db8:7:1::2",
+        "2001:db8:7:2::1",
+        "64:ff9b::cb00:7133",
+        "2001:db8:64::cb00:7133",
+    ] {
+        let signed_in = try_from(&app, next, &ada.email, PASSWORD).await;
+        signed_in.assert_redirect_to("/admin").assert_authenticated_as(&ada);
+    }
+    // An IPv4 address is one client however it is written.
+    let same = try_from(&app, "203.0.113.60", &ada.email, PASSWORD).await;
+    same.assert_guest();
+    assert!(refusal(&same).contains(TOO_MANY), "{}", refusal(&same));
+
+    Ok(())
+}
+
+/// An address of the admin's asked for by a method it isn't served by is answered by the admin,
+/// with its headers, like every other answer.
+#[laravel::test(app = create)]
+async fn a_wrong_method_is_the_admins_to_answer(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    for (method, path) in [
+        ("PATCH", "/admin/login"),
+        ("DELETE", "/admin/login"),
+        ("OPTIONS", "/admin/login"),
+        ("GET", "/admin/logout"),
+        ("DELETE", "/admin"),
+        ("OPTIONS", "/admin"),
+        ("POST", "/admin"),
+        ("PUT", "/admin/confirm"),
+        ("POST", "/admin/profile"),
+        ("DELETE", "/admin/users"),
+        ("OPTIONS", "/admin/users"),
+        ("GET", "/admin/users/bulk"),
+        ("POST", "/admin/users/new"),
+        ("DELETE", "/admin/users/1/edit"),
+        ("PATCH", "/admin/users/1/edit"),
+    ] {
+        let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+        let request = app.request(asked, path);
+        let answer = request.with_cookies_from(&session).await;
+        assert_eq!(answer.status().as_u16(), 405, "{method} {path}");
+        assert_kept_to_itself(&answer, &format!("{method} {path}"));
+    }
+    // The methods an address is served by are still served.
+    app.get("/admin/users").with_cookies_from(&session).await.assert_ok();
+    app.get("/admin/login").await.assert_ok();
 
     Ok(())
 }

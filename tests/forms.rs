@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
@@ -9,7 +10,9 @@ use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::validation::InvalidInput;
-use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Values};
+use otwdesign_admin::{
+    Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Values, fingerprint, seen, shown,
+};
 use serde_json::Value;
 
 /// API keys: a name, a plan, a secret that is write-only, and a note.
@@ -779,4 +782,267 @@ async fn a_field_whose_name_is_not_plain_fails_loudly_and_reaches_nothing() -> l
     }
 
     Ok(())
+}
+
+/// One card: a name everyone is shown, a PIN nobody is, and a limit that only some are. Its
+/// `find` hands back all three, as a resource that reads a whole row does.
+#[derive(Clone)]
+struct Cards {
+    card: Arc<Mutex<Values>>,
+    /// Whether the person asking is given the limit's field.
+    shows_limit: Arc<AtomicBool>,
+    /// Someone else's change, landing between the admin's look at the card and this resource's.
+    changed_meanwhile: Arc<AtomicBool>,
+    /// What each save was handed as "what the form showed".
+    handed: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl Cards {
+    fn new() -> Self {
+        let card = [("name", "Gold"), ("pin", "4821"), ("limit", "5000")];
+
+        Self {
+            card: Arc::new(Mutex::new(
+                card.into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+            )),
+            shows_limit: Arc::default(),
+            changed_meanwhile: Arc::default(),
+            handed: Arc::default(),
+        }
+    }
+
+    fn set(&self, key: &str, value: &str) {
+        self.card.lock().unwrap().insert(key.to_owned(), value.to_owned());
+    }
+
+    fn holds(&self, key: &str) -> String {
+        self.card.lock().unwrap()[key].clone()
+    }
+}
+
+impl Resource for Cards {
+    fn slug(&self) -> &str {
+        "cards"
+    }
+
+    fn label(&self) -> &str {
+        "Cards"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("card", "cards")
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let mut fields = vec![Field::text("name", "Name").required(), Field::password("pin", "PIN")];
+        if self.shows_limit.load(Ordering::SeqCst) {
+            fields.push(Field::text("limit", "Limit"));
+        }
+
+        Ok(fields)
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn find(&self, _: &Request, _: &str) -> laravel::Result<Option<Values>> {
+        Ok(Some(self.card.lock().unwrap().clone()))
+    }
+
+    /// Looks at the card again once it holds it, as the README says a resource may.
+    async fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> laravel::Result<Option<Result<(), Invalid>>> {
+        let fields = self.fields(request, Some(id)).await?;
+        let mut card = self.card.lock().unwrap();
+        if self.changed_meanwhile.swap(false, Ordering::SeqCst) {
+            card.insert("name".to_owned(), "Renamed by someone else".to_owned());
+        }
+        let handed = seen(request).map(str::to_owned);
+        self.handed.lock().unwrap().push(handed.clone());
+        if handed.is_some_and(|seen| seen != fingerprint(&shown(&fields, &card))) {
+            return Ok(Some(Err(Invalid::stale())));
+        }
+        for (key, value) in values {
+            if key != "pin" || !value.is_empty() {
+                card.insert(key.clone(), value.clone());
+            }
+        }
+
+        Ok(Some(Ok(())))
+    }
+}
+
+fn with_cards() -> (Application, Cards) {
+    let cards = Cards::new();
+    let registered = cards.clone();
+    let app = bare()
+        .with_services(move |app| {
+            app.admin().resource(registered.clone());
+        })
+        .create();
+
+    (app, cards)
+}
+
+const CARD: &str = "/admin/cards/c1/edit";
+
+/// What a form says it showed goes to the browser, where whoever has it can try values against
+/// it for as long as they like. So it is made of what the page holds anyway and of nothing
+/// else: not a password's value, and not a field this person isn't given.
+#[laravel::test]
+async fn what_a_form_says_it_showed_is_made_only_of_what_it_showed() -> laravel::Result<()> {
+    let (app, cards) = with_cards();
+    app.scope(async || {
+        let session = sign_in(&app).await?;
+        let page = async || {
+            let page = visit(&app, &session, CARD).await;
+            let values: Values = serde_json::from_value(page["props"]["values"].clone()).unwrap();
+
+            (values, page["props"]["seen"].as_str().unwrap().to_owned())
+        };
+
+        // Shown the name only: the PIN's field is empty, the limit has none.
+        let (values, without_limit) = page().await;
+        assert_eq!(
+            serde_json::json!(values),
+            serde_json::json!({ "name": "Gold", "pin": "" })
+        );
+        assert_eq!(without_limit, fingerprint(&values), "made of the page's own values");
+        // So it says nothing of the two it wasn't shown: with others in their place it is the same.
+        cards.set("pin", "0000");
+        cards.set("limit", "1");
+        assert_eq!(page().await.1, without_limit);
+
+        // Shown the limit too, it is made of the limit too, and still not of the PIN.
+        cards.shows_limit.store(true, Ordering::SeqCst);
+        let (values, with_limit) = page().await;
+        assert_eq!(
+            serde_json::json!(values),
+            serde_json::json!({ "name": "Gold", "pin": "", "limit": "1" })
+        );
+        assert_eq!(with_limit, fingerprint(&values));
+        cards.set("pin", "9999");
+        assert_eq!(page().await.1, with_limit);
+        cards.set("limit", "2");
+        assert_ne!(
+            page().await.1,
+            with_limit,
+            "a change to what the form shows is still seen"
+        );
+
+        // The check itself is unharmed: a form drawn before the limit changed saves nothing, and
+        // one whose PIN alone was changed behind it, which it never showed, still saves.
+        let stale = [
+            ("values[name]", "Platinum"),
+            ("values[pin]", ""),
+            ("values[limit]", "1"),
+            ("seen", &with_limit),
+        ];
+        app.put(CARD)
+            .with_cookies_from(&session)
+            .form(stale)
+            .await
+            .assert_redirect_to(CARD);
+        assert_eq!(cards.holds("name"), "Gold");
+        let fresh = page().await.1;
+        cards.set("pin", "1234");
+        let taken = [
+            ("values[name]", "Platinum"),
+            ("values[pin]", ""),
+            ("values[limit]", "2"),
+            ("seen", &fresh),
+        ];
+        app.put(CARD)
+            .with_cookies_from(&session)
+            .form(taken)
+            .await
+            .assert_redirect_to(CARD);
+        assert_eq!(cards.holds("name"), "Platinum");
+        assert_eq!(
+            cards.holds("pin"),
+            "1234",
+            "an empty password field keeps what there was"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// A resource that reads its record again under its own lock is handed what the form showed, and
+/// its "this has changed" is answered as the admin's own is: nothing saved, the person told, and
+/// the form drawn again as things are.
+#[laravel::test]
+async fn a_resource_that_looks_again_is_handed_what_the_form_showed() -> laravel::Result<()> {
+    let (app, cards) = with_cards();
+    app.scope(async || {
+    let session = sign_in(&app).await?;
+    let drawn = visit(&app, &session, CARD).await["props"]["seen"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let form = |name: &'static str, seen: Option<&str>| {
+        let mut form = vec![("values[name]", name.to_owned()), ("values[pin]", String::new())];
+        form.extend(seen.map(|seen| ("seen", seen.to_owned())));
+
+        form
+    };
+
+    // The card is as the form showed it when the admin looks, and changed when the resource does.
+    cards.changed_meanwhile.store(true, Ordering::SeqCst);
+    let refused = app
+        .put(CARD)
+        .with_cookies_from(&session)
+        .form(form("Platinum", Some(&drawn)))
+        .await;
+    refused.assert_redirect_to(CARD);
+    assert_eq!(*cards.handed.lock().unwrap(), [Some(drawn.clone())]);
+    assert_eq!(cards.holds("name"), "Renamed by someone else");
+    let now = visit(&app, &refused, CARD).await;
+    assert_eq!(
+        now["props"]["admin"]["notice"],
+        serde_json::json!({
+            "kind": "error",
+            "message": "Card was changed after this form was opened, so nothing was saved. The form shows it as it is \
+                        now: make your change again.",
+        })
+    );
+    assert_eq!(
+        now["props"]["errors"],
+        serde_json::json!({}),
+        "it is no problem with a field"
+    );
+    assert_eq!(now["props"]["values"]["name"], "Renamed by someone else");
+
+    // A save that doesn't say what it saw hands the resource nothing, and is taken as it is.
+    app.put(CARD)
+        .with_cookies_from(&session)
+        .form(form("Platinum", None))
+        .await
+        .assert_redirect_to(CARD);
+    assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
+    assert_eq!(cards.holds("name"), "Platinum");
+
+    Ok(())
+    })
+    .await
 }

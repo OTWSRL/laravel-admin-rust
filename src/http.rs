@@ -1,7 +1,7 @@
 //! The admin's routes: signing in and out, the dashboard, and the middleware in front of them.
 
 use std::marker::PhantomData;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Once;
 
 use laravel::auth::Auth;
@@ -297,7 +297,11 @@ pub(crate) fn leave(address: &str) -> laravel::Result<Response> {
 /// Whether what follows this site's origin in an address is a path on this site and nothing
 /// else, once the origin is taken off. `//host` and `/\host` are other sites to a browser.
 fn plain_path(path: &str) -> bool {
-    path.is_empty() || (path.starts_with('/') && !path[1..].starts_with(['/', '\\']))
+    // A browser drops tabs and line ends from an address before it reads it, so `/<tab>/host`
+    // is `//host` to it. Nothing that isn't written as it will be read is taken for a path.
+    let as_read = !path.chars().any(|c| c.is_control() || c.is_whitespace());
+
+    path.is_empty() || (as_read && path.starts_with('/') && !path[1..].starts_with(['/', '\\']))
 }
 
 /// The part of an address after its scheme and host: `/vendor/admin/app.js?id=…`.
@@ -331,24 +335,15 @@ pub(crate) fn inside_admin(path: &str, settings: &AdminConfig) -> bool {
         && (rest.is_empty() || rest.strip_prefix('/').is_some_and(|rest| rest.split('/').all(plain)))
 }
 
-/// The part of a client's address that its owner can't change at will: all of an IPv4 address,
-/// and the first 48 bits of an IPv6 one. One customer is commonly handed a whole `/48` or `/56`,
-/// and can pick any address in it for each request.
+/// The client a sign-in comes from, as its tries are counted: its address, as Laravel's own
+/// sign-in counts it. An IPv4 address that arrives written as IPv6 is that IPv4 address.
 ///
-/// An IPv4 client that reaches the site through an IPv6 translator, at the prefix `64:ff9b::/96`
-/// kept for that, is its IPv4 address: the translator's range holds every such client.
+/// Nothing wider is taken for one client. A range of addresses, however it is drawn, holds people
+/// who have nothing to do with each other, and a count they share lets one of them use up the
+/// others' tries. The other side of that is stated in the README: a client that can pick a new
+/// address for each try, as most can on IPv6, is not held by this count.
 fn client(address: IpAddr) -> String {
-    match address.to_canonical() {
-        IpAddr::V4(address) => address.to_string(),
-        IpAddr::V6(address) => match address.segments() {
-            [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
-                let [a, b] = high.to_be_bytes();
-                let [c, d] = low.to_be_bytes();
-                Ipv4Addr::new(a, b, c, d).to_string()
-            }
-            [a, b, c, ..] => format!("{a:x}:{b:x}:{c:x}::/48"),
-        },
-    }
+    address.to_canonical().to_string()
 }
 
 /// Whether the address is one a visitor from the internet has. A loopback, private or carrier
@@ -562,6 +557,12 @@ pub async fn dashboard() -> Page {
     inertia::render("Dashboard", ())
 }
 
+/// An address of the admin's, asked for in a way it isn't served. It is a route so that the
+/// answer passes the admin's middleware and carries its headers, like every other.
+pub async fn wrong_method() -> laravel::Result<Response> {
+    laravel::abort!(405)
+}
+
 /// Any other page under the admin. It is a route so that the answer passes the admin's
 /// middleware like every other: a guest is sent to sign in, and nobody is told more than `404`.
 pub async fn unknown() -> laravel::Result<Response> {
@@ -641,26 +642,30 @@ mod tests {
             "///evil.example",
             ".evil.example/x",
             "evil",
+            // What a browser reads as one of the above, once it has dropped what it drops.
+            "/\t/evil.example/x",
+            "/\t\\evil.example",
+            "/\n/evil.example",
+            "/ /evil.example",
+            "\t//evil.example",
         ] {
-            assert!(!plain_path(other), "{other}");
+            assert!(!plain_path(other), "{other:?}");
         }
     }
 
     #[test]
-    fn a_client_is_its_ipv4_address_or_its_ipv6_range() {
+    fn a_client_is_its_address() {
         let client = |address: &str| client(address.parse().unwrap());
 
         assert_eq!(client("203.0.113.7"), "203.0.113.7");
         assert_ne!(client("203.0.113.7"), client("203.0.113.8"));
-        // One /48 is one client, whichever of its addresses, in whichever /64 of it, is used.
-        assert_eq!(client("2001:db8:1:2::1"), client("2001:db8:1:2:ffff:ffff:ffff:ffff"));
-        assert_eq!(client("2001:db8:1:2::1"), client("2001:db8:1:ffff::9"));
-        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:2:2::1"));
         // An IPv4 address written as IPv6 is that IPv4 address.
         assert_eq!(client("::ffff:203.0.113.7"), "203.0.113.7");
-        // So is one that comes through a translator, which holds every such client in one range.
-        assert_eq!(client("64:ff9b::cb00:7107"), "203.0.113.7");
+        // Neighbours are not each other: not in one /64, not in one /48, not behind one translator.
+        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:1:2::2"));
+        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:1:3::1"));
         assert_ne!(client("64:ff9b::cb00:7107"), client("64:ff9b::cb00:7108"));
+        assert_ne!(client("2001:db8:64::cb00:7107"), client("2001:db8:64::cb00:7108"));
     }
 
     #[test]

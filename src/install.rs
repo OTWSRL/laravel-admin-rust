@@ -7,7 +7,7 @@ use laravel::model::Model;
 use spatie_permission::{Error, GrantModel, PermissionModel, Role};
 
 use crate::access::registrar;
-use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES};
+use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, BUILT_IN_ROLES};
 use crate::registry::Admin;
 
 /// What [`install`] added.
@@ -143,6 +143,36 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
             Err(error) if missing(&error) => false,
             Err(error) => return Err(error),
         };
+        // The word that an earlier version installed here is taken only where the tables look
+        // like it: the five roles are there, and the Administrator role holds the capability to
+        // enter. Said of an application's own roles, it would hand them the admin's capabilities.
+        if existing == Existing::InstalledBefore && !marked {
+            let mut as_installed = true;
+            for (name, _) in BUILT_IN_ROLES {
+                match registrar.find_role(name, &guard, None).await {
+                    Ok(found) => as_installed &= found.name == *name,
+                    Err(error) if missing(&error) => as_installed = false,
+                    Err(error) => return Err(error),
+                }
+            }
+            if as_installed {
+                let administrator = registrar.find_role(ADMINISTRATOR, &guard, None).await?;
+                as_installed = registrar
+                    .role(&administrator)
+                    .await?
+                    .has_permission_to(ACCESS_ADMIN)
+                    .await
+                    .or_else(|error| if missing(&error) { Ok(false) } else { Err(error) })?;
+            }
+            if !as_installed {
+                return Err(laravel::Error::msg(
+                    "`--installed-before` is for an application that an earlier version of the admin was installed \
+                     in, and this isn't one: its five roles aren't all there, or its Administrator role can't enter \
+                     the admin. Nothing was changed. If the roles that are there are the application's own, rename \
+                     them, or run `admin:install --adopt-existing` to use them as the admin's.",
+                ));
+            }
+        }
         let installed_before = marked || existing == Existing::InstalledBefore;
         for (name, _) in BUILT_IN_ROLES {
             match registrar.find_role(name, &guard, None).await {

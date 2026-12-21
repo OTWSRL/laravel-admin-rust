@@ -40,6 +40,8 @@ pub struct Access(Arc<Inner>);
 struct Inner {
     id: String,
     name: String,
+    /// What the account's password was when this was read, as a number that changes with it.
+    password: u64,
     subject: Subject,
     grants: Grants,
     /// What Spatie itself answered, for the names it was asked about in this request.
@@ -188,6 +190,7 @@ impl Access {
         Ok(Self(Arc::new(Inner {
             id: user.auth_id().to_string(),
             name: user.admin_name(),
+            password: password_mark(user),
             subject,
             grants,
             asked: Mutex::default(),
@@ -288,6 +291,39 @@ impl Access {
     }
 }
 
+/// Runs a change to its end, whatever becomes of the request that asked for it.
+///
+/// The framework stops a handler at its next wait once its client has gone. A change cut there
+/// may already be written, and what was to follow the write, the record of it, would never run:
+/// whoever sends a change and hangs up at the right moment would change something and leave no
+/// line. So a change runs as a task of its own, its record with it, and the handler waits for
+/// the task. A client that leaves takes the wait away and nothing else.
+pub(crate) async fn to_the_end<T, F>(change: F) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    match laravel::task::spawn(change).await {
+        Ok(done) => done,
+        Err(stopped) => Err(laravel::Error::msg(format!(
+            "a change in the admin stopped before its end: {stopped}"
+        ))),
+    }
+}
+
+/// A number that is the same while a user's stored password is the same, and changes when it
+/// does. A request carries the mark of the account it was let in as; a change that reads the
+/// account again compares, so a request that was already on its way when the password was reset
+/// doesn't act for an account its session no longer belongs to.
+pub(crate) fn password_mark<U: AdminUser>(user: &U) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    user.auth_password().map(|hash| hash.as_str()).hash(&mut hasher);
+
+    hasher.finish()
+}
+
 /// Takes the lock that every change to users and roles holds until it is done: the
 /// Administrator role's row. Inside a transaction, it puts those changes one after another, so
 /// that what each one reads about who may do what is still true when it writes.
@@ -313,6 +349,11 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     let Some(actor) = actor else {
         laravel::abort!(403);
     };
+    // A password reset is how a session is taken from whoever holds it. A request that was let
+    // in before the reset, and reads the account after it, comes from such a session.
+    if password_mark(&actor) != access.0.password {
+        laravel::abort!(403);
+    }
     let now = Access::for_user(&actor).await?;
     if !now.manages().await? {
         laravel::abort!(403);

@@ -152,13 +152,15 @@ def change_behind_the_lock(user, held, role=None):
         f"delete from model_has_roles where model_id = {user}; {give}{sleep}; commit")
 
 
-def write_behind_the_lock(statement, held):
-    """Takes the lock every change to users and roles takes, runs `statement` behind it, and holds the lock
-    for `held` seconds."""
+MANAGEMENT = "select id from roles where name = 'administrator' and guard_name = 'web' for update"
+
+
+def write_behind_the_lock(statement, held, lock=MANAGEMENT):
+    """Takes a lock, runs `statement` behind it, and holds the lock for `held` seconds: by default the lock
+    every change to users and roles takes, or the row a `lock` statement names."""
     sleep = f"select pg_sleep({held})" if POSTGRES else f"select sleep({held})"
     begin = "begin" if POSTGRES else "start transaction"
-    sql(f"{begin}; select id from roles where name = 'administrator' and guard_name = 'web' for update; "
-        f"{statement}; {sleep}; commit")
+    sql(f"{begin}; {lock}; {statement}; {sleep}; commit")
 
 
 def shown(session, path):
@@ -255,17 +257,20 @@ for _ in range(rounds):
 check("A user is changed while a save of an older form waits for the lock: nothing of the older form is saved",
       wrong, rounds)
 
+CARAS_ROW = f"select id from accounts where id = {CARA} for update"
+
 wrong, rounds = 0, max(ROUNDS // 8, 3)
 for _ in range(rounds):
     put_back(CARA)
     set_role(CARA, "editor")
-    sql(f"update accounts set name = '{PEOPLE[CARA][0]}' where id = {CARA}")
+    sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
     cara = login(PEOPLE[CARA][1])
-    # Cara's own Profile form shows her name as it is. While her save waits for the lock, a manager's change to
-    # her account lands. Her form, saved as it was drawn, would undo it: nothing of it may be saved.
+    # Cara's own Profile form shows her name as it is. A Profile save holds her account's row. While hers waits
+    # for it, a manager's change to her account lands. Her form, saved as it was drawn, would undo it: nothing
+    # of it may be saved.
     seen = shown(cara, "/admin/profile")["seen"]
-    behind = threading.Thread(target=write_behind_the_lock,
-                              args=(f"update accounts set name = 'Cara by a manager' where id = {CARA}", 1.5))
+    behind = threading.Thread(target=write_behind_the_lock, args=(
+        f"update accounts set name = 'Cara by a manager' where id = {CARA}", 1.5, CARAS_ROW))
     behind.start()
     time.sleep(0.5)
     began = time.monotonic()
@@ -273,9 +278,88 @@ for _ in range(rounds):
     waited = time.monotonic() - began
     behind.join()
     wrong += one(f"select name from accounts where id = {CARA}") != "Cara by a manager" or waited < 0.5
-check("A user's account is changed while a save of their own older Profile form waits for the lock: nothing of "
+check("A user's account is changed while a save of their own older Profile form waits for its row: nothing of "
       "the older form is saved", wrong, rounds)
-sql(f"update accounts set name = '{PEOPLE[CARA][0]}' where id = {CARA}")
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+    cara = login(PEOPLE[CARA][1])
+    # Someone holds Cara's session. A manager resets her password to take it from them. A Profile save from that
+    # session, already on its way, waits for her row and then finds the account is no longer the one it was let
+    # in as: it must set nothing, and above all not the password.
+    behind = threading.Thread(target=write_behind_the_lock, args=(
+        f"update accounts set password = 'reset-by-a-manager' where id = {CARA}", 1.5, CARAS_ROW))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    answer = call(cara, "PUT", "/admin/profile", {
+        "values[name]": "Cara the holder", "values[current_password]": json.dumps(PASSWORD),
+        "values[password]": json.dumps("the-holders-own-1"),
+    })
+    waited = time.monotonic() - began
+    behind.join()
+    kept = one(f"select password from accounts where id = {CARA}") == "reset-by-a-manager"
+    named = one(f"select name from accounts where id = {CARA}") == PEOPLE[CARA][0]
+    wrong += answer != 403 or not kept or not named or waited < 0.5
+check("A user's password is reset while a Profile save from a session of theirs waits: the save sets nothing",
+      wrong, rounds)
+sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    put_back(CARA)
+    set_role(ADA, "administrator"), set_role(CARA, "editor")
+    sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+    ada = login(PEOPLE[ADA][1])
+    # The other way round. Ada's form shows Cara's name as it is. While her save waits, Cara's own Profile save,
+    # which holds Cara's row and not the lock on users and roles, lands. Ada's form, saved as it was drawn, would
+    # undo it: nothing of it may be saved.
+    seen = shown(ada, f"/admin/users/{CARA}/edit")["seen"]
+    behind = threading.Thread(target=write_behind_the_lock, args=(
+        f"update accounts set name = 'Cara by herself' where id = {CARA}", 1.5, CARAS_ROW))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    call(ada, "PUT", f"/admin/users/{CARA}/edit", {
+        "values[name]": "Cara by a manager", "values[email]": PEOPLE[CARA][1], "values[password]": "",
+        "values[role]": "editor", "seen": seen,
+    })
+    waited = time.monotonic() - began
+    behind.join()
+    wrong += one(f"select name from accounts where id = {CARA}") != "Cara by herself" or waited < 0.5
+check("A user changes their own account while a manager's save of an older form of it waits for its row: "
+      "nothing of the older form is saved", wrong, rounds)
+sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+
+ROLE = one("select id from roles where name = 'author' and guard_name = 'web'")
+PACKAGES = one("select id from permissions where name = 'list_packages' and guard_name = 'web'")
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    set_role(ADA, "administrator")
+    sql(f"delete from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}")
+    sql(f"insert into role_has_permissions (permission_id, role_id) values ({PACKAGES}, {ROLE})")
+    sql("delete from cache")
+    ada = login(PEOPLE[ADA][1])
+    # Ada's form shows the Author role holding a capability. While her save waits for the lock, another manager
+    # takes it from the role. Her form, saved as it was drawn, would give it back: nothing of it may be saved.
+    page = shown(ada, f"/admin/roles/{ROLE}/edit")
+    ticked = {f"values[{key}]": value for key, value in page["values"].items() if key != "name"}
+    behind = threading.Thread(target=write_behind_the_lock, args=(
+        # With the cache emptied, as Spatie empties it when a role changes: what roles hold is kept there.
+        f"delete from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}; delete from cache",
+        1.5))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    call(ada, "PUT", f"/admin/roles/{ROLE}/edit", {**ticked, "values[name]": "author", "seen": page["seen"]})
+    waited = time.monotonic() - began
+    behind.join()
+    held = one(f"select count(*) from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}")
+    wrong += held != "0" or waited < 0.5
+check("A capability is taken from a role while a save of an older form of that role waits for the lock: "
+      "it is not given back", wrong, rounds)
+sql("delete from cache")
 
 put_back(ADA), put_back(CARA), put_back(GUS)
 set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, None)

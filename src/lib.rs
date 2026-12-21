@@ -33,7 +33,8 @@ use laravel::config::session::{Driver, Session};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
-use laravel::http::{IntoMiddleware, MiddlewareGroup};
+use laravel::http::{IntoMiddleware, Method, MiddlewareGroup};
+use laravel::routing::Router;
 use spatie_permission::Role;
 
 pub use access::{Access, authorize};
@@ -44,9 +45,25 @@ pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
     Action, BulkAction, Column, Field, FieldKind, Invalid, ListQuery, Listing, MAX_PER_PAGE, Notice, Resource, Row,
-    Sort, Values, View, fingerprint, seen,
+    Sort, Values, View, fingerprint, seen, shown,
 };
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
+
+/// The methods a browser or a script may ask an address by, `HEAD` aside: it goes with `GET`.
+const METHODS: [Method; 6] = [
+    Method::GET,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::OPTIONS,
+];
+
+/// Answers `address` with a `405` for every method but those it is `served` by.
+fn refuse_other_methods(route: &mut Router, address: &str, served: &[Method]) {
+    let others: Vec<Method> = METHODS.into_iter().filter(|method| !served.contains(method)).collect();
+    route.on(&others, address, http::wrong_method);
+}
 
 /// The admin's service provider, for an application whose users are `U`.
 pub struct AdminServiceProvider<U> {
@@ -139,8 +156,25 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 if own_sign_in {
                     route.get("/login", http::show_login);
                     route.post("/login", http::login::<U>);
+                    refuse_other_methods(route, "/login", &[Method::GET, Method::POST]);
                 }
                 route.post("/logout", http::logout::<U>);
+                // An address of the admin's asked for by a method it isn't served by gets its
+                // `405` through the admin's middleware, with the admin's headers on it. The
+                // framework's own answer would carry none. Pages an application adds with
+                // `routes` are its own to cover.
+                for (address, served) in [
+                    ("/logout", &[Method::POST][..]),
+                    ("/", &[Method::GET]),
+                    ("/confirm", &[Method::GET, Method::POST]),
+                    ("/profile", &[Method::GET, Method::PUT]),
+                    ("/{resource}", &[Method::GET, Method::POST]),
+                    ("/{resource}/bulk", &[Method::POST]),
+                    ("/{resource}/new", &[Method::GET]),
+                    ("/{resource}/{id}/edit", &[Method::GET, Method::PUT]),
+                ] {
+                    refuse_other_methods(route, address, served);
+                }
                 route.middleware(http::RequireAdmin).group(|route| {
                     route.get("/", http::dashboard);
                     route.get("/confirm", confirm::show);

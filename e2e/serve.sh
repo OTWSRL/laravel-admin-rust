@@ -18,8 +18,10 @@ if [ -n "${E2E_DATABASE_URL:-}" ]; then
     # scheme://who@where/admin_e2e and nothing after it: a name check that a query string or a
     # second path could talk its way past is no check.
     rest="${E2E_DATABASE_URL#*://}"
+    # Nor a space, a line break or any other character that isn't printed: the address is written
+    # into a settings file, where a line break would start a setting of its own.
     case "$E2E_DATABASE_URL" in
-        *"?"* | *"#"* | *" "*) rest= ;;
+        *"?"* | *"#"* | *[![:graph:]]*) rest= ;;
     esac
     case "$rest" in
         */*/* | "") name= ;;

@@ -108,6 +108,49 @@ pub struct Confirm {
     password: Password,
 }
 
+/// What is said of a wrong password, wherever the person's own is asked for.
+pub(crate) const WRONG: &str = "That isn't your password.";
+
+/// What a password the signed-in person typed turned out to be.
+pub(crate) enum Typed {
+    /// Theirs. The count of wrong ones starts again.
+    Right,
+    /// Not theirs, and counted.
+    Wrong,
+    /// Not theirs, and one more than a person gets in an hour: the session it came from ends.
+    OneTooMany,
+}
+
+/// Judges a password the signed-in person typed as their own, at the confirmation or wherever
+/// else it is asked for, and counts a wrong one against the person. There is one count for all
+/// of those places, so that none of them is a second set of guesses.
+pub(crate) async fn typed_password<U: AdminUser>(auth: &Auth<U>, password: &Password) -> laravel::Result<Typed> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(403);
+    };
+    let id = user.auth_id().to_string();
+    let wrong = format!("admin-confirm-wrong:{id}");
+    if auth.check_password(password).await? {
+        // Only wrong tries are held against someone.
+        rate_limit::clear(&wrong).await?;
+        return Ok(Typed::Right);
+    }
+    // Counted in one step, so wrong passwords sent together are each counted.
+    if rate_limit::attempt(&wrong, Limit::per_hour(WRONG_TRIES))
+        .await?
+        .is_err()
+    {
+        tracing::warn!(user = id, "Admin: wrong passwords ended the session they were typed in");
+        return Ok(Typed::OneTooMany);
+    }
+    tracing::warn!(
+        user = id,
+        "Admin: a wrong password was typed where the person's own was asked for"
+    );
+
+    Ok(Typed::Wrong)
+}
+
 fn refused(message: &str) -> laravel::Error {
     InvalidInput::new().with("password", message).into()
 }
@@ -127,30 +170,15 @@ pub async fn confirm<U: AdminUser>(
     if !settings.confirm_password {
         laravel::abort!(404);
     }
-    let Some(user) = auth.user().await? else {
-        laravel::abort!(403);
-    };
-    let id = user.auth_id().to_string();
-    let wrong = format!("admin-confirm-wrong:{id}");
-    if !auth.check_password(&form.password).await? {
-        // Counted in one step, so wrong passwords sent together are each counted.
-        if rate_limit::attempt(&wrong, Limit::per_hour(WRONG_TRIES))
-            .await?
-            .is_err()
-        {
-            tracing::warn!(
-                user = id,
-                "Admin: wrong passwords at the confirmation ended the session"
-            );
+    match typed_password(&auth, &form.password).await? {
+        Typed::Right => {}
+        Typed::Wrong => return Err(refused(WRONG)),
+        Typed::OneTooMany => {
             auth.logout().await?;
             inertia.clear_history();
             return leave(&settings.sign_in());
         }
-        tracing::warn!(user = id, "Admin: a wrong password was typed at the confirmation");
-        return Err(refused("That isn't your password."));
     }
-    // Only wrong tries are held against someone.
-    rate_limit::clear(&wrong).await?;
     typed_now(&session);
     let back = session
         .pull::<String>(BACK)

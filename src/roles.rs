@@ -8,11 +8,12 @@ use laravel::model::update;
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, PermissionModel, Role, RoleModel};
 
-use crate::access::{Access, lock_management, manager_now, registrar};
+use crate::access::{Access, lock_management, manager_now, registrar, to_the_end};
 use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES, MANAGE_ROLES, is_built_in, role_label};
 use crate::registry::Admin;
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, fingerprint, seen,
+    shown as form_shows,
 };
 use crate::user::AdminUser;
 use crate::users::{NOBODY_LEFT, a_manager_remains};
@@ -235,32 +236,40 @@ impl<U: AdminUser> Resource for Roles<U> {
             laravel::abort!(403);
         };
         let name = values.get("name").cloned().unwrap_or_default();
-        let created = db::transaction(async |_| {
-            lock_management().await?;
-            let (actor, now) = manager_now::<U>(&access).await?;
-            let roles = now.roles().await?;
-            if let Some(problem) = name_problem(&name, &roles.iter().collect::<Vec<_>>()) {
-                return Ok(Err(Invalid::field("name", problem)));
-            }
-            let wanted = ticked(&now, values, &BTreeSet::new()).await?;
-            let registrar = registrar().await?;
-            let guard = registrar.config().default_guard.clone();
-            let role = registrar.create_role(&name, &guard, None).await?;
-            let grants = registrar.role(&role).await?;
-            for capability in &wanted.give {
-                let permission = registrar.find_or_create_permission(capability, &guard).await?;
-                grants.give_permission_to(permission.identifier()).await?;
+        let values = values.clone();
+        let created = to_the_end(async move {
+            let values = &values;
+            let created = db::transaction(async |_| {
+                lock_management().await?;
+                let (actor, now) = manager_now::<U>(&access).await?;
+                let roles = now.roles().await?;
+                if let Some(problem) = name_problem(&name, &roles.iter().collect::<Vec<_>>()) {
+                    return Ok(Err(Invalid::field("name", problem)));
+                }
+                let wanted = ticked(&now, values, &BTreeSet::new()).await?;
+                let registrar = registrar().await?;
+                let guard = registrar.config().default_guard.clone();
+                let role = registrar.create_role(&name, &guard, None).await?;
+                let grants = registrar.role(&role).await?;
+                for capability in &wanted.give {
+                    let permission = registrar.find_or_create_permission(capability, &guard).await?;
+                    grants.give_permission_to(permission.identifier()).await?;
+                }
+
+                Ok(Ok((actor.auth_id().to_string(), role.id)))
+            })
+            .await?;
+            // Said once the role is kept, and by the task that added it.
+            if let Ok((actor, id)) = &created {
+                tracing::info!(actor = %actor, role = %id, "Admin: a role was added");
             }
 
-            Ok(Ok((actor.auth_id().to_string(), role.id)))
+            Ok(created)
         })
         .await;
 
         match created {
-            Ok(Ok((actor, id))) => {
-                tracing::info!(actor = %actor, role = %id, "Admin: a role was added");
-                Ok(Ok(id.to_string()))
-            }
+            Ok(Ok((_, id))) => Ok(Ok(id.to_string())),
             Ok(Err(invalid)) => Ok(Err(invalid)),
             Err(error) if db::is_unique_violation(&error) => {
                 Ok(Err(Invalid::field("name", "A role with this name already exists.")))
@@ -280,70 +289,74 @@ impl<U: AdminUser> Resource for Roles<U> {
         };
         // A built-in role's name field is disabled, so its value arrives empty and is left alone.
         let name = values.get("name").cloned().unwrap_or_default();
+        // What this person's form of this role shows, for the look behind the lock.
+        let fields = Resource::fields(self, request, Some(id)).await?;
+        let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // The role, the other roles and the person asking are read behind the lock.
-        let saved = db::transaction(async |_| {
-            lock_management().await?;
-            let (actor, now) = manager_now::<U>(&access).await?;
-            let roles = now.roles().await?;
-            let Some(known) = roles.iter().find(|known| known.role.id.to_string() == id) else {
-                return Ok(None);
-            };
-            // The form was drawn from the role as it was then. Saved as drawn, it would give
-            // back what someone has since taken from the role.
-            if let Some(seen) = seen(request)
-                && seen != fingerprint(&shown(known).await?)
-            {
-                return Ok(Some(Err(Invalid::stale())));
-            }
-            if known.name() == ADMINISTRATOR {
-                return Ok(Some(Err(Invalid::form(
-                    "The Administrator role always holds every capability, so it can't be changed.",
-                ))));
-            }
-            let renamed = !is_built_in(known.name()) && name != known.name();
-            if renamed {
-                let others: Vec<&Known> = roles.iter().filter(|other| other.role.id != known.role.id).collect();
-                if let Some(problem) = name_problem(&name, &others) {
-                    return Ok(Some(Err(Invalid::field("name", problem))));
+        let saved = to_the_end(async move {
+            let (values, id) = (&values, id.as_str());
+            let saved = db::transaction(async |_| {
+                lock_management().await?;
+                let (actor, now) = manager_now::<U>(&access).await?;
+                let roles = now.roles().await?;
+                let Some(known) = roles.iter().find(|known| known.role.id.to_string() == id) else {
+                    return Ok(None);
+                };
+                // The form was drawn from the role as it was then. Saved as drawn, it would give
+                // back what someone has since taken from the role.
+                if let Some(seen) = drawn.as_deref()
+                    && seen != fingerprint(&form_shows(&fields, &shown(known).await?))
+                {
+                    return Ok(Some(Err(Invalid::stale())));
                 }
-            }
-            let wanted = ticked(&now, values, &known.capabilities).await?;
-            let registrar = registrar().await?;
-            let guard = registrar.config().default_guard.clone();
-            if renamed {
-                let mut role = known.role.clone();
-                update!(role { name: name }).await?;
-            }
-            let grants = registrar.role(&known.role).await?;
-            for capability in &wanted.give {
-                let permission = registrar.find_or_create_permission(capability, &guard).await?;
-                grants.give_permission_to(permission.identifier()).await?;
-            }
-            for capability in &wanted.take {
-                grants.revoke_permission_to(capability.as_str()).await?;
-            }
-            // Someone may manage by this role alone, the person saving among them. With a
-            // capability taken from it, either they still manage, or an administrator does:
-            // otherwise nobody would be left to give it back, and the change is taken back.
-            if !wanted.take.is_empty() {
-                let after = Access::for_user(&actor).await?;
-                if !after.manages().await? && !a_manager_remains::<U>(&after, &[]).await? {
-                    return Err(laravel::Error::new(422, NobodyLeft));
+                if known.name() == ADMINISTRATOR {
+                    return Ok(Some(Err(Invalid::form(
+                        "The Administrator role always holds every capability, so it can't be changed.",
+                    ))));
                 }
-            }
+                let renamed = !is_built_in(known.name()) && name != known.name();
+                if renamed {
+                    let others: Vec<&Known> = roles.iter().filter(|other| other.role.id != known.role.id).collect();
+                    if let Some(problem) = name_problem(&name, &others) {
+                        return Ok(Some(Err(Invalid::field("name", problem))));
+                    }
+                }
+                let wanted = ticked(&now, values, &known.capabilities).await?;
+                let registrar = registrar().await?;
+                let guard = registrar.config().default_guard.clone();
+                if renamed {
+                    let mut role = known.role.clone();
+                    update!(role { name: name }).await?;
+                }
+                let grants = registrar.role(&known.role).await?;
+                for capability in &wanted.give {
+                    let permission = registrar.find_or_create_permission(capability, &guard).await?;
+                    grants.give_permission_to(permission.identifier()).await?;
+                }
+                for capability in &wanted.take {
+                    grants.revoke_permission_to(capability.as_str()).await?;
+                }
+                // Someone may manage by this role alone, the person saving among them. With a
+                // capability taken from it, either they still manage, or an administrator does:
+                // otherwise nobody would be left to give it back, and the change is taken back.
+                if !wanted.take.is_empty() {
+                    let after = Access::for_user(&actor).await?;
+                    if !after.manages().await? && !a_manager_remains::<U>(&after, &[]).await? {
+                        return Err(laravel::Error::new(422, NobodyLeft));
+                    }
+                }
 
-            Ok(Some(Ok(Changed {
-                actor: actor.auth_id().to_string(),
-                role: known.role.id.to_string(),
-                renamed,
-                given: wanted.give.len(),
-                taken: wanted.take.len(),
-            })))
-        })
-        .await;
-
-        match saved {
-            Ok(Some(Ok(changed))) => {
+                Ok(Some(Ok(Changed {
+                    actor: actor.auth_id().to_string(),
+                    role: known.role.id.to_string(),
+                    renamed,
+                    given: wanted.give.len(),
+                    taken: wanted.take.len(),
+                })))
+            })
+            .await?;
+            // Said once the change is kept, and by the task that made it.
+            if let Some(Ok(changed)) = &saved {
                 tracing::info!(
                     actor = %changed.actor,
                     role = %changed.role,
@@ -352,8 +365,14 @@ impl<U: AdminUser> Resource for Roles<U> {
                     taken = changed.taken,
                     "Admin: a role was changed"
                 );
-                Ok(Some(Ok(())))
             }
+
+            Ok(saved)
+        })
+        .await;
+
+        match saved {
+            Ok(Some(Ok(_))) => Ok(Some(Ok(()))),
             Ok(Some(Err(invalid))) => Ok(Some(Err(invalid))),
             Ok(None) => Ok(None),
             Err(error) if error.downcast_ref::<NobodyLeft>().is_some() => Ok(Some(Err(Invalid::form(NOBODY_LEFT)))),
@@ -372,32 +391,39 @@ impl<U: AdminUser> Resource for Roles<U> {
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
         };
+        let ids = ids.to_vec();
         // Whether a role is still in use is asked behind the lock that giving a role takes too.
-        let (actor, gone, kept) = db::transaction(async |_| {
-            lock_management().await?;
-            let (actor, now) = manager_now::<U>(&access).await?;
-            let registrar = registrar().await?;
-            let (mut gone, mut kept) = (Vec::new(), BTreeSet::new());
-            for known in now.roles().await?.iter() {
-                if !ids.contains(&known.role.id.to_string()) {
-                    continue;
+        let (gone, kept) = to_the_end(async move {
+            let (actor, gone, kept) = db::transaction(async |_| {
+                lock_management().await?;
+                let (actor, now) = manager_now::<U>(&access).await?;
+                let registrar = registrar().await?;
+                let (mut gone, mut kept) = (Vec::new(), BTreeSet::new());
+                for known in now.roles().await?.iter() {
+                    if !ids.contains(&known.role.id.to_string()) {
+                        continue;
+                    }
+                    if is_built_in(known.name()) {
+                        kept.insert("Built-in roles can't be deleted.");
+                    } else if in_use(&known.role).await? {
+                        kept.insert("A role that someone still has can't be deleted.");
+                    } else {
+                        registrar.delete_role(&known.role).await?;
+                        gone.push(known.role.id.to_string());
+                    }
                 }
-                if is_built_in(known.name()) {
-                    kept.insert("Built-in roles can't be deleted.");
-                } else if in_use(&known.role).await? {
-                    kept.insert("A role that someone still has can't be deleted.");
-                } else {
-                    registrar.delete_role(&known.role).await?;
-                    gone.push(known.role.id.to_string());
-                }
+
+                Ok((actor.auth_id().to_string(), gone, kept))
+            })
+            .await?;
+            // Said once the deletion is kept, and by the task that made it.
+            for role in &gone {
+                tracing::info!(actor = %actor, role = %role, "Admin: a role was deleted");
             }
 
-            Ok((actor.auth_id().to_string(), gone, kept))
+            Ok((gone, kept))
         })
         .await?;
-        for role in &gone {
-            tracing::info!(actor = %actor, role = %role, "Admin: a role was deleted");
-        }
         let deleted = gone.len();
         let kept = kept.into_iter().collect::<Vec<_>>().join(" ");
         if deleted == 0 {

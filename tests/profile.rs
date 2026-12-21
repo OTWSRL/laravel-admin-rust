@@ -22,12 +22,25 @@ fn typed(password: &str) -> String {
     }
 }
 
+/// The form as the page sends it. With a new password it carries the current one, which is the
+/// test accounts' own unless a test says otherwise.
 fn form(name: &str, email: &str, password: &str) -> Vec<(&'static str, String)> {
+    let current = if password.is_empty() { "" } else { PASSWORD };
+
     vec![
         ("values[name]", name.to_owned()),
         ("values[email]", email.to_owned()),
+        ("values[current_password]", typed(current)),
         ("values[password]", typed(password)),
     ]
+}
+
+/// The same form with another answer to "your current password".
+fn with_current(mut form: Vec<(&'static str, String)>, current: &str) -> Vec<(&'static str, String)> {
+    form.retain(|(key, _)| *key != "values[current_password]");
+    form.push(("values[current_password]", typed(current)));
+
+    form
 }
 
 async fn save(app: &Application, session: &TestResponse, form: Vec<(&'static str, String)>) -> TestResponse {
@@ -83,12 +96,12 @@ async fn everyone_who_may_enter_edits_their_own_account_and_no_other(app: Applic
         .iter()
         .map(|field| field["key"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["name", "email", "password"]);
+    assert_eq!(keys, ["name", "email", "current_password", "password"]);
     // The address is shown, and isn't hers to change here.
     assert_eq!(page["props"]["fields"][1]["disabled"], true);
     assert_eq!(
         page["props"]["values"],
-        json!({ "name": "Sub", "email": "sub@example.test", "password": "" })
+        json!({ "name": "Sub", "email": "sub@example.test", "current_password": "", "password": "" })
     );
     assert_eq!(page["props"]["action"], PROFILE);
     assert_eq!(page["props"]["id"], sub.id.to_string());
@@ -363,6 +376,191 @@ async fn a_profile_form_opened_before_a_change_elsewhere_saves_nothing(app: Appl
     let saved = save(&app, &hers, again).await;
     assert_eq!(answer(&app, &saved).await.1["message"], UPDATED);
     assert_eq!(named("Eve Evans").await?.id, eve.id);
+
+    Ok(())
+}
+
+/// A new password makes whoever sets it the account's owner for good, so it takes the current
+/// one, typed on the same form. A session alone, however lately its password was typed, sets none.
+#[laravel::test(app = create)]
+async fn a_new_password_takes_the_current_one(app: Application) -> laravel::Result<()> {
+    let eve = account_as("Eve", EDITOR).await?;
+    let session = enter(&app, "Eve").await;
+    let new = "a password of her own";
+    let unchanged = async || named("Eve").await.map(|after| after.password.as_str().to_owned());
+
+    // Without it, and with a wrong one: the name on the same form isn't saved either.
+    let saved = save(
+        &app,
+        &session,
+        with_current(form("Evelyn", "eve@example.test", new), ""),
+    )
+    .await;
+    assert_eq!(
+        answer(&app, &saved).await.0,
+        json!({ "current_password": "Type your current password to set a new one." })
+    );
+    let saved = save(
+        &app,
+        &session,
+        with_current(form("Evelyn", "eve@example.test", new), "not her password"),
+    )
+    .await;
+    assert_eq!(
+        answer(&app, &saved).await.0,
+        json!({ "current_password": "That isn't your password." })
+    );
+    assert_eq!(unchanged().await?, eve.password.as_str());
+    assert_eq!(named("Eve").await?.id, eve.id, "the name was left too");
+    // A name alone needs none.
+    let saved = save(&app, &session, form("Evelyn", "eve@example.test", "")).await;
+    assert_eq!(answer(&app, &saved).await.1["message"], UPDATED);
+    // With it, the new password is set.
+    let saved = save(&app, &session, form("Evelyn", "eve@example.test", new)).await;
+    assert_eq!(answer(&app, &saved).await.1["message"], UPDATED);
+    assert_ne!(unchanged_of("Evelyn").await?, eve.password.as_str());
+
+    Ok(())
+}
+
+async fn unchanged_of(name: &str) -> laravel::Result<String> {
+    Ok(named(name).await?.password.as_str().to_owned())
+}
+
+/// Wrong current passwords are counted with the wrong ones typed at the confirmation: the two
+/// are one set of guesses, and the one past the fourth ends the session wherever it is typed.
+#[laravel::test(app = create)]
+async fn a_wrong_current_password_is_a_wrong_confirmation(app: Application) -> laravel::Result<()> {
+    let eve = account_as("Eve", EDITOR).await?;
+    let (one, other) = (enter(&app, "Eve").await, enter(&app, "Eve").await);
+    let guess = || with_current(form("Eve", "eve@example.test", "a password of mine"), "a guess");
+
+    // Two on the Profile, two at the confirmation, from two sessions.
+    for session in [&one, &other] {
+        save(&app, session, guess()).await;
+        app.post("/admin/confirm")
+            .from("/admin/confirm")
+            .with_cookies_from(session)
+            .form([("password", "another guess")])
+            .await
+            .assert_redirect_to("/admin/confirm");
+    }
+    // The fifth, on the Profile, ends the session it came from and sets nothing.
+    let fifth = app.put(PROFILE).with_cookies_from(&one).form(guess()).await;
+    fifth.assert_redirect_to("/admin/login");
+    fifth.assert_guest();
+    app.get("/admin")
+        .with_cookies_from(&one)
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(named("Eve").await?.password.as_str(), eve.password.as_str());
+    // Her own, typed right in the session she still has, is taken and starts the count again.
+    let saved = save(&app, &other, form("Eve", "eve@example.test", "a password of her own")).await;
+    assert_eq!(answer(&app, &saved).await.1["message"], UPDATED);
+    // So the next wrong one is a first again: it is refused, and she stays.
+    let saved = save(&app, &saved, guess()).await;
+    assert_eq!(
+        answer(&app, &saved).await.0,
+        json!({ "current_password": "That isn't your password." })
+    );
+
+    Ok(())
+}
+
+/// A password reset is how a session is taken from whoever holds it. A save that was let in as
+/// the account before the reset, and gets to the account after it, sets nothing back: not the
+/// password, and not a name.
+#[laravel::test(app = create)]
+async fn a_save_let_in_before_a_password_reset_changes_nothing_after_it(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let before = account_as("Eve", EDITOR).await?;
+    let adas = enter(&app, "Ada").await;
+    let typed_lately = json!({ "admin.confirmed_at": laravel::now().timestamp().as_second() });
+
+    // A manager resets her password, on the Users screen.
+    let users_form = [
+        ("values[name]", "Eve".to_owned()),
+        ("values[email]", "eve@example.test".to_owned()),
+        ("values[password]", typed("set by the manager")),
+        ("values[role]", EDITOR.to_owned()),
+    ];
+    app.put(format!("/admin/users/{}/edit", before.id))
+        .with_cookies_from(&adas)
+        .form(users_form)
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", before.id));
+    let reset = named("Eve").await?;
+    assert_ne!(reset.password.as_str(), before.password.as_str());
+
+    // A request that was let in as the account as it was before the reset.
+    for sent in [
+        form("Eve the holder", "eve@example.test", "the holder's own"),
+        form("Eve the holder", "eve@example.test", ""),
+    ] {
+        app.put(PROFILE)
+            .acting_as(&before)
+            .with_session(typed_lately.clone())
+            .form(sent)
+            .await
+            .assert_forbidden();
+        let after = named("Eve").await?;
+        assert_eq!(after.password.as_str(), reset.password.as_str());
+        assert_eq!(after.name, "Eve");
+    }
+    // The manager's password is the one that signs in.
+    app.post("/admin/login")
+        .form([("email", "eve@example.test"), ("password", "set by the manager")])
+        .await
+        .assert_authenticated_as(&reset);
+
+    Ok(())
+}
+
+/// The same for a manager's own save on the Users screen, and for everything else a manager
+/// changes: let in before their password was reset, they change nothing after it.
+#[laravel::test(app = create)]
+async fn a_manager_let_in_before_their_password_was_reset_changes_nothing_after_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let before = account("Ada", true).await?;
+    account("Dan", true).await?;
+    let bob = account_as("Bob", EDITOR).await?;
+    let dans = enter(&app, "Dan").await;
+    let typed_lately = json!({ "admin.confirmed_at": laravel::now().timestamp().as_second() });
+
+    // Another manager resets Ada's password.
+    let reset_form = |name: &str, password: &str, role: &str| {
+        vec![
+            ("values[name]", name.to_owned()),
+            ("values[email]", format!("{}@example.test", name.to_lowercase())),
+            ("values[password]", typed(password)),
+            ("values[role]", role.to_owned()),
+        ]
+    };
+    app.put(format!("/admin/users/{}/edit", before.id))
+        .with_cookies_from(&dans)
+        .form(reset_form("Ada", "set by another manager", ADMINISTRATOR))
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", before.id));
+    let reset = named("Ada").await?;
+
+    // Requests that were let in as Ada before that: her own password, another user's role.
+    let mut own = reset_form("Ada", "the holder's own", ADMINISTRATOR);
+    own.retain(|(key, _)| *key != "values[role]");
+    app.put(format!("/admin/users/{}/edit", before.id))
+        .acting_as(&before)
+        .with_session(typed_lately.clone())
+        .form(own)
+        .await
+        .assert_forbidden();
+    app.put(format!("/admin/users/{}/edit", bob.id))
+        .acting_as(&before)
+        .with_session(typed_lately)
+        .form(reset_form("Bob", "", ADMINISTRATOR))
+        .await
+        .assert_forbidden();
+    assert_eq!(named("Ada").await?.password.as_str(), reset.password.as_str());
+    assert_eq!(named("Bob").await?.get_role_names().await?, [EDITOR]);
 
     Ok(())
 }
