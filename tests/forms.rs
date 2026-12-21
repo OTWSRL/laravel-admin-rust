@@ -1041,6 +1041,14 @@ async fn a_resource_that_looks_again_is_handed_what_the_form_showed() -> laravel
         .assert_redirect_to(CARD);
     assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
     assert_eq!(cards.holds("name"), "Platinum");
+    // An empty one says nothing either, and is nothing to the resource: not an old form.
+    app.put(CARD)
+        .with_cookies_from(&session)
+        .form(form("Titanium", Some("")))
+        .await
+        .assert_redirect_to(CARD);
+    assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
+    assert_eq!(cards.holds("name"), "Titanium");
 
     Ok(())
     })

@@ -248,83 +248,79 @@ async fn a_typed_password_counts_for_a_quarter_of_an_hour(app: Application) -> l
 
 const WRONG: &str = "That isn't your password.";
 
-/// Wrong passwords are counted against the person, in whatever sessions they are typed. Past the
-/// fourth in an hour, a wrong one ends the session it came from.
+/// What the sign-in page says when a client has had its tries at an account's password.
+const TOO_MANY: &str = "Too many login attempts. Please try again in a minute.";
+
+/// A password typed here is a try at the account's password like one typed at the sign-in page.
+/// There is one count for both, a client's five a minute, and a try is counted before it is
+/// looked at: past the fifth, not even the right one is. So tries sent together can't each be
+/// judged, and a session gives its holder no guesses the sign-in page doesn't give everyone.
 #[laravel::test(app = create)]
-async fn the_fifth_wrong_password_ends_the_session_it_is_typed_in(app: Application) -> laravel::Result<()> {
-    account("Ada", true).await?;
-    let (one, other, third) = (
+async fn a_typed_password_is_a_sign_in_try_counted_before_it_is_looked_at(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    account("Bob", true).await?;
+    let (one, other, bobs) = (
         enter(&app, "Ada").await,
         enter(&app, "Ada").await,
-        enter(&app, "Ada").await,
+        enter(&app, "Bob").await,
     );
     app.travel(16.minutes());
 
-    // Four wrong, spread over two sessions: a new session is no new count.
-    for (attempt, session) in [&one, &other, &one, &other].into_iter().enumerate() {
+    // Five wrong, spread over two sessions: a new session is no new count.
+    for (attempt, session) in [&one, &other, &one, &other, &one].into_iter().enumerate() {
         let wrong = confirm(&app, session, "a guess").await;
         wrong.assert_redirect_to(CONFIRM);
         assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }), "try {attempt}");
     }
-    let fifth = confirm(&app, &one, "a guess").await;
-    fifth.assert_redirect_to("/admin/login");
-    fifth.assert_guest();
-    // That session is over: the right password typed into it now is nobody's.
-    confirm(&app, &one, PASSWORD).await.assert_redirect_to("/admin/login");
-    app.get("/admin/users")
-        .with_cookies_from(&one)
-        .await
-        .assert_redirect_to("/admin/login");
-    // The other session is hers still, and one more wrong password ends it too.
-    app.get("/admin/users").with_cookies_from(&other).await.assert_ok();
-    confirm(&app, &other, "a guess")
-        .await
-        .assert_redirect_to("/admin/login");
-    app.get("/admin/users")
+    // The sixth is the right one, and is not looked at.
+    let sixth = confirm(&app, &other, PASSWORD).await;
+    sixth.assert_redirect_to(CONFIRM);
+    assert_eq!(said(&app, &sixth).await, json!({ "password": TOO_MANY }));
+    app.get("/admin/users/new")
         .with_cookies_from(&other)
         .await
-        .assert_redirect_to("/admin/login");
+        .assert_redirect_to(CONFIRM);
+    // It is the sign-in page's count too: the same client gets no try there either.
+    let at_the_door = app
+        .post("/admin/login")
+        .from("/admin/login")
+        .form([("email", ada.email.as_str()), ("password", PASSWORD)])
+        .await;
+    at_the_door.assert_guest();
+    // Nobody was signed out for it, and nobody else's tries were used: Bob types his.
+    for session in [&one, &other] {
+        app.get("/admin/users").with_cookies_from(session).await.assert_ok();
+    }
+    confirm(&app, &bobs, PASSWORD).await.assert_redirect_to("/admin");
 
-    // Her right password is taken all the same, in a session that typed no wrong one: whoever
-    // ran the count up has not kept her out.
-    confirm(&app, &third, PASSWORD).await.assert_redirect_to("/admin");
-    app.get("/admin/users/new").with_cookies_from(&third).await.assert_ok();
-    // And signing in again is typing it.
-    let again = enter(&app, "Ada").await;
-    app.get("/admin/users/new").with_cookies_from(&again).await.assert_ok();
+    // A minute on there are tries again, and the right password is taken.
+    app.travel(61.seconds());
+    confirm(&app, &other, PASSWORD)
+        .await
+        .assert_redirect_to("/admin/users/new");
+    app.get("/admin/users/new").with_cookies_from(&other).await.assert_ok();
 
     Ok(())
 }
 
-/// A right password is taken whatever came before it: someone else's wrong tries, in another
-/// session of the same person, never keep its owner out. And it starts the count again.
+/// A right password starts the count again, as a sign-in does: four wrong and then the right
+/// one, as often as that happens, never uses the tries up.
 #[laravel::test(app = create)]
-async fn a_right_password_is_always_taken_and_starts_the_count_again(app: Application) -> laravel::Result<()> {
+async fn a_right_password_is_taken_and_starts_the_count_again(app: Application) -> laravel::Result<()> {
     account("Ada", true).await?;
     let (hers, copied) = (enter(&app, "Ada").await, enter(&app, "Ada").await);
     app.travel(16.minutes());
 
-    for round in 0..3 {
+    for _ in 0..3 {
         for _ in 0..4 {
-            confirm(&app, &copied, "a guess").await.assert_redirect_to(CONFIRM);
+            let wrong = confirm(&app, &copied, "a guess").await;
+            assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }));
         }
         confirm(&app, &hers, PASSWORD).await.assert_redirect_to("/admin");
         app.get("/admin/users/new").with_cookies_from(&hers).await.assert_ok();
-        // Twelve wrong passwords in all by the end, and no session was ended: each four were
-        // followed by the right one.
-        app.get("/admin/users").with_cookies_from(&copied).await.assert_ok();
-        assert!(round < 3);
     }
-    // The count is an hour's: wrong tries from before it don't add up with new ones.
-    for _ in 0..4 {
-        confirm(&app, &copied, "a guess").await.assert_redirect_to(CONFIRM);
-    }
-    app.travel(61.minutes());
-    let late = enter(&app, "Ada").await;
-    app.travel(16.minutes());
-    let wrong = confirm(&app, &late, "a guess").await;
-    wrong.assert_redirect_to(CONFIRM);
-    assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }));
+    // Twelve wrong passwords by now, and no session was ended for them.
+    app.get("/admin/users").with_cookies_from(&copied).await.assert_ok();
 
     Ok(())
 }

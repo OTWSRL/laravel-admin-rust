@@ -7,7 +7,7 @@ use laravel::model::Model;
 use spatie_permission::{Error, GrantModel, PermissionModel, Role};
 
 use crate::access::registrar;
-use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, BUILT_IN_ROLES};
+use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES};
 use crate::registry::Admin;
 
 /// What [`install`] added.
@@ -36,10 +36,6 @@ pub enum Existing {
     /// Use them as the admin's own: the application says their holders are meant to have them.
     /// Each capability is given to the roles it is registered for, as on any first install.
     Adopt,
-    /// They are the admin's own already, from an install made before the installer left its
-    /// mark. They are left exactly as they are, whatever the Roles screen did to them since, and
-    /// the mark is left for next time.
-    InstalledBefore,
 }
 
 /// Roles and permissions of the application's own that carry the admin's names. [`install`]
@@ -83,8 +79,8 @@ impl std::fmt::Display for AlreadyThere {
             ", and nothing says the admin created them. If they are the application's own, installing would make \
              them the admin's: whoever holds such a role would get the admin's capabilities, and whoever holds \
              such a permission would be let in by it. Rename them, or run `admin:install --adopt-existing` to \
-             use them as the admin's own. If an earlier version of the admin created them, run \
-             `admin:install --installed-before`, which leaves them as they are."
+             use them as the admin's own: each capability then goes to the roles it is registered for, as on a \
+             first install."
         )
     }
 }
@@ -143,56 +139,12 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
             Err(error) if missing(&error) => false,
             Err(error) => return Err(error),
         };
-        // The word that an earlier version installed here is taken only where the tables look
-        // like it: the five roles are there, and the Administrator role holds the capability to
-        // enter. Said of an application's own roles, it would hand them the admin's capabilities.
-        if existing == Existing::InstalledBefore && !marked {
-            let mut as_installed = true;
-            // A name the database reads as one of the admin's is said first, as it is without
-            // this word: it is what has to be put right, whatever else is missing.
-            for (name, _) in BUILT_IN_ROLES {
-                match registrar.find_role(name, &guard, None).await {
-                    Ok(found) if found.name != *name => return Err(respelled("role", &found.name, name)),
-                    Ok(_) => {}
-                    Err(error) if missing(&error) => as_installed = false,
-                    Err(error) => return Err(error),
-                }
-            }
-            for capability in admin.capabilities() {
-                match registrar.find_permission(capability.name.as_str(), &guard).await {
-                    Ok(permission) if permission.grant_name() != capability.name => {
-                        return Err(respelled("permission", permission.grant_name(), &capability.name));
-                    }
-                    Ok(_) => {}
-                    Err(error) if missing(&error) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if as_installed {
-                let administrator = registrar.find_role(ADMINISTRATOR, &guard, None).await?;
-                as_installed = registrar
-                    .role(&administrator)
-                    .await?
-                    .has_permission_to(ACCESS_ADMIN)
-                    .await
-                    .or_else(|error| if missing(&error) { Ok(false) } else { Err(error) })?;
-            }
-            if !as_installed {
-                return Err(laravel::Error::msg(
-                    "`--installed-before` is for an application that an earlier version of the admin was installed \
-                     in, and this isn't one: its five roles aren't all there, or its Administrator role can't enter \
-                     the admin. Nothing was changed. If the roles that are there are the application's own, rename \
-                     them, or run `admin:install --adopt-existing` to use them as the admin's.",
-                ));
-            }
-        }
-        let installed_before = marked || existing == Existing::InstalledBefore;
         for (name, _) in BUILT_IN_ROLES {
             match registrar.find_role(name, &guard, None).await {
                 // A database that reads `Editor` as `editor` hands that role back. The admin
                 // knows its roles by their exact names, so it can't take that one for its own.
                 Ok(found) if found.name != *name => return Err(respelled("role", &found.name, name)),
-                Ok(_) if installed_before => {}
+                Ok(_) if marked => {}
                 Ok(_) => theirs.roles.push((*name).to_owned()),
                 Err(error) if missing(&error) => {
                     registrar.create_role(name, &guard, None).await?;
@@ -214,7 +166,7 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
             // Every install gives the Administrator role every capability, and the Roles screen
             // can't take one away. A permission it doesn't hold was not made by an install.
             let ours = new
-                || (installed_before
+                || (marked
                     && registrar
                         .role(&administrator)
                         .await?
@@ -271,10 +223,6 @@ async fn run(
     /// admin's own, and give them the admin's capabilities.
     #[arg(long)]
     adopt_existing: bool,
-    /// The roles and capabilities that are there are the admin's, from a version that left no
-    /// mark of its install. Leave them as they are.
-    #[arg(long)]
-    installed_before: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
     if !db::default_connection()?.schema().has_table(Role::META.table).await? {
@@ -283,15 +231,10 @@ async fn run(
              `spatie_permission::migrate(tx)`, run `migrate`, then run this again.",
         ));
     }
-    let existing = match (adopt_existing, installed_before) {
-        (true, true) => {
-            return Err(laravel::Error::msg(
-                "`--adopt-existing` and `--installed-before` say opposite things about what is there. Use one.",
-            ));
-        }
-        (true, false) => Existing::Adopt,
-        (false, true) => Existing::InstalledBefore,
-        (false, false) => Existing::Refuse,
+    let existing = if adopt_existing {
+        Existing::Adopt
+    } else {
+        Existing::Refuse
     };
     let installed = install_with(existing).await?;
     console.success(format!(

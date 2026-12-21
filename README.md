@@ -124,11 +124,10 @@ capabilities, and whoever holds such a permission would be let in by it. Rename 
 `admin:install --adopt-existing` when their holders are meant to have them.
 
 The installer knows what it made by a mark it leaves: a permission named `otwdesign_admin_installed`, which nobody
-holds and no screen shows. An application that installed a version from before this mark runs
-`admin:install --installed-before` once: it leaves every role and capability as it is, what the Roles screen
-changed since included, and leaves the mark. It is taken only where the tables look like an earlier install: the
-five roles are there and the Administrator role can enter the admin. (`--adopt-existing` is for roles and
-permissions that were the application's own: it gives them the admin's capabilities, as a first install does.)
+holds and no screen shows. Without the mark, nothing in the tables can say whose a role is: an application can
+have every role and permission an install makes. So there is no flag that takes them for an earlier install's.
+`--adopt-existing` is the one way to use what is there, and it gives each capability to the roles it is registered
+for, as a first install does: look over the Roles screen afterwards.
 
 After an install, a permission that the Administrator role holds is the admin's. Give that role nothing of the
 application's own that might one day be a capability's name.
@@ -198,8 +197,10 @@ to people who may do anything to any user.
   before this was added, is taken as it is.
 - The forms of both screens, and every change they make, ask for your password again when you haven't typed it in
   the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
-  no role. A right password is always taken. A wrong one is counted against the person for an hour, in whatever
-  session it is typed, and past the fourth it ends the session it came from, remember cookie included.
+  no role. A password typed there is a try at the account's password like one typed at the sign-in page, and is
+  counted with those: five a minute for an account from one client, each counted before it is looked at, so tries
+  sent together are five looked at and not more. A session gives whoever holds it no guesses the sign-in page
+  doesn't give everyone, and nobody is signed out for wrong ones.
   `ADMIN_CONFIRM_PASSWORD=false` switches all of this off, for an application whose users sign in without a
   password.
 - A new user holds the role chosen for them and nothing else, in any guard.
@@ -242,13 +243,22 @@ it is. It reads and changes the signed-in user's own account and nothing else: n
 user. The form is drawn from the user the request already carries, so the page runs no query of its own.
 
 A new password takes the current one, typed on the same form: this screen is everyone's, and a new password makes
-whoever sets it the account's owner for good, so a session alone doesn't set one. A wrong current password counts
-with the wrong ones typed at the confirmation. A new password ends the sessions the old one opened, remembered
-browsers included, and the person who set it stays signed in.
+whoever sets it the account's owner for good, so a session alone doesn't set one. A current password typed there
+is a try at the account's password, counted with the sign-in page's and the confirmation's. It is compared with
+the one stored and held to no other rule. A new password ends the sessions the old one opened, remembered
+browsers included, and the person who set it stays signed in, as the account that save wrote. Someone whose
+connection drops while their new password is being saved is signed out with everyone else, and signs in with the
+new one.
 
-A password reset is how a session is taken from someone who shouldn't hold it. A change that was already on its
-way when the account's password was reset, on Profile or by a manager on Users and Roles, finds the account is no
-longer the one it was let in as, and changes nothing.
+A password reset is how a session is taken from someone who shouldn't hold it. A change that reaches an account
+after its password was reset, on Profile or by a manager on Users and Roles, finds the account is no longer the
+one it was let in as, and changes nothing. A manager's change holds the manager's own row while it is made, so a
+reset of their own password comes before the change, which is then refused, or after it. A reset is the one thing
+that is looked for: a change that was let in and then waits is still made after its session signed out, and a
+person's own Profile save after their role was taken away.
+
+An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
+from changing them too: the form is drawn, and a save says that nothing was saved.
 
 A name is for people to read. Two users may carry the same one, and a person may give themselves any: the address
 beside it in the list is what says who someone is.
@@ -381,12 +391,17 @@ one, and a client that picks a new address for each try, as most can on IPv6, is
 matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
-client that hangs up while its save is on its way stops neither. A resource of your own is stopped where it
-stands when its client leaves, as any handler is: what must follow a write goes into the same transaction.
+client that hangs up while its save is on its way stops neither. It waits eight seconds at most for a lock someone
+else holds; past that it has changed nothing, says so with a `503`, and is not made later. The line is written
+after the change is kept, by the process that made it: a process killed between the two leaves a change without
+its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
+leaves, as any handler is: what must follow a write goes into the same transaction.
 
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
-lets a visitor choose the address they are counted under. Until a proxy is named, every visitor arrives from the
+lets a visitor choose the address they are counted under. The proxy itself must write the visitor's address at the
+end of the forwarded list, as proxies do: one that passes on a list a visitor sent, unchanged, lets that visitor
+choose too. Until a proxy is named, every visitor arrives from the
 proxy's own address and is one client: five wrong passwords for an address by anyone keep its owner out for that
 minute. The admin says so in the log the first time a sign-in comes from a loopback, private or carrier address.
 The scheme comes from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for
@@ -394,8 +409,9 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else, a `405` for a wrong method on one of the admin's addresses included. The framework answers
-a change sent to a page that isn't there itself, and a wrong method on a page an application added with `routes`.
+files and nothing else. The framework answers three things itself, with a bare status and none of these headers: a
+change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
+a page an application added with `routes`), and so tells a guest that an address exists under some other method.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
@@ -544,6 +560,8 @@ The fingerprint goes to the browser, and it is a plain hash, not a secret: whoev
 it for as long as they like. So it is made only of what that person's form shows, which `shown` gives: the fields
 `fields` gave them, and nothing for a password. `find` may hand back more than that. The other side of it: a change
 to a value a person isn't shown, a password included, doesn't make their open form an old one.
+A save that carries no fingerprint, or an empty one, is taken as it is: a script, or a page loaded before this was
+added. The admin's own page always sends one.
 
 Register it where the menu is filled:
 
@@ -651,10 +669,12 @@ E2E_PASSWORD='<a password you choose>' ./e2e/serve.sh
 ```
 
 Then open http://127.0.0.1:8765/admin and sign in as `admin@example.test` with that password. The script empties
-the database it runs on. So it runs on its own SQLite file, or on a database named `admin_e2e` that
-`E2E_DATABASE_URL` names (`scheme://user@host:port/admin_e2e`, with nothing after the name), and on nothing else.
-It starts the application in a folder of its own, `e2e/.run`, with settings it writes there and none of the
-shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped.
+the database it runs on. So it runs on its own SQLite file, or, with `E2E_DATABASE` set to `postgres`, `mysql` or
+`mariadb`, on the database named `admin_e2e` on that server of `tests/databases.yml`, and on nothing else: it takes
+no address. It starts the application in a folder of its own, `e2e/.run`, with settings it writes there and none
+of the shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped.
+`./test-all.sh` starts, empties and removes the containers of the Compose project `admin-tests`, on whichever
+Docker engine the `docker` command talks to.
 
 ## License
 

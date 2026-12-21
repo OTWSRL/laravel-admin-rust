@@ -7,14 +7,16 @@
 //! ([`Resource::confirms_password`](crate::Resource::confirms_password)) shows its forms and
 //! takes its changes only from someone who typed their password a short while ago.
 
+use std::net::IpAddr;
+
 use laravel::auth::Auth;
 use laravel::hash::Password;
-use laravel::inertia::{self, Inertia, Page};
+use laravel::inertia::{self, Page};
 use laravel::prelude::*;
-use laravel::rate_limit::{self, Limit};
-use laravel::validation::{InvalidInput, Valid};
+use laravel::rate_limit;
+use laravel::validation::{InvalidInput, ValidRequest};
 
-use crate::http::{inside_admin, leave, settings};
+use crate::http::{TOO_MANY, inside_admin, password_try, settings};
 use crate::resource::AnyResource;
 use crate::user::AdminUser;
 
@@ -26,12 +28,6 @@ const BACK: &str = "admin.confirm.back";
 
 /// How long a typed password counts, in seconds.
 pub(crate) const LASTS: i64 = 15 * 60;
-
-/// How many wrong passwords one person may type in an hour, in whatever sessions, before a wrong
-/// one ends the session it is typed in. Whoever types that many doesn't know the password. The
-/// count is the person's and not the session's: a copied cookie that opens session after session
-/// gets these and no more.
-const WRONG_TRIES: u32 = 4;
 
 fn now() -> i64 {
     laravel::now().timestamp().as_second()
@@ -113,38 +109,35 @@ pub(crate) const WRONG: &str = "That isn't your password.";
 
 /// What a password the signed-in person typed turned out to be.
 pub(crate) enum Typed {
-    /// Theirs. The count of wrong ones starts again.
+    /// Theirs.
     Right,
-    /// Not theirs, and counted.
+    /// Not theirs.
     Wrong,
-    /// Not theirs, and one more than a person gets in an hour: the session it came from ends.
-    OneTooMany,
+    /// Not looked at: this client has had its tries at this account's password for now.
+    TooMany,
 }
 
 /// Judges a password the signed-in person typed as their own, at the confirmation or wherever
-/// else it is asked for, and counts a wrong one against the person. There is one count for all
-/// of those places, so that none of them is a second set of guesses.
-pub(crate) async fn typed_password<U: AdminUser>(auth: &Auth<U>, password: &Password) -> laravel::Result<Typed> {
+/// else it is asked for. It is a try at the account's password like one at the sign-in page, and
+/// is counted with those, before it is looked at ([`password_try`]): whoever holds a session
+/// without its password has the guesses everyone has, and no more.
+pub(crate) async fn typed_password<U: AdminUser>(
+    auth: &Auth<U>,
+    address: IpAddr,
+    password: &Password,
+) -> laravel::Result<Typed> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(403);
     };
-    let id = user.auth_id().to_string();
-    let wrong = format!("admin-confirm-wrong:{id}");
+    let Ok(tries) = password_try(&user.admin_email(), address).await? else {
+        return Ok(Typed::TooMany);
+    };
     if auth.check_password(password).await? {
-        // Only wrong tries are held against someone.
-        rate_limit::clear(&wrong).await?;
+        rate_limit::clear(&tries).await?;
         return Ok(Typed::Right);
     }
-    // Counted in one step, so wrong passwords sent together are each counted.
-    if rate_limit::attempt(&wrong, Limit::per_hour(WRONG_TRIES))
-        .await?
-        .is_err()
-    {
-        tracing::warn!(user = id, "Admin: wrong passwords ended the session they were typed in");
-        return Ok(Typed::OneTooMany);
-    }
     tracing::warn!(
-        user = id,
+        user = %user.auth_id().to_string(),
         "Admin: a wrong password was typed where the person's own was asked for"
     );
 
@@ -157,27 +150,21 @@ fn refused(message: &str) -> laravel::Error {
 
 /// `POST {admin}/confirm`: checks the password and goes back to the page that asked.
 ///
-/// A right password is always taken, so nobody else's wrong tries keep its owner out. A wrong one
-/// is counted against the person for an hour, and past the fourth it ends the session it came
-/// from, remember cookie included: the person signs in again, with sign-in's own limits.
+/// A try here is a try at the sign-in page: the same count, the same answer when it is used up.
 pub async fn confirm<U: AdminUser>(
     auth: Auth<U>,
-    inertia: Inertia,
     session: Session,
-    form: Valid<Confirm>,
+    form: ValidRequest<Confirm>,
 ) -> laravel::Result<Response> {
     let settings = settings();
     if !settings.confirm_password {
         laravel::abort!(404);
     }
-    match typed_password(&auth, &form.password).await? {
+    let (form, request) = form.into_parts();
+    match typed_password(&auth, request.ip(), &form.password).await? {
         Typed::Right => {}
         Typed::Wrong => return Err(refused(WRONG)),
-        Typed::OneTooMany => {
-            auth.logout().await?;
-            inertia.clear_history();
-            return leave(&settings.sign_in());
-        }
+        Typed::TooMany => return Err(refused(TOO_MANY)),
     }
     typed_now(&session);
     let back = session

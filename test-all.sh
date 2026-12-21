@@ -10,11 +10,30 @@ cd "$(dirname "$0")"
 
 step() { printf '\n== %s\n' "$1"; }
 
-DATABASES="docker compose -f tests/databases.yml"
+# The project and the file are named here, and what a shell may have set for either is put
+# aside: this script starts, empties and removes containers, and they are these and no others.
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES
+DATABASES="docker compose -p admin-tests -f tests/databases.yml"
 # name | the tests' and the browser tests' databases | a command that runs one SQL statement
 SERVERS='postgres|postgres://postgres@127.0.0.1:54339|docker exec admin-tests-postgres-1 psql -U postgres -At -d admin_e2e -c
 mysql|mysql://root@127.0.0.1:33069|docker exec admin-tests-mysql-1 mysql -uroot -N -B admin_e2e -e
 mariadb|mariadb://root@127.0.0.1:33079|docker exec admin-tests-mariadb-1 mariadb -uroot -N -B admin_e2e -e'
+
+step "The start script takes a server's name and no address"
+# It empties the database it runs on. Each of these must be refused before anything is built or run.
+for asked in 'postgres://postgres@127.0.0.1:54339/admin_e2e' 'mysql${E2E_PASSWORD}' 'sqlite ' 'POSTGRES' '/admin_e2e' "$(printf 'mysql\nDB_DATABASE=x')"; do
+    if said=$(E2E_DATABASE="$asked" E2E_PASSWORD='/precious?x=' ./e2e/serve.sh 2>&1); then
+        echo "e2e/serve.sh ran with E2E_DATABASE=$asked" >&2
+        exit 1
+    fi
+    case "$said" in
+        "E2E_DATABASE is one of sqlite, postgres, mysql or mariadb"*) ;;
+        *)
+            echo "e2e/serve.sh was not stopped by its own rule for E2E_DATABASE=$asked: $said" >&2
+            exit 1
+            ;;
+    esac
+done
 
 step "Frontend: install, types, build"
 npm ci --no-audit --no-fund
@@ -92,7 +111,7 @@ npx playwright test
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 while IFS='|' read -r name url sql <&3; do
     step "Browser tests on $name"
-    E2E_DATABASE_URL="$url/admin_e2e" npx playwright test
+    E2E_DATABASE="$name" npx playwright test
 
     step "Two administrators at once on $name"
     if ! port_is_free; then
@@ -103,7 +122,7 @@ while IFS='|' read -r name url sql <&3; do
     # kept out of e2e/.run, which the application's start empties.
     mkdir -p target
     log="$PWD/target/e2e-serve.log"
-    E2E_DATABASE_URL="$url/admin_e2e" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>"$log" &
+    E2E_DATABASE="$name" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>"$log" &
     site=$!
     tries=0
     until curl -s -o /dev/null http://127.0.0.1:8765/admin/login; do

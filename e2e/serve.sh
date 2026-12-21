@@ -1,45 +1,47 @@
 #!/bin/sh
 # Starts the host application for the browser tests, with a fresh database and its test accounts.
 #
-# It empties the database it runs on. So it runs on one of two and no other: its own SQLite file,
-# or a database named admin_e2e on the server that E2E_DATABASE_URL names, such as
-# mysql://root@127.0.0.1:33069/admin_e2e.
+# It empties the database it runs on. So where it runs is not something it can be told: it runs
+# on its own SQLite file, or, with E2E_DATABASE set to postgres, mysql or mariadb, on the
+# database named admin_e2e on that server of tests/databases.yml, at the address written below.
+# No address is taken from the shell. Four earlier versions took one and checked it, and each
+# check was talked past.
 #
-# Nothing else decides where the tables are dropped. The application reads its settings from the
-# shell and from a .env file in the folder it is started in, so it is started in a folder of this
-# script's own (e2e/.run) with a .env this script writes, and with none of the shell's variables.
-# site/.env, which a developer may have pointed anywhere, is never read.
+# Nothing else decides where the tables are dropped either. The application reads its settings
+# from the shell and from a .env file in the folder it is started in, so it is started in a
+# folder of this script's own (e2e/.run), with a .env made of the lines below and nothing of the
+# shell's in it, and with none of the shell's variables. site/.env, which a developer may have
+# pointed anywhere, is never read.
 set -eu
+# A shell that sets these would send `cd` and the build somewhere else.
+unset CDPATH CARGO_BUILD_TARGET
 cd "$(dirname "$0")"
 here=$(pwd)
 run="$here/.run"
 
-if [ -n "${E2E_DATABASE_URL:-}" ]; then
-    # scheme://who@where/admin_e2e and nothing after it: a name check that a query string or a
-    # second path could talk its way past is no check.
-    rest="${E2E_DATABASE_URL#*://}"
-    # Nor a space, a line break or any other character that isn't printed: the address is written
-    # into a settings file, where a line break would start a setting of its own.
-    case "$E2E_DATABASE_URL" in
-        *"?"* | *"#"* | *[![:graph:]]*) rest= ;;
-    esac
-    case "$rest" in
-        */*/* | "") name= ;;
-        */admin_e2e) name=admin_e2e ;;
-        *) name= ;;
-    esac
-    if [ "$name" != admin_e2e ] || [ "$rest" = "$E2E_DATABASE_URL" ]; then
-        echo "E2E_DATABASE_URL must be scheme://user@host:port/admin_e2e, with nothing after the name." >&2
-        echo "This script empties its database, so it only runs on one named admin_e2e." >&2
+case "${E2E_DATABASE:-sqlite}" in
+    sqlite)
+        connection=sqlite
+        url="sqlite://storage/app/e2e.sqlite?mode=rwc"
+        ;;
+    postgres)
+        connection=postgres
+        url="postgres://postgres@127.0.0.1:54339/admin_e2e"
+        ;;
+    mysql)
+        connection=mysql
+        url="mysql://root@127.0.0.1:33069/admin_e2e"
+        ;;
+    mariadb)
+        connection=mariadb
+        url="mariadb://root@127.0.0.1:33079/admin_e2e"
+        ;;
+    *)
+        echo "E2E_DATABASE is one of sqlite, postgres, mysql or mariadb: the servers of tests/databases.yml." >&2
+        echo "This script empties its database, so it takes no address of anyone's choosing." >&2
         exit 1
-    fi
-    url="$E2E_DATABASE_URL"
-    # The URL's scheme is the connection's name.
-    connection="${E2E_DATABASE_URL%%://*}"
-else
-    url="sqlite://storage/app/e2e.sqlite?mode=rwc"
-    connection=sqlite
-fi
+        ;;
+esac
 
 (cd ../site && cargo build -p admin-site)
 # Where cargo put it: the repository's own target folder, unless the shell names another.

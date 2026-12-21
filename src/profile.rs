@@ -22,10 +22,10 @@ use laravel::hash::Password;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
-use crate::access::{password_mark, to_the_end};
+use crate::access::{lock_wait, password_mark, to_the_end};
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
-use crate::http::{NOTICE, leave, settings};
+use crate::http::{NOTICE, TOO_MANY, settings};
 use crate::resource::{self, Field, FieldKind, Invalid, Notice, Values, fingerprint};
 use crate::user::{AdminUser, UserChanges};
 use crate::users;
@@ -112,13 +112,17 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
 }
 
 /// What a save found once it had read the account again.
-enum Saved {
+enum Saved<U> {
     Done {
-        password: bool,
+        /// The account as this save wrote it, when it set a new password: read in the same
+        /// transaction, with the row still held, for the session to be signed in as.
+        with_new_password: Option<U>,
     },
     Stale,
     /// The account's password is no longer the one this request was let in with.
     Evicted,
+    /// The application keeps this account out of the users the admin changes.
+    NotTheAdmins,
 }
 
 /// `PUT {admin}/profile`: saves the person's own name and password.
@@ -138,7 +142,20 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     };
     let seen = sent.seen.filter(|seen| !seen.is_empty());
     let fields = fields();
-    let values = match form::clean(&fields, sent.values.unwrap_or_default(), false, Some(&shown(&me))) {
+    let mut sent = sent.values.unwrap_or_default();
+    // The current password is read as it was typed and held to no rule for new ones: it is only
+    // ever compared with the one stored, which an application may have set by rules of its own.
+    let current = match sent.remove(CURRENT).flatten().filter(|typed| !typed.is_empty()) {
+        Some(typed) => match serde_json::from_str::<String>(&typed) {
+            Ok(current) => current,
+            Err(_) => {
+                let unread = Invalid::field(CURRENT, "Current password can't be read. Type it again.");
+                return Ok(form::refuse(path, &unread).into_response());
+            }
+        },
+        None => String::new(),
+    };
+    let values = match form::clean(&fields, sent, false, Some(&shown(&me))) {
         Ok(values) => values,
         Err(invalid) => return Ok(form::refuse(path, &invalid).into_response()),
     };
@@ -146,29 +163,24 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
         Ok(password) => password,
         Err(invalid) => return Ok(form::refuse(path, &invalid).into_response()),
     };
-    // A new password takes the current one, judged here, before anything is locked: a wrong one
-    // is counted with the wrong ones typed at the confirmation, and ends the session as there.
+    // A new password takes the current one, judged here, before anything is locked. It is a try
+    // at the account's password like any other, counted with sign-in's before it is looked at.
     if password.is_some() {
-        let current = values.get(CURRENT).map(String::as_str).unwrap_or_default();
         if current.is_empty() {
             let needed = Invalid::field(CURRENT, "Type your current password to set a new one.");
             return Ok(form::refuse(path, &needed).into_response());
         }
-        match confirm::typed_password(&auth, &Password::from(current)).await? {
-            Typed::Right => {}
-            Typed::Wrong => {
-                return Ok(form::refuse(path, &Invalid::field(CURRENT, confirm::WRONG)).into_response());
-            }
-            Typed::OneTooMany => {
-                auth.logout().await?;
-                inertia::clear_history()?;
-                return leave(&settings().sign_in());
-            }
+        let refusal = match confirm::typed_password(&auth, request.ip(), &Password::from(current)).await? {
+            Typed::Right => None,
+            Typed::Wrong => Some(confirm::WRONG),
+            Typed::TooMany => Some(TOO_MANY),
+        };
+        if let Some(refusal) = refusal {
+            return Ok(form::refuse(path, &Invalid::field(CURRENT, refusal)).into_response());
         }
     }
 
-    let id = me.auth_id().to_string();
-    let actor = id.clone();
+    let actor = me.auth_id().to_string();
     let saved = to_the_end(async move {
         let saved = db::transaction(async |_| {
             // The account as it is now, among the users the admin edits, and held: a manager's
@@ -176,9 +188,9 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             // reading what the other wrote. Only this account's row is held, not the lock every
             // change to users and roles takes: someone who may only enter the admin doesn't get to
             // make every manager wait.
-            let own = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
-            let Some(user) = own.first().await? else {
-                laravel::abort!(403);
+            let own = || U::admin_users().filter(U::META.key.eq(key.clone()));
+            let Some(user) = lock_wait(own().lock_for_update().first()).await? else {
+                return Ok(Saved::NotTheAdmins);
             };
             // A password reset is how a session is taken from whoever holds it. A save that was let
             // in before the reset and reads the account after it comes from such a session, and
@@ -194,48 +206,52 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             {
                 return Ok(Saved::Stale);
             }
-            let done = Saved::Done {
-                password: password.is_some(),
-            };
             // The address stays the one that is stored.
             let email = user.admin_email();
+            let new_password = password.is_some();
             user.admin_update(UserChanges {
                 name: users::name(&values),
                 email,
                 password: password.clone(),
             })
             .await?;
+            // The account as it was just written, read while its row is still held. The session
+            // is signed in as this and as nothing read later: a reset that lands after this
+            // save must find a session opened by this save's password, and end it.
+            let with_new_password = if new_password { own().first().await? } else { None };
 
-            Ok(done)
+            Ok(Saved::Done { with_new_password })
         })
         .await?;
         // Said once the change is kept, and by the task that made it: the framework stops a
         // handler when its client leaves, and a change must not be left without its record.
-        if let Saved::Done { password } = &saved {
-            tracing::info!(user = %actor, password_changed = *password, "Admin: a user changed their own profile");
+        if let Saved::Done { with_new_password } = &saved {
+            tracing::info!(
+                user = %actor,
+                password_changed = with_new_password.is_some(),
+                "Admin: a user changed their own profile"
+            );
         }
 
         Ok(saved)
     })
     .await?;
 
-    let password_changed = match saved {
-        Saved::Done { password } => password,
+    let with_new_password = match saved {
+        Saved::Done { with_new_password } => with_new_password,
         Saved::Stale => return Ok(form::changed_since(&request, "Profile", path)?.into_response()),
         Saved::Evicted => laravel::abort!(403),
+        Saved::NotTheAdmins => {
+            let kept_out = "Your account isn't one this admin changes, so nothing was saved.";
+            request.session()?.flash(NOTICE, Notice::error(kept_out));
+            return Ok(Redirect::to(path).into_response());
+        }
     };
-    if password_changed {
-        // A new password ends every session the old one opened, this one among them. The person
-        // who just set it stays signed in, in a session opened by the new one.
-        let user = match users::key::<U>(&id) {
-            Some(key) => U::admin_users().filter(U::META.key.eq(key)).first().await?,
-            None => None,
-        };
-        let Some(user) = user else {
-            laravel::abort!(403);
-        };
-        // What the session holds stays with it, the time the password was last typed included.
-        auth.login(&user).await?;
+    // A new password ends every session the old one opened, this one among them. The person who
+    // just set it stays signed in, in a session opened by the new one. What the session holds
+    // stays with it, the time the password was last typed included.
+    if let Some(written) = with_new_password {
+        auth.login(&written).await?;
     }
     request.session()?.flash(NOTICE, Notice::success("Profile updated."));
 

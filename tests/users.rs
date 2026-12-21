@@ -1325,5 +1325,28 @@ async fn a_user_type_that_says_the_least_gets_a_plain_list_of_the_users_it_names
     assert_eq!(asked["props"]["shown"]["s"], "");
     assert_eq!(asked["props"]["shown"]["orderby"], Value::Null);
 
+    // Nor does her own Profile change her: she may enter, the form is drawn, and a save is told
+    // that nothing was saved, in words and not by a bare refusal.
+    let eve = Member::query().filter(Member::name.eq("Eve")).first().await?;
+    eve.expect("she is there").assign_role(ADMINISTRATOR).await?;
+    let hers = sign_in(&app, "eve@example.test").await;
+    visit(&app, &hers, "/admin/profile").await;
+    let saved = app
+        .put("/admin/profile")
+        .with_cookies_from(&hers)
+        .form([("values[name]", "Evil"), ("values[password]", "")])
+        .await;
+    saved.assert_redirect_to("/admin/profile");
+    let page = visit(&app, &saved, "/admin/profile").await;
+    assert_eq!(
+        page["props"]["admin"]["notice"],
+        serde_json::json!({
+            "kind": "error",
+            "message": "Your account isn't one this admin changes, so nothing was saved.",
+        })
+    );
+    let eve = Member::query().filter(Member::name.eq("Eve")).first().await?;
+    assert!(eve.is_some(), "her name is as it was");
+
     Ok(())
 }

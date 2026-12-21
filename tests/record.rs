@@ -128,13 +128,14 @@ async fn line_after(what: &str, changed: impl AsyncFn() -> laravel::Result<bool>
 /// many saves were made and how many were cut.
 async fn cut_everywhere(
     what: &str,
+    tag: &str,
     send: impl Fn(String) -> laravel::testing::TestRequest,
     holds: impl AsyncFn(String) -> laravel::Result<bool>,
 ) -> laravel::Result<(usize, usize)> {
     let (mut made, mut left) = (0, 0);
     for waits in 0..400 {
         // A name no other save here gives, so that it says this save was made.
-        let name = format!("{}-{waits}", what.split_whitespace().nth(1).unwrap_or("cut"));
+        let name = format!("{tag}-{waits}");
         let answered = cut_after(waits, send(name.clone()).into_future()).await.is_some();
         let (changed, lines) = line_after(what, async || holds(name.clone()).await).await?;
         assert_eq!(
@@ -151,6 +152,9 @@ async fn cut_everywhere(
     }
     panic!("the save was never answered ({what})");
 }
+
+/// How many users and roles are made to be deleted, one for each cut of a deletion.
+const SPARE: usize = 60;
 
 /// One test for the whole file: the log is the process's, and lines are told apart by when they
 /// were written.
@@ -236,6 +240,25 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
     assert_eq!(line.len(), 1, "{line:?}");
     assert!(line[0].contains(&by_ada) && line[0].contains("given=1"), "{line:?}");
 
+    role_with("temporary", &["access_admin"]).await?;
+    let temporary = laravel::resolve::<spatie_permission::PermissionRegistrar>()
+        .await?
+        .find_role("temporary", "web", None)
+        .await?
+        .id;
+    logged("");
+    app.post("/admin/roles/bulk")
+        .with_cookies_from(&adas)
+        .form([("action", "delete".to_owned()), ("ids[]", temporary.to_string())])
+        .await
+        .assert_redirect();
+    let line = logged("a role was deleted");
+    assert_eq!(line.len(), 1, "{line:?}");
+    assert!(
+        line[0].contains(&by_ada) && line[0].contains(&format!("role={temporary} ")),
+        "{line:?}"
+    );
+
     app.put("/admin/profile")
         .with_cookies_from(&bobs)
         .form([("values[name]", "Bobby"), ("values[password]", "")])
@@ -254,6 +277,7 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
     }
     let own = cut_everywhere(
         "changed their own profile",
+        "own",
         |name| {
             app.put("/admin/profile")
                 .with_cookies_from(&bobs)
@@ -264,6 +288,7 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
     .await?;
     let user = cut_everywhere(
         "a user was changed",
+        "renamed",
         |name| {
             app.put(format!("/admin/users/{}/edit", bob.id))
                 .with_cookies_from(&adas)
@@ -274,6 +299,7 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
     .await?;
     let role = cut_everywhere(
         "a role was changed",
+        "changed",
         |name| {
             app.put(&roles)
                 .with_cookies_from(&adas)
@@ -282,9 +308,76 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
         async |name| Ok(held_by_role(&name).await.is_ok()),
     )
     .await?;
+    let user_added = cut_everywhere(
+        "a user was added",
+        "added",
+        |name| {
+            let email = format!("{name}@example.test");
+            app.post("/admin/users").with_cookies_from(&adas).form(user_form(
+                &name,
+                &email,
+                "a password for them",
+                EDITOR,
+            ))
+        },
+        async |name| Ok(Account::query().filter(Account::name.eq(name)).first().await?.is_some()),
+    )
+    .await?;
+    let role_added = cut_everywhere(
+        "a role was added",
+        "made",
+        |name| {
+            app.post("/admin/roles")
+                .with_cookies_from(&adas)
+                .form([("values[name]", name), ("values[can_access_admin]", "1".to_owned())])
+        },
+        async |name| Ok(held_by_role(&name).await.is_ok()),
+    )
+    .await?;
+    // Something to delete for each cut: the sweep ends long before these run out.
+    let registrar = laravel::resolve::<spatie_permission::PermissionRegistrar>().await?;
+    let mut going = std::collections::BTreeMap::new();
+    for number in 0..SPARE {
+        let (user, role) = (format!("leaving-{number}"), format!("going-{number}"));
+        let account = account_as(&user, EDITOR).await?;
+        role_with(&role, &["access_admin"]).await?;
+        going.insert(user, account.id);
+        going.insert(role.clone(), registrar.find_role(role.as_str(), "web", None).await?.id);
+    }
+    logged("");
+    let user_deleted = cut_everywhere(
+        "a user was deleted",
+        "leaving",
+        |name| {
+            app.post("/admin/users/bulk")
+                .with_cookies_from(&adas)
+                .form([("action", "delete".to_owned()), ("ids[]", going[&name].to_string())])
+        },
+        async |name| Ok(Account::query().find(going[&name]).await?.is_none()),
+    )
+    .await?;
+    let role_deleted = cut_everywhere(
+        "a role was deleted",
+        "going",
+        |name| {
+            app.post("/admin/roles/bulk")
+                .with_cookies_from(&adas)
+                .form([("action", "delete".to_owned()), ("ids[]", going[&name].to_string())])
+        },
+        async |name| Ok(held_by_role(&name).await.is_err()),
+    )
+    .await?;
     // The saves were cut, and some of the cut ones were made all the same: the ones a client
     // could otherwise have made without a line.
-    for (what, (made, left)) in [("profile", own), ("user", user), ("role", role)] {
+    for (what, (made, left)) in [
+        ("profile", own),
+        ("user", user),
+        ("role", role),
+        ("user added", user_added),
+        ("role added", role_added),
+        ("user deleted", user_deleted),
+        ("role deleted", role_deleted),
+    ] {
         assert!(left > 2, "{what}: {left} saves were cut");
         assert!(made > 1, "{what}: {made} saves were made, one of them the answered one");
     }

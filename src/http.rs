@@ -44,7 +44,7 @@ const MAX_INTENDED: usize = 512;
 const ACCOUNT_TRIES: u32 = 5;
 
 /// What a sign-in over either limit is told.
-const TOO_MANY: &str = "Too many login attempts. Please try again in a minute.";
+pub(crate) const TOO_MANY: &str = "Too many login attempts. Please try again in a minute.";
 
 /// The header that tells the admin's page to load an address afresh.
 const INERTIA_LOCATION: &str = "x-inertia-location";
@@ -361,6 +361,28 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
+/// Takes one of the tries a client has at the password of the account that signs in by `login`,
+/// before the password is looked at. There is one count, for the sign-in page and for every place
+/// a signed-in person is asked for their password again: a session gives nobody more guesses at
+/// its account's password than the sign-in page gives everyone. Taken first, a try is counted
+/// whether or not others arrive beside it, so a thousand sent together are five looked at.
+///
+/// `Ok` carries the count's name, for [`rate_limit::clear`] once the password was right. `Err`
+/// says how long until there is a try again.
+pub(crate) async fn password_try(login: &str, address: IpAddr) -> laravel::Result<Result<String, ExactDuration>> {
+    let client = client(address);
+    let key = format!("admin-login:{}|{client}", login.to_lowercase());
+    let tries = within(
+        &key,
+        Limit::per_minute(ACCOUNT_TRIES),
+        &client,
+        "Admin: too many tries at one account's password from this client",
+    )
+    .await?;
+
+    Ok(tries.map(|()| key))
+}
+
 /// Counts a try against `limit`. Over it, the refusal is logged once a minute for the client,
 /// so a client that keeps trying can't fill the log.
 async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::Result<Result<(), ExactDuration>> {
@@ -487,23 +509,18 @@ pub async fn login<U: AdminUser>(
         return Err(refused::<U>(REFUSED));
     }
     let login = stored_spelling::<U>(&form.email).await?;
-    let key = format!("admin-login:{}|{client}", login.to_lowercase());
-    let tries = within(
-        &key,
-        Limit::per_minute(ACCOUNT_TRIES),
-        &client,
-        "Admin sign-in refused: too many tries on one address from this client",
-    )
-    .await?;
-    if let Err(retry_after) = tries {
-        emit(LoginThrottled {
-            login,
-            ip: address,
-            retry_after,
-        })
-        .await;
-        return Err(refused::<U>(TOO_MANY));
-    }
+    let key = match password_try(&login, address).await? {
+        Ok(key) => key,
+        Err(retry_after) => {
+            emit(LoginThrottled {
+                login,
+                ip: address,
+                retry_after,
+            })
+            .await;
+            return Err(refused::<U>(TOO_MANY));
+        }
+    };
 
     emit(AttemptingLogin {
         login: login.clone(),
@@ -555,12 +572,6 @@ pub async fn logout<U: AdminUser>(auth: Auth<U>, inertia: Inertia) -> laravel::R
 /// `GET {admin}`: the dashboard.
 pub async fn dashboard() -> Page {
     inertia::render("Dashboard", ())
-}
-
-/// An address of the admin's, asked for in a way it isn't served. It is a route so that the
-/// answer passes the admin's middleware and carries its headers, like every other.
-pub async fn wrong_method() -> laravel::Result<Response> {
-    laravel::abort!(405)
 }
 
 /// Any other page under the admin. It is a route so that the answer passes the admin's

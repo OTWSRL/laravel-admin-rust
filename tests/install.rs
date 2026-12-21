@@ -83,7 +83,7 @@ async fn roles_the_application_already_has_are_not_handed_the_admin(app: Applica
     let said = refused.to_string();
     assert!(said.contains("roles named `administrator`, `editor`, and"), "{said}");
     assert!(said.contains("--adopt-existing"), "{said}");
-    assert!(said.contains("--installed-before"), "{said}");
+    assert!(!said.contains("--installed-before"), "{said}");
 
     // Nothing was written: no role of the admin's, no capability, no grant.
     assert_eq!(rows().await?, before);
@@ -359,11 +359,12 @@ async fn after_an_install_a_permission_the_administrator_lacks_is_the_applicatio
     Ok(())
 }
 
-/// An application that installed a version of the admin from before the mark has the admin's
-/// roles and capabilities and no mark. Told so, the installer leaves all of it as it is, what
-/// the Roles screen changed since included, and leaves the mark.
+/// Without its mark, nothing in the tables says an install was made: an application can hold
+/// every role and permission an install makes. So nothing takes them for one. Tables that are a
+/// real install with the mark gone, and tables an application built to look like one, are
+/// refused alike, with nothing written, and no word on the command line says otherwise.
 #[laravel::test(app = create)]
-async fn an_install_from_before_the_mark_is_left_as_it_is(app: Application) -> laravel::Result<()> {
+async fn tables_without_the_mark_are_never_taken_for_an_install(app: Application) -> laravel::Result<()> {
     otwdesign_admin::install().await?;
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;
     // As the Roles screen does: subscribers may no longer enter.
@@ -380,42 +381,19 @@ async fn an_install_from_before_the_mark_is_left_as_it_is(app: Application) -> l
     registrar.forget_cached_permissions().await?;
     let before = rows().await?;
 
-    // Plainly asked, the installer can't tell, and says both ways on.
     let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
-    assert!(refused.to_string().contains("--installed-before"), "{refused}");
+    assert!(refused.downcast_ref::<AlreadyThere>().is_some(), "{refused}");
     assert_eq!(rows().await?, before);
-
-    assert_eq!(
-        otwdesign_admin::install_with(Existing::InstalledBefore).await?,
-        Installed::default()
-    );
-    let (roles, permissions, grants) = rows().await?;
-    assert_eq!(
-        (roles, permissions, grants),
-        (before.0, before.1 + 1, before.2),
-        "the mark and nothing else"
-    );
-    assert!(
-        !held_by_role(SUBSCRIBER).await?.contains(&ACCESS_ADMIN.to_owned()),
-        "what the Roles screen took away was given back"
-    );
-    assert_eq!(otwdesign_admin::install().await?, Installed::default());
-
-    // The console says the same, and won't take both words at once.
-    db::table("permissions")
-        .filter(db::col("name").eq(MARK))
-        .delete()
-        .await?;
-    registrar.forget_cached_permissions().await?;
     app.command("admin:install").await.assert_failed();
-    app.command("admin:install --adopt-existing --installed-before")
-        .await
-        .assert_failed();
-    app.command("admin:install --installed-before")
-        .await
-        .assert_successful();
+    // The flag there once was for this is no flag: the command doesn't run.
+    app.command("admin:install --installed-before").await.assert_failed();
+    assert_eq!(rows().await?, before);
     assert!(!held_by_role(SUBSCRIBER).await?.contains(&ACCESS_ADMIN.to_owned()));
-    app.command("admin:install").await.assert_successful();
+
+    // Adopting is the one way on, and it is a first install's giving: said so in the refusal.
+    assert!(refused.to_string().contains("as on a first install"), "{refused}");
+    app.command("admin:install --adopt-existing").await.assert_successful();
+    assert!(held_by_role(SUBSCRIBER).await?.contains(&ACCESS_ADMIN.to_owned()));
 
     Ok(())
 }
@@ -432,7 +410,7 @@ async fn a_permission_or_a_mark_under_another_spelling_is_never_taken_for_the_ad
     for respelled in ["Access_Admin", "OTWDESIGN_ADMIN_INSTALLED"] {
         registrar.find_or_create_permission(respelled, "web").await?;
         let before = rows().await?;
-        for existing in [Existing::Refuse, Existing::Adopt, Existing::InstalledBefore] {
+        for existing in [Existing::Refuse, Existing::Adopt] {
             let installed = otwdesign_admin::install_with(existing).await;
             if one_name {
                 let refused = installed.expect_err("installing went ahead");
@@ -447,56 +425,6 @@ async fn a_permission_or_a_mark_under_another_spelling_is_never_taken_for_the_ad
             .await?;
         registrar.forget_cached_permissions().await?;
     }
-
-    Ok(())
-}
-
-/// The refusal names two flags. The one for an earlier install, said of roles that are the
-/// application's own, changes nothing: the tables don't look like an install.
-#[laravel::test(app = create)]
-async fn the_word_for_an_earlier_install_is_not_taken_of_the_applications_own_roles(
-    app: Application,
-) -> laravel::Result<()> {
-    the_shops_own_roles().await?;
-    let before = rows().await?;
-
-    let refused = otwdesign_admin::install_with(Existing::InstalledBefore)
-        .await
-        .expect_err("installing went ahead");
-    assert!(refused.to_string().contains("this isn't one"), "{refused}");
-    assert!(refused.to_string().contains("--adopt-existing"), "{refused}");
-    assert_eq!(rows().await?, before);
-    assert_eq!(held_by_role(ADMINISTRATOR).await?, ["open_the_till"]);
-    app.command("admin:install --installed-before").await.assert_failed();
-    assert_eq!(rows().await?, before);
-
-    // All five names taken by the application, and still no install: its administrator can't
-    // enter the admin.
-    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-    for (name, _) in otwdesign_admin::capability::BUILT_IN_ROLES {
-        registrar.find_or_create_role(name, "web", None).await?;
-    }
-    let before = rows().await?;
-    let refused = otwdesign_admin::install_with(Existing::InstalledBefore)
-        .await
-        .expect_err("installing went ahead");
-    assert!(refused.to_string().contains("this isn't one"), "{refused}");
-    assert_eq!(rows().await?, before);
-
-    Ok(())
-}
-
-#[laravel::test(app = create)]
-async fn the_word_for_an_earlier_install_is_not_taken_of_a_clean_application(_app: Application) -> laravel::Result<()> {
-    let before = rows().await?;
-
-    let refused = otwdesign_admin::install_with(Existing::InstalledBefore)
-        .await
-        .expect_err("installing went ahead");
-    assert!(refused.to_string().contains("this isn't one"), "{refused}");
-    assert_eq!(rows().await?, before);
-    // The plain install is the one for it.
-    assert_eq!(otwdesign_admin::install().await?.roles, 5);
 
     Ok(())
 }

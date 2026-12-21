@@ -9,7 +9,7 @@ use laravel::prelude::Request;
 use serde_json::Value;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, lock_management, manager_now, registrar, to_the_end};
+use crate::access::{Access, lock_management, lock_wait, manager_now, registrar, to_the_end};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
@@ -139,9 +139,13 @@ async fn found<U: AdminUser>(id: &str, hold: bool) -> laravel::Result<Option<Per
         return Ok(None);
     };
     let user = U::admin_users().filter(U::META.key.eq(key));
-    let user = if hold { user.lock_for_update() } else { user };
+    let found = if hold {
+        lock_wait(people(user.lock_for_update())).await?
+    } else {
+        people(user).await?
+    };
 
-    Ok(people(user).await?.pop().filter(|person| person.id() == id))
+    Ok(found.into_iter().next().filter(|person| person.id() == id))
 }
 
 /// Whether someone other than `leaving` holds the Administrator role and can still manage

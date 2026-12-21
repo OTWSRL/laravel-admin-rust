@@ -244,8 +244,14 @@ test('someone who is no longer let in can go back to nothing', async ({ page, br
     // His role is taken away. His next click is refused, as a page of its own: the pages he had open are gone
     // with the document that drew them, and each step back asks the server, which refuses again.
     await setRole('_none');
+    // Something only this document holds, to tell it from the next one.
+    await gus.evaluate(() => {
+        (window as unknown as { drawn: boolean }).drawn = true;
+    });
     await menu(gus).getByRole('link', { name: 'Dashboard' }).click();
     await expect(gus.getByRole('heading', { name: refused })).toBeVisible();
+    // The refusal came as a document of its own, not drawn into the one that held his pages.
+    expect(await gus.evaluate(() => (window as unknown as { drawn?: boolean }).drawn)).toBeUndefined();
     for (const _ of [1, 2, 3]) {
         await gus.goBack();
         // What each step back comes to rest on is the refusal. Waiting for that first matters: "the list is

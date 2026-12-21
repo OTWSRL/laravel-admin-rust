@@ -427,17 +427,20 @@ async fn unchanged_of(name: &str) -> laravel::Result<String> {
     Ok(named(name).await?.password.as_str().to_owned())
 }
 
-/// Wrong current passwords are counted with the wrong ones typed at the confirmation: the two
-/// are one set of guesses, and the one past the fourth ends the session wherever it is typed.
+/// A current password typed here is a try at the account's password like any other: counted with
+/// the confirmation's and the sign-in page's, before it is looked at. Past the fifth in a minute
+/// not even the right one is looked at, and nobody is signed out for it.
 #[laravel::test(app = create)]
-async fn a_wrong_current_password_is_a_wrong_confirmation(app: Application) -> laravel::Result<()> {
+async fn a_current_password_is_a_try_like_any_other(app: Application) -> laravel::Result<()> {
     let eve = account_as("Eve", EDITOR).await?;
     let (one, other) = (enter(&app, "Eve").await, enter(&app, "Eve").await);
     let guess = || with_current(form("Eve", "eve@example.test", "a password of mine"), "a guess");
+    let wrong = json!({ "current_password": "That isn't your password." });
 
-    // Two on the Profile, two at the confirmation, from two sessions.
+    // Two on the Profile and two at the confirmation, from two sessions, and one more.
     for session in [&one, &other] {
-        save(&app, session, guess()).await;
+        let saved = save(&app, session, guess()).await;
+        assert_eq!(answer(&app, &saved).await.0, wrong);
         app.post("/admin/confirm")
             .from("/admin/confirm")
             .with_cookies_from(session)
@@ -445,23 +448,63 @@ async fn a_wrong_current_password_is_a_wrong_confirmation(app: Application) -> l
             .await
             .assert_redirect_to("/admin/confirm");
     }
-    // The fifth, on the Profile, ends the session it came from and sets nothing.
-    let fifth = app.put(PROFILE).with_cookies_from(&one).form(guess()).await;
-    fifth.assert_redirect_to("/admin/login");
-    fifth.assert_guest();
-    app.get("/admin")
-        .with_cookies_from(&one)
-        .await
-        .assert_redirect_to("/admin/login");
+    let saved = save(&app, &one, guess()).await;
+    assert_eq!(answer(&app, &saved).await.0, wrong);
+    // The sixth carries the right current password, and is not looked at: nothing is set.
+    let sixth = save(&app, &one, form("Eve", "eve@example.test", "a password of her own")).await;
+    assert_eq!(
+        answer(&app, &sixth).await.0,
+        json!({ "current_password": "Too many login attempts. Please try again in a minute." })
+    );
     assert_eq!(named("Eve").await?.password.as_str(), eve.password.as_str());
-    // Her own, typed right in the session she still has, is taken and starts the count again.
-    let saved = save(&app, &other, form("Eve", "eve@example.test", "a password of her own")).await;
+    // Both sessions are hers still.
+    for session in [&one, &other] {
+        app.get("/admin").with_cookies_from(session).await.assert_ok();
+    }
+    // A minute on, the same save is taken.
+    app.travel(61.seconds());
+    let saved = save(&app, &one, form("Eve", "eve@example.test", "a password of her own")).await;
     assert_eq!(answer(&app, &saved).await.1["message"], UPDATED);
-    // So the next wrong one is a first again: it is refused, and she stays.
-    let saved = save(&app, &saved, guess()).await;
+    assert_ne!(named("Eve").await?.password.as_str(), eve.password.as_str());
+
+    Ok(())
+}
+
+/// The current password is compared with the one stored and held to nothing else: one that an
+/// application set by rules of its own, with a character the admin wouldn't take in a new one,
+/// is typed here as it is typed at sign-in.
+#[laravel::test(app = create)]
+async fn a_current_password_is_taken_as_it_was_typed(app: Application) -> laravel::Result<()> {
+    let odd = "tab\tand space ";
+    let mut eve = account_as("Eve", EDITOR).await?;
+    update!(eve {
+        password: laravel::hash::make(odd).await?
+    })
+    .await?;
+    let session = app
+        .post("/admin/login")
+        .form([("email", "eve@example.test"), ("password", odd)])
+        .await;
+    session.assert_authenticated();
+
+    let saved = save(
+        &app,
+        &session,
+        with_current(form("Eve", "eve@example.test", "a password of her own"), odd),
+    )
+    .await;
+    assert_eq!(
+        answer(&app, &saved).await,
+        (json!({}), json!({ "kind": "success", "message": UPDATED }))
+    );
+    // One that isn't the page's JSON string is not guessed at.
+    let mut bare = form("Eve", "eve@example.test", "another of her own");
+    bare.retain(|(key, _)| *key != "values[current_password]");
+    bare.push(("values[current_password]", "not as the page sends it".to_owned()));
+    let saved = save(&app, &saved, bare).await;
     assert_eq!(
         answer(&app, &saved).await.0,
-        json!({ "current_password": "That isn't your password." })
+        json!({ "current_password": "Current password can't be read. Type it again." })
     );
 
     Ok(())

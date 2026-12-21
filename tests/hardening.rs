@@ -321,41 +321,53 @@ async fn a_neighbours_tries_are_not_held_against_anyone_else(app: Application) -
     Ok(())
 }
 
-/// An address of the admin's asked for by a method it isn't served by is answered by the admin,
-/// with its headers, like every other answer.
-#[laravel::test(app = create)]
-async fn a_wrong_method_is_the_admins_to_answer(app: Application) -> laravel::Result<()> {
-    account("Ada", true).await?;
-    let session = enter(&app, "Ada").await;
+/// An application may serve pages of its own on the admin's address shapes by other methods.
+/// The admin leaves those methods alone: the application starts, and its pages answer. A method
+/// nobody serves is the framework's to answer, and stores nothing for a guest.
+#[laravel::test]
+async fn the_admin_takes_no_address_by_a_method_it_does_not_serve() -> laravel::Result<()> {
+    use otwdesign_admin::RegistersAdmin;
 
-    for (method, path) in [
-        ("PATCH", "/admin/login"),
-        ("DELETE", "/admin/login"),
-        ("OPTIONS", "/admin/login"),
-        ("GET", "/admin/logout"),
-        ("DELETE", "/admin"),
-        ("OPTIONS", "/admin"),
-        ("POST", "/admin"),
-        ("PUT", "/admin/confirm"),
-        ("POST", "/admin/profile"),
-        ("DELETE", "/admin/users"),
-        ("OPTIONS", "/admin/users"),
-        ("GET", "/admin/users/bulk"),
-        ("POST", "/admin/users/new"),
-        ("DELETE", "/admin/users/1/edit"),
-        ("PATCH", "/admin/users/1/edit"),
-    ] {
-        let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
-        let request = app.request(asked, path);
-        let answer = request.with_cookies_from(&session).await;
-        assert_eq!(answer.status().as_u16(), 405, "{method} {path}");
-        assert_kept_to_itself(&answer, &format!("{method} {path}"));
-    }
-    // The methods an address is served by are still served.
-    app.get("/admin/users").with_cookies_from(&session).await.assert_ok();
-    app.get("/admin/login").await.assert_ok();
+    let app = bare()
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.delete("/{thing}", async || "the host's delete");
+                route.patch("/{model}/{id}/edit", async || "the host's patch");
+                route.post("/{model}/new", async || "the host's post");
+            });
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
 
-    Ok(())
+        for (method, path, body) in [
+            ("DELETE", "/admin/users", "the host's delete"),
+            ("PATCH", "/admin/users/1/edit", "the host's patch"),
+            ("POST", "/admin/users/new", "the host's post"),
+        ] {
+            let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+            let answer = app.request(asked, path).with_cookies_from(&session).await;
+            answer.assert_ok();
+            assert_eq!(answer.text(), body, "{method} {path}");
+        }
+        // The admin's own pages on the same addresses are as they were.
+        app.get("/admin/users").with_cookies_from(&session).await.assert_ok();
+        // A method nobody serves: refused, with no session started and no cookie set for a guest.
+        for (method, path) in [
+            ("DELETE", "/admin"),
+            ("PATCH", "/admin/login"),
+            ("PUT", "/admin/logout"),
+        ] {
+            let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+            let answer = app.request(asked, path).await;
+            assert_eq!(answer.status().as_u16(), 405, "{method} {path}");
+            assert!(answer.headers().get("set-cookie").is_none(), "{method} {path}");
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 /// Everything a response says of the session and the browser's cookies: what a sign-in that is
@@ -588,17 +600,31 @@ async fn a_redirect_never_carries_the_host_a_request_claims(app: Application) ->
         "http://localhost//evil.example/x",
         "http://localhost/\\evil.example/x",
         "http://localhost///evil.example",
+        // A browser drops tabs from an address before it reads it: these are the ones above.
+        "http://localhost/\t/evil.example/x",
+        "http://localhost/\t\\evil.example/x",
+        "http://localhost/\t\t//evil.example",
     ] {
         let back = app
             .post("/admin/login")
             .header("referer", came_from)
             .form(login_form(&ada.email, "a guess"))
             .await;
-        let location = back.header("location").unwrap_or_default();
+        // The answer as a browser reads it, with what it drops dropped.
+        let location: String = back
+            .header("location")
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         assert!(
             location.starts_with("http://localhost/")
                 || (location.starts_with('/') && !location[1..].starts_with(['/', '\\'])),
-            "{came_from} led to {location}"
+            "{came_from:?} led to {location:?}"
+        );
+        assert!(
+            !location.contains("//evil") && !location.contains("\\evil") || location.starts_with("http://localhost/"),
+            "{location:?}"
         );
     }
 

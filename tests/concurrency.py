@@ -391,6 +391,106 @@ check("A client hangs up while its save waits for a lock: the save is carried ou
       + ("leaves its line in the log" if LOG else "(no log named: its line was not looked for)"), wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
 
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for round_ in range(rounds):
+    put_back(GUS)
+    set_role(ADA, "administrator"), set_role(CARA, "administrator"), set_role(GUS, None)
+    sql(f"delete from accounts where email like 'waiting-%'")
+    sql(f"delete from roles where name like 'waiting-%'")
+    spare = f"waiting-{round_}-spare"
+    sql(f"insert into roles (name, guard_name) values ('{spare}', 'web')")
+    spare_id = one(f"select id from roles where name = '{spare}'")
+    cara = login(PEOPLE[CARA][1])
+    # The same as above, for the three changes that add or delete: each waits for the lock as an
+    # administrator's, is one no longer behind it, and must not be made.
+    asked = {
+        "add a user": ("POST", "/admin/users", {
+            "values[name]": "Waiting", "values[email]": f"waiting-{round_}@example.test",
+            "values[password]": json.dumps(PASSWORD), "values[role]": "administrator"}),
+        "add a role": ("POST", "/admin/roles", {"values[name]": f"waiting-{round_}", "values[can_access_admin]": "1"}),
+        "delete a role": ("POST", "/admin/roles/bulk", {"action": "delete", "ids[]": [spare_id]}),
+    }
+    answers = {}
+    behind = threading.Thread(target=change_behind_the_lock, args=(CARA, 1.5))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    senders = [threading.Thread(target=lambda key=key, request=request: answers.update({key: call(cara, *request)}))
+               for key, request in asked.items()]
+    for sender in senders:
+        sender.start()
+    for sender in senders:
+        sender.join()
+    waited = time.monotonic() - began
+    behind.join()
+    made = (one(f"select count(*) from accounts where email = 'waiting-{round_}@example.test'") != "0"
+            or one(f"select count(*) from roles where name = 'waiting-{round_}'") != "0"
+            or one(f"select count(*) from roles where name = '{spare}'") != "1")
+    wrong += made or any(answer != 403 for answer in answers.values()) or len(answers) != 3 or waited < 0.5
+check("An administrator loses the role while they add a user, add a role and delete a role: none is made",
+      wrong, rounds)
+sql("delete from accounts where email like 'waiting-%'")
+sql("delete from roles where name like 'waiting-%'")
+sql("delete from cache")
+
+ADAS_ROW = f"select id from accounts where id = {ADA} for update"
+GUSS_ROW = f"select id from accounts where id = {GUS} for update"
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    put_back(GUS)
+    set_role(ADA, "administrator"), set_role(GUS, None)
+    sql(f"update accounts set password = '{HASH}' where id = {ADA}")
+    holder = login(PEOPLE[ADA][1])
+    # Someone holds a session of Ada's and makes Gus an administrator with it. While that change waits for
+    # Gus's row, Ada takes her account back with a new password on her own Profile, which holds her row and not
+    # the lock on users and roles. The two must come one after the other: a reset that the waiting change lets
+    # through, and then goes on regardless of, took nothing back.
+    answers, reset = {}, {}
+    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 2.0, GUSS_ROW))
+    behind.start()
+    time.sleep(0.5)
+    change = threading.Thread(target=save, args=(holder, GUS, *PEOPLE[GUS], "administrator", answers, "change"))
+    change.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    sql(f"update accounts set password = 'taken-back' where id = {ADA}")
+    reset["waited"] = time.monotonic() - began
+    change.join()
+    behind.join()
+    made = roles_of(GUS) == ["administrator"]
+    # Made before the reset, with the reset kept waiting for it, is in order. Made after a reset that went
+    # straight through is not.
+    wrong += (made and reset["waited"] < 0.5) or answers["change"] not in (302, 303, 403)
+    wrong += one(f"select password from accounts where id = {ADA}") != "taken-back"
+check("A manager takes their account back while a change from a session of theirs waits: the change is made "
+      "first or not at all", wrong, rounds)
+sql(f"update accounts set password = '{HASH}' where id = {ADA}")
+set_role(GUS, None)
+
+wrong, rounds = 0, 1
+for _ in range(rounds):
+    put_back(GUS)
+    set_role(ADA, "administrator"), set_role(GUS, None)
+    ada = login(PEOPLE[ADA][1])
+    # A change waits for a lock only so long. One that gives up has changed nothing, says so, and is not
+    # made later, when nobody is waiting for its answer any more.
+    answers = {}
+    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 11.0))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    save(ada, GUS, "Gus the late", PEOPLE[GUS][1], "editor", answers, "change")
+    waited = time.monotonic() - began
+    behind.join()
+    time.sleep(1.5)
+    unchanged = one(f"select name from accounts where id = {GUS}") == PEOPLE[GUS][0] and roles_of(GUS) == []
+    wrong += answers["change"] != 503 or not unchanged or not 6 < waited < 10.5
+    # And the next change is made as any other.
+    save(ada, GUS, *PEOPLE[GUS], "editor", answers, "next")
+    wrong += answers["next"] not in (302, 303) or roles_of(GUS) != ["editor"]
+check("A change that waits too long for a lock gives up, says so, and is not made later", wrong, rounds)
+set_role(GUS, None)
+
 ROLE = one("select id from roles where name = 'author' and guard_name = 'web'")
 PACKAGES = one("select id from permissions where name = 'list_packages' and guard_name = 'web'")
 wrong, rounds = 0, max(ROUNDS // 8, 3)
