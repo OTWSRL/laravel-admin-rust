@@ -377,6 +377,14 @@ mod tests {
         assert!(refused("delete", Vec::new()));
         assert!(refused("delete", vec![String::new()]));
         assert!(refused("delete", vec!["x".repeat(MAX_ID + 1)]));
+        // An id is held to what an id in an address is: no control character, never `.` or `..`.
+        for id in ["..", ".", "a\u{0}b", "a\nb"] {
+            assert!(refused("delete", vec!["7".to_owned(), id.to_owned()]), "{id:?}");
+        }
+        assert!(!refused(
+            "delete",
+            vec!["a.b".to_owned(), "...".to_owned(), "a b".to_owned()]
+        ));
         assert!(refused("delete", vec!["7".to_owned(); MAX_PER_PAGE as usize + 1]));
     }
 }

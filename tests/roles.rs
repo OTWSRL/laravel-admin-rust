@@ -1163,6 +1163,25 @@ async fn a_list_of_the_applications_own_keeps_whoever_the_application_lets_in(ap
     assert!(Account::find(root.id).await?.is_some(), "the super-user was deleted");
     assert!(Account::find(plain.id).await?.is_none());
 
+    // Nor one that holds a role in a guard the admin doesn't use: Spatie's answer for the admin's
+    // guard says nothing of it, so the rows are read in every guard.
+    let other = account("Other", false).await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let theirs = registrar.find_or_create_role(ADMINISTRATOR, "api", None).await?;
+    let model_type = registrar.for_model(&other)?.subject().model_type.clone();
+    db::table("model_has_roles")
+        .insert(db::values! { role_id: theirs.id, model_type: model_type, model_id: other.id })
+        .await?;
+    app.post("/admin/accounts/bulk")
+        .with_cookies_from(&cleo)
+        .form([("action", "delete".to_owned()), ("ids[]", other.id.to_string())])
+        .await
+        .assert_redirect_to("/admin/accounts");
+    assert!(
+        Account::find(other.id).await?.is_some(),
+        "another guard's administrator was deleted"
+    );
+
     Ok(())
 }
 
@@ -1198,10 +1217,11 @@ async fn the_administrator_who_remains_may_be_the_last_one_asked(app: Applicatio
 }
 
 /// Someone may manage without the Administrator role: by a role that holds everything it
-/// holds, or by direct grants. Where nobody holds the Administrator role, any of them could
-/// take the last manager's standing away, so nothing is taken from anyone until someone does.
+/// holds. Whatever they do to others, they still manage afterwards. The one thing that could
+/// leave nobody is taking a capability from the role they manage by, so that is refused, and
+/// taken back whole, unless an administrator remains.
 #[laravel::test(app = create)]
-async fn where_nobody_is_an_administrator_nothing_is_taken_from_anyone(app: Application) -> laravel::Result<()> {
+async fn the_last_one_who_can_manage_cannot_undo_themselves(app: Application) -> laravel::Result<()> {
     role_with("site-manager", &EVERYTHING).await?;
     account_as("Sia", "site-manager").await?;
     let tom = account_as("Tom", "site-manager").await?;
@@ -1213,49 +1233,193 @@ async fn where_nobody_is_an_administrator_nothing_is_taken_from_anyone(app: Appl
     let managers = role_id("site-manager").await?;
     let role_page = format!("/admin/roles/{managers}/edit");
     let all_but_one: Vec<&str> = EVERYTHING.into_iter().filter(|name| *name != "list_packages").collect();
-    let refused_on = async |tried: TestResponse, path: String, field: &str| {
-        inertia(&app, &tried, &path).await["props"]["errors"][field].clone()
-    };
 
-    // A role taken, a role's capability taken, direct grants taken, a user deleted.
-    let tried = save_user(&app, &sia, tom.id, "Tom", EDITOR).await;
-    assert_eq!(
-        refused_on(tried, format!("/admin/users/{}/edit", tom.id), "role").await,
-        nobody
-    );
-    let tried = save_role(&app, &sia, &role_page, "site-manager", &all_but_one).await;
-    let page = inertia(&app, &tried, &role_page).await;
-    assert!(errors(&page).to_string().contains(nobody), "{}", errors(&page));
+    // Nobody here holds the Administrator role. Sia takes a role from Tom, direct grants from
+    // Uma, and deletes Uma: she is still there to manage afterwards.
+    save_user(&app, &sia, tom.id, "Tom", EDITOR)
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", tom.id));
+    assert_eq!(named("Tom").await?.get_role_names().await?, [EDITOR]);
     let mut strip = user_form("Uma", EDITOR);
     strip.push(("values[remove_direct_grants]", "1".to_owned()));
     let path = format!("/admin/users/{}/edit", uma.id);
-    let tried = app.put(&path).with_cookies_from(&sia).form(strip.clone()).await;
-    assert_eq!(refused_on(tried, path.clone(), "remove_direct_grants").await, nobody);
-    let notice = delete_users(&app, &sia, &[uma.id]).await;
-    assert_eq!(
-        notice["message"],
-        "That would leave no administrator who can manage users and roles, so nothing was deleted."
-    );
-    assert_eq!(named("Tom").await?.get_role_names().await?, ["site-manager"]);
-    assert_eq!(held_by_role("site-manager").await?.len(), EVERYTHING.len());
-    assert_eq!(named("Uma").await?.get_permission_names().await?, ["list_users"]);
-
-    // Giving is taking nothing: Tom is made an administrator, and then the rest can be done.
-    save_user(&app, &sia, tom.id, "Tom", ADMINISTRATOR)
-        .await
-        .assert_redirect_to(format!("/admin/users/{}/edit", tom.id));
     app.put(&path)
         .with_cookies_from(&sia)
         .form(strip)
         .await
         .assert_redirect_to(&path);
     assert!(named("Uma").await?.get_permission_names().await?.is_empty());
-    // Sia takes a capability from her own role, and with it her own standing. Tom remains.
+    let notice = delete_users(&app, &sia, &[uma.id]).await;
+    assert_eq!(notice["message"], "1 user deleted.");
+
+    // A capability taken from her own role would leave nobody. A new name and a capability
+    // given in the same save are taken back with it.
+    save_role(&app, &sia, "/admin/roles", "helpers", &["access_admin"])
+        .await
+        .assert_redirect_to("/admin/roles");
+    let tried = save_role(&app, &sia, &role_page, "site-manager", &all_but_one).await;
+    let page = inertia(&app, &tried, &role_page).await;
+    assert!(errors(&page).to_string().contains(nobody), "{}", errors(&page));
+    assert_eq!(held_by_role("site-manager").await?.len(), EVERYTHING.len());
+    let tried = save_role(&app, &sia, &role_page, "site-bosses", &all_but_one).await;
+    tried.assert_redirect_to(&role_page);
+    assert!(role_exists("site-manager").await? && !role_exists("site-bosses").await?);
+    app.get("/admin/roles").with_cookies_from(&sia).await.assert_ok();
+    // A capability taken from a role she doesn't manage by is no such thing.
+    let helpers = role_id("helpers").await?;
+    save_role(&app, &sia, &format!("/admin/roles/{helpers}/edit"), "helpers", &[])
+        .await
+        .assert_redirect_to(format!("/admin/roles/{helpers}/edit"));
+    assert!(held_by_role("helpers").await?.is_empty());
+
+    // With an administrator who remains, she may take it from her own, and with it her standing.
+    save_user(&app, &sia, tom.id, "Tom", ADMINISTRATOR)
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", tom.id));
     save_role(&app, &sia, &role_page, "site-manager", &all_but_one)
         .await
         .assert_redirect_to(&role_page);
     assert_eq!(held_by_role("site-manager").await?.len(), EVERYTHING.len() - 1);
     app.get("/admin/roles").with_cookies_from(&sia).await.assert_forbidden();
+
+    Ok(())
+}
+
+/// An application whose manager is its own super-user, with nobody in the Administrator role,
+/// is managed by that super-user without hindrance: they manage whatever a role holds.
+#[laravel::test(app = with_a_super_user)]
+async fn a_super_user_manages_alone(app: Application) -> laravel::Result<()> {
+    let root = account("Root", false).await?;
+    *SUPER_USER.lock().unwrap() = (root.id.to_string(), Vec::new());
+    let eve = account_as("Eve", EDITOR).await?;
+    let gone = account_as("Gone", EDITOR).await?;
+    let session = enter(&app, "Root").await;
+    let editor = role_id(EDITOR).await?;
+    let role_page = format!("/admin/roles/{editor}/edit");
+
+    save_user(&app, &session, eve.id, "Eve", SUBSCRIBER)
+        .await
+        .assert_redirect_to(format!("/admin/users/{}/edit", eve.id));
+    assert_eq!(named("Eve").await?.get_role_names().await?, [SUBSCRIBER]);
+    let notice = delete_users(&app, &session, &[gone.id]).await;
+    assert_eq!(notice["message"], "1 user deleted.");
+    save_role(&app, &session, &role_page, EDITOR, &[])
+        .await
+        .assert_redirect_to(&role_page);
+    assert!(held_by_role(EDITOR).await?.is_empty());
+
+    Ok(())
+}
+
+/// The fingerprint an edit form carries of the record it shows.
+async fn seen(app: &Application, session: &TestResponse, path: &str) -> String {
+    inertia(app, session, path).await["props"]["seen"]
+        .as_str()
+        .expect("an edit form says what it shows")
+        .to_owned()
+}
+
+/// A form saves every box as it was drawn. Drawn before someone else's change, it would put
+/// back what they took away: such a save is refused, and the form is shown as things are now.
+#[laravel::test(app = create)]
+async fn a_form_drawn_before_someone_elses_change_saves_nothing(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    account("Dan", true).await?;
+    let bob = account_as("Bob", EDITOR).await?;
+    let (ada, dan) = (enter(&app, "Ada").await, enter(&app, "Dan").await);
+    let editor = role_id(EDITOR).await?;
+    let role_page = format!("/admin/roles/{editor}/edit");
+    let user_page = format!("/admin/users/{}/edit", bob.id);
+    let changed = |noun: &str| {
+        json!({
+            "kind": "error",
+            "message": format!(
+                "{noun} was changed after this form was opened, so nothing was saved. The form shows it as it is \
+                 now: make your change again."
+            ),
+        })
+    };
+    let with_seen = |mut form: Vec<(String, String)>, seen: &str| {
+        form.push(("seen".to_owned(), seen.to_owned()));
+        form
+    };
+    let role_form = |ticked: &[&str]| {
+        let mut form = vec![("values[name]".to_owned(), EDITOR.to_owned())];
+        form.extend(
+            ticked
+                .iter()
+                .map(|name| (format!("values[can_{name}]"), "1".to_owned())),
+        );
+        form
+    };
+    let owned = |form: Vec<(&'static str, String)>| -> Vec<(String, String)> {
+        form.into_iter().map(|(key, value)| (key.to_owned(), value)).collect()
+    };
+
+    // A role: Ada draws the form, Dan takes capabilities away, Ada saves what she was shown.
+    role_with(EDITOR, &["access_admin", "list_users", "list_packages"]).await?;
+    let drawn = seen(&app, &ada, &role_page).await;
+    save_role(&app, &dan, &role_page, EDITOR, &["access_admin"])
+        .await
+        .assert_redirect_to(&role_page);
+    assert_eq!(held_by_role(EDITOR).await?, ["access_admin"]);
+    let stale = app
+        .put(&role_page)
+        .with_cookies_from(&ada)
+        .form(with_seen(
+            role_form(&["access_admin", "list_users", "list_packages"]),
+            &drawn,
+        ))
+        .await;
+    stale.assert_redirect_to(&role_page);
+    let page = inertia(&app, &stale, &role_page).await;
+    assert_eq!(page["props"]["admin"]["notice"], changed("Role"));
+    assert_eq!(
+        held_by_role(EDITOR).await?,
+        ["access_admin"],
+        "what Dan took away came back"
+    );
+    assert_eq!(page["props"]["values"]["can_list_users"], "");
+    // From the form as it is now, her change is taken.
+    let fresh = page["props"]["seen"].as_str().unwrap().to_owned();
+    assert_ne!(fresh, drawn);
+    app.put(&role_page)
+        .with_cookies_from(&ada)
+        .form(with_seen(role_form(&["access_admin", "list_packages"]), &fresh))
+        .await
+        .assert_redirect_to(&role_page);
+    assert_eq!(held_by_role(EDITOR).await?.len(), 2);
+
+    // A user: Ada draws Bob's form as an editor, Dan makes him a subscriber, Ada saves a new
+    // name from the form she was shown, which still says editor.
+    let drawn = seen(&app, &ada, &user_page).await;
+    save_user(&app, &dan, bob.id, "Bob", SUBSCRIBER)
+        .await
+        .assert_redirect_to(&user_page);
+    let stale = app
+        .put(&user_page)
+        .with_cookies_from(&ada)
+        .form(with_seen(owned(user_form("Robert", EDITOR)), &drawn))
+        .await;
+    stale.assert_redirect_to(&user_page);
+    let page = inertia(&app, &stale, &user_page).await;
+    assert_eq!(page["props"]["admin"]["notice"], changed("User"));
+    let after = named("Bob").await?;
+    assert_eq!(
+        after.get_role_names().await?,
+        [SUBSCRIBER],
+        "the role Dan took away came back"
+    );
+    assert_eq!(page["props"]["values"]["role"], SUBSCRIBER);
+    let fresh = page["props"]["seen"].as_str().unwrap().to_owned();
+    let mut renamed = owned(user_form("Robert", SUBSCRIBER));
+    renamed[1].1 = after.email.clone();
+    app.put(&user_page)
+        .with_cookies_from(&ada)
+        .form(with_seen(renamed, &fresh))
+        .await
+        .assert_redirect_to(&user_page);
+    assert_eq!(named("Robert").await?.get_role_names().await?, [SUBSCRIBER]);
 
     Ok(())
 }

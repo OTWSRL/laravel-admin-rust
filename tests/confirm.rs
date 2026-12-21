@@ -246,64 +246,134 @@ async fn a_typed_password_counts_for_a_quarter_of_an_hour(app: Application) -> l
     Ok(())
 }
 
+const WRONG: &str = "That isn't your password.";
+
+/// Wrong passwords are counted against the person, in whatever sessions they are typed. Past the
+/// fourth in an hour, a wrong one ends the session it came from.
 #[laravel::test(app = create)]
-async fn the_fifth_wrong_password_in_a_row_ends_the_session(app: Application) -> laravel::Result<()> {
+async fn the_fifth_wrong_password_ends_the_session_it_is_typed_in(app: Application) -> laravel::Result<()> {
     account("Ada", true).await?;
-    let session = enter(&app, "Ada").await;
+    let (one, other, third) = (
+        enter(&app, "Ada").await,
+        enter(&app, "Ada").await,
+        enter(&app, "Ada").await,
+    );
     app.travel(16.minutes());
 
-    // Two wrong, then right: the count starts again.
-    for _ in 0..2 {
-        confirm(&app, &session, "a guess").await.assert_redirect_to(CONFIRM);
-    }
-    confirm(&app, &session, PASSWORD).await.assert_redirect_to("/admin");
-    app.travel(16.minutes());
-    for attempt in 0..4 {
-        let wrong = confirm(&app, &session, "a guess").await;
+    // Four wrong, spread over two sessions: a new session is no new count.
+    for (attempt, session) in [&one, &other, &one, &other].into_iter().enumerate() {
+        let wrong = confirm(&app, session, "a guess").await;
         wrong.assert_redirect_to(CONFIRM);
-        assert_eq!(
-            said(&app, &wrong).await,
-            json!({ "password": "That isn't your password." }),
-            "try {attempt}"
-        );
+        assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }), "try {attempt}");
     }
-    let fifth = confirm(&app, &session, "a guess").await;
+    let fifth = confirm(&app, &one, "a guess").await;
     fifth.assert_redirect_to("/admin/login");
     fifth.assert_guest();
-    // The session is over: the right password typed into it now is nobody's.
-    confirm(&app, &session, PASSWORD)
+    // That session is over: the right password typed into it now is nobody's.
+    confirm(&app, &one, PASSWORD).await.assert_redirect_to("/admin/login");
+    app.get("/admin/users")
+        .with_cookies_from(&one)
+        .await
+        .assert_redirect_to("/admin/login");
+    // The other session is hers still, and one more wrong password ends it too.
+    app.get("/admin/users").with_cookies_from(&other).await.assert_ok();
+    confirm(&app, &other, "a guess")
         .await
         .assert_redirect_to("/admin/login");
     app.get("/admin/users")
-        .with_cookies_from(&session)
+        .with_cookies_from(&other)
         .await
         .assert_redirect_to("/admin/login");
 
-    // Signing in again is typing it, and nothing is held against her.
-    app.travel(2.minutes());
+    // Her right password is taken all the same, in a session that typed no wrong one: whoever
+    // ran the count up has not kept her out.
+    confirm(&app, &third, PASSWORD).await.assert_redirect_to("/admin");
+    app.get("/admin/users/new").with_cookies_from(&third).await.assert_ok();
+    // And signing in again is typing it.
     let again = enter(&app, "Ada").await;
     app.get("/admin/users/new").with_cookies_from(&again).await.assert_ok();
 
     Ok(())
 }
 
+/// A right password is taken whatever came before it: someone else's wrong tries, in another
+/// session of the same person, never keep its owner out. And it starts the count again.
 #[laravel::test(app = create)]
-async fn a_person_gets_five_tries_a_minute_from_whatever_session(app: Application) -> laravel::Result<()> {
+async fn a_right_password_is_always_taken_and_starts_the_count_again(app: Application) -> laravel::Result<()> {
     account("Ada", true).await?;
-    let (one, other) = (enter(&app, "Ada").await, enter(&app, "Ada").await);
+    let (hers, copied) = (enter(&app, "Ada").await, enter(&app, "Ada").await);
     app.travel(16.minutes());
 
-    for session in [&one, &other, &one, &other, &one] {
-        confirm(&app, session, "a guess").await.assert_redirect_to(CONFIRM);
+    for round in 0..3 {
+        for _ in 0..4 {
+            confirm(&app, &copied, "a guess").await.assert_redirect_to(CONFIRM);
+        }
+        confirm(&app, &hers, PASSWORD).await.assert_redirect_to("/admin");
+        app.get("/admin/users/new").with_cookies_from(&hers).await.assert_ok();
+        // Twelve wrong passwords in all by the end, and no session was ended: each four were
+        // followed by the right one.
+        app.get("/admin/users").with_cookies_from(&copied).await.assert_ok();
+        assert!(round < 3);
     }
-    let sixth = confirm(&app, &other, PASSWORD).await;
-    sixth.assert_redirect_to(CONFIRM);
-    assert_eq!(
-        said(&app, &sixth).await,
-        json!({ "password": "Too many tries. Wait a minute, then type your password again." })
-    );
-    app.travel(61.seconds());
-    confirm(&app, &other, PASSWORD).await.assert_redirect_to("/admin");
+    // The count is an hour's: wrong tries from before it don't add up with new ones.
+    for _ in 0..4 {
+        confirm(&app, &copied, "a guess").await.assert_redirect_to(CONFIRM);
+    }
+    app.travel(61.minutes());
+    let late = enter(&app, "Ada").await;
+    app.travel(16.minutes());
+    let wrong = confirm(&app, &late, "a guess").await;
+    wrong.assert_redirect_to(CONFIRM);
+    assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }));
+
+    Ok(())
+}
+
+/// What a session says of when the password was typed is believed only when it can be true:
+/// a time in the last quarter of an hour, and not one still to come.
+#[laravel::test(app = create)]
+async fn a_typed_time_that_cannot_be_true_is_no_typed_time(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let now = laravel::now().timestamp().as_second();
+    let asked = |typed: Value| {
+        app.get("/admin/users/new")
+            .acting_as(&ada)
+            .with_session(json!({ "admin.confirmed_at": typed }))
+    };
+
+    asked(json!(now - 60)).await.assert_ok();
+    for (what, typed) in [
+        ("sixteen minutes ago", json!(now - 16 * 60)),
+        ("ten minutes from now", json!(now + 10 * 60)),
+        ("not a number", json!("soon")),
+        ("nothing", Value::Null),
+    ] {
+        assert_eq!(asked(typed).await.header("location"), Some(CONFIRM), "{what}");
+    }
+
+    Ok(())
+}
+
+/// The page returned to after the password is typed is one of the admin's, whatever the session
+/// says it was.
+#[laravel::test(app = create)]
+async fn only_an_admin_page_is_returned_to_after_the_password(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+
+    for (kept, leads_to) in [
+        ("/admin/roles/new", "/admin/roles/new"),
+        ("https://evil.example/admin", "/admin"),
+        ("//evil.example", "/admin"),
+        ("/admin/../login", "/admin"),
+        ("/somewhere/else", "/admin"),
+    ] {
+        app.post(CONFIRM)
+            .acting_as(&ada)
+            .with_session(json!({ "admin.confirm.back": kept }))
+            .form([("password", PASSWORD)])
+            .await
+            .assert_redirect_to(leads_to);
+    }
 
     Ok(())
 }

@@ -34,7 +34,12 @@ pub enum Existing {
     /// would get its capabilities, and the holders of such a permission would be let in by it.
     Refuse,
     /// Use them as the admin's own: the application says their holders are meant to have them.
+    /// Each capability is given to the roles it is registered for, as on any first install.
     Adopt,
+    /// They are the admin's own already, from an install made before the installer left its
+    /// mark. They are left exactly as they are, whatever the Roles screen did to them since, and
+    /// the mark is left for next time.
+    InstalledBefore,
 }
 
 /// Roles and permissions of the application's own that carry the admin's names. [`install`]
@@ -75,9 +80,11 @@ impl std::fmt::Display for AlreadyThere {
         }
         write!(
             f,
-            ", which the admin did not create. Installing would make them the admin's own: whoever holds such a \
-             role would get the admin's capabilities, and whoever holds such a permission would be let in by it. \
-             Rename them, or run `admin:install --adopt-existing` to use them as the admin's own."
+            ", and nothing says the admin created them. If they are the application's own, installing would make \
+             them the admin's: whoever holds such a role would get the admin's capabilities, and whoever holds \
+             such a permission would be let in by it. Rename them, or run `admin:install --adopt-existing` to \
+             use them as the admin's own. If an earlier version of the admin created them, run \
+             `admin:install --installed-before`, which leaves them as they are."
         )
     }
 }
@@ -129,11 +136,14 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
         let mut installed = Installed::default();
         let mut theirs = AlreadyThere::default();
         // Until the admin has left its mark, whatever carries one of its names is somebody else's.
-        let installed_before = match registrar.find_permission(INSTALLED, &guard).await {
-            Ok(mark) => mark.grant_name() == INSTALLED,
+        let marked = match registrar.find_permission(INSTALLED, &guard).await {
+            Ok(mark) if mark.grant_name() == INSTALLED => true,
+            // A database that reads another spelling as the mark's name would refuse the mark.
+            Ok(mark) => return Err(respelled("permission", mark.grant_name(), INSTALLED)),
             Err(error) if missing(&error) => false,
             Err(error) => return Err(error),
         };
+        let installed_before = marked || existing == Existing::InstalledBefore;
         for (name, _) in BUILT_IN_ROLES {
             match registrar.find_role(name, &guard, None).await {
                 // A database that reads `Editor` as `editor` hands that role back. The admin
@@ -202,7 +212,7 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
         if !theirs.is_empty() && existing == Existing::Refuse {
             return Err(laravel::Error::new(500, theirs));
         }
-        if !installed_before {
+        if !marked {
             registrar.create_permission(INSTALLED, &guard).await?;
         }
 
@@ -215,9 +225,13 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
 #[command("admin:install")]
 async fn run(
     /// Use roles and permissions the application already has under the admin's names as the
-    /// admin's own.
+    /// admin's own, and give them the admin's capabilities.
     #[arg(long)]
     adopt_existing: bool,
+    /// The roles and capabilities that are there are the admin's, from a version that left no
+    /// mark of its install. Leave them as they are.
+    #[arg(long)]
+    installed_before: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
     if !db::default_connection()?.schema().has_table(Role::META.table).await? {
@@ -226,10 +240,15 @@ async fn run(
              `spatie_permission::migrate(tx)`, run `migrate`, then run this again.",
         ));
     }
-    let existing = if adopt_existing {
-        Existing::Adopt
-    } else {
-        Existing::Refuse
+    let existing = match (adopt_existing, installed_before) {
+        (true, true) => {
+            return Err(laravel::Error::msg(
+                "`--adopt-existing` and `--installed-before` say opposite things about what is there. Use one.",
+            ));
+        }
+        (true, false) => Existing::Adopt,
+        (false, true) => Existing::InstalledBefore,
+        (false, false) => Existing::Refuse,
     };
     let installed = install_with(existing).await?;
     console.success(format!(

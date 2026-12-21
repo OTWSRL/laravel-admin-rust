@@ -11,6 +11,8 @@ interface Props {
     values: Record<string, string>;
     /** The record being edited, or null when adding one. */
     id: string | null;
+    /** A fingerprint of the record as the form shows it, which a save sends back. Absent when adding. */
+    seen?: string;
 }
 
 /** The key of a problem that belongs to the whole form and not to one field. */
@@ -92,8 +94,17 @@ function own(record: Record<string, string | undefined>, key: string): string | 
     return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
-/** A resource's add or edit screen: WordPress's form table, one row for each field. */
-export default function Edit({ resource, fields, values, id }: Props) {
+/**
+ * A resource's add or edit screen. The form starts afresh whenever the record it shows has changed: after a save,
+ * and when a save was refused because someone else changed the record first. What was typed into a form of the
+ * record as it was would otherwise be sent again, as a change to the record as it is now.
+ */
+export default function Edit(props: Props) {
+    return <EditForm key={props.seen ?? 'new'} {...props} />;
+}
+
+/** WordPress's form table, one row for each field. */
+function EditForm({ resource, fields, values, id, seen }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -112,6 +123,8 @@ export default function Edit({ resource, fields, values, id }: Props) {
         // A password goes as a JSON string, quotes included. The server trims every other string it reads, and
         // would trim a password's own spaces too.
         form.transform((data) => ({
+            // What this form showed, so that the server can tell a form drawn before someone else's change.
+            ...(seen === undefined ? {} : { seen }),
             values: Object.fromEntries(
                 fields.map((field) => {
                     const value = own(data.values, field.key) ?? '';

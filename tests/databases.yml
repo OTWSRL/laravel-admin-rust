@@ -1,5 +1,8 @@
 # The databases the tests run on besides SQLite: `./test-all.sh` starts them and stops them.
 # They hold nothing but test rows, take no password and listen on this machine only.
+#
+# Each health check asks over the network, on 127.0.0.1. While an image sets itself up it runs a
+# server that answers on its socket only, and a check through the socket would say "ready" then.
 name: admin-tests
 
 services:
@@ -10,7 +13,7 @@ services:
     ports: ["127.0.0.1:54339:5432"]
     tmpfs: [/var/lib/postgresql/data]
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres"]
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
       interval: 1s
       retries: 60
 
@@ -21,7 +24,7 @@ services:
     ports: ["127.0.0.1:33069:3306"]
     tmpfs: [/var/lib/mysql]
     healthcheck:
-      test: ["CMD", "mysql", "-uroot", "-e", "select 1"]
+      test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
       interval: 1s
       retries: 90
 
@@ -32,6 +35,6 @@ services:
     ports: ["127.0.0.1:33079:3306"]
     tmpfs: [/var/lib/mysql]
     healthcheck:
-      test: ["CMD", "mariadb", "-uroot", "-e", "select 1"]
+      test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
       interval: 1s
       retries: 90

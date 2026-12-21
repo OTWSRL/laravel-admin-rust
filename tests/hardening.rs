@@ -213,52 +213,67 @@ async fn try_from(app: &Application, address: &str, email: &str, password: &str)
 const LOOKED_AT: &str = "These credentials do not match";
 const TOO_MANY: &str = "Too many login attempts";
 
-/// A client is held to twenty tries a minute, whatever addresses it types.
+/// The limit is Laravel's own: five tries a minute on one address from one client. A client that
+/// types many addresses is held to that on each, and to nothing across them: a count shared by
+/// everyone at one address would let any one of them shut the others out.
 #[laravel::test(app = behind_a_proxy)]
-async fn a_client_gets_twenty_sign_in_tries_a_minute_whatever_it_types(app: Application) -> laravel::Result<()> {
+async fn a_client_gets_five_tries_a_minute_on_each_address_it_types(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
+    let eve = account("Eve", true).await?;
 
-    for attempt in 0..20 {
-        let email = format!("nobody{attempt}@example.test");
-        let wrong = try_from(&app, "203.0.113.50", &email, "one password for all").await;
+    for attempt in 0..5 {
+        let wrong = try_from(&app, "203.0.113.50", &ada.email, "a guess").await;
         wrong.assert_guest();
         assert!(
             refusal(&wrong).contains(LOOKED_AT),
-            "try {attempt} was looked at: {}",
+            "try {attempt}: {}",
             refusal(&wrong)
         );
     }
-    // The twenty-first isn't looked at, right password or not.
-    let over = try_from(&app, "203.0.113.50", &ada.email, PASSWORD).await;
-    over.assert_guest();
-    assert!(refusal(&over).contains(TOO_MANY), "{}", refusal(&over));
-    app.get("/admin")
-        .with_cookies_from(&over)
+    // The sixth isn't looked at, right password or not, in whatever capitals.
+    for typed in [ada.email.clone(), ada.email.to_uppercase()] {
+        let sixth = try_from(&app, "203.0.113.50", &typed, PASSWORD).await;
+        sixth.assert_guest();
+        assert!(refusal(&sixth).contains(TOO_MANY), "{}", refusal(&sixth));
+    }
+    // The count is of that address from that client, and of nothing else.
+    try_from(&app, "203.0.113.50", &eve.email, PASSWORD)
         .await
-        .assert_redirect_to("/admin/login");
-    // The count is that client's alone.
+        .assert_redirect_to("/admin")
+        .assert_authenticated_as(&eve);
     try_from(&app, "203.0.113.51", &ada.email, PASSWORD)
         .await
         .assert_redirect_to("/admin")
         .assert_authenticated_as(&ada);
+    // Thirty other addresses from the first client are each looked at.
+    for attempt in 0..30 {
+        let email = format!("nobody{attempt}@example.test");
+        let wrong = try_from(&app, "203.0.113.50", &email, "a guess").await;
+        assert!(
+            refusal(&wrong).contains(LOOKED_AT),
+            "try {attempt}: {}",
+            refusal(&wrong)
+        );
+    }
 
     Ok(())
 }
 
-/// Nineteen tries leave room for a twentieth: the count is twenty, not fewer.
+/// A right password clears the count, so a person who mistypes now and then is never held up.
 #[laravel::test(app = behind_a_proxy)]
-async fn the_twentieth_try_is_still_looked_at(app: Application) -> laravel::Result<()> {
+async fn a_right_password_starts_the_count_again(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
 
-    for attempt in 0..19 {
-        try_from(&app, "203.0.113.50", &format!("nobody{attempt}@example.test"), "wrong")
+    for _ in 0..3 {
+        for _ in 0..4 {
+            try_from(&app, "203.0.113.50", &ada.email, "a guess")
+                .await
+                .assert_guest();
+        }
+        try_from(&app, "203.0.113.50", &ada.email, PASSWORD)
             .await
-            .assert_guest();
+            .assert_authenticated_as(&ada);
     }
-    try_from(&app, "203.0.113.50", &ada.email, PASSWORD)
-        .await
-        .assert_redirect_to("/admin")
-        .assert_authenticated_as(&ada);
 
     Ok(())
 }
@@ -269,7 +284,6 @@ async fn the_twentieth_try_is_still_looked_at(app: Application) -> laravel::Resu
 async fn an_ipv6_client_is_one_client_across_the_range_it_was_handed(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
 
-    // One address, a new /64 with each try: five are looked at, as from one IPv4 address.
     for attempt in 0..5 {
         let wrong = try_from(&app, &format!("2001:db8:7:{attempt:x}::1"), &ada.email, "a guess").await;
         assert!(
@@ -281,54 +295,11 @@ async fn an_ipv6_client_is_one_client_across_the_range_it_was_handed(app: Applic
     let sixth = try_from(&app, "2001:db8:7:ffff::1", &ada.email, PASSWORD).await;
     sixth.assert_guest();
     assert!(refusal(&sixth).contains(TOO_MANY), "{}", refusal(&sixth));
-    // Many addresses: twenty tries in all, the six above among them.
-    for attempt in 6..20 {
-        let email = format!("nobody{attempt}@example.test");
-        let wrong = try_from(&app, &format!("2001:db8:7:{attempt:x}::1"), &email, "a guess").await;
-        assert!(
-            refusal(&wrong).contains(LOOKED_AT),
-            "try {attempt}: {}",
-            refusal(&wrong)
-        );
-    }
-    let over = try_from(&app, "2001:db8:7:abcd::1", "someone@example.test", "a guess").await;
-    assert!(refusal(&over).contains(TOO_MANY), "{}", refusal(&over));
     // Another /48 is another client.
     try_from(&app, "2001:db8:8::1", &ada.email, PASSWORD)
         .await
         .assert_redirect_to("/admin")
         .assert_authenticated_as(&ada);
-
-    Ok(())
-}
-
-/// A private address is this machine, its own network, or a proxy nobody named, which then is
-/// every visitor at once. One count for all of them would let anyone shut everyone out.
-#[laravel::test(app = behind_a_proxy)]
-async fn a_private_address_is_not_held_to_the_limit_for_one_client(app: Application) -> laravel::Result<()> {
-    let ada = account("Ada", true).await?;
-
-    for own in ["127.0.0.1", "10.0.0.7", "192.168.1.9", "fd00::7"] {
-        for attempt in 0..21 {
-            let email = format!("nobody{attempt}@example.test");
-            let wrong = try_from(&app, own, &email, "a guess").await;
-            assert!(
-                refusal(&wrong).contains(LOOKED_AT),
-                "{own}, try {attempt}: {}",
-                refusal(&wrong)
-            );
-        }
-        let signed_in = try_from(&app, own, &ada.email, PASSWORD).await;
-        signed_in.assert_redirect_to("/admin").assert_authenticated_as(&ada);
-        app.post("/admin/logout").with_cookies_from(&signed_in).await;
-    }
-    // The limit for one address from one client holds there as anywhere.
-    for _ in 0..5 {
-        try_from(&app, "10.0.0.7", &ada.email, "a guess").await.assert_guest();
-    }
-    let sixth = try_from(&app, "10.0.0.7", &ada.email, PASSWORD).await;
-    sixth.assert_guest();
-    assert!(refusal(&sixth).contains(TOO_MANY), "{}", refusal(&sixth));
 
     Ok(())
 }
@@ -386,6 +357,53 @@ async fn a_right_password_that_may_not_enter_is_answered_as_a_wrong_one(app: App
     assert!(refusal(&fifth).contains(LOOKED_AT), "{}", refusal(&fifth));
     let sixth = app.post("/admin/login").form(login_form(&eve.email, PASSWORD)).await;
     assert!(refusal(&sixth).contains(TOO_MANY), "{}", refusal(&sixth));
+
+    Ok(())
+}
+
+fn with_wildcards() -> Application {
+    bare()
+        .with_config(|config, _| {
+            config
+                .section_mut::<spatie_permission::PermissionConfig>()
+                .enable_wildcard_permission = true;
+        })
+        .create()
+}
+
+/// Whether an account may enter is Spatie's to answer, and Spatie's answer can be an error: a
+/// stored permission its wildcard reader can't read. Such an account is refused like any other
+/// that may not enter, with no session opened, and never let in for want of an answer.
+#[laravel::test(app = with_wildcards)]
+async fn an_account_whose_capabilities_cannot_be_read_is_refused(app: Application) -> laravel::Result<()> {
+    // She holds no role: nothing answers for her before the unreadable permission is reached.
+    let ada = account("Eve", false).await?;
+    let registrar = laravel::resolve::<spatie_permission::PermissionRegistrar>().await?;
+    let model_type = registrar.for_model(&ada)?.subject().model_type.clone();
+    laravel::db::table("permissions")
+        .insert(laravel::db::values! { name: "a..b", guard_name: "web" })
+        .await?;
+    let unreadable: i64 = laravel::db::table("permissions")
+        .filter(laravel::db::col("name").eq("a..b"))
+        .value("id")
+        .await?
+        .expect("the permission was stored");
+    laravel::db::table("model_has_permissions")
+        .insert(laravel::db::values! { permission_id: unreadable, model_type: model_type, model_id: ada.id })
+        .await?;
+    registrar.forget_cached_permissions().await?;
+
+    let wrong = app
+        .post("/admin/login")
+        .form(login_form(&ada.email, "not the password"))
+        .await;
+    let right = app.post("/admin/login").form(login_form(&ada.email, PASSWORD)).await;
+    right.assert_guest();
+    assert_eq!(told(&right), told(&wrong));
+    app.get("/admin")
+        .with_cookies_from(&right)
+        .await
+        .assert_redirect_to("/admin/login");
 
     Ok(())
 }
@@ -452,10 +470,26 @@ async fn a_session_that_ended_leaves_nothing_in_the_browser(app: Application) ->
     assert_eq!(ended.header("x-inertia-location"), Some("/admin/login"));
     let next = visit("/admin/login").with_cookies_from(&ended).await;
     assert_eq!(next.json()["clearHistory"], true);
-    // Signed in, and no longer let in: the refusal clears the history too.
-    let refused = visit("/admin").acting_as(&eve).await;
-    refused.assert_forbidden();
-    assert_eq!(refused.json()["clearHistory"], true, "{}", refused.text());
+    // Signed in, and no longer let in: the open page is told to load the refusal as a new
+    // document, which clears the history too. Drawn into the open page, it would leave that
+    // page's document, and what it showed, one step back.
+    let refused = visit("/admin/users").acting_as(&eve).await;
+    assert_eq!(refused.status().as_u16(), 409);
+    assert_eq!(refused.header("x-inertia-location"), Some("/admin/users"));
+    let document = app
+        .get("/admin/users")
+        .acting_as(&eve)
+        .with_cookies_from(&refused)
+        .await;
+    document.assert_forbidden();
+    assert_eq!(page_object(&document.text())["clearHistory"], true);
+    // A change that is refused is refused where it stands: there is nothing to load.
+    app.post("/admin/users/bulk")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .acting_as(&eve)
+        .await
+        .assert_forbidden();
     // Signing out is a new document as well.
     account("Ada", true).await?;
     let session = enter(&app, "Ada").await;
@@ -493,6 +527,26 @@ async fn a_redirect_never_carries_the_host_a_request_claims(app: Application) ->
         .await;
     let location = misshapen.header("location").unwrap_or_default();
     assert!(location.starts_with('/') && !location.contains("evil"), "{location}");
+
+    // Taking this site's name off the front of an address must not leave another site's: the
+    // framework sends a refused form back to wherever the request says it came from.
+    for came_from in [
+        "http://localhost//evil.example/x",
+        "http://localhost/\\evil.example/x",
+        "http://localhost///evil.example",
+    ] {
+        let back = app
+            .post("/admin/login")
+            .header("referer", came_from)
+            .form(login_form(&ada.email, "a guess"))
+            .await;
+        let location = back.header("location").unwrap_or_default();
+        assert!(
+            location.starts_with("http://localhost/")
+                || (location.starts_with('/') && !location[1..].starts_with(['/', '\\'])),
+            "{came_from} led to {location}"
+        );
+    }
 
     Ok(())
 }

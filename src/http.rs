@@ -37,11 +37,10 @@ pub(crate) const NOTICE: &str = "admin.notice";
 /// kept is stored for a visitor who hasn't signed in.
 const MAX_INTENDED: usize = 512;
 
-/// How many sign-ins one client may try in a minute, whatever addresses it types. This bounds a
-/// client that tries one password on many addresses.
-const CLIENT_TRIES: u32 = 20;
-
-/// How many sign-ins one client may try in a minute on one address.
+/// How many sign-ins one client may try in a minute on one address. It is the limit Laravel's own
+/// sign-in has, and the only one here. A count for a client whatever it types, or for an address
+/// whoever types it, is shared by people who have nothing to do with each other: everyone behind
+/// one address, or everyone who knows an address. Either lets one of them shut the others out.
 const ACCOUNT_TRIES: u32 = 5;
 
 /// What a sign-in over either limit is told.
@@ -126,7 +125,7 @@ impl Middleware for Headers {
             .get(header::LOCATION)
             .and_then(|location| location.to_str().ok())
             .and_then(|location| location.strip_prefix(&origin))
-            .filter(|path| path.is_empty() || path.starts_with('/'))
+            .filter(|path| plain_path(path))
             .and_then(|path| HeaderValue::from_str(if path.is_empty() { "/" } else { path }).ok());
         if let Some(onward) = onward {
             headers.insert(header::LOCATION, onward);
@@ -219,12 +218,12 @@ impl Middleware for History {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         if !browser_can_encrypt(request.is_secure(), &request.host()) {
             static SAID: Once = Once::new();
+            // The request's host is whatever the request claimed, so it isn't written down.
             SAID.call_once(|| {
                 tracing::warn!(
-                    host = request.host(),
-                    "The admin is served over plain HTTP, so its pages aren't encrypted in the browser's history and \
-                     Back can show them after sign-out. Serve it over HTTPS; behind a proxy that does, name the proxy \
-                     so that the scheme it reports is believed."
+                    "The admin was asked for over plain HTTP under a name that isn't this machine's, where a \
+                     browser can't encrypt its history. Serve it over HTTPS; behind a proxy that does, name the \
+                     proxy so that the scheme it reports is believed."
                 );
             });
             inertia::encrypt_history(false)?;
@@ -259,6 +258,12 @@ impl Middleware for RequireAdmin {
         };
         if !access.can(ACCESS_ADMIN).await? {
             inertia::clear_history()?;
+            // A visit made inside an open page would draw the refusal into that page's document,
+            // which holds what the person saw while they were let in. The refusal is loaded as a
+            // new document instead, and every step back from it asks the server again.
+            if request.header("x-inertia").is_some() && *request.method() == laravel::http::Method::GET {
+                return leave(request.path());
+            }
             laravel::abort!(403);
         }
 
@@ -287,6 +292,12 @@ fn guest(request: &Request) -> laravel::Result<Response> {
 /// is signed out, or whose session has ended, leaves nothing of the admin behind them.
 pub(crate) fn leave(address: &str) -> laravel::Result<Response> {
     Ok(inertia::location(address)?.into_response())
+}
+
+/// Whether what follows this site's origin in an address is a path on this site and nothing
+/// else, once the origin is taken off. `//host` and `/\host` are other sites to a browser.
+fn plain_path(path: &str) -> bool {
+    path.is_empty() || (path.starts_with('/') && !path[1..].starts_with(['/', '\\']))
 }
 
 /// The part of an address after its scheme and host: `/vendor/admin/app.js?id=…`.
@@ -340,12 +351,17 @@ fn client(address: IpAddr) -> String {
     }
 }
 
-/// Whether the address is one a visitor from the internet has. A loopback or private address is
-/// this machine, its own network, or a proxy the application hasn't named, which then stands for
-/// every visitor at once.
+/// Whether the address is one a visitor from the internet has. A loopback, private or carrier
+/// address is this machine, its own network, or a proxy the application hasn't named, which then
+/// stands for every visitor at once.
 fn public(address: IpAddr) -> bool {
     match address.to_canonical() {
-        IpAddr::V4(address) => !(address.is_loopback() || address.is_private() || address.is_link_local()),
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            // 100.64.0.0/10 is the range carriers share among their customers.
+            let shared = first == 100 && (64..128).contains(&second);
+            !(address.is_loopback() || address.is_private() || address.is_link_local() || shared)
+        }
         IpAddr::V6(address) => !(address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()),
     }
 }
@@ -438,7 +454,7 @@ pub async fn show_login(request: Request) -> laravel::Result<Response> {
 }
 
 /// `POST {admin}/login`: signs the user in through the application's session guard. A client
-/// gets five tries a minute on one address, and twenty a minute whatever it types.
+/// gets five tries a minute on one address, as with Laravel's own sign-in.
 ///
 /// Only an account that may enter the admin is signed in here. The password is checked without
 /// opening a session, and an account that may not enter is refused before one is opened, so its
@@ -451,25 +467,13 @@ pub async fn login<U: AdminUser>(
     let (form, request) = form.into_parts();
     let address = request.ip();
     let client = client(address);
-    // Counted before anything is looked up or checked, so tries sent together are counted too.
-    if public(address) {
-        let tries = within(
-            &format!("admin-login-client:{client}"),
-            Limit::per_minute(CLIENT_TRIES),
-            &client,
-            "Admin sign-in refused: too many tries from this client",
-        )
-        .await?;
-        if tries.is_err() {
-            return Err(refused::<U>(TOO_MANY));
-        }
-    } else {
+    if !public(address) {
         static SAID: Once = Once::new();
         SAID.call_once(|| {
             tracing::warn!(
                 client,
-                "An admin sign-in came from a private address, so the limit for one client isn't applied to it. If a \
-                 proxy stands in front of this site, name it, so the admin sees each visitor's own address."
+                "An admin sign-in came from a private address. If a proxy stands in front of this site, name it: \
+                 until then every visitor is counted as one client, and anyone can use up another's tries."
             );
         });
     }
@@ -477,7 +481,14 @@ pub async fn login<U: AdminUser>(
     // character that doesn't show, as the plain one: each such spelling would be another way to
     // the same account, counted apart from the others.
     if !crate::form::looks_like_email(&form.email) {
-        tracing::warn!(client, "Admin sign-in refused: not an address the admin takes");
+        // Nothing was looked up or hashed for this, so nothing bounds how often it is sent: it
+        // is written down once a minute for a client.
+        if rate_limit::attempt(&format!("admin-login-odd:{client}:said"), Limit::per_minute(1))
+            .await?
+            .is_ok()
+        {
+            tracing::warn!(client, "Admin sign-in refused: not an address the admin takes");
+        }
         return Err(refused::<U>(REFUSED));
     }
     let login = stored_spelling::<U>(&form.email).await?;
@@ -620,6 +631,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_path_on_this_site_is_left_of_a_redirect() {
+        for path in ["", "/", "/admin", "/admin/users?s=a//b", "/a/b//c"] {
+            assert!(plain_path(path), "{path}");
+        }
+        for other in [
+            "//evil.example/x",
+            "/\\evil.example",
+            "///evil.example",
+            ".evil.example/x",
+            "evil",
+        ] {
+            assert!(!plain_path(other), "{other}");
+        }
+    }
+
+    #[test]
     fn a_client_is_its_ipv4_address_or_its_ipv6_range() {
         let client = |address: &str| client(address.parse().unwrap());
 
@@ -637,10 +664,17 @@ mod tests {
     }
 
     #[test]
-    fn only_an_address_from_the_internet_is_held_to_the_limit_for_one_client() {
+    fn an_address_from_the_internet_is_told_from_one_that_stands_for_many() {
         let public = |address: &str| public(address.parse().unwrap());
 
-        for counted in ["203.0.113.7", "8.8.8.8", "2001:db8::1", "0.0.0.0"] {
+        for counted in [
+            "203.0.113.7",
+            "8.8.8.8",
+            "2001:db8::1",
+            "0.0.0.0",
+            "100.63.0.1",
+            "100.128.0.1",
+        ] {
             assert!(public(counted), "{counted}");
         }
         for own in [
@@ -649,6 +683,8 @@ mod tests {
             "172.17.0.1",
             "192.168.1.9",
             "169.254.0.5",
+            "100.64.0.9",
+            "100.127.255.254",
             "::1",
             "::ffff:127.0.0.1",
             "fd00::1",

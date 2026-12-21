@@ -81,8 +81,9 @@ async fn roles_the_application_already_has_are_not_handed_the_admin(app: Applica
     assert_eq!(theirs.roles, [ADMINISTRATOR, EDITOR]);
     assert!(theirs.permissions.is_empty(), "{theirs:?}");
     let said = refused.to_string();
-    assert!(said.contains("roles named `administrator`, `editor`, which"), "{said}");
+    assert!(said.contains("roles named `administrator`, `editor`, and"), "{said}");
     assert!(said.contains("--adopt-existing"), "{said}");
+    assert!(said.contains("--installed-before"), "{said}");
 
     // Nothing was written: no role of the admin's, no capability, no grant.
     assert_eq!(rows().await?, before);
@@ -258,7 +259,7 @@ async fn permissions_the_application_already_has_are_not_taken_for_capabilities(
     assert_eq!(found.permissions, [ACCESS_ADMIN, LIST_USERS]);
     let said = refused.to_string();
     assert!(
-        said.contains("hold permissions named `access_admin`, `list_users`, which"),
+        said.contains("hold permissions named `access_admin`, `list_users`, and"),
         "{said}"
     );
     assert_eq!(rows().await?, before);
@@ -354,6 +355,98 @@ async fn after_an_install_a_permission_the_administrator_lacks_is_the_applicatio
 
     otwdesign_admin::install_with(Existing::Adopt).await?;
     assert!(held_by_role(ADMINISTRATOR).await?.contains(&"list_accounts".to_owned()));
+
+    Ok(())
+}
+
+/// An application that installed a version of the admin from before the mark has the admin's
+/// roles and capabilities and no mark. Told so, the installer leaves all of it as it is, what
+/// the Roles screen changed since included, and leaves the mark.
+#[laravel::test(app = create)]
+async fn an_install_from_before_the_mark_is_left_as_it_is(app: Application) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    // As the Roles screen does: subscribers may no longer enter.
+    let subscriber = registrar.find_role(SUBSCRIBER, "web", None).await?;
+    registrar
+        .role(&subscriber)
+        .await?
+        .revoke_permission_to(ACCESS_ADMIN)
+        .await?;
+    db::table("permissions")
+        .filter(db::col("name").eq(MARK))
+        .delete()
+        .await?;
+    registrar.forget_cached_permissions().await?;
+    let before = rows().await?;
+
+    // Plainly asked, the installer can't tell, and says both ways on.
+    let refused = otwdesign_admin::install().await.expect_err("installing went ahead");
+    assert!(refused.to_string().contains("--installed-before"), "{refused}");
+    assert_eq!(rows().await?, before);
+
+    assert_eq!(
+        otwdesign_admin::install_with(Existing::InstalledBefore).await?,
+        Installed::default()
+    );
+    let (roles, permissions, grants) = rows().await?;
+    assert_eq!(
+        (roles, permissions, grants),
+        (before.0, before.1 + 1, before.2),
+        "the mark and nothing else"
+    );
+    assert!(
+        !held_by_role(SUBSCRIBER).await?.contains(&ACCESS_ADMIN.to_owned()),
+        "what the Roles screen took away was given back"
+    );
+    assert_eq!(otwdesign_admin::install().await?, Installed::default());
+
+    // The console says the same, and won't take both words at once.
+    db::table("permissions")
+        .filter(db::col("name").eq(MARK))
+        .delete()
+        .await?;
+    registrar.forget_cached_permissions().await?;
+    app.command("admin:install").await.assert_failed();
+    app.command("admin:install --adopt-existing --installed-before")
+        .await
+        .assert_failed();
+    app.command("admin:install --installed-before")
+        .await
+        .assert_successful();
+    assert!(!held_by_role(SUBSCRIBER).await?.contains(&ACCESS_ADMIN.to_owned()));
+    app.command("admin:install").await.assert_successful();
+
+    Ok(())
+}
+
+/// MySQL and MariaDB read `Access_Admin` as `access_admin`, and would read another spelling of
+/// the installer's mark as the mark. Neither is taken for the admin's own, told to adopt or not.
+#[laravel::test(app = create)]
+async fn a_permission_or_a_mark_under_another_spelling_is_never_taken_for_the_admins(
+    _app: Application,
+) -> laravel::Result<()> {
+    let one_name = matches!(database().0.as_str(), "mysql" | "mariadb");
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+
+    for respelled in ["Access_Admin", "OTWDESIGN_ADMIN_INSTALLED"] {
+        registrar.find_or_create_permission(respelled, "web").await?;
+        let before = rows().await?;
+        for existing in [Existing::Refuse, Existing::Adopt, Existing::InstalledBefore] {
+            let installed = otwdesign_admin::install_with(existing).await;
+            if one_name {
+                let refused = installed.expect_err("installing went ahead");
+                assert!(refused.to_string().contains(&format!("`{respelled}`")), "{refused}");
+                assert!(refused.downcast_ref::<AlreadyThere>().is_none(), "{refused}");
+                assert_eq!(rows().await?, before, "{respelled}");
+            }
+        }
+        db::table("permissions")
+            .filter(db::col("name").eq(respelled))
+            .delete()
+            .await?;
+        registrar.forget_cached_permissions().await?;
+    }
 
     Ok(())
 }

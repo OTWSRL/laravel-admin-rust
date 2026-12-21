@@ -399,10 +399,55 @@ pub struct Invalid(pub(crate) BTreeMap<String, String>);
 /// The key of a problem that belongs to the whole form and not to one field.
 pub(crate) const FORM: &str = "_form";
 
+/// The key that says the record is no longer what the form showed.
+pub(crate) const STALE: &str = "_stale";
+
+/// What an edit form showed when it was drawn, as the save that came from it says: the
+/// [`fingerprint`] of the values [`find`](Resource::find) gave then.
+#[derive(Debug, Clone)]
+pub(crate) struct Seen(pub(crate) String);
+
+/// What the form behind this save showed when it was drawn: the [`fingerprint`] of the values
+/// [`find`](Resource::find) gave then. `None` when the request didn't say.
+///
+/// The admin compares it with the record before it calls [`update`](Resource::update), and sends
+/// the person back to a fresh form when they differ. A resource that reads the record again
+/// inside a transaction compares once more there, and answers [`Invalid::stale`]: between the
+/// admin's look and the resource's lock, someone else's change may have landed.
+#[must_use]
+pub fn seen(request: &Request) -> Option<&str> {
+    request.extension::<Seen>().map(|seen| seen.0.as_str())
+}
+
+/// A short text that is the same for the same values and differs when any of them does. An edit
+/// form carries the fingerprint of what it showed, so a save can tell whether the record is
+/// still what the person was looking at.
+#[must_use]
+pub fn fingerprint(values: &Values) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    values.hash(&mut hasher);
+
+    format!("{:016x}", hasher.finish())
+}
+
 impl Invalid {
     /// A problem with the whole form, shown above it.
     pub fn form(message: impl Into<String>) -> Self {
         Self::field(FORM, message)
+    }
+
+    /// The record changed after the form was drawn ([`seen`]). Nothing is saved, and the person
+    /// gets the form again as the record is now: a form saved as it was drawn would put back
+    /// what someone else has since taken away.
+    #[must_use]
+    pub fn stale() -> Self {
+        Self::field(STALE, "")
+    }
+
+    pub(crate) fn is_stale(&self) -> bool {
+        self.0.contains_key(STALE)
     }
 
     /// One field's problem.

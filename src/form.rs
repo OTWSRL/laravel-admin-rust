@@ -18,12 +18,16 @@ use crate::access::authorize;
 use crate::confirm;
 use crate::http::{NOTICE, settings};
 use crate::list::resource;
-use crate::resource::{Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Values, is_key};
+use crate::resource::{
+    Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Values, fingerprint, is_key,
+};
 
 /// What a form sends: its fields' values, by field key.
 #[laravel::input]
 pub struct Save {
     values: Option<BTreeMap<String, Option<String>>>,
+    /// The fingerprint of the record the form showed, on an edit form.
+    seen: Option<String>,
 }
 
 fn has_control(value: &str, allowed: &[char]) -> bool {
@@ -50,8 +54,10 @@ fn breaks_line(c: char) -> bool {
 const MAX_EMAIL: usize = 254;
 const MAX_EMAIL_LOCAL: usize = 64;
 
-/// Whether `value` is an email address the admin signs people in by: `name@host.example` in
-/// plain ASCII.
+/// Whether `value` is an email address the admin takes, in an email field and at sign-in:
+/// `name@host.example` in plain ASCII. There is one rule, for every address, because whatever
+/// takes an address onward (a sign-in, a mail program) reads it its own way, and a second, looser
+/// rule would be the one that lets through what the first was written to stop.
 ///
 /// Only what is known to be an address passes. The part before the `@` starts with a letter or
 /// digit and is letters, digits, `_`, `+` and `-`, with dots only between them. The host is at
@@ -88,22 +94,6 @@ pub(crate) fn looks_like_email(value: &str) -> bool {
         && top.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// Whether `value` has the shape of an email address: a name, one `@`, and a host of at least
-/// two labels of letters, digits and hyphens, in any script. An email field takes that much. A
-/// resource that needs more of an address, as the Users screen does of one it signs people in
-/// by, asks for it itself.
-fn shaped_like_email(value: &str) -> bool {
-    value.rsplit_once('@').is_some_and(|(local, domain)| {
-        value.len() <= MAX_EMAIL
-            && !local.is_empty()
-            && !local.chars().any(|c| c.is_whitespace() || "\"(),:;<>@[\\]".contains(c))
-            && domain.split('.').count() >= 2
-            && domain
-                .split('.')
-                .all(|label| !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-'))
-    })
-}
-
 /// What is wrong with `value` as the field's value, if anything.
 fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
     let label = &field.label;
@@ -130,7 +120,9 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         FieldKind::Text | FieldKind::Textarea | FieldKind::Email if value.chars().any(reorders) => Some(format!(
             "{label} has characters that change the direction text is read in, which can't be used."
         )),
-        FieldKind::Email if !shaped_like_email(value) => Some("Enter a valid email address.".to_owned()),
+        FieldKind::Email if !looks_like_email(value) => {
+            Some("Enter an email address in plain letters and digits, such as name@example.com.".to_owned())
+        }
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
             Some(format!("Choose one of the options for {label}."))
         }
@@ -140,7 +132,17 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
 
 /// The values a resource is given: one for each of its fields and for nothing else, each within
 /// its field's kind. Anything else that was sent is dropped.
-fn clean(fields: &[Field], mut sent: BTreeMap<String, Option<String>>, adding: bool) -> Result<Values, Invalid> {
+///
+/// `stored` is what the record holds now, when one is being edited. Text that is sent back as it
+/// is stored is not judged again: a rule on what may be typed is for what is typed, and a record
+/// from before the rule, or from outside the admin, must still be saveable when something else
+/// on its form changes.
+fn clean(
+    fields: &[Field],
+    mut sent: BTreeMap<String, Option<String>>,
+    adding: bool,
+    stored: Option<&Values>,
+) -> Result<Values, Invalid> {
     let mut values = Values::new();
     let mut invalid = Invalid::default();
     for field in fields {
@@ -168,7 +170,10 @@ fn clean(fields: &[Field], mut sent: BTreeMap<String, Option<String>>, adding: b
             }
             _ => typed.trim().to_owned(),
         };
-        if let Some(problem) = problem(field, &value, adding) {
+        let as_stored = !value.is_empty()
+            && matches!(field.kind, FieldKind::Text | FieldKind::Textarea | FieldKind::Email)
+            && stored.and_then(|stored| stored.get(&field.key)) == Some(&value);
+        if !as_stored && let Some(problem) = problem(field, &value, adding) {
             invalid = invalid.and(&field.key, problem);
         }
         values.insert(field.key.clone(), value);
@@ -315,7 +320,7 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
         return Ok(refuse(form, &misshapen()));
     };
     let fields = fields_of(&*resource, &request, None).await?;
-    let values = match clean(&fields, sent.values.unwrap_or_default(), true) {
+    let values = match clean(&fields, sent.values.unwrap_or_default(), true, None) {
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
@@ -365,15 +370,38 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
         })
         .collect();
 
+    // What the form shows, for the save to say what it was looking at.
+    let seen = fingerprint(&found);
+
     Ok(inertia::render(
         "Edit",
-        props! { resource => About::of(&slug, &*resource), fields => fields, values => values, id => Some(id) },
+        props! {
+            resource => About::of(&slug, &*resource),
+            fields => fields,
+            values => values,
+            id => Some(id),
+            seen => seen,
+        },
     )
     .into_response())
 }
 
+/// Sends the person back to the form, drawn again from the record as it is now, with word that
+/// nothing was saved.
+fn changed_since(request: &Request, noun: &str, form: String) -> laravel::Result<Redirect> {
+    request.session()?.flash(
+        NOTICE,
+        Notice::error(format!(
+            "{noun} was changed after this form was opened, so nothing was saved. The form shows it as it is now: \
+             make your change again."
+        )),
+    );
+
+    Ok(Redirect::to(form))
+}
+
 /// `PUT {admin}/{resource}/{id}/edit`: saves a record, then shows its edit screen again.
-pub async fn update(Params((slug, id)): Params<(String, String)>, request: Request) -> laravel::Result<Redirect> {
+pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: Request) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
     authorize(&request, resource.capability(Action::Edit)).await?;
     if !resource.editable() || !bounded(&id) {
@@ -384,24 +412,35 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, request: Reque
     }
     // Whether the record is there, and this person's to edit, comes before anything is said
     // about the values.
-    if resource.find(&request, &id).await?.is_none() {
+    let Some(found) = resource.find(&request, &id).await? else {
         laravel::abort!(404);
-    }
+    };
     let form = edit_address(&slug, &id);
     let Ok(sent) = request.parse::<Save>() else {
         return Ok(refuse(form, &misshapen()));
     };
+    let noun = capitalised(resource.noun().0);
+    // A form drawn before someone else changed the record would save the record as it was.
+    let seen = sent.seen.filter(|seen| !seen.is_empty());
+    if seen.as_ref().is_some_and(|seen| *seen != fingerprint(&found)) {
+        return changed_since(&request, &noun, form);
+    }
     let fields = fields_of(&*resource, &request, Some(&id)).await?;
-    let values = match clean(&fields, sent.values.unwrap_or_default(), false) {
+    let values = match clean(&fields, sent.values.unwrap_or_default(), false, Some(&found)) {
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
+    // Handed on, for a resource that looks again once it holds its own lock.
+    if let Some(seen) = seen {
+        request.extensions_mut().insert(Seen(seen));
+    }
     match contained(resource.update(&request, &id, &values).await)? {
         Ok(Some(Ok(()))) => {}
         Ok(None) => laravel::abort!(404),
+        Ok(Some(Err(invalid))) | Err(invalid) if invalid.is_stale() => return changed_since(&request, &noun, form),
         Ok(Some(Err(invalid))) | Err(invalid) => return Ok(refuse(form, &invalid)),
     }
-    let updated = format!("{} updated.", capitalised(resource.noun().0));
+    let updated = format!("{noun} updated.");
     request.session()?.flash(NOTICE, Notice::success(updated));
 
     Ok(Redirect::to(form))
@@ -434,7 +473,7 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), Some((*value).to_owned())))
             .collect();
-        match clean(&fields(), sent, adding) {
+        match clean(&fields(), sent, adding, None) {
             Ok(_) => Vec::new(),
             Err(invalid) => invalid.0.into_keys().collect(),
         }
@@ -453,6 +492,7 @@ mod tests {
                 ("id", "1"),
             ]),
             true,
+            None,
         )
         .unwrap();
 
@@ -499,37 +539,70 @@ mod tests {
         assert_eq!(with("plan", "enterprise"), ["plan"]);
         assert!(with("plan", "pro").is_empty());
         assert!(with("plan", "").is_empty(), "an optional choice may stay empty");
+        // An email field takes what the sign-in takes: the one rule there is for an address.
         for wrong in [
             "plain",
-            "@b.test",
-            "a@",
-            "a b@c.test",
-            "a@b.test.",
-            "a@@b.test",
-            "a@b\n.test",
-            // What the first review got through: markup, quotes, a host with no dot, a list.
-            "<img/src=x>@a,b;c",
-            "\"@\"",
             "a@b",
-            "x@y.test,z",
-            "a@.b.test",
-            "a@b..test",
-            // A character that doesn't show is no part of a host's name.
-            "admin@example.test\u{200B}",
+            "a b@c.test",
+            "a@b\n.test",
+            "zoë@example.test",
+            "-a@c.test",
+            "a@1.2",
         ] {
             assert_eq!(with("email", wrong), ["email"], "{wrong:?}");
         }
-        // An email field takes an address in any script. What signs people in asks for more.
-        for right in [
-            "a@b.test",
-            "first.last+tag@sub.example.co",
-            "o'neil_1@xn--bcher-kva.example",
-            "zoë@bücher.example",
-        ] {
+        for right in ["a@b.test", "first.last+tag@sub.example.co"] {
             assert!(with("email", right).is_empty(), "{right}");
         }
-        let long = format!("{}@b.test", "a".repeat(MAX_EMAIL));
-        assert_eq!(with("email", Box::leak(long.into_boxed_str())), ["email"]);
+        // A note takes sixteen thousand characters, which fit a `TEXT` column whatever they are.
+        let most = "é".repeat(16_000);
+        assert!(with("bio", Box::leak(most.into_boxed_str())).is_empty());
+        let more = "é".repeat(16_001);
+        assert_eq!(with("bio", Box::leak(more.into_boxed_str())), ["bio"]);
+    }
+
+    #[test]
+    fn text_sent_back_as_it_is_stored_is_not_judged_again() {
+        let stored = Values::from([
+            ("name".to_owned(), "A name longer than ten".to_owned()),
+            ("email".to_owned(), "Zoë@Example.test".to_owned()),
+            ("bio".to_owned(), "left\u{202E}as it was".to_owned()),
+            ("plan".to_owned(), "gone".to_owned()),
+        ]);
+        let saved = |pairs: &[(&str, &str)]| {
+            let sent = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), Some((*value).to_owned())))
+                .collect();
+            match clean(&fields(), sent, false, Some(&stored)) {
+                Ok(_) => Vec::new(),
+                Err(invalid) => invalid.0.into_keys().collect::<Vec<_>>(),
+            }
+        };
+        let as_stored = [
+            ("name", "A name longer than ten"),
+            ("email", "Zoë@Example.test"),
+            ("bio", "left\u{202E}as it was"),
+        ];
+
+        assert!(saved(&as_stored).is_empty());
+        // Changed, each is held to its rule again, the others still left alone.
+        for (key, typed) in [
+            ("name", "Another name longer than ten"),
+            ("email", "Zoé@Example.test"),
+            ("bio", "changed\u{202E}"),
+        ] {
+            let mut pairs = as_stored.to_vec();
+            pairs.retain(|(existing, _)| *existing != key);
+            pairs.push((key, typed));
+            assert_eq!(saved(&pairs), [key], "{typed:?}");
+        }
+        // A choice is one of the options there are now, stored or not; and a record being
+        // added has nothing stored to be left as.
+        let mut pairs = as_stored.to_vec();
+        pairs.push(("plan", "gone"));
+        assert_eq!(saved(&pairs), ["plan"]);
+        assert_eq!(problems(&as_stored, true), ["bio", "email", "name", "password"]);
     }
 
     #[test]
@@ -639,6 +712,7 @@ mod tests {
                     .map(|(key, value)| ((*key).to_owned(), Some((*value).to_owned())))
                     .collect(),
                 true,
+                None,
             )
         };
 
@@ -660,7 +734,7 @@ mod tests {
             Field::text("name", "Name").required().disabled(),
             Field::checkbox("on", "On").disabled(),
         ];
-        let values = clean(&fields, sent([("name", "Mallory"), ("on", "1")]), false).unwrap();
+        let values = clean(&fields, sent([("name", "Mallory"), ("on", "1")]), false, None).unwrap();
 
         assert_eq!(values["name"], "");
         assert_eq!(values["on"], "");
@@ -696,7 +770,7 @@ mod tests {
                 ("password", "\"x\""),
                 ("active", value),
             ]);
-            clean(&fields(), sent, true).unwrap()["active"].clone()
+            clean(&fields(), sent, true, None).unwrap()["active"].clone()
         };
 
         assert_eq!(

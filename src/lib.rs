@@ -43,7 +43,7 @@ pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
     Action, BulkAction, Column, Field, FieldKind, Invalid, ListQuery, Listing, MAX_PER_PAGE, Notice, Resource, Row,
-    Sort, Values, View,
+    Sort, Values, View, fingerprint, seen,
 };
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
 

@@ -209,17 +209,26 @@ impl Resource for Accounts {
         if ids.is_empty() {
             return Ok(Notice::error("You can't delete your own account."));
         }
-        let registrar = laravel::resolve::<spatie_permission::PermissionRegistrar>().await?;
         let (mut deleted, mut kept) = (0_usize, 0_usize);
         for account in Account::query().filter(Account::id.is_in(ids)).get().await? {
-            let grants = registrar.for_model(&account)?;
-            // Spatie is asked too, and not only its rows read: an application's own rule may let
+            // Spatie is asked, and not only its rows read: an application's own rule may let
             // someone into the admin who holds no role and no grant.
             let enters = otwdesign_admin::Access::for_user(&account)
                 .await?
                 .can(otwdesign_admin::capability::ACCESS_ADMIN)
                 .await?;
-            if enters || !grants.roles().await?.is_empty() || !grants.get_direct_permissions().await?.is_empty() {
+            // And its rows are read in every guard: an account may hold a role in a guard the
+            // admin doesn't use, which Spatie's answer for the admin's guard says nothing of.
+            let holds = async |table: &'static str| {
+                laravel::db::table(table)
+                    .filter(
+                        laravel::db::col("model_type").eq(<Account as laravel::model::Model>::META.morph)
+                            & laravel::db::col("model_id").eq(account.id),
+                    )
+                    .exists()
+                    .await
+            };
+            if enters || holds("model_has_roles").await? || holds("model_has_permissions").await? {
                 kept += 1;
                 continue;
             }

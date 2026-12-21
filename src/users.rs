@@ -12,7 +12,8 @@ use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 use crate::access::{Access, lock_management, manager_now, registrar};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::resource::{
-    Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View,
+    Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
+    seen,
 };
 use crate::user::{AdminUser, NewUser, UserChanges, UserColumn};
 
@@ -66,9 +67,32 @@ impl<U: AdminUser> Person<U> {
         self.user.auth_id().to_string()
     }
 
+    fn is_administrator(&self) -> bool {
+        self.roles.iter().any(|role| role == ADMINISTRATOR)
+    }
+
     /// The capabilities given to this user directly, for a person to read.
     fn direct_grants(&self) -> String {
         self.direct.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+    }
+
+    /// What the edit form shows of this user. A save compares it with what its form showed.
+    fn shown(&self) -> Values {
+        let direct = if self.direct.is_empty() {
+            "None".to_owned()
+        } else {
+            self.direct_grants()
+        };
+
+        Values::from([
+            ("name".to_owned(), self.user.admin_name()),
+            ("email".to_owned(), self.user.admin_email()),
+            (
+                "role".to_owned(),
+                self.roles.first().cloned().unwrap_or_else(|| NO_ROLE.to_owned()),
+            ),
+            (DIRECT.to_owned(), direct),
+        ])
     }
 }
 
@@ -116,11 +140,9 @@ async fn find<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
 /// own rules turn away doesn't count as the one who remains. The first who can is enough, so
 /// on most sites one is asked.
 ///
-/// Whatever takes something away from anyone needs this: a role changed, direct grants removed,
-/// a user deleted, a capability taken from a role, a role deleted. Someone may manage without
-/// the Administrator role, by another role or by direct grants, and any of those changes could
-/// be the one that ends it. With an administrator who remains, nothing can leave the site
-/// without anyone to manage it.
+/// A holder of the Administrator role is the one kind of manager that stays one whatever is
+/// added later: every install gives that role every capability. So one of them must remain when
+/// an administrator is deleted or given another role.
 pub(crate) async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[String]) -> laravel::Result<bool> {
     let registrar = registrar().await?;
     let guard = registrar.config().default_guard.clone();
@@ -159,7 +181,7 @@ pub(crate) async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[Str
     }
 }
 
-/// What is said when a change would leave nobody who holds the Administrator role and can manage.
+/// What is said when a change would leave nobody who can manage users and roles.
 pub(crate) const NOBODY_LEFT: &str =
     "That would leave no administrator who can manage users and roles. Make someone else an administrator first.";
 
@@ -262,9 +284,19 @@ fn written<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>>
 
 /// What a save found once it had the lock and had read everything again.
 enum Saved {
-    Done,
+    Done(Change),
     Gone,
     Refused(Invalid),
+}
+
+/// What a save changed, for the record of it.
+struct Change {
+    actor: String,
+    user: String,
+    password: bool,
+    email: bool,
+    role: bool,
+    direct_grants_removed: bool,
 }
 
 impl<U: AdminUser> Resource for Users<U> {
@@ -467,26 +499,30 @@ impl<U: AdminUser> Resource for Users<U> {
                     "No users were deleted."
                 }));
             }
+            // Whoever is deleting stays, and is a manager. What could go is the last holder of
+            // the Administrator role.
             let leaving: Vec<String> = going.iter().map(Person::id).collect();
-            if !a_manager_remains::<U>(&now, &leaving).await? {
+            if going.iter().any(Person::is_administrator) && !a_manager_remains::<U>(&now, &leaving).await? {
                 return Ok(Err(
                     "That would leave no administrator who can manage users and roles, so nothing was deleted.",
                 ));
             }
-            let deleted = going.len();
             for person in going {
-                let id = person.id();
                 person.user.admin_delete().await?;
-                tracing::info!(actor = %me, user = %id, "Admin: a user was deleted");
             }
 
-            Ok(Ok((deleted, own)))
+            Ok(Ok((me, leaving, own)))
         })
         .await?;
-        let (deleted, own) = match outcome {
+        let (me, gone, own) = match outcome {
             Ok(done) => done,
             Err(refusal) => return Ok(Notice::error(refusal)),
         };
+        // Said once the deletion is kept: one that is taken back leaves no record of itself.
+        for user in &gone {
+            tracing::info!(actor = %me, user = %user, "Admin: a user was deleted");
+        }
+        let deleted = gone.len();
         let noun = if deleted == 1 { "user" } else { "users" };
         let kept = if own { " Your own account was kept." } else { "" };
 
@@ -502,22 +538,7 @@ impl<U: AdminUser> Resource for Users<U> {
         }
         let person: Option<Person<U>> = find(id).await?;
 
-        Ok(person.map(|person| {
-            let direct = if person.direct.is_empty() {
-                "None".to_owned()
-            } else {
-                person.direct_grants()
-            };
-            Values::from([
-                ("name".to_owned(), person.user.admin_name()),
-                ("email".to_owned(), person.user.admin_email()),
-                (
-                    "role".to_owned(),
-                    person.roles.first().cloned().unwrap_or_else(|| NO_ROLE.to_owned()),
-                ),
-                (DIRECT.to_owned(), direct),
-            ])
-        }))
+        Ok(person.map(|person| person.shown()))
     }
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
@@ -553,14 +574,16 @@ impl<U: AdminUser> Resource for Users<U> {
             // A new user starts with the role chosen here and nothing else.
             forget_grants(&user).await?;
             registrar().await?.for_model(&user)?.sync_roles(role).await?;
-            tracing::info!(actor = %actor.auth_id().to_string(), user = %user.auth_id().to_string(), "Admin: a user was added");
 
-            Ok(Ok(user))
+            Ok(Ok((actor.auth_id().to_string(), user)))
         })
         .await;
 
         Ok(match written(created)? {
-            Ok(Ok(user)) => Ok(U::META.key.get(&user).to_string()),
+            Ok(Ok((actor, user))) => {
+                tracing::info!(actor = %actor, user = %user.auth_id().to_string(), "Admin: a user was added");
+                Ok(U::META.key.get(&user).to_string())
+            }
             Ok(Err(invalid)) | Err(invalid) => Err(invalid),
         })
     }
@@ -588,6 +611,11 @@ impl<U: AdminUser> Resource for Users<U> {
             let Some(person) = find::<U>(id).await? else {
                 return Ok(Saved::Gone);
             };
+            // The form was drawn from this user as they were then. Saved as drawn, it would put
+            // back a role that someone has since taken away.
+            if seen(request).is_some_and(|seen| seen != fingerprint(&person.shown())) {
+                return Ok(Saved::Refused(Invalid::stale()));
+            }
             let own = person.id() == me;
             // The role changes only when the form had the field and asks for something else.
             let current = person.roles.first().map(String::as_str);
@@ -615,13 +643,11 @@ impl<U: AdminUser> Resource for Users<U> {
                     "You can't take away your own capabilities.",
                 )));
             }
-            // Making someone an administrator takes nothing from them, and neither does a first
-            // role. Any other change of role might.
-            let takes_away =
-                strips || (!person.roles.is_empty() && role.is_some_and(|asked| asked != Some(ADMINISTRATOR)));
-            if takes_away && !a_manager_remains::<U>(&now, &[person.id()]).await? {
-                let field = if role.is_some() { "role" } else { REMOVE_DIRECT };
-                return Ok(Saved::Refused(Invalid::field(field, NOBODY_LEFT)));
+            // Whoever is saving stays, and is a manager. What could go is the last holder of
+            // the Administrator role.
+            let demoted = person.is_administrator() && role.is_some_and(|asked| asked != Some(ADMINISTRATOR));
+            if demoted && !a_manager_remains::<U>(&now, &[person.id()]).await? {
+                return Ok(Saved::Refused(Invalid::field("role", NOBODY_LEFT)));
             }
             // An address that is left as it is stored stays as it is stored, whatever its
             // spelling. A new one is held to what the Users screen stores.
@@ -639,8 +665,14 @@ impl<U: AdminUser> Resource for Users<U> {
                 email,
                 password: password.clone(),
             };
-            let (password_changed, email_changed) = (changes.password.is_some(), changes.email != stored_email);
-            let user = person.id();
+            let change = Change {
+                actor: me,
+                user: person.id(),
+                password: changes.password.is_some(),
+                email: changes.email != stored_email,
+                role: role.is_some(),
+                direct_grants_removed: strips,
+            };
             let registrar = registrar().await?;
             let grants = registrar.for_model(&person.user)?;
             if let Some(asked) = role {
@@ -650,23 +682,26 @@ impl<U: AdminUser> Resource for Users<U> {
                 grants.sync_permissions(None::<&str>).await?;
             }
             person.user.admin_update(changes).await?;
-            // Said once it is done: a write that fails leaves no record of a change.
-            tracing::info!(
-                actor = %me,
-                user = %user,
-                password_changed,
-                email_changed,
-                role_changed = role.is_some(),
-                direct_grants_removed = strips,
-                "Admin: a user was changed"
-            );
 
-            Ok(Saved::Done)
+            Ok(Saved::Done(change))
         })
         .await;
 
         Ok(match written(saved)? {
-            Ok(Saved::Done) => Some(Ok(())),
+            Ok(Saved::Done(change)) => {
+                // Said once the change is kept: a save that fails, or is taken back, leaves no
+                // record of a change.
+                tracing::info!(
+                    actor = %change.actor,
+                    user = %change.user,
+                    password_changed = change.password,
+                    email_changed = change.email,
+                    role_changed = change.role,
+                    direct_grants_removed = change.direct_grants_removed,
+                    "Admin: a user was changed"
+                );
+                Some(Ok(()))
+            }
             Ok(Saved::Gone) => None,
             Ok(Saved::Refused(invalid)) | Err(invalid) => Some(Err(invalid)),
         })

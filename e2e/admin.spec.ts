@@ -143,12 +143,14 @@ test('a session that never typed the password is asked for it before users and r
     await expect(page.getByRole('heading', { name: 'Add User', level: 1 })).toBeVisible();
 });
 
-test('the admin works over plain HTTP under a name of its own', async ({ page }) => {
+test('the admin works over plain HTTP under a name of its own', async ({ page, baseURL }) => {
+    // The same application, asked for by a name: the browser is told where the name leads (playwright.config.ts).
+    const named = `http://admin.example.test:${new URL(baseURL ?? '').port}`;
     // A browser gives a page the means to encrypt only over HTTPS or on this machine's own names.
     // Asked to encrypt its history without them, the admin's page stopped at the sign-in form.
     const problems: string[] = [];
     page.on('pageerror', (error) => problems.push(error.message));
-    await page.goto('http://admin.example.test:8765/admin');
+    await page.goto(`${named}/admin`);
     expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
     await page.getByLabel('Email Address').fill('admin@example.test');
     await page.getByLabel('Password').fill(PASSWORD);
@@ -156,7 +158,7 @@ test('the admin works over plain HTTP under a name of its own', async ({ page })
     await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
     await page.locator('#adminmenu').getByRole('link', { name: 'Users' }).click();
     await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
-    await expect(page).toHaveURL('http://admin.example.test:8765/admin/users');
+    await expect(page).toHaveURL(`${named}/admin/users`);
     await expect(page.locator('.wp-list-table')).toContainText('cara@example.test');
     await page.locator('#adminmenu').getByRole('link', { name: 'Accounts' }).click();
     await expect(page.locator('.wp-list-table')).toContainText('Bob Reader');
@@ -166,10 +168,10 @@ test('the admin works over plain HTTP under a name of its own', async ({ page })
     // loads a new document, and every step back asks the server, which has no session to answer for.
     await page.getByRole('button', { name: /Howdy, Ada Admin/ }).click();
     await page.getByRole('button', { name: 'Log Out' }).click();
-    await expect(page).toHaveURL('http://admin.example.test:8765/admin/login');
+    await expect(page).toHaveURL(`${named}/admin/login`);
     for (const _ of [1, 2, 3]) {
         await page.goBack();
-        await expect(page).toHaveURL('http://admin.example.test:8765/admin/login');
+        await expect(page).toHaveURL(`${named}/admin/login`);
         await expect(page.locator('body')).not.toContainText('Howdy');
         await expect(page.locator('body')).not.toContainText('cara@example.test');
         await expect(page.locator('body')).not.toContainText('Bob Reader');

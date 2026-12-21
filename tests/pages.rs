@@ -40,6 +40,16 @@ async fn save_report(request: Request) -> laravel::Result<&'static str> {
     Ok("Saved.")
 }
 
+/// A change that an open session alone shouldn't make.
+async fn close_the_books(request: Request) -> laravel::Result<Response> {
+    otwdesign_admin::authorize(&request, "see_reports").await?;
+    if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/reports")? {
+        return Ok(confirm.into_response());
+    }
+
+    Ok("Closed.".into_response())
+}
+
 fn with_a_page_of_its_own() -> Application {
     base()
         .with_auth(|auth, _| {
@@ -54,6 +64,7 @@ fn with_a_page_of_its_own() -> Application {
             app.admin().routes(|route| {
                 route.get("/reports", reports);
                 route.post("/reports", save_report);
+                route.post("/reports/close", close_the_books);
             });
         })
         .create()
@@ -103,6 +114,21 @@ async fn a_page_of_the_applications_own_is_behind_all_that_the_admins_are(app: A
         .await
         .assert_forbidden();
     app.post("/admin/reports").acting_as(&ada).await.assert_ok();
+
+    // A page can ask for the password again, as the Users screen does. A session that never
+    // typed it is sent to type it and back; one that signed in at the admin just did.
+    let asked = app.post("/admin/reports/close").acting_as(&ada).await;
+    asked.assert_redirect_to("/admin/confirm");
+    app.post("/admin/confirm")
+        .acting_as(&ada)
+        .with_cookies_from(&asked)
+        .form([("password", PASSWORD)])
+        .await
+        .assert_redirect_to("/admin/reports");
+    let session = enter(&app, "Ada").await;
+    let closed = app.post("/admin/reports/close").with_cookies_from(&session).await;
+    closed.assert_ok();
+    assert_eq!(closed.text(), "Closed.");
 
     // The application's own rule for the admin is asked here as on every admin page.
     SECOND_FACTOR_PASSED.store(false, Ordering::SeqCst);

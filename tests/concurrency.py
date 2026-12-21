@@ -104,8 +104,9 @@ def roles_of(user):
 
 
 def left_behind():
-    """Roles still held under the id of an account that is gone."""
-    return int(one("select count(*) from model_has_roles m where not exists "
+    """Roles still held under the id of one of this check's accounts that is gone. Rows under other ids are
+    somebody else's leftovers, and no business of a round."""
+    return int(one(f"select count(*) from model_has_roles m where m.model_id in ({ADA}, {CARA}, {GUS}) and not exists "
                    "(select 1 from accounts a where a.id = m.model_id)"))
 
 
@@ -139,13 +140,23 @@ def put_back(user):
             f"values ({user}, '{name}', '{email}', '{HASH}', '{staff}')")
 
 
-def demote_behind_the_lock(user, held):
-    """Takes the lock every change to users and roles takes, takes the user's roles away behind it, and
-    holds it for `held` seconds: as a change by someone else that is still being made."""
+def change_behind_the_lock(user, held, role=None):
+    """Takes the lock every change to users and roles takes, takes the user's roles away behind it and gives
+    them `role` if one is named, and holds the lock for `held` seconds: as a change by someone else that is
+    still being made."""
     sleep = f"select pg_sleep({held})" if POSTGRES else f"select sleep({held})"
     begin = "begin" if POSTGRES else "start transaction"
+    give = (f"insert into model_has_roles (role_id, model_type, model_id) "
+            f"select id, '{MODEL}', {user} from roles where name = '{role}'; ") if role else ""
     sql(f"{begin}; select id from roles where name = 'administrator' and guard_name = 'web' for update; "
-        f"delete from model_has_roles where model_id = {user}; {sleep}; commit")
+        f"delete from model_has_roles where model_id = {user}; {give}{sleep}; commit")
+
+
+def shown(session, path):
+    """What an admin page was given to show, read from the document that carries it."""
+    document = session.open(urllib.request.Request(BASE + path)).read().decode()
+    data = re.search(r'<script data-page="app" type="application/json">(.*?)</script>', document, re.S)
+    return json.loads(data.group(1))["props"]
 
 
 failures = []
@@ -201,7 +212,7 @@ for _ in range(rounds):
     answers = {}
     # Cara's request arrives while the lock is held, as an administrator's: it passes every check made
     # before the lock. Behind the lock she is one no longer, and what she asked for must not happen.
-    behind = threading.Thread(target=demote_behind_the_lock, args=(CARA, 1.5))
+    behind = threading.Thread(target=change_behind_the_lock, args=(CARA, 1.5))
     behind.start()
     time.sleep(0.5)
     began = time.monotonic()
@@ -211,6 +222,29 @@ for _ in range(rounds):
     # A request that didn't wait proves nothing about what it read behind the lock.
     wrong += answers["change"] != 403 or roles_of(GUS) != [] or waited < 0.5
 check("An administrator loses the role while their change waits for the lock: the change is refused", wrong, rounds)
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    put_back(GUS)
+    set_role(ADA, "administrator"), set_role(GUS, "editor")
+    ada = login(PEOPLE[ADA][1])
+    # Ada's form shows Gus as an editor. While her save waits for the lock, someone makes him a subscriber.
+    # Her form, saved as it was drawn, would make him an editor again: nothing of it may be saved.
+    seen = shown(ada, f"/admin/users/{GUS}/edit")["seen"]
+    behind = threading.Thread(target=change_behind_the_lock, args=(GUS, 1.5, "subscriber"))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    call(ada, "PUT", f"/admin/users/{GUS}/edit", {
+        "values[name]": "Gus Gray II", "values[email]": PEOPLE[GUS][1], "values[password]": "",
+        "values[role]": "editor", "seen": seen,
+    })
+    waited = time.monotonic() - began
+    behind.join()
+    name = one(f"select name from accounts where id = {GUS}")
+    wrong += roles_of(GUS) != ["subscriber"] or name != PEOPLE[GUS][0] or waited < 0.5
+check("A user is changed while a save of an older form waits for the lock: nothing of the older form is saved",
+      wrong, rounds)
 
 put_back(ADA), put_back(CARA), put_back(GUS)
 set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, None)

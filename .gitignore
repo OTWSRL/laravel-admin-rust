@@ -9,3 +9,6 @@
 /dist/*
 !/dist/app.js
 !/dist/style.css
+
+# The browser tests' application runs in a folder of its own.
+/e2e/.run

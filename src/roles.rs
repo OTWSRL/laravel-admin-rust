@@ -11,7 +11,9 @@ use spatie_permission::{GrantModel, PermissionModel, Role, RoleModel};
 use crate::access::{Access, lock_management, manager_now, registrar};
 use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES, MANAGE_ROLES, is_built_in, role_label};
 use crate::registry::Admin;
-use crate::resource::{Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values};
+use crate::resource::{
+    Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, fingerprint, seen,
+};
 use crate::user::AdminUser;
 use crate::users::{NOBODY_LEFT, a_manager_remains};
 
@@ -224,13 +226,8 @@ impl<U: AdminUser> Resource for Roles<U> {
         let Some(known) = find(&access, id).await? else {
             return Ok(None);
         };
-        let mut values = Values::from([("name".to_owned(), known.name().to_owned())]);
-        for registered in laravel::resolve::<Admin>().await?.capabilities() {
-            let held = known.capabilities.contains(&registered.name);
-            values.insert(tick(&registered.name), if held { "1" } else { "" }.to_owned());
-        }
 
-        Ok(Some(values))
+        Ok(Some(shown(&known).await?))
     }
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
@@ -254,14 +251,16 @@ impl<U: AdminUser> Resource for Roles<U> {
                 let permission = registrar.find_or_create_permission(capability, &guard).await?;
                 grants.give_permission_to(permission.identifier()).await?;
             }
-            tracing::info!(actor = %actor.auth_id().to_string(), role = %role.id, "Admin: a role was added");
 
-            Ok(Ok(role.id))
+            Ok(Ok((actor.auth_id().to_string(), role.id)))
         })
         .await;
 
         match created {
-            Ok(Ok(id)) => Ok(Ok(id.to_string())),
+            Ok(Ok((actor, id))) => {
+                tracing::info!(actor = %actor, role = %id, "Admin: a role was added");
+                Ok(Ok(id.to_string()))
+            }
             Ok(Err(invalid)) => Ok(Err(invalid)),
             Err(error) if db::is_unique_violation(&error) => {
                 Ok(Err(Invalid::field("name", "A role with this name already exists.")))
@@ -289,6 +288,13 @@ impl<U: AdminUser> Resource for Roles<U> {
             let Some(known) = roles.iter().find(|known| known.role.id.to_string() == id) else {
                 return Ok(None);
             };
+            // The form was drawn from the role as it was then. Saved as drawn, it would give
+            // back what someone has since taken from the role.
+            if let Some(seen) = seen(request)
+                && seen != fingerprint(&shown(known).await?)
+            {
+                return Ok(Some(Err(Invalid::stale())));
+            }
             if known.name() == ADMINISTRATOR {
                 return Ok(Some(Err(Invalid::form(
                     "The Administrator role always holds every capability, so it can't be changed.",
@@ -302,11 +308,6 @@ impl<U: AdminUser> Resource for Roles<U> {
                 }
             }
             let wanted = ticked(&now, values, &known.capabilities).await?;
-            // Someone may manage by this role alone. Taking a capability from it could leave
-            // nobody who does, unless an administrator remains.
-            if !wanted.take.is_empty() && !a_manager_remains::<U>(&now, &[]).await? {
-                return Ok(Some(Err(Invalid::form(NOBODY_LEFT))));
-            }
             let registrar = registrar().await?;
             let guard = registrar.config().default_guard.clone();
             if renamed {
@@ -321,21 +322,41 @@ impl<U: AdminUser> Resource for Roles<U> {
             for capability in &wanted.take {
                 grants.revoke_permission_to(capability.as_str()).await?;
             }
-            tracing::info!(
-                actor = %actor.auth_id().to_string(),
-                role = %known.role.id,
-                renamed,
-                given = wanted.give.len(),
-                taken = wanted.take.len(),
-                "Admin: a role was changed"
-            );
+            // Someone may manage by this role alone, the person saving among them. With a
+            // capability taken from it, either they still manage, or an administrator does:
+            // otherwise nobody would be left to give it back, and the change is taken back.
+            if !wanted.take.is_empty() {
+                let after = Access::for_user(&actor).await?;
+                if !after.manages().await? && !a_manager_remains::<U>(&after, &[]).await? {
+                    return Err(laravel::Error::new(422, NobodyLeft));
+                }
+            }
 
-            Ok(Some(Ok(())))
+            Ok(Some(Ok(Changed {
+                actor: actor.auth_id().to_string(),
+                role: known.role.id.to_string(),
+                renamed,
+                given: wanted.give.len(),
+                taken: wanted.take.len(),
+            })))
         })
         .await;
 
         match saved {
-            Ok(saved) => Ok(saved),
+            Ok(Some(Ok(changed))) => {
+                tracing::info!(
+                    actor = %changed.actor,
+                    role = %changed.role,
+                    renamed = changed.renamed,
+                    given = changed.given,
+                    taken = changed.taken,
+                    "Admin: a role was changed"
+                );
+                Ok(Some(Ok(())))
+            }
+            Ok(Some(Err(invalid))) => Ok(Some(Err(invalid))),
+            Ok(None) => Ok(None),
+            Err(error) if error.downcast_ref::<NobodyLeft>().is_some() => Ok(Some(Err(Invalid::form(NOBODY_LEFT)))),
             Err(error) if db::is_unique_violation(&error) => Ok(Some(Err(Invalid::field(
                 "name",
                 "A role with this name already exists.",
@@ -352,11 +373,11 @@ impl<U: AdminUser> Resource for Roles<U> {
             laravel::abort!(403);
         };
         // Whether a role is still in use is asked behind the lock that giving a role takes too.
-        let (deleted, kept) = db::transaction(async |_| {
+        let (actor, gone, kept) = db::transaction(async |_| {
             lock_management().await?;
             let (actor, now) = manager_now::<U>(&access).await?;
             let registrar = registrar().await?;
-            let (mut deleted, mut kept) = (0_usize, BTreeSet::new());
+            let (mut gone, mut kept) = (Vec::new(), BTreeSet::new());
             for known in now.roles().await?.iter() {
                 if !ids.contains(&known.role.id.to_string()) {
                     continue;
@@ -367,14 +388,17 @@ impl<U: AdminUser> Resource for Roles<U> {
                     kept.insert("A role that someone still has can't be deleted.");
                 } else {
                     registrar.delete_role(&known.role).await?;
-                    tracing::info!(actor = %actor.auth_id().to_string(), role = %known.role.id, "Admin: a role was deleted");
-                    deleted += 1;
+                    gone.push(known.role.id.to_string());
                 }
             }
 
-            Ok((deleted, kept))
+            Ok((actor.auth_id().to_string(), gone, kept))
         })
         .await?;
+        for role in &gone {
+            tracing::info!(actor = %actor, role = %role, "Admin: a role was deleted");
+        }
+        let deleted = gone.len();
         let kept = kept.into_iter().collect::<Vec<_>>().join(" ");
         if deleted == 0 {
             let refusal = if kept.is_empty() {
@@ -391,12 +415,46 @@ impl<U: AdminUser> Resource for Roles<U> {
     }
 }
 
+/// What the edit form shows of a role: its name, and a tick for each registered capability it
+/// holds. A save compares it with what its form showed.
+async fn shown(known: &Known) -> laravel::Result<Values> {
+    let mut values = Values::from([("name".to_owned(), known.name().to_owned())]);
+    for registered in laravel::resolve::<Admin>().await?.capabilities() {
+        let held = known.capabilities.contains(&registered.name);
+        values.insert(tick(&registered.name), if held { "1" } else { "" }.to_owned());
+    }
+
+    Ok(values)
+}
+
+/// A change to a role that would leave nobody who can manage users and roles. It is an error so
+/// that the transaction it is raised in takes back what was written.
+#[derive(Debug)]
+struct NobodyLeft;
+
+impl std::fmt::Display for NobodyLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NOBODY_LEFT)
+    }
+}
+
+impl std::error::Error for NobodyLeft {}
+
 /// Whether anyone, of any model, still has `role`. Deleting it would take it from them.
 async fn in_use(role: &Role) -> laravel::Result<bool> {
     db::table(<Role as RoleModel>::MODEL_ROLES)
         .filter(db::col(<Role as RoleModel>::ROLE_PIVOT_KEY).eq(role.id))
         .exists()
         .await
+}
+
+/// What a save changed about a role, for the record of it.
+struct Changed {
+    actor: String,
+    role: String,
+    renamed: bool,
+    given: usize,
+    taken: usize,
 }
 
 /// The changes a role form asks for, among the capabilities the person holds.

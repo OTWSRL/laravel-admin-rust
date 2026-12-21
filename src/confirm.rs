@@ -24,19 +24,14 @@ const CONFIRMED: &str = "admin.confirmed_at";
 /// The session key of the page to go back to once the password is typed.
 const BACK: &str = "admin.confirm.back";
 
-/// The session key of how many wrong passwords were typed in a row.
-const WRONG: &str = "admin.confirm.wrong";
-
 /// How long a typed password counts, in seconds.
 pub(crate) const LASTS: i64 = 15 * 60;
 
-/// How many wrong passwords in a row end the session. Whoever types that many doesn't know it.
-const WRONG_TRIES: u32 = 5;
-
-/// How many tries a minute one person gets, whichever session they come from. A session's own
-/// count stops it first; this one holds where a session lives in a cookie that can be sent again
-/// as it was.
-const TRIES_A_MINUTE: u32 = 5;
+/// How many wrong passwords one person may type in an hour, in whatever sessions, before a wrong
+/// one ends the session it is typed in. Whoever types that many doesn't know the password. The
+/// count is the person's and not the session's: a copied cookie that opens session after session
+/// gets these and no more.
+const WRONG_TRIES: u32 = 4;
 
 fn now() -> i64 {
     laravel::now().timestamp().as_second()
@@ -45,7 +40,6 @@ fn now() -> i64 {
 /// Notes that the person typed their password just now.
 pub(crate) fn typed_now(session: &Session) {
     session.put(CONFIRMED, now());
-    session.forget(WRONG);
 }
 
 fn typed_lately(request: &Request) -> bool {
@@ -59,8 +53,37 @@ fn typed_lately(request: &Request) -> bool {
 /// Where to send the person instead, when `resource` asks for a password typed lately and this
 /// session has none. `back` is the admin page to return to afterwards.
 pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) -> laravel::Result<Option<Redirect>> {
+    if !resource.confirms_password() {
+        return Ok(None);
+    }
+
+    required(request, back)
+}
+
+/// Where to send the person instead, when they haven't typed their password lately. It is for a
+/// page of the application's own inside the admin ([`Admin::routes`](crate::Admin::routes)) that
+/// decides something an open session shouldn't: a resource says so with
+/// [`confirms_password`](crate::Resource::confirms_password) and needs no call.
+///
+/// `back` is the admin page to return to once the password is typed: the page itself, or for a
+/// change, the page its form is on. The change is not made again for the person.
+///
+/// ```ignore
+/// async fn rotate_keys(request: Request) -> laravel::Result<Response> {
+///     otwdesign_admin::authorize(&request, "manage_keys").await?;
+///     if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/keys")? {
+///         return Ok(confirm.into_response());
+///     }
+///     // …
+/// }
+/// ```
+///
+/// # Errors
+///
+/// Fails on a route without a session, which no admin route is.
+pub fn required(request: &Request, back: &str) -> laravel::Result<Option<Redirect>> {
     let settings = settings();
-    if !resource.confirms_password() || !settings.confirm_password || typed_lately(request) {
+    if !settings.confirm_password || typed_lately(request) {
         return Ok(None);
     }
     request.session()?.put(BACK, back);
@@ -91,8 +114,9 @@ fn refused(message: &str) -> laravel::Error {
 
 /// `POST {admin}/confirm`: checks the password and goes back to the page that asked.
 ///
-/// A wrong password is counted in the session, and the fifth in a row ends it: the person signs
-/// in again, which asks for the same password with sign-in's own limits.
+/// A right password is always taken, so nobody else's wrong tries keep its owner out. A wrong one
+/// is counted against the person for an hour, and past the fourth it ends the session it came
+/// from, remember cookie included: the person signs in again, with sign-in's own limits.
 pub async fn confirm<U: AdminUser>(
     auth: Auth<U>,
     inertia: Inertia,
@@ -107,16 +131,13 @@ pub async fn confirm<U: AdminUser>(
         laravel::abort!(403);
     };
     let id = user.auth_id().to_string();
-    let tries = format!("admin-confirm:{id}");
-    if rate_limit::attempt(&tries, Limit::per_minute(TRIES_A_MINUTE))
-        .await?
-        .is_err()
-    {
-        return Err(refused("Too many tries. Wait a minute, then type your password again."));
-    }
+    let wrong = format!("admin-confirm-wrong:{id}");
     if !auth.check_password(&form.password).await? {
-        let wrong = session.get::<u32>(WRONG).unwrap_or(0) + 1;
-        if wrong >= WRONG_TRIES {
+        // Counted in one step, so wrong passwords sent together are each counted.
+        if rate_limit::attempt(&wrong, Limit::per_hour(WRONG_TRIES))
+            .await?
+            .is_err()
+        {
             tracing::warn!(
                 user = id,
                 "Admin: wrong passwords at the confirmation ended the session"
@@ -125,12 +146,11 @@ pub async fn confirm<U: AdminUser>(
             inertia.clear_history();
             return leave(&settings.sign_in());
         }
-        session.put(WRONG, wrong);
         tracing::warn!(user = id, "Admin: a wrong password was typed at the confirmation");
         return Err(refused("That isn't your password."));
     }
     // Only wrong tries are held against someone.
-    rate_limit::clear(&tries).await?;
+    rate_limit::clear(&wrong).await?;
     typed_now(&session);
     let back = session
         .pull::<String>(BACK)

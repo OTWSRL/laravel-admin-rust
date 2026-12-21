@@ -197,3 +197,127 @@ test('holding every capability for users and roles is still not managing them', 
     await page.getByRole('button', { name: 'Apply' }).click();
     await expect(page.getByRole('status')).toHaveText('1 role deleted.');
 });
+
+test('someone who is no longer let in can go back to nothing', async ({ page, browser, baseURL }) => {
+    const refused = 'Sorry, you are not allowed to access this page.';
+    const setRole = async (role: string) => {
+        const saved = page.waitForResponse((response) => response.request().method() === 'PUT');
+        await page.locator('#field-role').selectOption(role);
+        await page.getByRole('button', { name: 'Update User' }).click();
+        await saved;
+    };
+
+    // An administrator is added, signs in and looks at the lists. The password is theirs alone, and exists
+    // only in the throwaway database.
+    const theirPassword = 'rex-only-password-1';
+    await signIn(page, 'admin@example.test');
+    await menu(page).getByRole('link', { name: 'Users' }).click();
+    await page.getByRole('link', { name: 'Add User' }).click();
+    await page.getByLabel('Name').fill('Rex Rowe');
+    await page.getByLabel('Email').fill('rex@example.test');
+    await page.locator('#field-password').fill(theirPassword);
+    await page.locator('#field-role').selectOption('administrator');
+    await page.getByRole('button', { name: 'Add User' }).click();
+    await expect(page.getByRole('status')).toHaveText('User added.');
+    await page.getByRole('searchbox', { name: 'Search Users' }).fill('rex');
+    await page.getByRole('button', { name: 'Search Users' }).click();
+    await expect(page).toHaveURL('/admin/users?s=rex');
+    await page.getByRole('link', { name: 'Edit Rex Rowe' }).click();
+    await expect(page.locator('#field-role')).toHaveValue('administrator');
+
+    // They use the admin over plain HTTP under a name, where the browser can't encrypt its history and
+    // nothing but a new document stands between a step back and the pages that were open.
+    const named = `http://admin.example.test:${new URL(baseURL ?? '').port}`;
+    const theirs = await browser.newContext();
+    const gus = await theirs.newPage();
+    await gus.goto(`${named}/admin`);
+    expect(await gus.evaluate(() => window.isSecureContext)).toBe(false);
+    await gus.getByLabel('Email Address').fill('rex@example.test');
+    await gus.getByLabel('Password').fill(theirPassword);
+    await gus.getByRole('button', { name: 'Log In' }).click();
+    await expect(gus.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    await menu(gus).getByRole('link', { name: 'Users' }).click();
+    await expect(gus.locator('.wp-list-table')).toContainText('admin@example.test');
+    await menu(gus).getByRole('link', { name: 'Accounts' }).click();
+    await expect(gus.locator('.wp-list-table')).toContainText('Ada Admin');
+
+    // His role is taken away. His next click is refused, as a page of its own: the pages he had open are gone
+    // with the document that drew them, and each step back asks the server, which refuses again.
+    await setRole('_none');
+    await menu(gus).getByRole('link', { name: 'Dashboard' }).click();
+    await expect(gus.getByRole('heading', { name: refused })).toBeVisible();
+    for (const _ of [1, 2, 3]) {
+        await gus.goBack();
+        // What each step back comes to rest on is the refusal. Waiting for that first matters: "the list is
+        // not there" is also true of a page that hasn't drawn yet.
+        await gus.waitForLoadState('networkidle');
+        await expect(gus.getByRole('heading', { name: refused })).toBeVisible();
+        await expect(gus.locator('body')).not.toContainText('admin@example.test');
+        await expect(gus.locator('body')).not.toContainText('Ada Admin');
+        await expect(gus.locator('body')).not.toContainText('Howdy');
+    }
+    await theirs.close();
+
+    // Left as it was found.
+    await page.getByRole('link', { name: 'All Users' }).click();
+    await page.getByRole('searchbox', { name: 'Search Users' }).fill('rex');
+    await page.getByRole('button', { name: 'Search Users' }).click();
+    await expect(page).toHaveURL('/admin/users?s=rex');
+    await expect(page.locator('.wp-list-table tbody tr')).toHaveCount(1);
+    await page.getByRole('checkbox', { name: 'Select Rex Rowe' }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('status')).toHaveText('1 user deleted.');
+});
+
+test('a form opened before someone else changed the role saves nothing of itself', async ({ page, browser }) => {
+    await signIn(page, 'admin@example.test');
+    await menu(page).getByRole('link', { name: 'Roles' }).click();
+    await page.getByRole('link', { name: 'Add Role' }).click();
+    await page.getByLabel('Name').fill('drafts');
+    await page.getByLabel('Enter the admin').check();
+    await page.getByLabel('See the list of users').check();
+    await page.getByRole('button', { name: 'Add Role' }).click();
+    await expect(page.getByRole('status')).toHaveText('Role added.');
+
+    // The form is opened here, showing both capabilities.
+    await page.getByRole('link', { name: 'Edit drafts' }).click();
+    await expect(page.getByLabel('See the list of users')).toBeChecked();
+
+    // In another window the list of users is taken from the role.
+    const theirs = await browser.newContext();
+    const other = await theirs.newPage();
+    await signIn(other, 'admin@example.test');
+    await menu(other).getByRole('link', { name: 'Roles' }).click();
+    await other.getByRole('link', { name: 'Edit drafts' }).click();
+    await other.getByLabel('See the list of users').uncheck();
+    await other.getByRole('button', { name: 'Update Role' }).click();
+    await expect(other.getByRole('status')).toHaveText('Role updated.');
+    await theirs.close();
+
+    // The first form still shows it ticked. Saved as it stands, it would give it back.
+    await page.getByLabel('See the installed packages').check();
+    await page.getByRole('button', { name: 'Update Role' }).click();
+    await expect(page.getByRole('alert')).toContainText('Role was changed after this form was opened, so nothing was saved.');
+    // The form is drawn again as the role is now, and what was ticked in the old one is gone with it.
+    await expect(page.getByLabel('See the list of users')).not.toBeChecked();
+    await expect(page.getByLabel('See the installed packages')).not.toBeChecked();
+    await page.reload();
+    await expect(page.getByLabel('See the list of users')).not.toBeChecked();
+    await expect(page.getByLabel('See the installed packages')).not.toBeChecked();
+
+    // From the form as it is now, the change is taken.
+    await page.getByLabel('See the installed packages').check();
+    await page.getByRole('button', { name: 'Update Role' }).click();
+    await expect(page.getByRole('status')).toHaveText('Role updated.');
+    await expect(page.getByLabel('See the installed packages')).toBeChecked();
+    await expect(page.getByLabel('See the list of users')).not.toBeChecked();
+
+    await page.getByRole('link', { name: 'All Roles' }).click();
+    await page.getByRole('checkbox', { name: 'Select drafts' }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('status')).toHaveText('1 role deleted.');
+});

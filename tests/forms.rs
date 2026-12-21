@@ -230,6 +230,48 @@ async fn a_record_is_added_edited_and_its_password_never_shown(app: Application)
         "an unticked box is sent as nothing"
     );
 
+    // A form says what it showed when it was drawn. The one drawn before that save shows the
+    // record as it was: saved now, it would undo the save, so nothing of it is taken.
+    let drawn = shown.json()["props"]["seen"]
+        .as_str()
+        .expect("a form says what it shows")
+        .to_owned();
+    let mut stale = key_form("First again", "pro", "");
+    stale.push(("seen", drawn.clone()));
+    let refused = app
+        .put("/admin/keys/0/edit")
+        .with_cookies_from(&session)
+        .form(stale)
+        .await;
+    refused.assert_redirect_to("/admin/keys/0/edit");
+    let now = visit(&app, &refused, "/admin/keys/0/edit").await;
+    assert_eq!(
+        now["props"]["admin"]["notice"],
+        serde_json::json!({
+            "kind": "error",
+            "message": "Key was changed after this form was opened, so nothing was saved. The form shows it as it is \
+                        now: make your change again.",
+        })
+    );
+    assert_eq!(
+        now["props"]["values"]["name"], "Renamed",
+        "nothing of the old form was saved"
+    );
+    // The form as it is now says something else, and its save is taken.
+    let fresh = now["props"]["seen"].as_str().unwrap().to_owned();
+    assert_ne!(fresh, drawn);
+    let mut again = key_form("Renamed", "free", "");
+    again.retain(|(key, _)| *key != "values[active]");
+    again.push(("seen", fresh));
+    let taken = app
+        .put("/admin/keys/0/edit")
+        .with_cookies_from(&session)
+        .form(again)
+        .await;
+    taken.assert_redirect_to("/admin/keys/0/edit");
+    let after = visit(&app, &taken, "/admin/keys/0/edit").await;
+    assert_eq!(after["props"]["admin"]["notice"]["message"], "Key updated.");
+
     Ok(())
 }
 

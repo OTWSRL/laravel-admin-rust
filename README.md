@@ -124,8 +124,13 @@ capabilities, and whoever holds such a permission would be let in by it. Rename 
 `admin:install --adopt-existing` when their holders are meant to have them.
 
 The installer knows what it made by a mark it leaves: a permission named `otwdesign_admin_installed`, which nobody
-holds and no screen shows. An application that installed a version before this mark existed runs
-`admin:install --adopt-existing` once.
+holds and no screen shows. An application that installed a version from before this mark runs
+`admin:install --installed-before` once: it leaves every role and capability as it is, what the Roles screen
+changed since included, and leaves the mark. (`--adopt-existing` is for roles and permissions that were the
+application's own: it gives them the admin's capabilities, as a first install does.)
+
+After an install, a permission that the Administrator role holds is the admin's. Give that role nothing of the
+application's own that might one day be a capability's name.
 
 The admin signs users in through the application's own session guard (`auth.session::<model::Users<User>>()`), so
 the site and its admin share one user type and one session. The application needs no Node: the admin's script and
@@ -179,15 +184,21 @@ another guard) that such a list doesn't show. Give the Administrator role, or a 
 to people who may do anything to any user.
 
 - Nobody changes their own role, deletes their own account or removes their own direct grants.
-- An administrator who can manage must remain. Whatever takes something away from anyone (a role changed, direct
-  grants removed, a user deleted, a capability taken from a role) is refused unless someone else who holds the
-  Administrator role, and can manage, is left. Each one is asked of Spatie, so an administrator that the
-  application's own rules turn away doesn't count. Someone may also manage by another role or by direct grants;
-  where nobody holds the Administrator role, make someone an administrator before taking anything away.
+- Someone who can manage always remains. Whoever changes another user is still a manager afterwards, so two
+  changes are the ones that could leave nobody. The last holder of the Administrator role who can manage can't be
+  deleted or given another role: that role is the one that holds every capability a later install adds. Each
+  holder is asked of Spatie, so one that the application's own rules turn away doesn't count. And a capability
+  can't be taken from a role when that would leave the person saving unable to manage with no administrator
+  left; the whole save is taken back.
+- A form saves the record as the form shows it. One opened before someone else changed the same user or role
+  saves nothing: the person is told, and gets the form again as things are now. Without this, a role or a
+  capability that one manager took away would come back with the next save of another's open form.
 - The forms of both screens, and every change they make, ask for your password again when you haven't typed it in
   the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
-  no role. Five wrong passwords in a row end the session. `ADMIN_CONFIRM_PASSWORD=false` switches this off, for an
-  application whose users sign in without a password.
+  no role. A right password is always taken. A wrong one is counted against the person for an hour, in whatever
+  session it is typed, and past the fourth it ends the session it came from, remember cookie included.
+  `ADMIN_CONFIRM_PASSWORD=false` switches all of this off, for an application whose users sign in without a
+  password.
 - A new user holds the role chosen for them and nothing else, in any guard.
 - A new or changed address is plain ASCII and stored in lowercase. One the application stored otherwise stays as it
   is until someone changes it. On PostgreSQL and SQLite two addresses that differ in capitals are two addresses,
@@ -313,7 +324,8 @@ dependencies, not providers.
 **Sessions.** Signing out has to end the session, so the admin refuses to start on `SESSION_DRIVER=cookie`, the
 framework's default: a cookie session lives in the browser alone, and a copy of the cookie keeps working until it
 expires or the password changes. Use `database`, `redis` or `file`. Signing out ends the session it is done from;
-a user's other sessions end when their password changes.
+a user's other sessions end when their password changes. The framework starts a session for every visitor, so a
+request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 
 **The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
 to `web` runs for them. Give the admin what it should ask of everyone, such as a second factor, a list of allowed
@@ -330,29 +342,33 @@ path.
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
 answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
-with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited to five a minute for each address
-typed from each client, right passwords that are refused included, and twenty a minute for each client whatever it
-types. A client is an IPv4 address, or an IPv6 `/48`. There is no limit for one account across all clients, because
-that would let anyone lock an account out; for more than a password, use the middleware above. Sign-ins, refusals
-and every change to a user or a role are logged through `tracing`, with ids and never with what was typed.
+with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
+them: five a minute for each address typed from each client, right passwords that are refused included. A client is
+an IPv4 address, or an IPv6 `/48`. There is no limit for one client across the addresses it types, and none for one
+account across all clients: either would be a count shared by people who have nothing to do with each other,
+everyone behind one address or everyone who knows one, and would let any of them shut the others out. So one
+client can try a password on many accounts, and many clients can try many passwords on one. Where that matters,
+put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
+every change to a user or a role are logged through `tracing`, with ids and never with what was typed.
 
-**Behind a proxy.** The limits above count by the client's address, which the framework takes from the proxy only
+**Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
 lets a visitor choose the address they are counted under. Until a proxy is named, every visitor arrives from the
-proxy's own address. The limit for one client is not applied to a loopback or private address, since there it
-would be one count for everyone, and the admin says so in the log the first time it sees one. The scheme comes
-from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for plain HTTP.
+proxy's own address and is one client: five wrong passwords for an address by anyone keep its owner out for that
+minute. The admin says so in the log the first time a sign-in comes from a loopback, private or carrier address.
+The scheme comes from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for
+plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
 files and nothing else. The framework answers a wrong method, and a change sent to a page that isn't there, itself.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
-**The browser afterwards.** Pages are encrypted in the browser's history, and the key is thrown away when someone
-signs out, when their session has ended, and when they are no longer let in: the Back button shows nothing
-afterwards. Signing out also loads the sign-in page as a new document, so the pages that were open are gone from
-the browser's memory. A browser can encrypt only over HTTPS, or on `localhost`. Over plain HTTP under any other
-name the admin works without it, and says so in the log: serve it over HTTPS.
+**The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
+their answer as a new document: the pages that were open are gone from the browser's memory, and every step back
+asks the server again. Pages are also encrypted in the browser's history, and the key is thrown away at the same
+moments. A browser can encrypt only over HTTPS, or on `localhost`. Over plain HTTP under any other name the admin
+works without it, and says so in the log: serve it over HTTPS.
 
 **Databases.** The admin runs on whatever database the application uses, and every test here runs on SQLite,
 PostgreSQL, MySQL and MariaDB. MySQL and MariaDB read `List_Users` and `list_users` as one name. The admin gives
@@ -398,6 +414,15 @@ and the admin's headers. What more the page asks, it asks itself: `authorize` an
 the capability. Don't put an admin page on a route of the `web` group and check by hand there: the application's
 own rules for the admin, such as a second factor, would not be asked. The admin's content security policy applies
 to the page, so its scripts and styles come from this site's own files.
+
+A page that decides something an open session shouldn't can ask for the person's password again, as the Users
+screen does:
+
+```rust
+if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/reports")? {
+    return Ok(confirm.into_response());   // back to /admin/reports once the password is typed
+}
+```
 
 ## Adding a list of records
 
@@ -468,6 +493,18 @@ A resource whose changes decide who may do what can ask for the person's passwor
 fn confirms_password(&self) -> bool { true }
 ```
 
+An edit form carries a fingerprint of the values `find` gave it. Before `update` is called, the admin compares it
+with what `find` gives now, and a form opened before someone else's change saves nothing. A resource that reads
+its record again inside a transaction can compare once more there, where nothing can slip in between:
+
+```rust
+use otwdesign_admin::{fingerprint, seen, Invalid};
+
+if seen(request).is_some_and(|seen| seen != fingerprint(&values_as_find_gives_them)) {
+    return Ok(Some(Err(Invalid::stale())));
+}
+```
+
 Register it where the menu is filled:
 
 ```rust
@@ -506,11 +543,14 @@ Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`. `val
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
-of the field's kind: an email has the shape of an address (`name@host.example`, in any script), text holds no
-character that changes the direction it is read in, a select is one of its options, a tick box is `1` or empty. A
-textarea takes 16,000 characters unless `.max(..)` says otherwise. The admin doesn't try to tell apart two texts
-that look alike: a name or a title is for people to read, and a resource that goes by one, as a key or to sign
-someone in, holds it to plain ASCII itself. A password field is required when adding and
+of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
+too: it starts with a letter or digit, and its host ends in a name), text holds no character that changes the
+direction it is read in, a select is one of its options, a tick box is `1` or empty. A textarea takes 16,000
+characters unless `.max(..)` says otherwise. An address in another script goes in a text field, and the resource
+judges it. Text that comes back from an edit form exactly as the record holds it is not judged again, so a record
+from before a rule, or from outside the admin, can still be saved when something else on its form changes. The
+admin doesn't try to tell apart two texts that look alike: a name or a title is for people to read, and a resource
+that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, and a refused form goes back with messages only,
 never with what was typed.
 
@@ -572,7 +612,9 @@ E2E_PASSWORD='<a password you choose>' ./e2e/serve.sh
 
 Then open http://127.0.0.1:8765/admin and sign in as `admin@example.test` with that password. The script empties
 the database it runs on. So it runs on its own SQLite file, or on a database named `admin_e2e` that
-`E2E_DATABASE_URL` names, and on nothing else, whatever the shell exports.
+`E2E_DATABASE_URL` names (`scheme://user@host:port/admin_e2e`, with nothing after the name), and on nothing else.
+It starts the application in a folder of its own, `e2e/.run`, with settings it writes there and none of the
+shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped.
 
 ## License
 
