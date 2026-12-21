@@ -16,6 +16,7 @@ pub mod capability;
 mod config;
 pub mod confirm;
 mod form;
+mod html;
 pub mod http;
 mod install;
 mod list;
@@ -39,12 +40,13 @@ use spatie_permission::Role;
 pub use access::{Access, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
+pub use html::clean_html;
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
-    Action, BulkAction, Column, Field, FieldKind, Invalid, ListQuery, Listing, MAX_PER_PAGE, Notice, Resource, Row,
-    Sort, Values, View, fingerprint, seen, shown,
+    Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE, Notice, Resource,
+    Row, Sort, Values, View, fingerprint, seen, shown,
 };
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
 

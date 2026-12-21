@@ -146,6 +146,37 @@ impl View {
     }
 }
 
+/// A choice above a list that narrows it, shown as a drop-down beside the bulk actions: an
+/// author or a month on a list of posts. Several can be chosen at once, one value of each.
+#[derive(Debug, Clone, Serialize)]
+pub struct Filter {
+    /// The filter's name: the key of its value in [`ListQuery::filters`]. Lowercase letters,
+    /// digits and `_`.
+    pub key: String,
+    /// What the drop-down shows while nothing is chosen, such as `All dates`.
+    pub label: String,
+    /// The choices, as `(value, label)` pairs. The admin passes on only these values.
+    pub options: Vec<(String, String)>,
+}
+
+impl Filter {
+    /// A filter named `key`, which shows `label` while nothing is chosen.
+    pub fn new<V: Into<String>, L: Into<String>>(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        options: impl IntoIterator<Item = (V, L)>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            options: options
+                .into_iter()
+                .map(|(value, label)| (value.into(), label.into()))
+                .collect(),
+        }
+    }
+}
+
 /// How a list is sorted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sort {
@@ -167,6 +198,9 @@ pub struct ListQuery {
     /// The key of the view asked for, one of the resource's [`views`](Resource::views). `None`
     /// shows every row.
     pub view: Option<String>,
+    /// What was chosen in the resource's [`filters`](Resource::filters), by filter key: only
+    /// filters the resource gave for this request, each with one of its own values.
+    pub filters: BTreeMap<String, String>,
     /// The page, from 1.
     pub page: u64,
     /// How many rows a page holds.
@@ -186,6 +220,8 @@ impl ListQuery {
 pub struct Row {
     id: String,
     cells: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
 }
 
 impl Row {
@@ -194,7 +230,19 @@ impl Row {
         Self {
             id: id.to_string(),
             cells: BTreeMap::new(),
+            locked: false,
         }
+    }
+
+    /// Shows the row without a way into its edit screen: someone else's post, for a person
+    /// who may edit only their own. It is what the list shows and nothing more. What keeps the
+    /// record from being opened or saved is the resource, which answers
+    /// `laravel::abort!(403)` from [`find`](Resource::find), [`update`](Resource::update) and
+    /// [`bulk`](Resource::bulk) for a record that isn't this person's.
+    #[must_use]
+    pub const fn locked(mut self) -> Self {
+        self.locked = true;
+        self
     }
 
     /// Sets the text shown in the column named `key`. The admin shows it as plain text.
@@ -263,6 +311,15 @@ pub enum FieldKind {
     Select(Vec<(String, String)>),
     /// A tick box. Its value is `1` when ticked and empty when not.
     Checkbox,
+    /// A date and a time of day, as `2026-12-22T14:30`: the form a browser's own date-and-time
+    /// box gives. The admin checks that it is a real date and time. It names no time zone: the
+    /// resource reads it in the zone it keeps its times in.
+    #[serde(rename = "datetime")]
+    DateTime,
+    /// Formatted text, written in an editor with a toolbar and stored as HTML. The admin cleans
+    /// the HTML before the resource is given it, for everyone: see [`clean_html`](crate::clean_html).
+    #[serde(rename = "richtext")]
+    RichText,
 }
 
 /// One field of a resource's add and edit screens.
@@ -341,6 +398,18 @@ impl Field {
     /// A tick box.
     pub fn checkbox(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::Checkbox, 1)
+    }
+
+    /// A date and a time of day. Its value is `2026-12-22T14:30`, or empty.
+    pub fn date_time(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::DateTime, 16)
+    }
+
+    /// Formatted text, stored as HTML that the admin has cleaned. Up to 200,000 characters of
+    /// HTML unless [`max`](Self::max) says otherwise, which needs a column that holds as much:
+    /// on MySQL a `MEDIUMTEXT`, since a `TEXT` holds 65,535 bytes.
+    pub fn rich_text(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::RichText, 200_000)
     }
 
     /// Requires the field to be filled in.
@@ -555,6 +624,13 @@ pub trait Resource: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// The choices that narrow the list, shown as drop-downs above it, for the person asking.
+    /// The resource then honours [`ListQuery::filters`].
+    fn filters(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<Filter>>> + Send {
+        let _ = request;
+        async { Ok(Vec::new()) }
+    }
+
     /// The fields of the add screen (`id` is `None`) or of the record `id`'s edit screen, for
     /// the person asking. The form is checked against the same fields when it comes back, so a
     /// field left out here can't be set, and a select takes only the options given here.
@@ -649,6 +725,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn bulk_actions(&self) -> Vec<BulkAction>;
     fn capability(&self, action: Action<'_>) -> &str;
     fn views<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<View>>;
+    fn filters<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Filter>>;
     fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>>;
     fn creatable(&self) -> bool;
     fn editable(&self) -> bool;
@@ -700,6 +777,10 @@ impl<R: Resource> AnyResource for R {
 
     fn views<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<View>> {
         Box::pin(Resource::views(self, request))
+    }
+
+    fn filters<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Filter>> {
+        Box::pin(Resource::filters(self, request))
     }
 
     fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>> {

@@ -305,7 +305,7 @@ fn plain_path(path: &str) -> bool {
 }
 
 /// The part of an address after its scheme and host: `/vendor/admin/app.js?id=…`.
-fn local(address: &str) -> &str {
+pub(crate) fn local(address: &str) -> &str {
     let after_scheme = address.find("://").map_or(0, |at| at + 3);
 
     address[after_scheme..]

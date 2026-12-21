@@ -1,0 +1,510 @@
+//! What a package that holds written content needs from the admin: a filter above its list, a
+//! row that isn't this person's to open, a date and time, and formatted text that is clean by
+//! the time the package has it.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use laravel::prelude::Request;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use otwdesign_admin::{
+    Access, Action, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, RegistersAdmin, Resource,
+    Row, Values,
+};
+use serde_json::{Value, json};
+
+/// Notes, each with an owner. Everyone who may enter sees them all, and opens only their own.
+#[derive(Default, Clone)]
+struct Notes {
+    notes: Arc<Mutex<Vec<(String, Values)>>>,
+    /// Every list the admin asked for.
+    asked: Arc<Mutex<Vec<ListQuery>>>,
+}
+
+impl Notes {
+    fn owner_of(&self, id: &str) -> Option<String> {
+        let notes = self.notes.lock().unwrap();
+
+        id.parse::<usize>()
+            .ok()
+            .and_then(|index| notes.get(index))
+            .map(|(owner, _)| owner.clone())
+    }
+
+    /// The note `id`, when it is there and this person's own. Someone else's is refused.
+    fn theirs(&self, request: &Request, id: &str) -> laravel::Result<Option<usize>> {
+        let Some(owner) = self.owner_of(id) else {
+            return Ok(None);
+        };
+        if Access::of(request).is_none_or(|access| access.user_id() != owner) {
+            laravel::abort!(403);
+        }
+
+        Ok(id.parse().ok())
+    }
+}
+
+impl Resource for Notes {
+    fn slug(&self) -> &str {
+        "notes"
+    }
+
+    fn label(&self) -> &str {
+        "Notes"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("note", "notes")
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    fn bulk_actions(&self) -> Vec<BulkAction> {
+        vec![BulkAction::new("delete", "Delete")]
+    }
+
+    async fn filters(&self, _: &Request) -> laravel::Result<Vec<Filter>> {
+        let notes = self.notes.lock().unwrap();
+        let mut owners: Vec<&String> = notes.iter().map(|(owner, _)| owner).collect();
+        owners.sort();
+        owners.dedup();
+
+        Ok(vec![
+            Filter::new(
+                "owner",
+                "All owners",
+                owners.into_iter().map(|owner| (owner.clone(), format!("User {owner}"))),
+            ),
+            Filter::new("kind", "All kinds", [("long", "Long & short"), ("short", "Short")]),
+        ])
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![
+            Field::text("title", "Title").required(),
+            Field::rich_text("body", "Body"),
+            Field::date_time("at", "Publish on"),
+        ])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        self.asked.lock().unwrap().push(query.clone());
+        let me = Access::of(request).map(|access| access.user_id().to_owned());
+        let notes = self.notes.lock().unwrap();
+        let rows: Vec<Row> = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, (owner, _))| query.filters.get("owner").is_none_or(|chosen| chosen == owner))
+            .map(|(index, (owner, note))| {
+                let row = Row::new(index).cell("title", &note["title"]);
+                if Some(owner) == me.as_ref() { row } else { row.locked() }
+            })
+            .collect();
+
+        Ok(Listing {
+            total: rows.len() as u64,
+            rows,
+        })
+    }
+
+    async fn find(&self, request: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        let Some(index) = self.theirs(request, id)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(self.notes.lock().unwrap()[index].1.clone()))
+    }
+
+    async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let Some(access) = Access::of(request) else {
+            laravel::abort!(403);
+        };
+        let mut notes = self.notes.lock().unwrap();
+        notes.push((access.user_id().to_owned(), values.clone()));
+
+        Ok(Ok((notes.len() - 1).to_string()))
+    }
+
+    async fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> laravel::Result<Option<Result<(), Invalid>>> {
+        let Some(index) = self.theirs(request, id)? else {
+            return Ok(None);
+        };
+        self.notes.lock().unwrap()[index].1 = values.clone();
+
+        Ok(Some(Ok(())))
+    }
+
+    async fn bulk(&self, request: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+        for id in ids {
+            self.theirs(request, id)?;
+        }
+
+        Ok(Notice::success(format!("{} notes deleted.", ids.len())))
+    }
+}
+
+fn with_notes() -> (Application, Notes) {
+    let notes = Notes::default();
+    let registered = notes.clone();
+    let app = bare()
+        .with_services(move |app| {
+            app.admin().resource(registered.clone());
+        })
+        .create();
+
+    (app, notes)
+}
+
+fn note_form(title: &str, body: &str, at: &str) -> [(&'static str, String); 3] {
+    [
+        ("values[title]", title.to_owned()),
+        ("values[body]", body.to_owned()),
+        ("values[at]", at.to_owned()),
+    ]
+}
+
+async fn add(app: &Application, session: &TestResponse, title: &str, body: &str, at: &str) -> TestResponse {
+    app.post("/admin/notes")
+        .with_cookies_from(session)
+        .form(note_form(title, body, at))
+        .await
+}
+
+/// The drop-downs above a list narrow it by what the resource offered and by nothing else, and
+/// stay part of the list's address wherever the admin sends the person next.
+#[laravel::test]
+async fn a_list_is_narrowed_by_what_its_filters_offer() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let bob = account_as("Bob", "editor").await?;
+        let (adas, bobs) = (enter(&app, "Ada").await, enter(&app, "Bob").await);
+        add(&app, &adas, "Ada's", "", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        add(&app, &bobs, "Bob's", "", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        let last = || notes.asked.lock().unwrap().last().unwrap().filters.clone();
+        let chosen = |pairs: &[(&str, String)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect()
+        };
+
+        // The page is told what there is to choose, with nothing chosen.
+        let page = inertia(&app, &adas, "/admin/notes").await;
+        assert_eq!(
+            page["props"]["resource"]["filters"],
+            json!([
+                { "key": "owner", "label": "All owners", "options": [
+                    [ada.id.to_string(), format!("User {}", ada.id)],
+                    [bob.id.to_string(), format!("User {}", bob.id)],
+                ] },
+                { "key": "kind", "label": "All kinds", "options": [["long", "Long & short"], ["short", "Short"]] },
+            ])
+        );
+        assert_eq!(page["props"]["shown"]["filters"], json!({}));
+        assert!(last().is_empty());
+
+        // One of its own values reaches the resource, and the page says what is chosen.
+        let bobs_only = format!("/admin/notes?filter[owner]={}&filter[kind]=short", bob.id);
+        let page = inertia(&app, &adas, &bobs_only).await;
+        assert_eq!(
+            last(),
+            chosen(&[("kind", "short".to_owned()), ("owner", bob.id.to_string())])
+        );
+        assert_eq!(
+            page["props"]["shown"]["filters"],
+            json!({ "owner": bob.id.to_string(), "kind": "short" })
+        );
+        let titles: Vec<&str> = page["props"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["cells"]["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Bob's"]);
+
+        // A value it didn't offer, a filter it doesn't have, and the same key twice: nothing of
+        // them reaches the resource, and the page doesn't say they are chosen.
+        for asked in [
+            "/admin/notes?filter[owner]=999".to_owned(),
+            "/admin/notes?filter[owner]=1%20or%201%3D1".to_owned(),
+            "/admin/notes?filter[status]=draft&filter[__proto__]=x&filter[kind]=".to_owned(),
+            "/admin/notes?filter=short&filter[][]=x".to_owned(),
+        ] {
+            let page = inertia(&app, &adas, &asked).await;
+            assert!(last().is_empty(), "{asked}");
+            assert_eq!(page["props"]["shown"]["filters"], json!({}), "{asked}");
+        }
+
+        // Wherever the admin sends the person next, the choice goes along: after a bulk action,
+        // and from a page past the end.
+        let after = app
+            .post(format!("/admin/notes/bulk?filter[owner]={}&filter[kind]=nope", ada.id))
+            .with_cookies_from(&adas)
+            .form([("action", "delete"), ("ids[]", "0")])
+            .await;
+        after.assert_redirect_to(format!("/admin/notes?filter%5Bowner%5D={}", ada.id));
+        app.get(format!("/admin/notes?filter[owner]={}&paged=9", bob.id))
+            .with_cookies_from(&adas)
+            .await
+            .assert_redirect_to(format!("/admin/notes?filter%5Bowner%5D={}", bob.id));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A resource whose filter has a name the address can't carry plainly fails where its author
+/// sees it, and nobody is shown a list.
+#[laravel::test]
+async fn a_filter_whose_name_is_not_plain_fails_loudly() -> laravel::Result<()> {
+    struct Odd;
+
+    impl Resource for Odd {
+        fn slug(&self) -> &str {
+            "odd"
+        }
+
+        fn label(&self) -> &str {
+            "Odd"
+        }
+
+        fn capability(&self, _: Action<'_>) -> &str {
+            "access_admin"
+        }
+
+        fn columns(&self) -> Vec<Column> {
+            vec![Column::new("name", "Name")]
+        }
+
+        async fn filters(&self, _: &Request) -> laravel::Result<Vec<Filter>> {
+            Ok(vec![Filter::new("a][b", "All", [("1", "One")])])
+        }
+
+        // A list that would be shown, if the admin went on to ask for it.
+        async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+            Ok(Listing::default())
+        }
+    }
+
+    let app = bare()
+        .with_services(|app| {
+            app.admin().resource(Odd);
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        app.get("/admin/odd")
+            .with_cookies_from(&adas)
+            .await
+            .assert_server_error();
+
+        Ok(())
+    })
+    .await
+}
+
+/// A locked row is how the list shows a record that isn't this person's to open. What keeps
+/// the record shut is the resource: its refusal reaches the person as a refusal, from the
+/// form, from a save and from a bulk action, and changes nothing.
+#[laravel::test]
+async fn a_record_that_is_not_theirs_is_shown_locked_and_refused() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Bob", "editor").await?;
+        let (adas, bobs) = (enter(&app, "Ada").await, enter(&app, "Bob").await);
+        add(&app, &adas, "Ada's", "<p>hers</p>", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        add(&app, &bobs, "Bob's", "<p>his</p>", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+
+        // Each sees both, with the other's locked. A row that isn't locked doesn't say so.
+        let page = inertia(&app, &bobs, "/admin/notes").await;
+        assert_eq!(
+            page["props"]["rows"],
+            json!([
+                { "id": "0", "cells": { "title": "Ada's" }, "locked": true },
+                { "id": "1", "cells": { "title": "Bob's" } },
+            ])
+        );
+
+        // Ada's note is not Bob's to open, to save or to delete, whatever he sends.
+        app.get("/admin/notes/0/edit")
+            .with_cookies_from(&bobs)
+            .await
+            .assert_forbidden();
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&bobs)
+            .form(note_form("Bob was here", "", ""))
+            .await
+            .assert_forbidden();
+        app.post("/admin/notes/bulk")
+            .with_cookies_from(&bobs)
+            .form([("action", "delete"), ("ids[]", "1"), ("ids[]", "0")])
+            .await
+            .assert_forbidden();
+        assert_eq!(notes.notes.lock().unwrap()[0].1["title"], "Ada's");
+        // His own is.
+        app.put("/admin/notes/1/edit")
+            .with_cookies_from(&bobs)
+            .form(note_form("Bob's own", "", ""))
+            .await
+            .assert_redirect_to("/admin/notes/1/edit");
+        assert_eq!(notes.notes.lock().unwrap()[1].1["title"], "Bob's own");
+        // And one that isn't there is not found, for either of them.
+        app.get("/admin/notes/7/edit")
+            .with_cookies_from(&bobs)
+            .await
+            .assert_not_found();
+
+        Ok(())
+    })
+    .await
+}
+
+/// Formatted text is HTML that other people will be shown. By the time the resource has it,
+/// the admin has taken out everything that runs, loads or styles, for an administrator as for
+/// anyone, and a date is a real one in one spelling.
+#[laravel::test]
+async fn formatted_text_reaches_the_resource_clean_and_a_date_is_a_date() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        let stored = |index: usize| notes.notes.lock().unwrap()[index].1.clone();
+
+        let written = "<h2 style=\"text-align:center;color:red\" onclick=\"steal()\">Hello</h2>\
+                       <p>A <strong>bold</strong> <a href=\"javascript:steal()\" target=\"_blank\">link</a> and \
+                       <a href=\"https://example.com/\">another</a>.</p>\
+                       <script>steal()</script><img src=x onerror=steal()><iframe src=\"https://example.com\"></iframe>";
+        add(&app, &adas, "First", written, "2026-12-22T14:30:45")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(
+            stored(0)["body"],
+            "<h2 style=\"text-align:center\">Hello</h2><p>A <strong>bold</strong> \
+             <a rel=\"noopener noreferrer\">link</a> and \
+             <a href=\"https://example.com/\" rel=\"noopener noreferrer\">another</a>.</p>"
+        );
+        assert_eq!(stored(0)["at"], "2026-12-22T14:30");
+
+        // The edit form shows what is stored, and a save cleans again.
+        let page = inertia(&app, &adas, "/admin/notes/0/edit").await;
+        assert_eq!(page["props"]["values"]["body"], stored(0)["body"]);
+        assert_eq!(page["props"]["values"]["at"], "2026-12-22T14:30");
+        let seen = page["props"]["seen"].as_str().unwrap().to_owned();
+        let mut again = note_form("First", "<p onmouseover=\"steal()\">Changed</p>", "").to_vec();
+        again.push(("seen", seen));
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&adas)
+            .form(again)
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored(0)["body"], "<p>Changed</p>");
+        assert_eq!(stored(0)["at"], "", "a date may be left empty");
+
+        // A date that isn't one is refused by name, and nothing of the form is saved.
+        for wrong in ["tomorrow", "2026-02-30T10:00", "2026-12-22", "2026-12-22T25:00"] {
+            let refused = app
+                .put("/admin/notes/0/edit")
+                .with_cookies_from(&adas)
+                .form(note_form("Other", "<p>Other</p>", wrong))
+                .await;
+            refused.assert_redirect_to("/admin/notes/0/edit");
+            let page = inertia(&app, &refused, "/admin/notes/0/edit").await;
+            assert_eq!(
+                page["props"]["errors"],
+                json!({ "at": "Enter a date and a time for Publish on." }),
+                "{wrong}"
+            );
+            assert_eq!(stored(0)["title"], "First", "{wrong}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The editor is a file of its own. A form with formatted text says where it is, with a hash
+/// of its content; a form without one says nothing, and so never fetches it.
+#[laravel::test]
+async fn the_editor_is_fetched_only_by_a_form_that_has_formatted_text() -> laravel::Result<()> {
+    let (app, _) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        add(&app, &adas, "First", "", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+
+        for form in ["/admin/notes/new", "/admin/notes/0/edit"] {
+            let page = inertia(&app, &adas, form).await;
+            let editor = page["props"]["editor"]
+                .as_str()
+                .expect("the form says where the editor is");
+            assert!(editor.starts_with("/vendor/admin/editor.js?id="), "{editor}");
+            let kinds: Vec<&str> = page["props"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, ["text", "richtext", "datetime"]);
+            // It is there, it is a script, and a browser may keep it.
+            let file = app.get(editor).await;
+            file.assert_ok();
+            assert!(
+                file.header("content-type")
+                    .is_some_and(|kind| kind.contains("javascript")),
+                "{:?}",
+                file.header("content-type")
+            );
+        }
+        // Users, Accounts and Profile have no formatted text.
+        let ada = named("Ada").await?;
+        for form in [
+            "/admin/users/new".to_owned(),
+            format!("/admin/users/{}/edit", ada.id),
+            "/admin/profile".to_owned(),
+        ] {
+            let page = inertia(&app, &adas, &form).await;
+            assert!(page["props"]["editor"].is_null(), "{form}: {}", page["props"]["editor"]);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[allow(dead_code)]
+fn unused(_: Value) {}

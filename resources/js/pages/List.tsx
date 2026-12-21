@@ -13,6 +13,7 @@ interface Props {
 /** The part of a list's address that says how it is shown. */
 interface Address {
     view: string | null;
+    filters: Record<string, string>;
     s: string;
     orderby: string | null;
     order: 'asc' | 'desc' | null;
@@ -20,9 +21,10 @@ interface Address {
 }
 
 /** A list's query string, with WordPress's names and only what differs from a plain visit. */
-function queryOf({ view, s, orderby, order, paged }: Address): string {
+function queryOf({ view, filters, s, orderby, order, paged }: Address): string {
     const query = new URLSearchParams();
     if (view) query.set('view', view);
+    for (const [key, value] of Object.entries(filters)) if (value) query.set(`filter[${key}]`, value);
     if (s) query.set('s', s);
     if (orderby) {
         query.set('orderby', orderby);
@@ -39,7 +41,12 @@ function queryOf({ view, s, orderby, order, paged }: Address): string {
  * inherits, such as `constructor`, and show it as the cell.
  */
 function cell(row: { cells: Record<string, string> }, key: string): string | undefined {
-    return Object.prototype.hasOwnProperty.call(row.cells, key) ? row.cells[key] : undefined;
+    return own(row.cells, key);
+}
+
+/** The value under `key`, when the record has one of its own and not one every object inherits. */
+function own(record: Record<string, string>, key: string): string | undefined {
+    return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
 /** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
@@ -48,6 +55,7 @@ export default function List({ resource, rows, shown }: Props) {
     const base = `${root}/${resource.slug}`;
     const here: Address = {
         view: shown.view,
+        filters: shown.filters,
         s: shown.s,
         orderby: shown.orderby,
         order: shown.order,
@@ -76,7 +84,7 @@ export default function List({ resource, rows, shown }: Props) {
                 if (column !== primary) return text;
                 return (
                     <strong>
-                        {resource.editable ? (
+                        {resource.editable && !row.locked ? (
                             <a className="row-title" href={editUrl(row)} aria-label={`Edit ${text}`}>
                                 {text}
                             </a>
@@ -105,6 +113,15 @@ export default function List({ resource, rows, shown }: Props) {
         if (question && ids.length > 0 && !window.confirm(question)) return;
 
         router.post(`${base}/bulk${queryOf(here)}`, { action, ids }, { preserveScroll: true, onFinish: () => form.reset() });
+    };
+
+    /** The drop-downs narrow the list as they stand when "Filter" is pressed, from its first page. */
+    const filter = (form: HTMLFormElement) => {
+        const data = new FormData(form);
+        const filters = Object.fromEntries(
+            resource.filters.map(({ key }) => [key, String(data.get(`filter-${key}`) ?? '')]),
+        );
+        router.get(url({ filters, paged: 1 }));
     };
 
     const nav = { total: shown.total, noun: resource.noun, page: shown.page, pages: shown.pages };
@@ -172,6 +189,32 @@ export default function List({ resource, rows, shown }: Props) {
                             <Button type="submit">Apply</Button>
                         </>
                     )}
+                    {resource.filters.map((offered) => (
+                        <span key={offered.key}>
+                            <label className="screen-reader-text" htmlFor={`filter-${offered.key}`}>
+                                Filter by {offered.key}
+                            </label>
+                            <select
+                                id={`filter-${offered.key}`}
+                                name={`filter-${offered.key}`}
+                                // The key resets the choice when the list is opened with another.
+                                key={own(shown.filters, offered.key) ?? ''}
+                                defaultValue={own(shown.filters, offered.key) ?? ''}
+                            >
+                                <option value="">{offered.label}</option>
+                                {offered.options.map(([value, label]) => (
+                                    <option key={value} value={value}>
+                                        {label}
+                                    </option>
+                                ))}
+                            </select>
+                        </span>
+                    ))}
+                    {resource.filters.length > 0 && (
+                        <Button type="button" onClick={(event) => event.currentTarget.form && filter(event.currentTarget.form)}>
+                            Filter
+                        </Button>
+                    )}
                 </TableNav>
                 <ListTable
                     caption={resource.label}
@@ -179,7 +222,7 @@ export default function List({ resource, rows, shown }: Props) {
                     rows={rows}
                     rowKey={(row) => row.id}
                     rowActions={(row) =>
-                        resource.editable
+                        resource.editable && !row.locked
                             ? [
                                   <a key="edit" href={editUrl(row)}>
                                       Edit

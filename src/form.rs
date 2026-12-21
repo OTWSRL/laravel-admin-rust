@@ -16,7 +16,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::authorize;
 use crate::confirm;
-use crate::http::{NOTICE, settings};
+use crate::html::clean_html;
+use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
     Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Values, fingerprint, is_key, shown,
@@ -94,6 +95,41 @@ pub(crate) fn looks_like_email(value: &str) -> bool {
         && top.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// `value` as a date and time of day, `2026-12-22T14:30`, when it is one: a day the calendar
+/// has and a minute the clock has. Seconds, which some browsers send, are dropped.
+pub(crate) fn date_time(value: &str) -> Option<String> {
+    let digits = |text: &str, length: usize| {
+        (text.len() == length && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u32>().ok())
+            .flatten()
+    };
+    let (date, time) = value.split_once('T')?;
+    let mut date = date.split('-');
+    let (year, month, day) = (
+        digits(date.next()?, 4)?,
+        digits(date.next()?, 2)?,
+        digits(date.next()?, 2)?,
+    );
+    let mut time = time.split(':');
+    let (hour, minute) = (digits(time.next()?, 2)?, digits(time.next()?, 2)?);
+    let second = time.next().map_or(Some(0), |second| digits(second, 2))?;
+    if date.next().is_some() || time.next().is_some() {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    // A year every supported database's date-and-time column holds.
+    let real = (1000..=9999).contains(&year) && (1..=days).contains(&day) && hour < 24 && minute < 60 && second < 60;
+
+    real.then(|| format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}"))
+}
+
 /// What is wrong with `value` as the field's value, if anything.
 fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
     let label = &field.label;
@@ -106,7 +142,7 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         return Some(format!("{label} can be at most {} characters.", field.max));
     }
     match &field.kind {
-        FieldKind::Textarea if has_control(value, &['\n', '\r', '\t']) => {
+        FieldKind::Textarea | FieldKind::RichText if has_control(value, &['\n', '\r', '\t']) => {
             Some(format!("{label} has characters that can't be used."))
         }
         // A password is hashed up to its first NUL by some hashers, and a line break in one
@@ -117,9 +153,14 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         FieldKind::Text | FieldKind::Email if value.chars().any(breaks_line) => {
             Some(format!("{label} has characters that can't be used."))
         }
-        FieldKind::Text | FieldKind::Textarea | FieldKind::Email if value.chars().any(reorders) => Some(format!(
-            "{label} has characters that change the direction text is read in, which can't be used."
-        )),
+        FieldKind::Text | FieldKind::Textarea | FieldKind::Email | FieldKind::RichText
+            if value.chars().any(reorders) =>
+        {
+            Some(format!(
+                "{label} has characters that change the direction text is read in, which can't be used."
+            ))
+        }
+        FieldKind::DateTime if date_time(value).is_none() => Some(format!("Enter a date and a time for {label}.")),
         FieldKind::Email if !looks_like_email(value) => {
             Some("Enter an email address in plain letters and digits, such as name@example.com.".to_owned())
         }
@@ -168,6 +209,11 @@ pub(crate) fn clean(
                 let ticked = matches!(typed.trim(), "1" | "true" | "on");
                 if ticked { "1" } else { "" }.to_owned()
             }
+            // Cleaned before anything else is asked of it, and before the resource has it:
+            // whatever a rich-text field hands on is HTML the admin made safe to show.
+            FieldKind::RichText => clean_html(typed.trim()),
+            // One spelling of each minute, so that what is stored reads as what is shown.
+            FieldKind::DateTime => date_time(typed.trim()).unwrap_or_else(|| typed.trim().to_owned()),
             _ => typed.trim().to_owned(),
         };
         let as_stored = !value.is_empty()
@@ -223,6 +269,16 @@ fn edit_address(slug: &str, id: &str) -> String {
 /// A resource's fields, once their keys are known to be plain. A key is a name in the form's
 /// data and in the page's own objects, where `__proto__` or `constructor` would name something
 /// else.
+/// Where the page loads the editor from, when the form has a field that needs it. The editor is
+/// a file of its own, so that a screen without one never fetches it. Only the path and the hash
+/// of its content are given: the host is whatever the request claimed.
+fn editor_for(fields: &[Field]) -> Option<String> {
+    fields
+        .iter()
+        .any(|field| field.kind == FieldKind::RichText)
+        .then(|| local(&laravel::url::vendor_asset("admin", "editor.js")).to_owned())
+}
+
 async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
     let fields = resource.fields(request, id).await?;
     if let Some(field) = fields.iter().find(|field| !is_key(&field.key)) {
@@ -300,7 +356,13 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
 
     Ok(inertia::render(
         "Edit",
-        props! { resource => About::of(&slug, &*resource), fields => fields, values => values, id => None::<String> },
+        props! {
+            resource => About::of(&slug, &*resource),
+            editor => editor_for(&fields),
+            fields => fields,
+            values => values,
+            id => None::<String>,
+        },
     )
     .into_response())
 }
@@ -368,6 +430,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
         "Edit",
         props! {
             resource => About::of(&slug, &*resource),
+            editor => editor_for(&fields),
             fields => fields,
             values => values,
             id => Some(id),
@@ -603,6 +666,89 @@ mod tests {
         pairs.retain(|(key, _)| *key != "name");
         pairs.push(("name", "left\u{202E}as it was"));
         assert_eq!(saved(&pairs), ["name"]);
+    }
+
+    #[test]
+    fn a_date_and_time_is_one_the_calendar_and_the_clock_have() {
+        for (typed, taken) in [
+            ("2026-12-22T14:30", "2026-12-22T14:30"),
+            ("2026-12-22T14:30:59", "2026-12-22T14:30"),
+            ("2024-02-29T00:00", "2024-02-29T00:00"),
+            ("2000-02-29T23:59", "2000-02-29T23:59"),
+            ("1000-01-01T00:00", "1000-01-01T00:00"),
+            ("9999-12-31T23:59", "9999-12-31T23:59"),
+        ] {
+            assert_eq!(date_time(typed).as_deref(), Some(taken), "{typed}");
+        }
+        for wrong in [
+            "",
+            "2026-12-22",
+            "14:30",
+            "2026-12-22 14:30",
+            "2026-12-22T14:30Z",
+            "2026-12-22T14:30+01:00",
+            "2026-12-22T14:30:00.000",
+            "2026-12-22T14:30:60",
+            "2026-12-22T24:00",
+            "2026-12-22T14:60",
+            "2026-13-01T00:00",
+            "2026-00-10T00:00",
+            "2026-02-29T00:00",
+            "1900-02-29T00:00",
+            "2026-04-31T00:00",
+            "2026-12-00T00:00",
+            "0999-12-22T14:30",
+            "10000-01-01T00:00",
+            "2026-12-22T14:30:00:00",
+            "2026-12-22-01T14:30",
+            "+026-12-22T14:30",
+            "2026-1-2T3:4",
+            "２０２６-12-22T14:30",
+            "2026-12-22T14:30\n",
+            "2026-12-22T14:30' or '1'='1",
+        ] {
+            assert_eq!(date_time(wrong), None, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_date_field_takes_a_date_and_a_rich_text_field_hands_on_clean_html() {
+        let fields = [
+            Field::date_time("at", "Publish on"),
+            Field::rich_text("body", "Body").required().max(40),
+        ];
+        let cleaned = |at: &str, body: &str| clean(&fields, sent([("at", at), ("body", body)]), true, None);
+
+        // A date may stay empty; seconds are dropped; anything else is refused by name.
+        let values = cleaned("", "<p>a</p>").unwrap();
+        assert_eq!(values["at"], "");
+        assert_eq!(
+            cleaned(" 2026-12-22T14:30:10 ", "<p>a</p>").unwrap()["at"],
+            "2026-12-22T14:30"
+        );
+        let Err(invalid) = cleaned("tomorrow", "<p>a</p>") else {
+            panic!("a date that isn't one was taken");
+        };
+        assert_eq!(invalid.0["at"], "Enter a date and a time for Publish on.");
+
+        // What reaches the resource is what the cleaner leaves, and its length is what counts.
+        let values = cleaned("", "<p onclick=\"x()\">a<script>alert(1)</script></p>").unwrap();
+        assert_eq!(values["body"], "<p>a</p>");
+        let Err(invalid) = cleaned("", "<script>only this</script>") else {
+            panic!("an empty required body was taken");
+        };
+        assert_eq!(invalid.0["body"], "Body is required.");
+        let Err(invalid) = cleaned("", &format!("<p>{}</p>", "a".repeat(40))) else {
+            panic!("a body past its length was taken");
+        };
+        assert_eq!(invalid.0["body"], "Body can be at most 40 characters.");
+        for wrong in ["<p>a\u{1}b</p>", "<p>a\u{202E}b</p>"] {
+            assert!(cleaned("", wrong).is_err(), "{wrong:?}");
+        }
+        // A NUL, which not every database stores, doesn't survive the cleaning.
+        assert!(!cleaned("", "<p>a\u{0}b</p>").unwrap()["body"].contains('\u{0}'));
+        // Line breaks are part of written text.
+        assert_eq!(cleaned("", "<p>a</p>\n<p>b</p>").unwrap()["body"], "<p>a</p>\n<p>b</p>");
     }
 
     #[test]

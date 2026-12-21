@@ -3,6 +3,7 @@
 //! The address uses WordPress's names: `s` for the search, `orderby` and `order` for the sort,
 //! `paged` for the page.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use laravel::inertia::{self, props};
@@ -14,7 +15,9 @@ use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
 use crate::http::{NOTICE, settings};
 use crate::registry::Admin;
-use crate::resource::{Action, AnyResource, BulkAction, Column, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View};
+use crate::resource::{
+    Action, AnyResource, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View, is_key,
+};
 
 /// The longest search the admin passes on, in characters.
 const MAX_SEARCH: usize = 200;
@@ -35,13 +38,16 @@ pub struct ListParams {
     order: String,
     #[default]
     view: String,
+    /// What was chosen in the drop-downs above the list: `filter[author]=3`.
+    #[default]
+    filter: BTreeMap<String, String>,
     #[default = 1]
     #[validate(min_value(1))]
     paged: u64,
 }
 
 /// The page of `resource` that `params` asks for, keeping only what the resource offers.
-fn list_query(resource: &dyn AnyResource, views: &[View], params: &ListParams) -> ListQuery {
+fn list_query(resource: &dyn AnyResource, views: &[View], filters: &[Filter], params: &ListParams) -> ListQuery {
     // Control characters never belong in a search, and a NUL can't be sent to every database.
     // The text is cut to its length first and trimmed after, so it never ends in a space.
     let search: String = params.s.chars().filter(|c| !c.is_control()).take(MAX_SEARCH).collect();
@@ -61,12 +67,25 @@ fn list_query(resource: &dyn AnyResource, views: &[View], params: &ListParams) -
         .find(|view| view.key == params.view)
         .map(|view| view.key.clone());
 
+    // A filter the resource gave, with one of its own values. Anything else that was sent is
+    // dropped, so a resource never reads a value it didn't offer.
+    let chosen = filters
+        .iter()
+        .filter_map(|filter| {
+            let value = params.filter.get(&filter.key)?;
+            let offered = filter.options.iter().any(|(option, _)| option == value);
+
+            (offered && !value.is_empty()).then(|| (filter.key.clone(), value.clone()))
+        })
+        .collect();
+
     let per_page = resource.per_page();
 
     ListQuery {
         search,
         sort,
         view,
+        filters: chosen,
         // No page whose first row a database couldn't count to.
         page: params.paged.clamp(1, MAX_ROWS / per_page),
         per_page,
@@ -78,6 +97,9 @@ fn address(slug: &str, query: &ListQuery) -> String {
     let mut pairs = form_urlencoded::Serializer::new(String::new());
     if let Some(view) = &query.view {
         pairs.append_pair("view", view);
+    }
+    for (key, value) in &query.filters {
+        pairs.append_pair(&format!("filter[{key}]"), value);
     }
     if let Some(search) = &query.search {
         pairs.append_pair("s", search);
@@ -112,6 +134,23 @@ pub(crate) async fn resource(request: &Request, slug: &str) -> laravel::Result<A
     }
 }
 
+/// The resource's filters for this request. A filter's name goes into the address and into the
+/// page's form, so it is held to the plain names fields are held to: a resource that gives
+/// another fails loudly, where its author sees it.
+async fn filters_of(resource: &dyn AnyResource, request: &Request) -> laravel::Result<Vec<Filter>> {
+    let filters = resource.filters(request).await?;
+    if let Some(filter) = filters.iter().find(|filter| !is_key(&filter.key)) {
+        return Err(laravel::Error::msg(format!(
+            "the admin resource `{}` has a filter named `{}`, but a filter's name is lowercase letters, digits and \
+             `_`, starting with a letter",
+            resource.slug(),
+            filter.key
+        )));
+    }
+
+    Ok(filters)
+}
+
 /// What the list page knows about its resource.
 #[derive(Serialize)]
 struct About<'a> {
@@ -124,6 +163,7 @@ struct About<'a> {
     creatable: bool,
     editable: bool,
     views: Vec<View>,
+    filters: Vec<Filter>,
 }
 
 /// How the list is shown now, for the page to build its links from.
@@ -133,6 +173,7 @@ struct Shown {
     orderby: Option<String>,
     order: Option<&'static str>,
     view: Option<String>,
+    filters: BTreeMap<String, String>,
     page: u64,
     pages: u64,
     total: u64,
@@ -147,7 +188,8 @@ pub async fn index(
     let resource = resource(&request, &slug).await?;
     let access = authorize(&request, resource.capability(Action::List)).await?;
     let views = resource.views(&request).await?;
-    let mut query = list_query(&*resource, &views, &params);
+    let filters = filters_of(&*resource, &request).await?;
+    let mut query = list_query(&*resource, &views, &filters, &params);
     let listing = resource.list(&request, &query).await?;
 
     // A page past the end, from an old link or after rows were deleted, shows the last page.
@@ -181,6 +223,7 @@ pub async fn index(
         creatable,
         editable,
         views,
+        filters,
     };
     let shown = Shown {
         s: query.search.clone().unwrap_or_default(),
@@ -190,6 +233,7 @@ pub async fn index(
             .as_ref()
             .map(|sort| if sort.descending { "desc" } else { "asc" }),
         view: query.view.clone(),
+        filters: query.filters.clone(),
         page: query.page,
         pages,
         total: listing.total,
@@ -251,8 +295,12 @@ pub async fn bulk(
     };
     request.session()?.flash(NOTICE, notice);
     let views = resource.views(&request).await?;
+    let filters = filters_of(&*resource, &request).await?;
 
-    Ok(Redirect::to(address(&slug, &list_query(&*resource, &views, &params))))
+    Ok(Redirect::to(address(
+        &slug,
+        &list_query(&*resource, &views, &filters, &params),
+    )))
 }
 
 #[cfg(test)]
@@ -302,13 +350,54 @@ mod tests {
             orderby: orderby.to_owned(),
             order: order.to_owned(),
             view: String::new(),
+            filter: BTreeMap::new(),
             paged,
         }
     }
 
     #[test]
+    fn a_filter_passes_on_only_what_the_resource_offered() {
+        let offered = [
+            Filter::new("author", "All authors", [("3", "Ada"), ("7", "Bob")]),
+            Filter::new("month", "All dates", [("2026-12", "December 2026")]),
+        ];
+        let chosen = |pairs: &[(&str, &str)]| {
+            let mut asked = params("", "", "", 1);
+            asked.filter = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+
+            list_query(&Things, &[], &offered, &asked).filters
+        };
+        let only = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+
+        assert_eq!(chosen(&[]), only(&[]));
+        assert_eq!(
+            chosen(&[("author", "7"), ("month", "2026-12")]),
+            only(&[("author", "7"), ("month", "2026-12")])
+        );
+        // A value the resource didn't offer, a filter it doesn't have, and nothing chosen.
+        assert_eq!(
+            chosen(&[("author", "9"), ("month", "2026-12")]),
+            only(&[("month", "2026-12")])
+        );
+        assert_eq!(chosen(&[("author", "3 or 1=1")]), only(&[]));
+        assert_eq!(chosen(&[("status", "draft"), ("author", "")]), only(&[]));
+        // With no filters offered, nothing that was sent is passed on.
+        let mut asked = params("", "", "", 1);
+        asked.filter = only(&[("author", "3")]);
+        assert!(list_query(&Things, &[], &[], &asked).filters.is_empty());
+    }
+
+    #[test]
     fn a_plain_visit_asks_for_the_first_page_in_the_resources_own_order() {
-        let query = list_query(&Things, &[], &params("", "", "", 1));
+        let query = list_query(&Things, &[], &[], &params("", "", "", 1));
 
         assert_eq!(query.search, None);
         assert_eq!(query.sort, None);
@@ -317,12 +406,15 @@ mod tests {
 
     #[test]
     fn the_page_size_is_capped() {
-        assert_eq!(list_query(&Things, &[], &params("", "", "", 1)).per_page, MAX_PER_PAGE);
+        assert_eq!(
+            list_query(&Things, &[], &[], &params("", "", "", 1)).per_page,
+            MAX_PER_PAGE
+        );
     }
 
     #[test]
     fn only_a_sortable_column_sorts_the_list() {
-        let sort = |orderby, order| list_query(&Things, &[], &params("", orderby, order, 1)).sort;
+        let sort = |orderby, order| list_query(&Things, &[], &[], &params("", orderby, order, 1)).sort;
 
         assert_eq!(
             sort("name", "desc"),
@@ -340,7 +432,7 @@ mod tests {
 
     #[test]
     fn the_search_is_trimmed_and_bounded() {
-        let search = |s: &str| list_query(&Things, &[], &params(s, "", "", 1)).search;
+        let search = |s: &str| list_query(&Things, &[], &[], &params(s, "", "", 1)).search;
 
         assert_eq!(search("  ada  ").as_deref(), Some("ada"));
         assert_eq!(search("   "), None);
@@ -359,12 +451,12 @@ mod tests {
     #[test]
     fn a_far_page_stays_within_what_a_database_counts() {
         for far in [u64::MAX, 922_337_203_685_477_581, i64::MAX as u64, u64::from(u32::MAX)] {
-            let query = list_query(&Things, &[], &params("", "", "", far));
+            let query = list_query(&Things, &[], &[], &params("", "", "", far));
 
             assert!(query.offset() <= MAX_ROWS, "{far}");
             assert!(i64::try_from(query.offset() + query.per_page).is_ok(), "{far}");
         }
-        assert_eq!(list_query(&Things, &[], &params("", "", "", 7)).page, 7);
+        assert_eq!(list_query(&Things, &[], &[], &params("", "", "", 7)).page, 7);
     }
 
     #[test]

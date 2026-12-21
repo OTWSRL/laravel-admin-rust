@@ -5,5 +5,6 @@ mod admin;
 mod app;
 mod console;
 pub mod models;
+mod notes;
 
 pub use app::configure;

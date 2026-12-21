@@ -31,13 +31,15 @@ export interface ListResource {
     editable: boolean;
     /** The ways of narrowing the list, shown as links above it. */
     views: { key: string; label: string; count: number | null }[];
+    /** The drop-downs that narrow the list: what each shows while nothing is chosen, and its choices. */
+    filters: { key: string; label: string; options: [string, string][] }[];
 }
 
 /** One field of a resource's add and edit screens. */
 export interface FormField {
     key: string;
     label: string;
-    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'checkbox';
+    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'checkbox' | 'datetime' | 'richtext';
     /** A select's choices, as value and label. */
     options?: [string, string][];
     required: boolean;
@@ -51,12 +53,16 @@ export interface ListRow {
     id: string;
     /** The text of each column, by the column's key. */
     cells: Record<string, string>;
+    /** Not this person's to open: the row has no way into an edit screen. */
+    locked?: boolean;
 }
 
 /** How a list is shown now: the search, the sort, the view and the page. */
 export interface ListShown {
     s: string;
     view: string | null;
+    /** What is chosen in the resource's filters, by filter key. */
+    filters: Record<string, string>;
     orderby: string | null;
     order: 'asc' | 'desc' | null;
     page: number;

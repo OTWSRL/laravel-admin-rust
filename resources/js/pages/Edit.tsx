@@ -1,6 +1,6 @@
 import { Head, useForm, usePage } from '@inertiajs/react';
 import { FormField as Row, FormTable, Notice, SubmitButton } from '@otwdesign/admin-ui';
-import type { FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AdminNotice } from '../layout';
 import type { FormField, SharedProps } from '../types';
 
@@ -15,24 +15,99 @@ interface Props {
     seen?: string;
     /** Where the form is saved to, for a form that isn't a record on a list: a person's own profile. */
     action?: string;
+    /** Where the editor for formatted text is fetched from, when the form has such a field. */
+    editor?: string | null;
 }
 
-/** The key of a problem that belongs to the whole form and not to one field. */
-const FORM = '_form';
-
-function Control({
-    field,
-    value,
-    invalid,
-    describedBy,
-    onChange,
-}: {
+interface ControlProps {
     field: FormField;
     value: string;
     invalid: boolean;
     describedBy: string | undefined;
     onChange(value: string): void;
-}) {
+}
+
+/** What the editor's own file gives the page. */
+interface EditorFile {
+    mount(
+        host: HTMLElement,
+        options: {
+            id: string;
+            label: string;
+            value: string;
+            disabled: boolean;
+            invalid: boolean;
+            describedBy?: string;
+            onChange(html: string): void;
+        },
+    ): { invalid(invalid: boolean): void; destroy(): void };
+}
+
+/**
+ * Formatted text. The editor is a file of its own, fetched here and nowhere else. Until it has come, and if it
+ * never does, the field is a plain box holding the text's HTML, which saves just the same.
+ */
+function RichText({ field, value, invalid, describedBy, onChange, src }: ControlProps & { src: string | null }) {
+    const host = useRef<HTMLDivElement>(null);
+    const mounted = useRef<ReturnType<EditorFile['mount']> | null>(null);
+    const [ready, setReady] = useState(false);
+    // The editor is started once and keeps calling: what it calls is always the form as it is now.
+    const latest = useRef({ value, onChange, invalid });
+    latest.current = { value, onChange, invalid };
+
+    useEffect(() => {
+        if (!src) return;
+        let gone = false;
+        (import(/* @vite-ignore */ src) as Promise<EditorFile>)
+            .then((file) => {
+                if (gone || !host.current) return;
+                mounted.current = file.mount(host.current, {
+                    id: `field-${field.key}`,
+                    label: field.label,
+                    value: latest.current.value,
+                    disabled: field.disabled,
+                    invalid: latest.current.invalid,
+                    describedBy,
+                    onChange: (html) => latest.current.onChange(html),
+                });
+                setReady(true);
+            })
+            // Without the editor the plain box stays.
+            .catch(() => undefined);
+
+        return () => {
+            gone = true;
+            mounted.current?.destroy();
+            mounted.current = null;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [src]);
+    useEffect(() => mounted.current?.invalid(invalid), [invalid, ready]);
+
+    return (
+        <>
+            <div ref={host} />
+            {!ready && (
+                <textarea
+                    id={`field-${field.key}`}
+                    name={field.key}
+                    className="large-text code"
+                    rows={12}
+                    aria-invalid={invalid || undefined}
+                    aria-describedby={describedBy}
+                    disabled={field.disabled || undefined}
+                    value={value}
+                    onChange={(event) => onChange(event.target.value)}
+                />
+            )}
+        </>
+    );
+}
+
+/** The key of a problem that belongs to the whole form and not to one field. */
+const FORM = '_form';
+
+function Control({ field, value, invalid, describedBy, onChange }: ControlProps) {
     const shared = {
         id: `field-${field.key}`,
         name: field.key,
@@ -72,6 +147,15 @@ function Control({
                     onChange={(event) => onChange(event.target.checked ? '1' : '')}
                 />
             );
+        case 'datetime':
+            return (
+                <input
+                    {...shared}
+                    type="datetime-local"
+                    value={value}
+                    onChange={(event) => onChange(event.target.value)}
+                />
+            );
         default:
             return (
                 <input
@@ -106,7 +190,7 @@ export default function Edit(props: Props) {
 }
 
 /** WordPress's form table, one row for each field. */
-function EditForm({ resource, fields, values, id, seen, action }: Props) {
+function EditForm({ resource, fields, values, id, seen, action, editor }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -173,15 +257,19 @@ function EditForm({ resource, fields, values, id, seen, action }: Props) {
                                 description={field.help ?? undefined}
                                 descriptionId={helpId}
                             >
-                                <Control
-                                    field={field}
-                                    value={own(form.data.values, field.key) ?? ''}
-                                    invalid={Boolean(error)}
-                                    describedBy={[errorId, helpId].filter(Boolean).join(' ') || undefined}
-                                    onChange={(value) =>
-                                        form.setData((data) => ({ values: { ...data.values, [field.key]: value } }))
-                                    }
-                                />
+                                {((control: ControlProps) =>
+                                    field.type === 'richtext' ? (
+                                        <RichText {...control} src={editor ?? null} />
+                                    ) : (
+                                        <Control {...control} />
+                                    ))({
+                                    field,
+                                    value: own(form.data.values, field.key) ?? '',
+                                    invalid: Boolean(error),
+                                    describedBy: [errorId, helpId].filter(Boolean).join(' ') || undefined,
+                                    onChange: (value) =>
+                                        form.setData((data) => ({ values: { ...data.values, [field.key]: value } })),
+                                })}
                                 {error && (
                                     <p className="field-error" id={errorId} role="alert">
                                         {error}

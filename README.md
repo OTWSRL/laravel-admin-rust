@@ -585,6 +585,25 @@ to a value a person isn't shown, a password included, doesn't make their open fo
 A save that carries no fingerprint, or an empty one, is taken as it is: a script, or a page loaded before this was
 added. The admin's own page always sends one.
 
+A list can be narrowed by drop-downs above it, beside the bulk actions, as WordPress narrows posts by month and
+category. The resource says what there is to choose, for the person asking, and reads what was chosen:
+
+```rust
+use otwdesign_admin::Filter;
+
+async fn filters(&self, _: &Request) -> laravel::Result<Vec<Filter>> {
+    Ok(vec![Filter::new("author", "All authors", [("3", "Ada"), ("7", "Bob")])])
+}
+
+// In `list`: only a filter given above, with one of its own values, is ever in here.
+if let Some(author) = query.filters.get("author") { .. }
+```
+
+A record that isn't this person's to open, such as someone else's post for a person who may edit only their
+own, is the resource's to refuse: `laravel::abort!(403)` from `find`, `update` or `bulk` reaches the person as a
+refusal and changes nothing. `Row::new(id).locked()` shows such a row without a link to its edit screen. That is
+what the list shows and no more: the refusal is what keeps the record shut.
+
 Register it where the menu is filled:
 
 ```rust
@@ -619,7 +638,7 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`. `values` holds one entry for each of the
+Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`, `date_time` and `rich_text`. `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
@@ -633,6 +652,28 @@ admin doesn't try to tell apart two texts that look alike: a name or a title is 
 that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, in no form, and a refused form goes back with
 messages only, never with what was typed.
+
+**A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
+or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
+reads it in the zone it keeps its times in.
+
+**Formatted text** (`Field::rich_text`) is written in an editor like WordPress's classic one: a toolbar for
+headings, bold, italic, lists, quotes, alignment and links, with a Visual and a Text tab. Its value is HTML, up to
+200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT` column).
+
+- The admin cleans the HTML before the resource is given it, for an administrator as for anyone. What the editor
+  makes is kept: `p`, `br`, `h1` to `h6`, `strong`, `b`, `em`, `i`, `u`, `s`, `del`, `ins`, `sub`, `sup`,
+  `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `hr`, and `a` with `href` and `title`. A link leads to the web,
+  to mail, to a telephone or to a place on the same site, and gets `rel="noopener noreferrer"`. The one style
+  kept is a paragraph's or a heading's `text-align`. Everything else is taken out: scripts, event handlers,
+  frames, forms, images, classes, ids, other styles. There is no role that saves HTML as typed.
+- `otwdesign_admin::clean_html(html)` is the same cleaning, for HTML a package takes from somewhere else, such as
+  an import. HTML that reaches a page any other way is the application's to clean before it prints it.
+- The editor is a file of its own, `editor.js` (399 KB, 125 KB compressed). Only a form with a formatted-text
+  field fetches it, once; every other page of the admin loads what it loaded before. Until it has come, and if
+  it never does, the field is a plain box holding the HTML, which saves just the same.
+- The editor is shown text as it is stored, cleaned or not, and runs nothing of it: it reads HTML into its own
+  model of headings, paragraphs and marks, and what that model can't hold isn't there.
 
 What the admin checks before a resource is asked anything:
 
@@ -661,7 +702,8 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
 - A signed-in user's grants are read from Spatie once for each admin request, before anything asks about them.
   A guest, or a user who may not enter, receives the admin's name and nothing else.
 - The frontend is React and Inertia, with the UI kit and stylesheet of OTW CMS (`@otwdesign/admin-ui`).
-  `npm run build` writes `dist/`, which the crate embeds. Its two files, `app.js` and `style.css`, are committed,
+  `npm run build` writes `dist/`, which the crate embeds. Its three files, `app.js`, `style.css` and `editor.js`
+  (the editor for formatted text, built on its own so that no other page carries it), are committed,
   so an application builds the crate without Node; a change to `resources/` is committed with the `dist/` it builds.
 
 ## Developing
