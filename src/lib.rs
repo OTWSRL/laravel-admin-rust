@@ -27,15 +27,17 @@ mod users;
 
 use std::marker::PhantomData;
 
+use laravel::config::session::{Driver, Session};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
+use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use spatie_permission::Role;
 
 pub use access::Access;
 pub use capability::Capability;
 pub use config::AdminConfig;
-pub use install::{Installed, install};
+pub use install::{Existing, Installed, RolesAlreadyThere, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
@@ -45,13 +47,44 @@ pub use resource::{
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
 
 /// The admin's service provider, for an application whose users are `U`.
-#[derive(Debug)]
-pub struct AdminServiceProvider<U>(PhantomData<fn() -> U>);
+pub struct AdminServiceProvider<U> {
+    middleware: MiddlewareGroup,
+    user: PhantomData<fn() -> U>,
+}
+
+impl<U> std::fmt::Debug for AdminServiceProvider<U> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminServiceProvider")
+            .field("middleware", &self.middleware.names().collect::<Vec<_>>())
+            .finish()
+    }
+}
 
 /// The admin's service provider, for an application whose users are `U`.
 #[must_use]
-pub const fn service_provider<U: AdminUser>() -> AdminServiceProvider<U> {
-    AdminServiceProvider(PhantomData)
+pub fn service_provider<U: AdminUser>() -> AdminServiceProvider<U> {
+    AdminServiceProvider {
+        middleware: MiddlewareGroup::new(),
+        user: PhantomData,
+    }
+}
+
+impl<U> AdminServiceProvider<U> {
+    /// Runs the application's own middleware on every admin route, the sign-in page included.
+    ///
+    /// The admin's routes sit outside the `web` group, so nothing added to `web` runs for them.
+    /// Whatever the application asks of its own pages and wants asked of the admin goes here: a
+    /// second factor, a list of allowed addresses, a check for suspended accounts. It runs after
+    /// the session has started and before the admin reads who is signed in.
+    ///
+    /// ```ignore
+    /// providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSecondFactor));
+    /// ```
+    #[must_use]
+    pub fn middleware(mut self, middleware: impl IntoMiddleware) -> Self {
+        self.middleware.append(middleware);
+        self
+    }
 }
 
 impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
@@ -85,7 +118,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         admin.capability(capability::LIST_PACKAGES, "See the installed packages");
         admin.menu("Dashboard", "").icon("dashboard").order(0);
         admin.resource(users::Users::<U>::new()).icon("users").order(70);
-        admin.resource(roles::Roles).icon("groups").order(71);
+        admin.resource(roles::Roles::<U>::new()).icon("groups").order(71);
         admin.resource(packages::Screen).icon("plugins").order(65);
         app.discover(env!("CARGO_CRATE_NAME"));
         app.views().namespace("admin", laravel::embed!("resources/views"));
@@ -95,10 +128,15 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         if !settings.has_plain_path() {
             return;
         }
+        let stack = http::stack::<U>(&self.middleware);
+        // With a sign-in page of the application's own, the admin has none: there is one way in.
+        let own_sign_in = settings.login.is_none();
         app.routing().routes(move |route| {
-            route.prefix(&root).middleware(http::stack::<U>()).group(|route| {
-                route.get("/login", http::show_login);
-                route.post("/login", http::login::<U>);
+            route.prefix(&root).middleware(stack.clone()).group(|route| {
+                if own_sign_in {
+                    route.get("/login", http::show_login);
+                    route.post("/login", http::login::<U>);
+                }
                 route.post("/logout", http::logout::<U>);
                 route.middleware(http::RequireAdmin).group(|route| {
                     route.get("/", http::dashboard);
@@ -117,9 +155,25 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         let settings = app.config().section::<AdminConfig>();
         if !settings.has_plain_path() {
             return Err(laravel::Error::msg(format!(
-                "ADMIN_PATH is `{}`, but it must be a plain path such as `admin` or `site/admin`",
+                "ADMIN_PATH is `{}`, but it must be a plain path such as `admin` or `site/admin`, and not under \
+                 `vendor`, where the admin's own files are served",
                 settings.path
             )));
+        }
+        if !settings.has_plain_login() {
+            return Err(laravel::Error::msg(format!(
+                "ADMIN_LOGIN is `{}`, but it must be a plain path on this site such as `/login`",
+                settings.login.as_deref().unwrap_or_default()
+            )));
+        }
+        // Signing out has to end the session, and a cookie session can't be ended: a copy of the
+        // cookie keeps working until it expires or the password changes.
+        if app.config().section::<Session>().driver == Driver::Cookie && !settings.cookie_sessions {
+            return Err(laravel::Error::msg(
+                "The admin needs sessions that signing out can end, and SESSION_DRIVER is `cookie`, the framework's \
+                 default. Set SESSION_DRIVER to `database`, `redis` or `file`. To run on cookie sessions anyway, and \
+                 accept that a copied cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true.",
+            ));
         }
         if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
             return Err(laravel::Error::msg(problem));

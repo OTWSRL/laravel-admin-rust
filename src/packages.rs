@@ -112,7 +112,12 @@ impl Packages {
     #[must_use]
     pub fn from_lock(application: &str, lock: &str) -> Self {
         let entries = entries(lock);
-        let Some(root) = entries.iter().find(|entry| entry.name == application) else {
+        // The application is built from its own folder, so its entry names no source. A
+        // package of the same name from a registry or a repository is another package.
+        let Some(root) = entries
+            .iter()
+            .find(|entry| entry.name == application && entry.source.is_none())
+        else {
             return Self::default();
         };
         let mut packages: Vec<Package> = root

@@ -117,6 +117,11 @@ cargo run -- permission:assign-role administrator 1      # Spatie's own command:
 
 `admin:install` can run any number of times. Run it again after adding a package that brings capabilities.
 
+If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
+`subscriber`, the first `admin:install` stops and names them: installing would give everyone who holds them the
+admin's capabilities. Rename them, or run `admin:install --adopt-existing-roles` when their holders are meant to
+have them.
+
 The admin signs users in through the application's own session guard (`auth.session::<model::Users<User>>()`), so
 the site and its admin share one user type and one session. The application needs no Node: the admin's script and
 stylesheet are built into the crate.
@@ -127,7 +132,8 @@ The admin's script is 380 kB and its stylesheet 52 kB; nearly all of the script 
 them as they are, so compress responses in the application or in front of it. Gzipped they are 117 kB and 10 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
-A proxy in front of the application (Caddy, nginx, Cloudflare) does it with no change here. Without one, add
+A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
+`trust_proxies`, so that redirects and limits see the visitor's scheme and address. Without one, add
 `tower-http` with its `compression-gzip` feature and Laravel's own layer middleware:
 
 ```rust
@@ -157,16 +163,28 @@ with no role can't enter.
 | `manage_roles` | add, edit and delete roles |
 | `list_packages` | see the Packages screen |
 
-A capability says what a person may do. Who they may do it to is limited too, so that a capability can't be turned
-into more than its holder has:
+Managing users and roles takes more than one capability. Adding, editing and deleting users, changing a user's
+role, and adding, editing and deleting roles are open only to a **manager**: someone who holds everything the
+Administrator role holds. `create_users`, `edit_users`, `delete_users`, `promote_users` and `manage_roles` are each
+needed, and none of them is enough alone. `list_users` alone still shows the list.
 
-- Nobody edits, deletes or changes the role of a user who holds a capability they don't. An editor given
-  `edit_users` can't set an administrator's password.
-- Nobody gives a role that holds a capability they don't, and nobody changes their own role.
-- On the Roles screen, a person ticks and unticks only the capabilities they hold themselves.
+Whoever can set a password or give a role can become anyone, so the admin doesn't try to work out who is "below"
+whom from a list of grants: an application has other ways of giving power (a `before` callback, a role's name,
+another guard) that such a list doesn't show. Give the Administrator role, or a role that holds all it holds, only
+to people who may do anything to any user.
+
+- Nobody changes their own role, deletes their own account or removes their own direct grants.
+- An administrator who can manage must remain: the last one can't be deleted or given another role. Each remaining
+  administrator is asked of Spatie, so one that the application's own rules turn away doesn't count.
+- Adding a user, or changing anyone's password or email address (your own too), asks for your own password.
+- A new user holds the role chosen for them and nothing else.
+- Capabilities given to a user directly in Spatie, apart from their role, show in the list and on the user's form,
+  where a tick box removes them. Changing a role leaves them in place.
+- A role's name is lowercase letters, digits, `-` and `_`, starting with a letter.
 - The Administrator role can't be changed, the built-in roles can't be renamed or deleted, and a role that someone
   still has can't be deleted.
-- The last administrator can't be deleted or given another role.
+- Each of these changes reads who is asking, and whom or what it changes, again inside its transaction, behind one
+  lock that all of them take.
 
 A change takes effect on the user's next request: the admin reads a user's grants from Spatie's tables on every
 request and keeps nothing between requests.
@@ -271,6 +289,49 @@ dependencies, not providers.
 | --- | --- | --- |
 | `ADMIN_PATH` | `admin` | The path the admin lives under. Plain segments only, such as `site/panel`. |
 | `ADMIN_NAME` | `OTW Admin` | The name shown in the admin. |
+| `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
+| `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
+
+## Security
+
+**Sessions.** Signing out has to end the session, so the admin refuses to start on `SESSION_DRIVER=cookie`, the
+framework's default: a cookie session lives in the browser alone, and a copy of the cookie keeps working until it
+expires or the password changes. Use `database`, `redis` or `file`. Signing out ends the session it is done from;
+a user's other sessions end when their password changes.
+
+**The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
+to `web` runs for them. Give the admin what it should ask of everyone, such as a second factor, a list of allowed
+addresses or a check for suspended accounts:
+
+```rust
+providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSecondFactor));
+```
+
+It runs on every admin route, the sign-in page included, once the session has started. Or set `ADMIN_LOGIN=/login`
+to send guests to the application's own sign-in page; the admin then has none.
+
+**Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter
+the admin: anyone else is refused with the message a wrong password gets. Tries are limited to five a minute for
+each address typed from each client, and twenty a minute for each client whatever it types (an IPv6 client is its
+/64). There is no limit for one account across all clients, because that would let anyone lock an account out; for
+more than a password, use the middleware above. Sign-ins, refusals and every change to a user or a role are logged
+through `tracing`, with ids and never with what was typed.
+
+**Behind a proxy.** The limits above count by the client's address, which the framework takes from the proxy only
+when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
+lets a visitor choose the address they are counted under.
+
+**Headers.** Every answer from the admin says `Cache-Control: no-store`, refuses to be framed, and carries a
+content security policy that allows the admin's own files and nothing else. Pages are encrypted in the browser's
+history, and signing out throws the key away, so the Back button shows nothing afterwards.
+
+**Databases.** The admin is tested on PostgreSQL and SQLite. It has not been run on MySQL or MariaDB, where
+addresses and names compare without regard to case or accents.
+
+**Screens over your users.** Don't add a `Resource` of your own over the table your users live in. The Users
+screen has rules a plain list doesn't: who may change whom, the last administrator, Spatie's rows. A user deleted
+by a query (`User::query().filter(..).delete()`) keeps their roles in Spatie's tables, because no model was
+deleted for Spatie to hear of; delete users as models.
 
 ## Adding to the menu
 
@@ -282,8 +343,22 @@ use otwdesign_admin::RegistersAdmin;
 app.admin().menu("Reports", "reports").icon("settings").order(60).capability("see_reports");
 ```
 
-Without `.capability(..)`, everyone who may enter the admin sees the item. The capability hides the item only: the
-page behind it does its own check.
+Without `.capability(..)`, everyone who may enter the admin sees the item. The capability hides the item only. The
+admin has no way yet to put a page of your own behind its sign-in, so a page a menu item points at is the
+application's to protect, with the same two questions the admin asks:
+
+```rust
+use otwdesign_admin::{Access, capability};
+
+async fn reports(auth: Auth<User>) -> laravel::Result<View> {
+    let Some(user) = auth.user().await? else { laravel::abort!(401) };
+    let access = Access::for_user(&user).await?;
+    if !access.can_all([capability::ACCESS_ADMIN, "see_reports"]).await? {
+        laravel::abort!(403);
+    }
+    // …
+}
+```
 
 ## Adding a list of records
 
@@ -329,14 +404,23 @@ impl Resource for Posts {
         Ok(Listing { rows, total })
     }
 
-    async fn bulk(&self, _: &Request, _action: &str, ids: &[String]) -> laravel::Result<Notice> {
+    // Name every action. The admin has checked that the person may run `action`; a `bulk` that
+    // deletes whatever was asked would delete for someone who may only publish.
+    async fn bulk(&self, _: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
         let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        let deleted = Post::query().filter(Post::id.is_in(ids)).delete().await?;
-
-        Ok(Notice::success(format!("{deleted} posts deleted.")))
+        match action {
+            "delete" => {
+                let deleted = Post::query().filter(Post::id.is_in(ids)).delete().await?;
+                Ok(Notice::success(format!("{deleted} posts deleted.")))
+            }
+            _ => laravel::abort!(403),
+        }
     }
 }
 ```
+
+The names of columns, fields, views and bulk actions are lowercase letters, digits and `_`, starting with a
+letter.
 
 Register it where the menu is filled:
 
@@ -372,14 +456,14 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`. `values` holds one entry for each of
-the fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A
-field marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add
-screen starts with. Each value is trimmed (a
-password is not), within the field's length, and of the field's kind: an email has the shape of one, a select is one
-of its options, a tick box is `1` or empty. A password field is required when adding and may stay empty when
-editing; its value is never sent to the browser, and a refused form goes back with messages only, never with what
-was typed.
+Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`. `values` holds one entry for each of the
+fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
+marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
+starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
+of the field's kind: an email is a plain ASCII address such as `name@host.example`, text holds no characters that
+don't show, a select is one of its options, a tick box is `1` or empty. A password field is required when adding and
+may stay empty when editing; its value is never sent to the browser, and a refused form goes back with messages only,
+never with what was typed.
 
 What the admin checks before a resource is asked anything:
 
@@ -388,8 +472,9 @@ What the admin checks before a resource is asked anything:
 - `query.view` is one of the resource's views (`fn views`), the links above the list that narrow it.
 - `query.sort` names one of the resource's sortable columns, `query.search` is trimmed and at most 200 characters,
   and `query.per_page` is the resource's own, at most 200. A page past the end redirects to the last page.
-- A bulk request names one of the resource's bulk actions and carries between 1 and 200 ids, each at most 191
-  bytes. The ids come from the browser: the resource decides which of them may be acted on.
+- A bulk request names one of the resource's bulk actions, which the visitor may run, and carries between 1 and
+  200 ids, each at most 191 bytes. The ids come from the browser: the resource decides which of them may be acted
+  on, and does what `action` says and nothing else.
 
 Cells are plain text; the page shows them as text, never as HTML. The address uses WordPress's names: `s`,
 `orderby`, `order`, `paged`, and `view` for a view.

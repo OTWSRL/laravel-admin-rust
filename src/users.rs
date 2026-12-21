@@ -1,26 +1,36 @@
 //! The Users screen: the application's users, listed, added, edited and deleted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 use laravel::db::{self, Builder};
-use laravel::hash::Password;
+use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
+use laravel::rate_limit::{self, Limit};
 use serde_json::Value;
-use spatie_permission::{GrantModel, Role, Scope};
+use spatie_permission::{GrantModel, Scope};
 
-use crate::access::{Access, registrar};
-use crate::capability::{
-    ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, PROMOTE_USERS, SUBSCRIBER, role_label,
-};
+use crate::access::{Access, lock_management, manager_now, registrar};
+use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View,
 };
-use crate::roles;
 use crate::user::{AdminUser, NewUser, UserChanges, UserColumn};
 
 /// The fewest characters a password set on the Users screen may have.
 const MIN_PASSWORD: usize = 8;
+
+/// How many administrators are asked whether they can still manage, when one is about to go.
+const ASKED: u64 = 25;
+
+/// The key of the field that shows what a user holds apart from their role.
+const DIRECT: &str = "direct_grants";
+
+/// The key of the tick box that takes those away.
+const REMOVE_DIRECT: &str = "remove_direct_grants";
+
+/// The key of the field for the person's own password.
+const CURRENT_PASSWORD: &str = "current_password";
 
 /// The role field's value for "no role". The field is required, so a form that leaves the role
 /// out is refused, and never read as taking the role away.
@@ -42,17 +52,17 @@ const COLUMNS: [(UserColumn, &str, &str); 2] = [
 
 /// The key that the text `id` stands for, when it is one: a number for a numeric key, or the
 /// text itself for a key such as a UUID.
-fn key<U: AdminUser>(id: &str) -> Option<U::Key> {
+pub(crate) fn key<U: AdminUser>(id: &str) -> Option<U::Key> {
     serde_json::from_str(id)
         .ok()
         .or_else(|| serde_json::from_value(Value::String(id.to_owned())).ok())
 }
 
-/// A user with the roles they have and everything those roles, and their own grants, let them do.
+/// A user with the roles they have and the capabilities given to them directly.
 struct Person<U> {
     user: U,
     roles: Vec<String>,
-    capabilities: BTreeSet<String>,
+    direct: BTreeSet<String>,
 }
 
 impl<U: AdminUser> Person<U> {
@@ -64,105 +74,84 @@ impl<U: AdminUser> Person<U> {
         self.roles.iter().any(|role| role == ADMINISTRATOR)
     }
 
-    /// Whether the person asking holds everything this user does. Only then may they edit or
-    /// delete this user, or change their role: `edit_users` in the hands of an editor must not
-    /// reach an administrator's password.
-    async fn within(&self, access: &Access) -> laravel::Result<bool> {
-        access.can_all(self.capabilities.iter().map(String::as_str)).await
+    /// The capabilities given to this user directly, for a person to read.
+    fn direct_grants(&self) -> String {
+        self.direct.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
     }
 }
 
-/// The users `users` selects, each with their roles and capabilities, in a fixed number of
+/// The users `users` selects, each with their roles and direct grants, in a fixed number of
 /// queries however many users there are.
-async fn people<U: AdminUser>(access: &Access, users: Builder<U>) -> laravel::Result<Vec<Person<U>>> {
+async fn people<U: AdminUser>(users: Builder<U>) -> laravel::Result<Vec<Person<U>>> {
     let registrar = registrar().await?;
     let guard = registrar.config().default_guard.clone();
     let scope = Scope {
         guard: &guard,
         team: None,
     };
-    let roles = access.roles().await?;
-    let by_role: BTreeMap<i64, &BTreeSet<String>> =
-        roles.iter().map(|known| (known.role.id, &known.capabilities)).collect();
 
     Ok(registrar
         .models_with_relations(&scope, users)
         .await?
         .into_iter()
-        .map(|loaded| {
-            let mut capabilities: BTreeSet<String> = loaded
+        .map(|loaded| Person {
+            user: loaded.model,
+            roles: loaded.roles.into_iter().map(|role| role.name).collect(),
+            direct: loaded
                 .permissions
                 .iter()
                 .map(|permission| permission.grant_name().to_owned())
-                .collect();
-            for role in &loaded.roles {
-                capabilities.extend(by_role.get(&role.id).into_iter().flat_map(|held| held.iter().cloned()));
-            }
-            Person {
-                user: loaded.model,
-                roles: loaded.roles.into_iter().map(|role| role.name).collect(),
-                capabilities,
-            }
+                .collect(),
         })
         .collect())
 }
 
-/// The user `id` names, among the users the application lets the admin show.
-async fn find<U: AdminUser>(access: &Access, id: &str) -> laravel::Result<Option<Person<U>>> {
+/// The user `id` names, among the users the application lets the admin show. The id is the
+/// key's own spelling: `7`, never ` 7`, `07` or `+7`.
+async fn find<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
     let Some(key) = key::<U>(id) else {
         return Ok(None);
     };
 
-    Ok(people(access, U::admin_users().filter(U::META.key.eq(key)))
+    Ok(people(U::admin_users().filter(U::META.key.eq(key)))
         .await?
-        .pop())
+        .pop()
+        .filter(|person| person.id() == id))
 }
 
-/// The same user, when the person asking may act on them.
-async fn reachable<U: AdminUser>(access: &Access, id: &str) -> laravel::Result<Option<Person<U>>> {
-    match find::<U>(access, id).await? {
-        Some(person) if person.within(access).await? => Ok(Some(person)),
-        _ => Ok(None),
-    }
-}
-
-/// The roles the person asking may give: those that hold nothing they don't.
-async fn offered(access: &Access) -> laravel::Result<Vec<roles::Known>> {
-    let mut offered = Vec::new();
-    for known in access.roles().await?.iter() {
-        if known.name() != NO_ROLE && known.within(access).await? {
-            offered.push(known.clone());
-        }
-    }
-
-    Ok(offered)
-}
-
-/// Whether the admin would still have an administrator after `leaving` of them go. The
-/// Administrator role's row is locked first, so two people who remove each other at the same
-/// moment are answered one after the other.
-async fn administrators_remain<U: AdminUser>(leaving: u64) -> laravel::Result<bool> {
+/// Whether someone other than `leaving` holds the Administrator role and can still manage
+/// users and roles. Each is asked through Spatie, so an administrator that the application's
+/// own rules turn away doesn't count as the one who remains.
+async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[String]) -> laravel::Result<bool> {
     let registrar = registrar().await?;
     let guard = registrar.config().default_guard.clone();
-    let role = Role::query()
-        .filter(Role::name.eq(ADMINISTRATOR) & Role::guard_name.eq(guard.clone()))
-        .lock_for_update()
-        .first()
-        .await?;
-    if role.is_none() {
-        return Ok(true);
-    }
     let scope = Scope {
         guard: &guard,
         team: None,
     };
-    let administrators = registrar
+    let roles = now.roles().await?;
+    let Some(administrator) = roles.iter().find(|known| known.name() == ADMINISTRATOR) else {
+        return Ok(false);
+    };
+    let leaving: Vec<U::Key> = leaving.iter().filter_map(|id| key::<U>(id)).collect();
+    let others = registrar
         .query_role(&scope, &[ADMINISTRATOR.into()], false, U::admin_users())
         .await?
-        .count()
-        .await?;
+        .filter(U::META.key.is_not_in(leaving))
+        .order_by(U::META.key.asc())
+        .limit(ASKED);
+    let others: Vec<U> = Builder::<U>::get(&others).await?;
+    for other in others {
+        if Access::for_user(&other)
+            .await?
+            .holds_all(&administrator.capabilities)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
 
-    Ok(administrators > leaving)
+    Ok(false)
 }
 
 /// The role the form asks for: `None` when the form has no role field, `Some(None)` for no role.
@@ -172,11 +161,15 @@ fn asked_role(values: &Values) -> Option<Option<&str>> {
         .map(|role| Some(role.as_str()).filter(|role| *role != NO_ROLE))
 }
 
-/// A new password, when one was typed and it is long enough.
+/// A new password, when one was typed and it can be one.
 fn password(values: &Values) -> Result<Option<Password>, Invalid> {
     let typed = values.get("password").map(String::as_str).unwrap_or_default();
     if typed.is_empty() {
         return Ok(None);
+    }
+    // Sign-in reads a field of spaces as one left empty, so such a password could never be used.
+    if typed.trim().is_empty() {
+        return Err(Invalid::field("password", "A password can't be spaces alone."));
     }
     if typed.chars().count() < MIN_PASSWORD {
         return Err(Invalid::field(
@@ -184,11 +177,21 @@ fn password(values: &Values) -> Result<Option<Password>, Invalid> {
             format!("Password must be at least {MIN_PASSWORD} characters."),
         ));
     }
+    // What the hash reads. The framework refuses a longer one rather than cut it short.
+    if typed.len() > MAX_PASSWORD_BYTES {
+        return Err(Invalid::field(
+            "password",
+            format!(
+                "Password can be at most {MAX_PASSWORD_BYTES} bytes, which is fewer characters when they aren't plain letters."
+            ),
+        ));
+    }
 
     Ok(Some(Password::from(typed)))
 }
 
-/// Sign-in compares addresses in lowercase, so that is how they are stored.
+/// Sign-in looks an address up in lowercase when the typed spelling isn't stored, so that is
+/// how the Users screen stores them.
 fn email(values: &Values) -> String {
     values
         .get("email")
@@ -198,6 +201,10 @@ fn email(values: &Values) -> String {
 
 fn name(values: &Values) -> String {
     values.get("name").cloned().unwrap_or_default()
+}
+
+fn ticked(values: &Values, key: &str) -> bool {
+    values.get(key).is_some_and(|value| value == "1")
 }
 
 /// A failed write, as a message beside the email field when the address is already in use.
@@ -210,6 +217,46 @@ fn written<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>>
         ))),
         Err(error) => Err(error),
     }
+}
+
+/// Whether the person asking typed their own password. Setting a password or an address, for
+/// anyone, takes more than an open session: whoever sits down at an unlocked browser doesn't
+/// have it. Five tries a minute for each person, counted before the password is looked at.
+async fn confirmed<U: AdminUser>(actor: &U, values: &Values) -> laravel::Result<Result<(), Invalid>> {
+    let typed = values.get(CURRENT_PASSWORD).map(String::as_str).unwrap_or_default();
+    if typed.is_empty() {
+        return Ok(Err(Invalid::field(
+            CURRENT_PASSWORD,
+            "Type your own password to add a user, or to change a password or an email address.",
+        )));
+    }
+    let tries = format!("admin-confirm:{}", actor.auth_id().to_string());
+    if rate_limit::attempt(&tries, Limit::per_minute(5)).await?.is_err() {
+        return Ok(Err(Invalid::field(
+            CURRENT_PASSWORD,
+            "Too many tries. Wait a minute, then type your password again.",
+        )));
+    }
+    let theirs = match actor.auth_password() {
+        Some(hash) => laravel::hash::check(typed, hash.as_str()).await,
+        None => false,
+    };
+    if !theirs {
+        tracing::warn!(actor = %actor.auth_id().to_string(), "Admin: a wrong password was typed to confirm a change to a user");
+        return Ok(Err(Invalid::field(CURRENT_PASSWORD, "That isn't your password.")));
+    }
+    // Only wrong tries are held against someone: a person who adds six users in a minute typed
+    // their password right six times.
+    rate_limit::clear(&tries).await?;
+
+    Ok(Ok(()))
+}
+
+/// What a save found once it had the lock and had read everything again.
+enum Saved {
+    Done,
+    Gone,
+    Refused(Invalid),
 }
 
 impl<U: AdminUser> Resource for Users<U> {
@@ -225,6 +272,8 @@ impl<U: AdminUser> Resource for Users<U> {
         ("user", "users")
     }
 
+    /// Each of these is needed, and for anything but the list, so is being a manager:
+    /// [`Access::manages`].
     fn capability(&self, action: Action<'_>) -> &str {
         match action {
             Action::List => LIST_USERS,
@@ -279,9 +328,15 @@ impl<U: AdminUser> Resource for Users<U> {
             .collect())
     }
 
-    /// Name, email and password, and the role where the person asking may choose it: for a new
-    /// user, and for another user when they may change roles. Nobody chooses their own.
+    /// Name, email, password and role, and the person's own password to confirm what touches a
+    /// password or an address. Nobody chooses their own role. Only a manager sees the form.
     async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let Some(access) = Access::of(request) else {
+            laravel::abort!(403);
+        };
+        if !access.manages().await? {
+            laravel::abort!(403);
+        }
         let mut fields = vec![
             Field::text("name", "Name").required(),
             Field::email("email", "Email").required(),
@@ -289,34 +344,44 @@ impl<U: AdminUser> Resource for Users<U> {
                 "At least {MIN_PASSWORD} characters. When editing, leave it empty to keep the current password."
             )),
         ];
-        let Some(access) = Access::of(request) else {
-            return Ok(fields);
-        };
-        let chooses = match id {
-            None => true,
-            Some(id) => id != access.user_id() && access.can(PROMOTE_USERS).await?,
-        };
-        if chooses {
-            let offered = offered(&access).await?;
-            let initial = offered
+        let own = id == Some(access.user_id());
+        if !own {
+            let roles = access.roles().await?;
+            let initial = roles
                 .iter()
                 .find(|known| known.name() == SUBSCRIBER)
                 .map_or(NO_ROLE.to_owned(), |known| known.name().to_owned());
             let options = [(NO_ROLE.to_owned(), "— No role —".to_owned())].into_iter().chain(
-                offered
+                roles
                     .iter()
+                    .filter(|known| known.name() != NO_ROLE)
                     .map(|known| (known.name().to_owned(), known.label().to_owned())),
             );
             fields.push(Field::select("role", "Role", options).required().initial(initial));
         }
+        if id.is_some() {
+            fields.push(
+                Field::text(DIRECT, "Capabilities given directly")
+                    .disabled()
+                    .help("Given to this user in Spatie, apart from their role. A role change leaves them in place."),
+            );
+            if !own {
+                fields.push(Field::checkbox(REMOVE_DIRECT, "Remove the capabilities given directly"));
+            }
+        }
+        fields.push(
+            Field::password(CURRENT_PASSWORD, "Your password")
+                .optional()
+                .help("Needed to add a user, or to change a password or an email address."),
+        );
 
         Ok(fields)
     }
 
     async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
-        let Some(access) = Access::of(request) else {
+        if Access::of(request).is_none() {
             laravel::abort!(403);
-        };
+        }
         let mut users = U::admin_users();
         if let Some(view) = &query.view {
             let registrar = registrar().await?;
@@ -342,86 +407,80 @@ impl<U: AdminUser> Resource for Users<U> {
         }
         // The key settles the order of equal rows, so a row is on one page and one page only.
         let page = users.order_by(U::META.key.asc()).for_page(query.page, query.per_page);
-        let rows = people(&access, page)
+        let rows = people(page)
             .await?
             .into_iter()
             .map(|person| {
-                let roles: Vec<&str> = person.roles.iter().map(|role| role_label(role)).collect();
+                let mut shown: Vec<String> = person.roles.iter().map(|role| role_label(role).to_owned()).collect();
+                // What a user holds apart from their role is said here, where it would
+                // otherwise show nowhere.
+                match person.direct.len() {
+                    0 => {}
+                    1 => shown.push("+1 capability given directly".to_owned()),
+                    more => shown.push(format!("+{more} capabilities given directly")),
+                }
                 Row::new(U::META.key.get(&person.user))
                     .cell("name", person.user.admin_name())
                     .cell("email", person.user.admin_email())
-                    .cell("role", roles.join(", "))
+                    .cell("role", shown.join(", "))
             })
             .collect();
 
         Ok(Listing { rows, total })
     }
 
-    /// Deletes the ticked users that the person asking may delete: never themselves, never a
-    /// user who can do more than they can, and never the last administrator.
-    async fn bulk(&self, request: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+    /// Deletes the ticked users, for a manager: never themselves, and never the last
+    /// administrator who can manage.
+    async fn bulk(&self, request: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
+        if action != "delete" {
+            laravel::abort!(403);
+        }
         let Some(access) = Access::of(request) else {
-            return Ok(Notice::error("Sign in again to delete users."));
+            laravel::abort!(403);
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
-        let mut own = false;
-        let (mut going, mut beyond) = (Vec::new(), 0_usize);
-        for person in people(&access, U::admin_users().filter(U::META.key.is_in(keys))).await? {
-            if person.id() == access.user_id() {
-                own = true;
-            } else if person.within(&access).await? {
-                going.push(person);
-            } else {
-                beyond += 1;
+        // Everything that decides is read here, behind the lock, and nowhere before it.
+        let outcome = db::transaction(async |_| {
+            lock_management().await?;
+            let (actor, now) = manager_now::<U>(&access).await?;
+            let me = actor.auth_id().to_string();
+            let mut own = false;
+            let mut going = Vec::new();
+            for person in people(U::admin_users().filter(U::META.key.is_in(keys))).await? {
+                if person.id() == me {
+                    own = true;
+                } else {
+                    going.push(person);
+                }
             }
-        }
-        let mut kept = Vec::new();
-        if own {
-            kept.push("Your own account was kept.".to_owned());
-        }
-        if beyond > 0 {
-            let who = if beyond == 1 {
-                "1 user"
-            } else {
-                &format!("{beyond} users")
-            };
-            kept.push(format!(
-                "{who} can do more than you can, and so can't be deleted by you."
-            ));
-        }
-        if going.is_empty() {
-            let refusal = match (own, beyond) {
-                (true, 0) => "You can't delete your own account.".to_owned(),
-                (false, 0) => "No users were deleted.".to_owned(),
-                _ => kept.join(" "),
-            };
-            return Ok(Notice::error(refusal));
-        }
-
-        let administrators = going.iter().filter(|person| person.is_administrator()).count() as u64;
-        let deleted = going.len();
-        let done = db::transaction(async |_| {
-            if administrators > 0 && !administrators_remain::<U>(administrators).await? {
-                return Ok(false);
+            if going.is_empty() {
+                return Ok(Err(if own {
+                    "You can't delete your own account."
+                } else {
+                    "No users were deleted."
+                }));
             }
+            if going.iter().any(Person::is_administrator) {
+                let leaving: Vec<String> = going.iter().map(Person::id).collect();
+                if !a_manager_remains::<U>(&now, &leaving).await? {
+                    return Ok(Err("That would leave no administrator, so nothing was deleted."));
+                }
+            }
+            let deleted = going.len();
             for person in going {
+                tracing::info!(actor = %me, user = %person.id(), "Admin: a user was deleted");
                 person.user.admin_delete().await?;
             }
 
-            Ok(true)
+            Ok(Ok((deleted, own)))
         })
         .await?;
-        if !done {
-            return Ok(Notice::error(
-                "That would leave no administrator, so nothing was deleted.",
-            ));
-        }
-        let noun = if deleted == 1 { "user" } else { "users" };
-        let kept = if kept.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", kept.join(" "))
+        let (deleted, own) = match outcome {
+            Ok(done) => done,
+            Err(refusal) => return Ok(Notice::error(refusal)),
         };
+        let noun = if deleted == 1 { "user" } else { "users" };
+        let kept = if own { " Your own account was kept." } else { "" };
 
         Ok(Notice::success(format!("{deleted} {noun} deleted.{kept}")))
     }
@@ -430,9 +489,17 @@ impl<U: AdminUser> Resource for Users<U> {
         let Some(access) = Access::of(request) else {
             return Ok(None);
         };
-        let person: Option<Person<U>> = reachable(&access, id).await?;
+        if !access.manages().await? {
+            laravel::abort!(403);
+        }
+        let person: Option<Person<U>> = find(id).await?;
 
         Ok(person.map(|person| {
+            let direct = if person.direct.is_empty() {
+                "None".to_owned()
+            } else {
+                person.direct_grants()
+            };
             Values::from([
                 ("name".to_owned(), person.user.admin_name()),
                 ("email".to_owned(), person.user.admin_email()),
@@ -440,13 +507,14 @@ impl<U: AdminUser> Resource for Users<U> {
                     "role".to_owned(),
                     person.roles.first().cloned().unwrap_or_else(|| NO_ROLE.to_owned()),
                 ),
+                (DIRECT.to_owned(), direct),
             ])
         }))
     }
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
         let Some(access) = Access::of(request) else {
-            return Ok(Err(Invalid::form("Sign in again to add a user.")));
+            laravel::abort!(403);
         };
         // The field is required when adding, so a password was typed.
         let password = match password(values) {
@@ -454,30 +522,41 @@ impl<U: AdminUser> Resource for Users<U> {
             Ok(None) => return Ok(Err(Invalid::field("password", "Password is required."))),
             Err(invalid) => return Ok(Err(invalid)),
         };
-        // The form's options were this person's to give when the page was drawn. Asked again
-        // here, they are this request's.
         let role = asked_role(values).flatten();
-        if let Some(role) = role
-            && !offered(&access).await?.iter().any(|known| known.name() == role)
-        {
-            return Ok(Err(Invalid::field("role", "Choose one of the options for Role.")));
-        }
         let new = NewUser {
             name: name(values),
             email: email(values),
             password,
         };
         let created = db::transaction(async |_| {
-            let user = U::admin_create(new).await?;
-            if let Some(role) = role {
-                registrar().await?.for_model(&user)?.sync_roles([role]).await?;
+            lock_management().await?;
+            let (actor, now) = manager_now::<U>(&access).await?;
+            // The roles there are now, not the ones the form was drawn with.
+            if let Some(role) = role
+                && !now.roles().await?.iter().any(|known| known.name() == role)
+            {
+                return Ok(Err(Invalid::field("role", "Choose one of the options for Role.")));
             }
+            if let Err(invalid) = confirmed(&actor, values).await? {
+                return Ok(Err(invalid));
+            }
+            let user = U::admin_create(new).await?;
+            // A new user starts with the role chosen here and nothing else. Rows left behind
+            // under this key, by a user deleted without Spatie's knowledge, are not inherited.
+            let registrar = registrar().await?;
+            let grants = registrar.for_model(&user)?;
+            grants.sync_roles(role).await?;
+            grants.sync_permissions(None::<&str>).await?;
+            tracing::info!(actor = %actor.auth_id().to_string(), user = %user.auth_id().to_string(), "Admin: a user was added");
 
-            Ok(user)
+            Ok(Ok(user))
         })
         .await;
 
-        Ok(written(created)?.map(|user| U::META.key.get(&user).to_string()))
+        Ok(match written(created)? {
+            Ok(Ok(user)) => Ok(U::META.key.get(&user).to_string()),
+            Ok(Err(invalid)) | Err(invalid) => Err(invalid),
+        })
     }
 
     async fn update(
@@ -487,55 +566,91 @@ impl<U: AdminUser> Resource for Users<U> {
         values: &Values,
     ) -> laravel::Result<Option<Result<(), Invalid>>> {
         let Some(access) = Access::of(request) else {
-            return Ok(None);
-        };
-        let Some(person) = reachable::<U>(&access, id).await? else {
-            return Ok(None);
+            laravel::abort!(403);
         };
         let password = match password(values) {
             Ok(password) => password,
             Err(invalid) => return Ok(Some(Err(invalid))),
         };
-        // The role changes only when the form had the field and asks for something else.
-        let current = person.roles.first().map(String::as_str);
-        let role = asked_role(values).filter(|asked| *asked != current || person.roles.len() > 1);
-        if let Some(asked) = role {
-            let allowed = person.id() != access.user_id() && access.can(PROMOTE_USERS).await?;
-            if !allowed {
-                return Ok(Some(Err(Invalid::field("role", "You can't change this user's role."))));
-            }
-            if let Some(asked) = asked
-                && !offered(&access).await?.iter().any(|known| known.name() == asked)
-            {
-                return Ok(Some(Err(Invalid::field("role", "Choose one of the options for Role."))));
-            }
-        }
         let changes = UserChanges {
             name: name(values),
             email: email(values),
             password,
         };
-        let demoted = person.is_administrator() && role.is_some_and(|asked| asked != Some(ADMINISTRATOR));
+        // Who is asking, who the user is and what roles there are: all read behind the lock,
+        // so nothing they were a moment ago decides what is written.
         let saved = db::transaction(async |_| {
-            if demoted && !administrators_remain::<U>(1).await? {
-                return Ok(false);
-            }
+            lock_management().await?;
+            let (actor, now) = manager_now::<U>(&access).await?;
+            let me = actor.auth_id().to_string();
+            let Some(person) = find::<U>(id).await? else {
+                return Ok(Saved::Gone);
+            };
+            let own = person.id() == me;
+            // The role changes only when the form had the field and asks for something else.
+            let current = person.roles.first().map(String::as_str);
+            let role = asked_role(values).filter(|asked| *asked != current || person.roles.len() > 1);
             if let Some(asked) = role {
-                registrar().await?.for_model(&person.user)?.sync_roles(asked).await?;
+                if own {
+                    return Ok(Saved::Refused(Invalid::field(
+                        "role",
+                        "You can't change your own role.",
+                    )));
+                }
+                if let Some(asked) = asked
+                    && !now.roles().await?.iter().any(|known| known.name() == asked)
+                {
+                    return Ok(Saved::Refused(Invalid::field(
+                        "role",
+                        "Choose one of the options for Role.",
+                    )));
+                }
+                let demoted = person.is_administrator() && asked != Some(ADMINISTRATOR);
+                if demoted && !a_manager_remains::<U>(&now, &[person.id()]).await? {
+                    return Ok(Saved::Refused(Invalid::field(
+                        "role",
+                        "This is the only administrator. Make someone else an administrator first.",
+                    )));
+                }
             }
+            let strips = ticked(values, REMOVE_DIRECT) && !person.direct.is_empty();
+            if strips && own {
+                return Ok(Saved::Refused(Invalid::field(
+                    REMOVE_DIRECT,
+                    "You can't take away your own capabilities.",
+                )));
+            }
+            let credentials = changes.password.is_some() || changes.email != person.user.admin_email();
+            if credentials && let Err(invalid) = confirmed(&actor, values).await? {
+                return Ok(Saved::Refused(invalid));
+            }
+            let registrar = registrar().await?;
+            let grants = registrar.for_model(&person.user)?;
+            if let Some(asked) = role {
+                grants.sync_roles(asked).await?;
+            }
+            if strips {
+                grants.sync_permissions(None::<&str>).await?;
+            }
+            tracing::info!(
+                actor = %me,
+                user = %person.id(),
+                password_changed = changes.password.is_some(),
+                email_changed = changes.email != person.user.admin_email(),
+                role_changed = role.is_some(),
+                direct_grants_removed = strips,
+                "Admin: a user was changed"
+            );
             person.user.admin_update(changes).await?;
 
-            Ok(true)
+            Ok(Saved::Done)
         })
         .await;
 
-        Ok(Some(match written(saved)? {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Invalid::field(
-                "role",
-                "This is the only administrator. Make someone else an administrator first.",
-            )),
-            Err(invalid) => Err(invalid),
-        }))
+        Ok(match written(saved)? {
+            Ok(Saved::Done) => Some(Ok(())),
+            Ok(Saved::Gone) => None,
+            Ok(Saved::Refused(invalid)) | Err(invalid) => Some(Err(invalid)),
+        })
     }
 }

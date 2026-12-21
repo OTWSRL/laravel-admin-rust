@@ -2,8 +2,10 @@
 <html lang="en">
     <head>
         <meta charset="utf-8">
-        <link rel="stylesheet" href="{{ vendor_asset("admin", "style.css") }}">
-        <script type="module" src="{{ vendor_asset("admin", "app.js") }}"></script>
+        {#- The files are named by path alone. A full address would carry whatever host and scheme the
+            request claimed, into a page a cache may keep or a proxy may serve over TLS. -#}
+        <link rel="stylesheet" href="{{ "/vendor/" ~ (vendor_asset("admin", "style.css") | split("/vendor/") | last) }}">
+        <script type="module" src="{{ "/vendor/" ~ (vendor_asset("admin", "app.js") | split("/vendor/") | last) }}"></script>
         {{ inertia_head }}
     </head>
     <body>

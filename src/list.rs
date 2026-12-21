@@ -10,7 +10,8 @@ use laravel::prelude::*;
 use laravel::validation::ValidRequest;
 use serde::Serialize;
 
-use crate::access::authorize;
+use crate::access::{Access, authorize};
+use crate::capability::LIST_PACKAGES;
 use crate::http::{NOTICE, settings};
 use crate::registry::Admin;
 use crate::resource::{
@@ -19,6 +20,10 @@ use crate::resource::{
 
 /// The longest search the admin passes on, in characters.
 const MAX_SEARCH: usize = 200;
+
+/// The most rows a list is paged through. Past it, an offset no longer fits what databases and
+/// their drivers count rows with.
+const MAX_ROWS: u64 = i32::MAX as u64;
 
 /// What the address asks of a list. Anything that doesn't parse falls back to its default, so a
 /// stale bookmark still opens the list.
@@ -39,8 +44,11 @@ pub struct ListParams {
 
 /// The page of `resource` that `params` asks for, keeping only what the resource offers.
 fn list_query(resource: &dyn AnyResource, views: &[View], params: &ListParams) -> ListQuery {
-    let search = params.s.trim();
-    let search = (resource.searchable() && !search.is_empty()).then(|| search.chars().take(MAX_SEARCH).collect());
+    // Control characters never belong in a search, and a NUL can't be sent to every database.
+    // The text is cut to its length first and trimmed after, so it never ends in a space.
+    let search: String = params.s.chars().filter(|c| !c.is_control()).take(MAX_SEARCH).collect();
+    let search = search.trim();
+    let search = (resource.searchable() && !search.is_empty()).then(|| search.to_owned());
     let sort = resource
         .columns()
         .into_iter()
@@ -55,12 +63,15 @@ fn list_query(resource: &dyn AnyResource, views: &[View], params: &ListParams) -
         .find(|view| view.key == params.view)
         .map(|view| view.key.clone());
 
+    let per_page = resource.per_page();
+
     ListQuery {
         search,
         sort,
         view,
-        page: params.paged.max(1),
-        per_page: resource.per_page(),
+        // No page whose first row a database couldn't count to.
+        page: params.paged.clamp(1, MAX_ROWS / per_page),
+        per_page,
     }
 }
 
@@ -90,10 +101,16 @@ fn address(slug: &str, query: &ListQuery) -> String {
     }
 }
 
-pub(crate) async fn resource(slug: &str) -> laravel::Result<Arc<dyn AnyResource>> {
-    match laravel::resolve::<Admin>().await?.find(slug) {
-        Some(resource) => Ok(resource),
-        None => laravel::abort!(404),
+/// The screen `slug` names. Which screens there are says which packages are installed, so only
+/// someone who may see the list of packages is told that a screen doesn't exist. Anyone else
+/// gets the answer they get for a screen they may not use.
+pub(crate) async fn resource(request: &Request, slug: &str) -> laravel::Result<Arc<dyn AnyResource>> {
+    if let Some(resource) = laravel::resolve::<Admin>().await?.find(slug) {
+        return Ok(resource);
+    }
+    match Access::of(request) {
+        Some(access) if access.can(LIST_PACKAGES).await? => laravel::abort!(404),
+        _ => laravel::abort!(403),
     }
 }
 
@@ -129,7 +146,7 @@ pub async fn index(
     Query(params): Query<ListParams>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let resource = resource(&slug).await?;
+    let resource = resource(&request, &slug).await?;
     let access = authorize(&request, resource.capability(Action::List)).await?;
     let views = resource.views(&request).await?;
     let mut query = list_query(&*resource, &views, &params);
@@ -192,9 +209,10 @@ pub struct Bulk {
     ids: Option<Vec<String>>,
 }
 
-/// Why the admin won't pass a bulk request on to its resource, if it won't.
-fn refusal(actions: &[BulkAction], action: &str, ids: &[String]) -> Option<&'static str> {
-    if !actions.iter().any(|known| known.key == action) {
+/// Why the admin won't pass a bulk request on to its resource, if it won't. The action is one
+/// of the resource's own by now.
+fn refusal(action: &str, ids: &[String]) -> Option<&'static str> {
+    if action.is_empty() {
         return Some("Choose an action first.");
     }
     if ids.is_empty() {
@@ -212,12 +230,17 @@ pub async fn bulk(
     Query(params): Query<ListParams>,
     form: ValidRequest<Bulk>,
 ) -> laravel::Result<Redirect> {
-    let resource = resource(&slug).await?;
     let (form, request) = form.into_parts();
+    let resource = resource(&request, &slug).await?;
     // The bulk controls sit on the list, so they are for people who may see it.
     authorize(&request, resource.capability(Action::List)).await?;
     let (action, ids) = (form.action.unwrap_or_default(), form.ids.unwrap_or_default());
-    let notice = match refusal(&resource.bulk_actions(), &action, &ids) {
+    // An action the resource doesn't have is answered like one this person may not run, so the
+    // answer doesn't say which actions there are. No action at all is a slip of the hand.
+    if !action.is_empty() && !resource.bulk_actions().iter().any(|known| known.key == action) {
+        laravel::abort!(403);
+    }
+    let notice = match refusal(&action, &ids) {
         Some(refusal) => Notice::error(refusal),
         None => {
             // The action is one of the resource's own, so its capability is a registered one.
@@ -320,6 +343,12 @@ mod tests {
 
         assert_eq!(search("  ada  ").as_deref(), Some("ada"));
         assert_eq!(search("   "), None);
+        // A NUL or a line break is dropped, not sent to the database.
+        assert_eq!(search("a\u{0}d\na").as_deref(), Some("ada"));
+        assert_eq!(search("\u{0}"), None);
+        // Cut first, trimmed after: the search never ends in a space.
+        let cut = search(&format!("{} tail", "a".repeat(MAX_SEARCH - 1))).unwrap();
+        assert_eq!(cut, "a".repeat(MAX_SEARCH - 1));
         assert_eq!(
             search(&"é".repeat(500)).map(|search| search.chars().count()),
             Some(MAX_SEARCH)
@@ -327,21 +356,23 @@ mod tests {
     }
 
     #[test]
-    fn a_far_page_does_not_overflow() {
-        let query = list_query(&Things, &[], &params("", "", "", u64::MAX));
+    fn a_far_page_stays_within_what_a_database_counts() {
+        for far in [u64::MAX, 922_337_203_685_477_581, i64::MAX as u64, u64::from(u32::MAX)] {
+            let query = list_query(&Things, &[], &params("", "", "", far));
 
-        assert_eq!(query.offset(), u64::MAX);
+            assert!(query.offset() <= MAX_ROWS, "{far}");
+            assert!(i64::try_from(query.offset() + query.per_page).is_ok(), "{far}");
+        }
+        assert_eq!(list_query(&Things, &[], &params("", "", "", 7)).page, 7);
     }
 
     #[test]
     fn a_bulk_request_needs_a_known_action_and_bounded_ids() {
-        let actions = Resource::bulk_actions(&Things);
-        let refused = |action: &str, ids: Vec<String>| refusal(&actions, action, &ids).is_some();
+        let refused = |action: &str, ids: Vec<String>| refusal(action, &ids).is_some();
         let one = || vec!["7".to_owned()];
 
         assert!(!refused("delete", one()));
         assert!(refused("", one()));
-        assert!(refused("promote", one()));
         assert!(refused("delete", Vec::new()));
         assert!(refused("delete", vec![String::new()]));
         assert!(refused("delete", vec!["x".repeat(MAX_ID + 1)]));

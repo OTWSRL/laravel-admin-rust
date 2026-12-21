@@ -76,7 +76,7 @@ test('a list is paged, sorted and searched without reloading the page', async ({
     await expect(page.getByRole('searchbox', { name: 'Search Accounts' })).toHaveValue('ra');
 });
 
-test('a list shows text from the database as text', async ({ page }) => {
+test('the search box shows what was typed as text', async ({ page }) => {
     await openAccounts(page);
 
     await page.getByRole('searchbox', { name: 'Search Accounts' }).fill('<img src=x onerror=window.pwned=1>');
@@ -100,16 +100,27 @@ test('a bulk action asks first, runs on the ticked rows, and says what happened'
     await page.getByRole('checkbox', { name: 'Select Hana Hill' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
 
-    // Declining the question leaves everything as it was.
+    // The question is asked, and declining it sends nothing.
+    const questions: string[] = [];
+    const sent: string[] = [];
+    page.on('request', (request) => {
+        if (request.method() === 'POST') sent.push(request.url());
+    });
     page.once('dialog', (dialog) => {
-        expect(dialog.message()).toBe('Delete the selected accounts?');
+        questions.push(dialog.message());
         void dialog.dismiss();
     });
     await page.getByRole('button', { name: 'Apply' }).click();
+    await expect.poll(() => questions).toEqual(['Delete the selected accounts?']);
+    expect(sent).toEqual([]);
     await expect(names(page)).toHaveText(['Gus Gray', 'Hana Hill']);
 
-    page.once('dialog', (dialog) => void dialog.accept());
+    page.once('dialog', (dialog) => {
+        questions.push(dialog.message());
+        void dialog.accept();
+    });
     await page.getByRole('button', { name: 'Apply' }).click();
+    await expect.poll(() => questions.length).toBe(2);
 
     // The last page is gone with its rows, so the list shows the new last page.
     await expect(page.getByRole('status')).toHaveText('2 accounts deleted.');

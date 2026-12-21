@@ -157,6 +157,23 @@ impl Admin {
                 }
             }
         }
+        for resource in &self.resources {
+            let slug = resource.slug();
+            let columns = resource.columns();
+            let bulk = resource.bulk_actions();
+            let named = columns
+                .iter()
+                .map(|column| ("column", &column.key))
+                .chain(bulk.iter().map(|action| ("bulk action", &action.key)));
+            for (what, key) in named {
+                if !crate::resource::is_key(key) {
+                    problems.push(format!(
+                        "the admin resource `{slug}` has a {what} named `{key}`, but its name must be lowercase \
+                         letters, digits and `_`, starting with a letter"
+                    ));
+                }
+            }
+        }
         for item in &self.menu {
             if !self.knows(&item.capability) {
                 problems.push(format!(

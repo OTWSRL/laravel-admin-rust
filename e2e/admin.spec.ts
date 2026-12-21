@@ -63,15 +63,59 @@ test('an administrator signs in, moves around without reloading, and signs out',
     await expect(page).toHaveURL('/admin/login');
 });
 
-test('a user without the right is refused and sees no menu', async ({ page }) => {
+test('an account that may not enter is not signed in, and is told what a wrong password is told', async ({ page }) => {
     await signIn(page, 'reader@example.test');
 
-    await expect(page.getByRole('heading', { name: 'Sorry, you are not allowed to access this page.' })).toBeVisible();
+    await expect(page.getByRole('alert')).toContainText('These credentials do not match our records.');
+    await expect(page).toHaveURL('/admin/login');
     await expect(page.locator('#adminmenu')).toHaveCount(0);
     await expect(page.locator('body')).not.toContainText('Howdy');
 
-    await page.getByRole('button', { name: 'log out' }).click();
+    // No session came of it: the admin still sends them to sign in.
+    await page.goto('/admin');
     await expect(page).toHaveURL('/admin/login');
+});
+
+test('after signing out, the Back button shows nothing of the admin', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await page.locator('#adminmenu').getByRole('link', { name: 'Users' }).click();
+    await expect(page.locator('.wp-list-table')).toContainText('cara@example.test');
+    await page.locator('#adminmenu').getByRole('link', { name: 'Accounts' }).click();
+    await expect(page.locator('.wp-list-table')).toContainText('Bob Reader');
+
+    await page.getByRole('button', { name: /Howdy, Ada Admin/ }).click();
+    await page.getByRole('button', { name: 'Log Out' }).click();
+    await expect(page).toHaveURL('/admin/login');
+
+    for (const _ of [1, 2, 3]) {
+        await page.goBack();
+        // Whatever the browser kept, it can't be read without the key that signing out threw away.
+        await expect(page).toHaveURL('/admin/login');
+        await expect(page.locator('body')).not.toContainText('Howdy');
+        await expect(page.locator('body')).not.toContainText('cara@example.test');
+        await expect(page.locator('body')).not.toContainText('Bob Reader');
+    }
+});
+
+test("the admin's pages keep to their content security policy", async ({ page }) => {
+    const refused: string[] = [];
+    page.on('console', (message) => {
+        if (message.text().includes('Content Security Policy')) refused.push(message.text());
+    });
+
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    for (const screen of ['Users', 'Roles', 'Packages', 'Accounts']) {
+        await page.locator('#adminmenu').getByRole('link', { name: screen }).click();
+        await expect(page.getByRole('heading', { name: screen, level: 1 })).toBeVisible();
+    }
+    await page.goto('/admin/users/new');
+    await expect(page.getByRole('heading', { name: 'Add User', level: 1 })).toBeVisible();
+    // The policy is there, and nothing the pages do runs into it.
+    const response = await page.goto('/admin');
+    expect(response?.headers()['content-security-policy']).toContain("script-src 'self'");
+    expect(response?.headers()['cache-control']).toContain('no-store');
+    expect(refused).toEqual([]);
 });
 
 test("the site's own pages are untouched", async ({ page }) => {

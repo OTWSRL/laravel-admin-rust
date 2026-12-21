@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")/../site"
 
 [ -f .env ] || cp .env.example .env
+# The folder for the database isn't in git: a fresh clone doesn't have it.
+mkdir -p storage/app
 rm -f storage/app/database.sqlite storage/app/database.sqlite-shm storage/app/database.sqlite-wal
 
 cargo build -p admin-site

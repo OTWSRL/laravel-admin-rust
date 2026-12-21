@@ -2362,10 +2362,12 @@ version = "0.0.0"
 dependencies = [
  "form_urlencoded",
  "laravel-rust",
+ "percent-encoding",
  "serde",
  "serde_json",
  "spatie-laravel-permission",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

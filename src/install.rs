@@ -7,7 +7,7 @@ use laravel::model::Model;
 use spatie_permission::{Error, PermissionModel, Role};
 
 use crate::access::registrar;
-use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES};
+use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, BUILT_IN_ROLES};
 use crate::registry::Admin;
 
 /// What [`install`] added.
@@ -26,27 +26,93 @@ fn missing(error: &laravel::Error) -> bool {
     )
 }
 
+/// What to do with roles that are already in Spatie's tables under the admin's names, on an
+/// application where the admin was never installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// Stop and name them. Installing would hand their holders the admin's capabilities.
+    Refuse,
+    /// Use them as the admin's roles: the application says their holders are meant to have them.
+    Adopt,
+}
+
+/// Roles of the application's own that carry one of the admin's role names. [`install`] refuses
+/// to give them the admin's capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolesAlreadyThere(pub Vec<String>);
+
+impl std::fmt::Display for RolesAlreadyThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Spatie's tables already hold roles named {}, which the admin did not create. Installing would give \
+             them the admin's capabilities, and everyone who holds them would get those. Rename them, or run \
+             `admin:install --adopt-existing-roles` to use them as the admin's own.",
+            self.0
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+impl std::error::Error for RolesAlreadyThere {}
+
 /// Creates what is missing in Spatie's tables: the admin's five roles, and a permission for
 /// each registered capability. A capability that is new goes to the roles it was registered
 /// for; the Administrator role gets every capability, new or not. It can run any number of
 /// times, and it leaves alone whatever the Roles screen or the application changed.
 ///
 /// Run it after Spatie's migration, and again after adding a package that brings capabilities.
+///
+/// # Errors
+///
+/// On an application where the admin was never installed, roles that already carry one of its
+/// five names are the application's own. Installing fails with [`RolesAlreadyThere`] rather than
+/// give their holders the admin's capabilities; [`install_with`] can adopt them.
 pub async fn install() -> laravel::Result<Installed> {
+    install_with(Existing::Refuse).await
+}
+
+/// [`install`], saying what to do with roles the application already has under the admin's names.
+///
+/// # Errors
+///
+/// With [`Existing::Refuse`], fails with [`RolesAlreadyThere`] when there are such roles.
+pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
     let admin = laravel::resolve::<Admin>().await?;
     db::transaction(async |_| {
         let registrar = registrar().await?;
         let guard = registrar.config().default_guard.clone();
         let mut installed = Installed::default();
+        // The admin has been installed here before when its Administrator role holds the
+        // capability to enter it: every install gives it that, and the Roles screen can't take
+        // it away. Until then, a role under one of the admin's names is somebody else's.
+        let installed_before = match registrar.find_role(ADMINISTRATOR, &guard, None).await {
+            Ok(administrator) => registrar
+                .role(&administrator)
+                .await?
+                .has_permission_to(ACCESS_ADMIN)
+                .await
+                .or_else(|error| if missing(&error) { Ok(false) } else { Err(error) })?,
+            Err(error) if missing(&error) => false,
+            Err(error) => return Err(error),
+        };
+        let mut theirs = Vec::new();
         for (name, _) in BUILT_IN_ROLES {
             match registrar.find_role(name, &guard, None).await {
-                Ok(_) => {}
+                Ok(_) if installed_before => {}
+                Ok(_) => theirs.push((*name).to_owned()),
                 Err(error) if missing(&error) => {
                     registrar.create_role(name, &guard, None).await?;
                     installed.roles += 1;
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if !theirs.is_empty() && existing == Existing::Refuse {
+            return Err(laravel::Error::new(500, RolesAlreadyThere(theirs)));
         }
         let administrator = registrar.find_role(ADMINISTRATOR, &guard, None).await?;
         for capability in admin.capabilities() {
@@ -86,14 +152,24 @@ pub async fn install() -> laravel::Result<Installed> {
 
 /// Create the admin's roles and capabilities in Spatie's permission tables.
 #[command("admin:install")]
-async fn run(console: &mut Console) -> laravel::Result<()> {
+async fn run(
+    /// Use roles the application already has under the admin's names as the admin's own.
+    #[arg(long)]
+    adopt_existing_roles: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
     if !db::default_connection()?.schema().has_table(Role::META.table).await? {
         return Err(laravel::Error::msg(
             "Spatie's permission tables are missing. Add a migration that calls \
              `spatie_permission::migrate(tx)`, run `migrate`, then run this again.",
         ));
     }
-    let installed = install().await?;
+    let existing = if adopt_existing_roles {
+        Existing::Adopt
+    } else {
+        Existing::Refuse
+    };
+    let installed = install_with(existing).await?;
     console.success(format!(
         "The admin's roles and capabilities are installed: {} roles and {} capabilities were added.",
         installed.roles, installed.capabilities

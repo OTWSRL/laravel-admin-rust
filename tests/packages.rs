@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use laravel::testing::prelude::*;
-use otwdesign_admin::RegistersAdmin;
 use otwdesign_admin::capability::SUBSCRIBER;
+use otwdesign_admin::{Packages, RegistersAdmin};
 use serde_json::{Value, json};
 
 /// A host that hands the admin its lock file. In these tests the application is this crate.
@@ -39,9 +39,11 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "laravel-rust",
             "spatie-laravel-permission",
             "form_urlencoded",
+            "percent-encoding",
             "serde",
             "serde_json",
-            "tempfile"
+            "tempfile",
+            "tracing"
         ],
         "the framework, the Laravel packages, then the other crates"
     );
@@ -103,6 +105,99 @@ async fn an_application_that_hands_over_nothing_has_an_empty_list(app: Applicati
 
     let page = inertia(&app, &session, "/admin/packages").await;
     assert_eq!(page["props"]["shown"]["total"], 0);
+
+    Ok(())
+}
+
+/// A lock file in which a package from a registry carries the application's name and comes
+/// first, with a dependency of its own, and whose sources hold what a screen must not show.
+const DECOY_LOCK: &str = r#"
+version = 4
+
+[[package]]
+name = "shop"
+version = "9.9.9"
+source = "registry+https://user:registry-password@registry.example/index"
+dependencies = [
+ "decoy-dependency",
+]
+
+[[package]]
+name = "decoy-dependency"
+version = "6.6.6"
+source = "git+https://token-in-the-address@git.example/decoy#abc"
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "shop"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "shop-theme",
+]
+
+[[package]]
+name = "shop-theme"
+version = "0.2.0"
+"#;
+
+fn with_a_decoy_in_the_lock() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().packages(Packages::from_lock("shop", DECOY_LOCK));
+        })
+        .create()
+}
+
+/// The application is the package built from its own folder, whatever else shares its name.
+#[laravel::test(app = with_a_decoy_in_the_lock)]
+async fn the_applications_own_entry_is_the_one_without_a_source(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    let page = inertia(&app, &session, "/admin/packages?orderby=name").await;
+    assert_eq!(cells(&page, "name"), ["serde", "shop-theme"]);
+    assert_eq!(cells(&page, "version"), ["1.0.0", "0.2.0"]);
+    assert_eq!(cells(&page, "source"), ["crates.io", "local"]);
+    let shown = page.to_string();
+    for hidden in [
+        "decoy",
+        "9.9.9",
+        "registry-password",
+        "token-in-the-address",
+        "registry.example",
+    ] {
+        assert!(!shown.contains(hidden), "`{hidden}` is on the screen");
+    }
+
+    Ok(())
+}
+
+fn with_only_a_namesake_in_the_lock() -> Application {
+    let lock = DECOY_LOCK
+        .split("[[package]]\nname = \"shop\"\nversion = \"0.1.0\"")
+        .next()
+        .unwrap();
+    bare()
+        .with_services(move |app| {
+            app.admin().packages(Packages::from_lock("shop", lock));
+        })
+        .create()
+}
+
+/// With no entry of the application's own, a namesake from a registry doesn't stand in for it.
+#[laravel::test(app = with_only_a_namesake_in_the_lock)]
+async fn a_package_from_elsewhere_is_never_taken_for_the_application(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    let page = inertia(&app, &session, "/admin/packages").await;
+    assert_eq!(page["props"]["shown"]["total"], 0);
+    assert!(!page.to_string().contains("decoy"));
 
     Ok(())
 }

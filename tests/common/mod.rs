@@ -190,8 +190,15 @@ impl Resource for Accounts {
         Ok(Listing { rows, total })
     }
 
-    /// Deletes the ticked accounts, except the one doing the deleting.
-    async fn bulk(&self, request: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+    /// Deletes the ticked accounts: never the one doing the deleting, and never one that holds
+    /// a role or a capability. Those are users of the admin, and the Users screen has rules for
+    /// them that a plain list like this one doesn't.
+    async fn bulk(&self, request: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
+        // Each action is named. A resource that runs its one action whatever was asked for runs
+        // it for someone who may only run another.
+        if action != "delete" {
+            laravel::abort!(403);
+        }
         let me: Option<Account> = request.user().await?;
         let me = me.map(|account| account.id);
         let ids: Vec<i64> = ids
@@ -202,9 +209,28 @@ impl Resource for Accounts {
         if ids.is_empty() {
             return Ok(Notice::error("You can't delete your own account."));
         }
-        let deleted = Account::query().filter(Account::id.is_in(ids)).delete().await?;
+        let registrar = laravel::resolve::<spatie_permission::PermissionRegistrar>().await?;
+        let (mut deleted, mut kept) = (0_usize, 0_usize);
+        for account in Account::query().filter(Account::id.is_in(ids)).get().await? {
+            let grants = registrar.for_model(&account)?;
+            if !grants.roles().await?.is_empty() || !grants.get_direct_permissions().await?.is_empty() {
+                kept += 1;
+                continue;
+            }
+            // Deleted as a model, so that what listens for a deleted user hears of it.
+            account.delete().await?;
+            deleted += 1;
+        }
+        let kept = if kept == 0 {
+            String::new()
+        } else {
+            format!(" {kept} kept: an account with a role is deleted on the Users screen.")
+        };
+        if deleted == 0 {
+            return Ok(Notice::error(format!("No accounts were deleted.{kept}")));
+        }
 
-        Ok(Notice::success(format!("{deleted} accounts deleted.")))
+        Ok(Notice::success(format!("{deleted} accounts deleted.{kept}")))
     }
 }
 

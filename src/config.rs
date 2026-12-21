@@ -12,6 +12,24 @@ pub struct AdminConfig {
     /// The name shown in the admin, which a white-labelled site replaces.
     #[env("ADMIN_NAME", default = "OTW Admin")]
     pub name: String,
+    /// The application's own sign-in page, such as `/login`. When it is set the admin has no
+    /// sign-in page of its own: a guest is sent to this one, and whatever it asks for, a second
+    /// factor included, is asked of everyone who enters the admin.
+    #[env("ADMIN_LOGIN")]
+    pub login: Option<String>,
+    /// Lets the admin run on cookie sessions. A cookie session lives in the browser alone, so
+    /// signing out can't end a copy of it. The admin refuses to start on them unless this is
+    /// set.
+    #[env("ADMIN_COOKIE_SESSIONS", default = false)]
+    pub cookie_sessions: bool,
+}
+
+/// First segments the framework serves itself. An admin under one of them would be hidden
+/// behind it, or hide it.
+const RESERVED: [&str; 1] = ["vendor"];
+
+fn plain(part: &str) -> bool {
+    !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 impl AdminConfig {
@@ -19,9 +37,25 @@ impl AdminConfig {
     /// slashes between them.
     #[must_use]
     pub fn has_plain_path(&self) -> bool {
-        self.path
-            .split('/')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        self.path.split('/').all(plain)
+            && !RESERVED
+                .iter()
+                .any(|reserved| self.path.split('/').next() == Some(reserved))
+    }
+
+    /// Whether the application's own sign-in page, when one is named, is a plain path on this
+    /// site such as `/login` or `/account/sign-in`.
+    #[must_use]
+    pub fn has_plain_login(&self) -> bool {
+        self.login
+            .as_deref()
+            .is_none_or(|login| login.strip_prefix('/').is_some_and(|rest| rest.split('/').all(plain)))
+    }
+
+    /// Where a guest signs in: the application's own page when one is named, or the admin's.
+    #[must_use]
+    pub fn sign_in(&self) -> String {
+        self.login.clone().unwrap_or_else(|| self.url("login"))
     }
 
     /// The admin's root, such as `/admin`.
@@ -39,5 +73,70 @@ impl AdminConfig {
         } else {
             format!("{}/{path}", self.root())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(path: &str, login: Option<&str>) -> AdminConfig {
+        AdminConfig {
+            path: path.to_owned(),
+            name: "Test".to_owned(),
+            login: login.map(str::to_owned),
+            cookie_sessions: false,
+        }
+    }
+
+    #[test]
+    fn the_path_is_made_of_plain_segments() {
+        for plain in ["admin", "site/admin", "back-office", "a_b/c-d"] {
+            assert!(settings(plain, None).has_plain_path(), "{plain}");
+        }
+        for refused in [
+            "",
+            "/admin",
+            "admin/",
+            "admin//x",
+            "admin/{id}",
+            "admin/*",
+            "ad min",
+            "../admin",
+            "admin?x",
+        ] {
+            assert!(!settings(refused, None).has_plain_path(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_path_stays_out_of_the_frameworks_own() {
+        // `/vendor/admin/app.js` is the admin's own script: an admin there would answer for it.
+        assert!(!settings("vendor", None).has_plain_path());
+        assert!(!settings("vendor/admin", None).has_plain_path());
+        assert!(settings("my/vendor", None).has_plain_path());
+        assert!(settings("vendors", None).has_plain_path());
+    }
+
+    #[test]
+    fn the_applications_own_sign_in_is_a_plain_path_on_this_site() {
+        assert!(settings("admin", None).has_plain_login());
+        for plain in ["/login", "/account/sign-in"] {
+            assert!(settings("admin", Some(plain)).has_plain_login(), "{plain}");
+            assert_eq!(settings("admin", Some(plain)).sign_in(), plain);
+        }
+        for refused in [
+            "login",
+            "//evil.example",
+            "https://evil.example/login",
+            "/login?next=x",
+            "/",
+            "",
+            "/a//b",
+            "/a/../b",
+        ] {
+            assert!(!settings("admin", Some(refused)).has_plain_login(), "{refused}");
+        }
+        assert_eq!(settings("admin", None).sign_in(), "/admin/login");
     }
 }

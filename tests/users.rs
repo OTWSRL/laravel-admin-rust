@@ -2,17 +2,19 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use common::*;
 use laravel::auth::{Authenticatable, RememberToken};
-use laravel::db::Builder;
+use laravel::db::{self, Builder};
 use laravel::hash::PasswordHash;
 use laravel::model::{self, create, model, update};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::capability::ADMINISTRATOR;
+use otwdesign_admin::capability::{ADMINISTRATOR, EDITOR, SUBSCRIBER};
 use otwdesign_admin::{AdminUser, NewUser, UserChanges};
-use serde_json::Value;
-use spatie_permission::HasRoles;
+use serde_json::{Value, json};
+use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
 
 async fn sign_in(app: &Application, email: &str) -> TestResponse {
     let response = app
@@ -116,22 +118,20 @@ async fn the_users_screen_is_only_for_those_who_may_enter(app: Application) -> l
     people().await?;
 
     app.get("/admin/users").await.assert_redirect_to("/admin/login");
-    let reader = app
-        .post("/admin/login")
-        .form([("email", "eve@example.test"), ("password", PASSWORD)])
-        .await;
+    // Someone who may enter the admin and nothing more.
+    by_name("Eve").await?.assign_role(SUBSCRIBER).await?;
+    let reader = sign_in(&app, "eve@example.test").await;
     let refused = app.get("/admin/users").with_cookies_from(&reader).await;
     refused.assert_forbidden();
     assert!(!refused.text().contains("ada@example.test"));
 
-    // A bulk action the screen doesn't offer changes nothing.
+    // A bulk action the screen doesn't have is refused, and changes nothing.
     let session = sign_in(&app, "ada@example.test").await;
-    let tried = app
-        .post("/admin/users/bulk")
+    app.post("/admin/users/bulk")
         .with_cookies_from(&session)
         .form([("action", "promote"), ("ids[]", "2")])
-        .await;
-    tried.assert_redirect_to("/admin/users");
+        .await
+        .assert_forbidden();
     assert_eq!(Account::query().count().await?, 4);
 
     Ok(())
@@ -145,13 +145,46 @@ async fn by_name(name: &str) -> laravel::Result<Account> {
         .unwrap_or_else(|| panic!("no account named {name}")))
 }
 
-fn user_form<'a>(name: &'a str, email: &'a str, password: &'a str) -> [(&'static str, &'a str); 4] {
-    [
-        ("values[name]", name),
-        ("values[email]", email),
-        ("values[role]", "_none"),
-        ("values[password]", password),
+/// A password as the page sends it: a JSON string, quotes and all, so that nothing trims it.
+/// An empty field is sent empty.
+fn typed(password: &str) -> String {
+    if password.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(password).unwrap()
+    }
+}
+
+/// The user form as the page sends it, with the person's own password to confirm it.
+fn user_form(name: &str, email: &str, password: &str) -> Vec<(&'static str, String)> {
+    let mut form = unconfirmed(name, email, password);
+    form.push(("values[current_password]", typed(PASSWORD)));
+
+    form
+}
+
+/// The same form with the person's own password left out.
+fn unconfirmed(name: &str, email: &str, password: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("values[name]", name.to_owned()),
+        ("values[email]", email.to_owned()),
+        ("values[role]", "_none".to_owned()),
+        ("values[password]", typed(password)),
     ]
+}
+
+fn with(mut form: Vec<(&'static str, String)>, key: &'static str, value: &str) -> Vec<(&'static str, String)> {
+    form.retain(|(existing, _)| *existing != key);
+    form.push((key, value.to_owned()));
+
+    form
+}
+
+fn errors(page: &Value) -> Vec<&str> {
+    page["props"]["errors"]
+        .as_object()
+        .map(|errors| errors.keys().map(String::as_str).collect())
+        .unwrap_or_default()
 }
 
 #[laravel::test(app = create)]
@@ -168,16 +201,21 @@ async fn the_add_screen_adds_a_user_who_can_sign_in_and_nothing_more(app: Applic
         .iter()
         .map(|field| field["key"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["name", "email", "password", "role"]);
+    assert_eq!(keys, ["name", "email", "password", "role", "current_password"]);
     assert_eq!(page["props"]["fields"][2]["type"], "password");
+    assert_eq!(page["props"]["fields"][4]["type"], "password");
     let list = visit(&app, &session, "/admin/users").await;
     assert_eq!(list["props"]["resource"]["creatable"], true);
     assert_eq!(list["props"]["resource"]["editable"], true);
 
     // A field the screen doesn't have is dropped, whatever it claims.
-    let mut form = user_form("  Zoe Zed ", "Zoe@Example.TEST", "a long password").to_vec();
-    form.push(("values[staff]", "1"));
-    form.push(("staff", "1"));
+    let mut form = with(
+        user_form("  Zoe Zed ", "Zoe@Example.TEST", "a long password"),
+        "values[role]",
+        SUBSCRIBER,
+    );
+    form.push(("values[staff]", "1".to_owned()));
+    form.push(("staff", "1".to_owned()));
     let added = app.post("/admin/users").with_cookies_from(&session).form(form).await;
     added.assert_redirect_to("/admin/users");
     let after = visit(&app, &added, "/admin/users?s=zoe").await;
@@ -188,10 +226,8 @@ async fn the_add_screen_adds_a_user_who_can_sign_in_and_nothing_more(app: Applic
     assert_eq!(column(&after, "name"), ["Zoe Zed"]);
 
     let zoe = by_name("Zoe Zed").await?;
-    assert_eq!(
-        zoe.email, "zoe@example.test",
-        "the address is stored as sign-in compares it"
-    );
+    assert_eq!(zoe.email, "zoe@example.test", "the address is stored in lowercase");
+    assert_eq!(zoe.get_role_names().await?, [SUBSCRIBER]);
     assert!(!zoe.staff, "a new user has no more than the application gives");
     assert!(
         !zoe.password.as_str().contains("a long password"),
@@ -202,7 +238,26 @@ async fn the_add_screen_adds_a_user_who_can_sign_in_and_nothing_more(app: Applic
         .form([("email", "zoe@example.test"), ("password", "a long password")])
         .await;
     theirs.assert_redirect_to("/admin").assert_authenticated_as(&zoe);
-    app.get("/admin").with_cookies_from(&theirs).await.assert_forbidden();
+    app.get("/admin").with_cookies_from(&theirs).await.assert_ok();
+    app.get("/admin/users")
+        .with_cookies_from(&theirs)
+        .await
+        .assert_forbidden();
+
+    // Added with no role, a user has a password that is theirs and no way into the admin.
+    app.post("/admin/users")
+        .with_cookies_from(&session)
+        .form(user_form("Yan", "yan@example.test", "another long one"))
+        .await
+        .assert_redirect_to("/admin/users");
+    let yan = by_name("Yan").await?;
+    assert!(yan.get_role_names().await?.is_empty());
+    assert!(laravel::hash::check("another long one", yan.password.as_str()).await);
+    app.post("/admin/login")
+        .from("/admin/login")
+        .form([("email", "yan@example.test"), ("password", "another long one")])
+        .await
+        .assert_guest();
 
     Ok(())
 }
@@ -216,23 +271,40 @@ async fn a_user_that_cannot_be_added_goes_back_with_messages_and_without_the_pas
     let attempts = [
         (user_form("", "zoe@example.test", "a long password"), "name"),
         (user_form("Zoe", "not-an-address", "a long password"), "email"),
+        (user_form("Zoe", "zoe@example", "a long password"), "email"),
+        (user_form("Zoe", "zoe@example.test\u{200B}", "a long password"), "email"),
         (user_form("Zoe", "zoe@example.test", ""), "password"),
         (user_form("Zoe", "zoe@example.test", "short"), "password"),
         (user_form("Zoe", "BOB@example.test", "a long password"), "email"),
         (user_form("Zoe\nZed", "zoe@example.test", "a long password"), "name"),
+        (
+            user_form("Zoe\u{202E}deZ", "zoe@example.test", "a long password"),
+            "name",
+        ),
+        // Sent as plain text, a password could have been trimmed on the way: it isn't read.
+        (
+            with(
+                user_form("Zoe", "zoe@example.test", "x"),
+                "values[password]",
+                "a long password",
+            ),
+            "password",
+        ),
     ];
 
     for (form, field) in attempts {
-        let refused = app.post("/admin/users").with_cookies_from(&session).form(form).await;
+        let refused = app
+            .post("/admin/users")
+            .with_cookies_from(&session)
+            .form(form.clone())
+            .await;
         refused.assert_redirect_to("/admin/users/new");
         refused.assert_session_missing("_old_input");
         let page = visit(&app, &refused, "/admin/users/new").await;
-        let errors = page["props"]["errors"].as_object().expect("the page has errors");
-        assert_eq!(errors.keys().collect::<Vec<_>>(), [field], "{form:?}");
-        assert!(
-            !page.to_string().contains("a long password"),
-            "the password never comes back"
-        );
+        assert_eq!(errors(&page), [field], "{form:?}");
+        let page = page.to_string();
+        assert!(!page.contains("a long password"), "the password never comes back");
+        assert!(!page.contains(PASSWORD), "nor does the person's own");
     }
     assert_eq!(Account::query().count().await?, 4, "nobody was added");
 
@@ -246,6 +318,7 @@ async fn a_user_that_cannot_be_added_goes_back_with_messages_and_without_the_pas
         page["props"]["errors"]["email"],
         "A user with this email address already exists."
     );
+    assert_eq!(Account::query().count().await?, 4, "nobody was added");
 
     // A body that isn't a form's goes back the same way.
     let misshapen = app
@@ -278,7 +351,15 @@ async fn the_edit_screen_shows_a_user_without_the_password_and_saves_changes(app
     assert_eq!(page["props"]["id"], bob.id.to_string());
     assert_eq!(
         page["props"]["values"],
-        serde_json::json!({ "name": "Bob", "email": "bob@example.test", "password": "", "role": "_none" })
+        json!({
+            "name": "Bob",
+            "email": "bob@example.test",
+            "password": "",
+            "role": "_none",
+            "direct_grants": "None",
+            "remove_direct_grants": "",
+            "current_password": "",
+        })
     );
     assert!(
         !shown.text().contains(bob.password.as_str()),
@@ -329,15 +410,21 @@ async fn a_new_password_replaces_the_old_one_and_ends_the_users_sessions(app: Ap
     people().await?;
     let session = sign_in(&app, "ada@example.test").await;
     let dan = by_name("Dan").await?;
+    let before = dan.password.as_str().to_owned();
     let dans = sign_in(&app, "dan@example.test").await;
     app.get("/admin").with_cookies_from(&dans).await.assert_ok();
 
     let path = format!("/admin/users/{}/edit", dan.id);
     app.put(&path)
         .with_cookies_from(&session)
-        .form(user_form("Dan", "dan@example.test", "a brand new password"))
+        .form(with(
+            user_form("Dan", "dan@example.test", "a brand new password"),
+            "values[role]",
+            ADMINISTRATOR,
+        ))
         .await
         .assert_redirect_to(&path);
+    assert_ne!(by_name("Dan").await?.password.as_str(), before);
 
     app.get("/admin")
         .with_cookies_from(&dans)
@@ -362,7 +449,22 @@ async fn a_user_that_does_not_exist_cannot_be_edited(app: Application) -> larave
     let session = sign_in(&app, "ada@example.test").await;
     let too_long = "9".repeat(192);
 
-    for id in ["999", "abc", "1.5", "1e0", "-1", "1%20or%201=1", too_long.as_str()] {
+    // An id is the key's own spelling. Another spelling of a user who exists names nobody.
+    for id in [
+        "999",
+        "abc",
+        "1.5",
+        "1e0",
+        "-1",
+        "1%20or%201=1",
+        "%202",
+        "2%20",
+        "+2",
+        "02",
+        "2.0",
+        "2%0a",
+        too_long.as_str(),
+    ] {
         let path = format!("/admin/users/{id}/edit");
         app.get(&path).with_cookies_from(&session).await.assert_not_found();
         app.put(&path)
@@ -372,6 +474,10 @@ async fn a_user_that_does_not_exist_cannot_be_edited(app: Application) -> larave
             .assert_not_found();
     }
     assert_eq!(Account::query().filter(Account::name.eq("Mallory")).count().await?, 0);
+    app.get("/admin/users/2/edit")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok();
 
     Ok(())
 }
@@ -414,18 +520,19 @@ async fn adding_and_editing_users_is_only_for_those_who_may_enter_and_only_from_
     let bob = by_name("Bob").await?;
     let edit = format!("/admin/users/{}/edit", bob.id);
     let form = user_form("Mallory", "mallory@example.test", "a long password");
-    let reader = app
-        .post("/admin/login")
-        .form([("email", "eve@example.test"), ("password", PASSWORD)])
-        .await;
+    by_name("Eve").await?.assign_role(SUBSCRIBER).await?;
+    let reader = sign_in(&app, "eve@example.test").await;
 
     app.get("/admin/users/new").await.assert_redirect_to("/admin/login");
     app.get(&edit).await.assert_redirect_to("/admin/login");
     app.post("/admin/users")
-        .form(form)
+        .form(form.clone())
         .await
         .assert_redirect_to("/admin/login");
-    app.put(&edit).form(form).await.assert_redirect_to("/admin/login");
+    app.put(&edit)
+        .form(form.clone())
+        .await
+        .assert_redirect_to("/admin/login");
 
     app.get("/admin/users/new")
         .with_cookies_from(&reader)
@@ -436,12 +543,12 @@ async fn adding_and_editing_users_is_only_for_those_who_may_enter_and_only_from_
     assert!(!refused.text().contains("bob@example.test"));
     app.post("/admin/users")
         .with_cookies_from(&reader)
-        .form(form)
+        .form(form.clone())
         .await
         .assert_forbidden();
     app.put(&edit)
         .with_cookies_from(&reader)
-        .form(form)
+        .form(form.clone())
         .await
         .assert_forbidden();
 
@@ -449,7 +556,7 @@ async fn adding_and_editing_users_is_only_for_those_who_may_enter_and_only_from_
     app.post("/admin/users")
         .with_cookies_from(&session)
         .header("sec-fetch-site", "cross-site")
-        .form(form)
+        .form(form.clone())
         .await
         .assert_forbidden();
     app.put(&edit)
@@ -461,6 +568,712 @@ async fn adding_and_editing_users_is_only_for_those_who_may_enter_and_only_from_
 
     assert_eq!(Account::query().count().await?, 4);
     assert_eq!(by_name("Bob").await?.email, "bob@example.test");
+
+    Ok(())
+}
+
+const NEEDED: &str = "Type your own password to add a user, or to change a password or an email address.";
+const WRONG: &str = "That isn't your password.";
+const TOO_MANY: &str = "Too many tries. Wait a minute, then type your password again.";
+
+/// Sends `form` to a user's edit screen and returns the messages it came back with, by field.
+async fn tried(app: &Application, session: &TestResponse, path: &str, form: Vec<(&'static str, String)>) -> Value {
+    let sent = app.put(path).with_cookies_from(session).form(form).await;
+    sent.assert_redirect_to(path);
+
+    visit(app, &sent, path).await["props"]["errors"].clone()
+}
+
+#[laravel::test(app = create)]
+async fn setting_a_password_or_an_address_takes_the_persons_own_password(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let (ada, bob) = (by_name("Ada").await?, by_name("Bob").await?);
+    let path = format!("/admin/users/{}/edit", bob.id);
+    let own = format!("/admin/users/{}/edit", ada.id);
+
+    // A name or a role alone needs no more than the session.
+    let saved = tried(&app, &session, &path, unconfirmed("Robert", "bob@example.test", "")).await;
+    assert_eq!(saved, json!({}));
+    assert_eq!(by_name("Robert").await?.id, bob.id);
+    let form = with(unconfirmed("Robert", "bob@example.test", ""), "values[role]", EDITOR);
+    assert_eq!(tried(&app, &session, &path, form).await, json!({}));
+    assert_eq!(by_name("Robert").await?.get_role_names().await?, [EDITOR]);
+
+    // An address: not without the person's own password, and not with a wrong one.
+    let moved = || with(unconfirmed("Robert", "mine@evil.test", ""), "values[role]", EDITOR);
+    let refused = tried(&app, &session, &path, moved()).await;
+    assert_eq!(refused, json!({ "current_password": NEEDED }));
+    let wrong = with(moved(), "values[current_password]", &typed("not-her-password"));
+    assert_eq!(
+        tried(&app, &session, &path, wrong).await,
+        json!({ "current_password": WRONG })
+    );
+    assert_eq!(by_name("Robert").await?.email, "bob@example.test");
+    let confirmed = with(moved(), "values[current_password]", &typed(PASSWORD));
+    assert_eq!(tried(&app, &session, &path, confirmed).await, json!({}));
+    assert_eq!(by_name("Robert").await?.email, "mine@evil.test");
+
+    // A password: the same.
+    let before = by_name("Robert").await?.password.as_str().to_owned();
+    let reset = || {
+        with(
+            unconfirmed("Robert", "mine@evil.test", "a password of mine"),
+            "values[role]",
+            EDITOR,
+        )
+    };
+    assert_eq!(
+        tried(&app, &session, &path, reset()).await,
+        json!({ "current_password": NEEDED })
+    );
+    let wrong = with(reset(), "values[current_password]", &typed("not-her-password"));
+    assert_eq!(
+        tried(&app, &session, &path, wrong).await,
+        json!({ "current_password": WRONG })
+    );
+    assert_eq!(by_name("Robert").await?.password.as_str(), before);
+    let confirmed = with(reset(), "values[current_password]", &typed(PASSWORD));
+    assert_eq!(tried(&app, &session, &path, confirmed).await, json!({}));
+    assert_ne!(by_name("Robert").await?.password.as_str(), before);
+
+    // Her own address and her own password are no different.
+    let hers = ada.password.as_str().to_owned();
+    assert_eq!(
+        tried(&app, &session, &own, unconfirmed("Ada", "ada@evil.test", "")).await,
+        json!({ "current_password": NEEDED })
+    );
+    assert_eq!(
+        tried(
+            &app,
+            &session,
+            &own,
+            unconfirmed("Ada", "ada@example.test", "a password of mine")
+        )
+        .await,
+        json!({ "current_password": NEEDED })
+    );
+    let ada = by_name("Ada").await?;
+    assert_eq!(
+        (ada.email.as_str(), ada.password.as_str()),
+        ("ada@example.test", hers.as_str())
+    );
+    assert_eq!(
+        tried(
+            &app,
+            &session,
+            &own,
+            unconfirmed("Ada Lovelace", "ada@example.test", "")
+        )
+        .await,
+        json!({}),
+        "her name alone needs none"
+    );
+
+    // Adding a user sets a password and an address, so it needs it too.
+    let added = app
+        .post("/admin/users")
+        .with_cookies_from(&session)
+        .form(unconfirmed("Zoe", "zoe@example.test", "a long password"))
+        .await;
+    added.assert_redirect_to("/admin/users/new");
+    let page = visit(&app, &added, "/admin/users/new").await;
+    assert_eq!(page["props"]["errors"], json!({ "current_password": NEEDED }));
+    assert_eq!(Account::query().count().await?, 4);
+
+    // Five wrong tries in a minute, and the sixth isn't looked at, right or wrong.
+    for _ in 0..5 {
+        let wrong = with(reset(), "values[current_password]", &typed("a guess"));
+        assert_eq!(
+            tried(&app, &session, &path, wrong).await,
+            json!({ "current_password": WRONG })
+        );
+    }
+    let before = by_name("Robert").await?;
+    let late = with(
+        with(
+            unconfirmed("Robert", "late@evil.test", "another of mine"),
+            "values[role]",
+            EDITOR,
+        ),
+        "values[current_password]",
+        &typed(PASSWORD),
+    );
+    assert_eq!(
+        tried(&app, &session, &path, late).await,
+        json!({ "current_password": TOO_MANY })
+    );
+    let after = by_name("Robert").await?;
+    assert_eq!(
+        (after.email.as_str(), after.password.as_str()),
+        (before.email.as_str(), before.password.as_str())
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn typing_the_password_right_is_never_held_against_someone(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+
+    // Eight users in a row: more than the wrong tries a minute allows.
+    for number in 0..8 {
+        app.post("/admin/users")
+            .with_cookies_from(&session)
+            .form(user_form(
+                &format!("New{number}"),
+                &format!("new{number}@example.test"),
+                "a long password",
+            ))
+            .await
+            .assert_redirect_to("/admin/users");
+    }
+    assert_eq!(Account::query().count().await?, 12);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_password_is_eight_characters_to_seventy_two_bytes_and_kept_as_typed(
+    app: Application,
+) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let add = async |name: &str, password: &str| {
+        let form = with(
+            user_form(name, &format!("{}@example.test", name.to_lowercase()), password),
+            "values[role]",
+            SUBSCRIBER,
+        );
+        app.post("/admin/users").with_cookies_from(&session).form(form).await
+    };
+    let signs_in = async |name: &str, password: &str| {
+        let tried = app
+            .post("/admin/login")
+            .from("/admin/login")
+            .form([
+                ("email", format!("{}@example.test", name.to_lowercase())),
+                ("password", password.to_owned()),
+            ])
+            .await;
+        tried
+            .headers()
+            .get("location")
+            .map(|to| to.to_str().unwrap().to_owned())
+            == Some("/admin".to_owned())
+    };
+
+    // Too short, and too long for the hash to read whole. Each goes back to the form with a
+    // message beside the field, and nobody is added.
+    let letters = "é".repeat(40);
+    let refused = [
+        ("1234567", "Password must be at least 8 characters."),
+        (
+            &"a".repeat(73),
+            "Password can be at most 72 bytes, which is fewer characters when they aren't plain letters.",
+        ),
+        (
+            &"a".repeat(255),
+            "Password can be at most 72 bytes, which is fewer characters when they aren't plain letters.",
+        ),
+        // Forty letters, eighty bytes.
+        (
+            letters.as_str(),
+            "Password can be at most 72 bytes, which is fewer characters when they aren't plain letters.",
+        ),
+    ];
+    for (password, message) in refused {
+        let tried = add("Zoe", password).await;
+        tried.assert_redirect_to("/admin/users/new");
+        let page = visit(&app, &tried, "/admin/users/new").await;
+        assert_eq!(page["props"]["errors"], json!({ "password": message }), "{password}");
+    }
+    assert_eq!(Account::query().count().await?, 4);
+
+    // The same on the edit screen.
+    let bob = by_name("Bob").await?;
+    let path = format!("/admin/users/{}/edit", bob.id);
+    let long = tried(
+        &app,
+        &session,
+        &path,
+        user_form("Bob", "bob@example.test", &"a".repeat(73)),
+    )
+    .await;
+    assert_eq!(errors_of(&long), ["password"]);
+    assert_eq!(by_name("Bob").await?.password.as_str(), bob.password.as_str());
+
+    // Eight characters, and exactly seventy-two bytes in plain letters or in others.
+    let longest = "a".repeat(72);
+    let accented = "é".repeat(36);
+    for (name, password) in [
+        ("Min", "12345678"),
+        ("Max", longest.as_str()),
+        ("Acc", accented.as_str()),
+    ] {
+        add(name, password).await.assert_redirect_to("/admin/users");
+        assert!(signs_in(name, password).await, "{name}");
+    }
+
+    // Spaces at either end are part of the password: it is stored and asked for as typed.
+    add("Spa", "  spaced-pass-1  ").await.assert_redirect_to("/admin/users");
+    assert!(signs_in("Spa", "  spaced-pass-1  ").await);
+    assert!(!signs_in("Spa", "spaced-pass-1").await);
+
+    // Spaces alone are no password: sign-in would read the field as left empty.
+    let blank = add("Blank", "        ").await;
+    blank.assert_redirect_to("/admin/users/new");
+    let page = visit(&app, &blank, "/admin/users/new").await;
+    assert_eq!(
+        page["props"]["errors"],
+        json!({ "password": "A password can't be spaces alone." })
+    );
+
+    Ok(())
+}
+
+fn errors_of(errors: &Value) -> Vec<&str> {
+    errors
+        .as_object()
+        .map(|errors| errors.keys().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+async fn direct_grants(account: &Account) -> laravel::Result<Vec<String>> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let held = registrar.for_model(account)?.get_direct_permissions().await?;
+    let mut names: Vec<String> = held.iter().map(|permission| permission.name.clone()).collect();
+    names.sort_unstable();
+
+    Ok(names)
+}
+
+#[laravel::test(app = create)]
+async fn a_new_user_holds_the_role_chosen_and_nothing_left_under_their_key(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let ada = by_name("Ada").await?;
+    let model_type = registrar.for_model(&ada)?.subject().model_type.clone();
+    let administrator = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+    let manage_roles = registrar.find_permission("manage_roles", "web").await?;
+
+    // Rows a user left behind: deleted by a query, which tells Spatie nothing. Whoever gets
+    // the key next must not get the role and the grant with it.
+    for (name, role, holds) in [("Zoe", EDITOR, vec![EDITOR]), ("Yan", "_none", vec![])] {
+        let next = Account::query().order_by(Account::id.desc()).first().await?.unwrap().id + 1;
+        db::table("model_has_roles")
+            .insert(db::values! { role_id: administrator.id, model_type: model_type.clone(), model_id: next })
+            .await?;
+        db::table("model_has_permissions")
+            .insert(db::values! { permission_id: manage_roles.id, model_type: model_type.clone(), model_id: next })
+            .await?;
+
+        let form = with(
+            user_form(
+                name,
+                &format!("{}@example.test", name.to_lowercase()),
+                "a long password",
+            ),
+            "values[role]",
+            role,
+        );
+        app.post("/admin/users")
+            .with_cookies_from(&session)
+            .form(form)
+            .await
+            .assert_redirect_to("/admin/users");
+
+        let added = by_name(name).await?;
+        assert_eq!(added.id, next, "{name} got the key the rows were left under");
+        assert_eq!(added.get_role_names().await?, holds, "{name}");
+        assert!(direct_grants(&added).await?.is_empty(), "{name}");
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let (ada, eve, bob) = (by_name("Ada").await?, by_name("Eve").await?, by_name("Bob").await?);
+    eve.assign_role(EDITOR).await?;
+    eve.give_permission_to("list_users").await?;
+    eve.give_permission_to("edit_users").await?;
+    bob.give_permission_to("list_packages").await?;
+
+    // The list says it, where it would otherwise show on no screen.
+    let list = visit(&app, &session, "/admin/users").await;
+    assert_eq!(
+        column(&list, "role"),
+        [
+            "Administrator",
+            "Editor, +2 capabilities given directly",
+            "+1 capability given directly",
+            "Administrator"
+        ]
+    );
+
+    // The edit screen names them, in a field that is shown and never read.
+    let path = format!("/admin/users/{}/edit", eve.id);
+    let edit = visit(&app, &session, &path).await;
+    assert_eq!(edit["props"]["values"]["direct_grants"], "edit_users, list_users");
+    let fields = edit["props"]["fields"].as_array().unwrap();
+    let field = |key: &str| fields.iter().find(|field| field["key"] == key);
+    assert_eq!(field("direct_grants").unwrap()["disabled"], true);
+    assert_eq!(field("remove_direct_grants").unwrap()["type"], "checkbox");
+
+    // A role change alone leaves them in place.
+    let mut form = with(unconfirmed("Eve", "eve@example.test", ""), "values[role]", SUBSCRIBER);
+    form.push(("values[direct_grants]", "manage_roles".to_owned()));
+    assert_eq!(tried(&app, &session, &path, form).await, json!({}));
+    let eve = by_name("Eve").await?;
+    assert_eq!(eve.get_role_names().await?, [SUBSCRIBER]);
+    assert_eq!(direct_grants(&eve).await?, ["edit_users", "list_users"]);
+    let list = visit(&app, &session, "/admin/users").await;
+    assert_eq!(column(&list, "role")[1], "Subscriber, +2 capabilities given directly");
+
+    // The tick box takes them away, through Spatie, and leaves the role.
+    let form = with(
+        with(unconfirmed("Eve", "eve@example.test", ""), "values[role]", SUBSCRIBER),
+        "values[remove_direct_grants]",
+        "1",
+    );
+    assert_eq!(tried(&app, &session, &path, form).await, json!({}));
+    let eve = by_name("Eve").await?;
+    assert!(direct_grants(&eve).await?.is_empty());
+    assert_eq!(eve.get_role_names().await?, [SUBSCRIBER]);
+    assert_eq!(
+        visit(&app, &session, &path).await["props"]["values"]["direct_grants"],
+        "None"
+    );
+    assert_eq!(
+        direct_grants(&by_name("Bob").await?).await?,
+        ["list_packages"],
+        "only hers"
+    );
+
+    // Nobody takes their own away: their own screen has no such box, and one sent anyway is
+    // dropped with every other field the form doesn't have.
+    ada.give_permission_to("list_packages").await?;
+    let own = format!("/admin/users/{}/edit", ada.id);
+    let edit = visit(&app, &session, &own).await;
+    let keys: Vec<&str> = edit["props"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["name", "email", "password", "direct_grants", "current_password"]);
+    let form = with(
+        unconfirmed("Ada", "ada@example.test", ""),
+        "values[remove_direct_grants]",
+        "1",
+    );
+    assert_eq!(tried(&app, &session, &own, form).await, json!({}));
+    assert_eq!(direct_grants(&by_name("Ada").await?).await?, ["list_packages"]);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_page_far_past_the_end_is_the_last_page_and_never_an_error(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+
+    for far in [
+        "922337203685477581",
+        "9223372036854775807",
+        "9223372036854775808",
+        "18446744073709551615",
+        "4294967296",
+    ] {
+        app.get(format!("/admin/users?paged={far}"))
+            .with_cookies_from(&session)
+            .await
+            .assert_redirect_to("/admin/users");
+    }
+    // A number no page could have is no number at all: the first page.
+    let page = visit(&app, &session, "/admin/users?paged=99999999999999999999999").await;
+    assert_eq!(page["props"]["shown"]["page"], 1);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn another_spelling_of_ones_own_key_is_not_a_way_around_ones_own_account(
+    app: Application,
+) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let ada = by_name("Ada").await?;
+    assert_eq!(ada.id, 1);
+
+    // The role field is kept from a person's own screen. A spelling that the screen wouldn't
+    // know for their own names nobody at all.
+    for spelled in ["%201", "+1", "01", "1%20", "1%0a", "1.0"] {
+        let path = format!("/admin/users/{spelled}/edit");
+        app.get(&path).with_cookies_from(&session).await.assert_not_found();
+        app.put(&path)
+            .with_cookies_from(&session)
+            .form(with(
+                user_form("Ada", "ada@example.test", ""),
+                "values[role]",
+                SUBSCRIBER,
+            ))
+            .await
+            .assert_not_found();
+    }
+    assert_eq!(by_name("Ada").await?.get_role_names().await?, [ADMINISTRATOR]);
+
+    // Nor does it delete them.
+    let deleted = app
+        .post("/admin/users/bulk")
+        .with_cookies_from(&session)
+        .form([
+            ("action", "delete"),
+            ("ids[]", " 1"),
+            ("ids[]", "+1"),
+            ("ids[]", "01"),
+            ("ids[]", "1.0"),
+        ])
+        .await;
+    deleted.assert_redirect_to("/admin/users");
+    let page = visit(&app, &deleted, "/admin/users").await;
+    assert_eq!(page["props"]["admin"]["notice"]["kind"], "error");
+    assert_eq!(Account::query().count().await?, 4);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn someone_who_stopped_being_a_manager_changes_nothing_with_the_session_they_have(
+    app: Application,
+) -> laravel::Result<()> {
+    people().await?;
+    let dans = sign_in(&app, "dan@example.test").await;
+    let (bob, dan) = (by_name("Bob").await?, by_name("Dan").await?);
+    app.get("/admin/users/new").with_cookies_from(&dans).await.assert_ok();
+
+    // Taken away in Spatie, as another administrator or the application would.
+    dan.sync_roles([EDITOR]).await?;
+    dan.give_permission_to("list_users").await?;
+    dan.give_permission_to("create_users").await?;
+    dan.give_permission_to("edit_users").await?;
+    dan.give_permission_to("delete_users").await?;
+    dan.give_permission_to("promote_users").await?;
+    dan.give_permission_to("manage_roles").await?;
+
+    let edit = format!("/admin/users/{}/edit", bob.id);
+    app.get("/admin/users").with_cookies_from(&dans).await.assert_ok();
+    app.get("/admin/users/new")
+        .with_cookies_from(&dans)
+        .await
+        .assert_forbidden();
+    app.get(&edit).with_cookies_from(&dans).await.assert_forbidden();
+    app.post("/admin/users")
+        .with_cookies_from(&dans)
+        .form(user_form("Mal", "mal@example.test", "a long password"))
+        .await
+        .assert_forbidden();
+    app.put(&edit)
+        .with_cookies_from(&dans)
+        .form(with(
+            user_form("Owned", "owned@evil.test", "a password of mine"),
+            "values[role]",
+            ADMINISTRATOR,
+        ))
+        .await
+        .assert_forbidden();
+    app.post("/admin/users/bulk")
+        .with_cookies_from(&dans)
+        .form([("action", "delete".to_owned()), ("ids[]", bob.id.to_string())])
+        .await
+        .assert_forbidden();
+
+    assert_eq!(Account::query().count().await?, 4);
+    let after = by_name("Bob").await?;
+    assert_eq!(
+        (after.email.as_str(), after.password.as_str()),
+        ("bob@example.test", bob.password.as_str())
+    );
+    assert!(after.get_role_names().await?.is_empty());
+
+    Ok(())
+}
+
+/// Set while a request is under way that should lose its standing before it writes.
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// Whether the first account has lost what the callback gave it.
+static REVOKED: AtomicBool = AtomicBool::new(false);
+
+/// A user type whose list of users, once armed, takes the first account's standing away the
+/// moment it is asked for. A change asks for it only when it reads the person again, behind its
+/// lock, so this is "demoted by someone else while the request was on its way".
+#[model(table = "accounts")]
+#[derive(Authenticatable)]
+struct Shifty {
+    id: i64,
+    name: String,
+    email: String,
+    #[serde(skip)]
+    password: PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<RememberToken>,
+    staff: bool,
+}
+
+impl AdminUser for Shifty {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        create!(Shifty {
+            name: new.name,
+            email: new.email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await?;
+        if let Some(password) = changes.password {
+            update!(self { password: password }).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_users() -> Builder<Self> {
+        if ARMED.load(Ordering::SeqCst) {
+            REVOKED.store(true, Ordering::SeqCst);
+        }
+
+        Self::query()
+    }
+}
+
+/// A host whose first account passes every check through Spatie's `before` callback, until
+/// [`REVOKED`] says it no longer does.
+fn with_standing_that_goes() -> Application {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Shifty>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Shifty>());
+        })
+        .with_services(|app| {
+            app.singleton(|app| async move {
+                let config = app.config().section::<PermissionConfig>().clone();
+
+                Ok(PermissionRegistrar::new(config)?.before(|subject| async move {
+                    let passes = subject.id == "1" && !REVOKED.load(Ordering::SeqCst);
+
+                    Ok(passes.then_some(true))
+                }))
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = with_standing_that_goes)]
+async fn a_change_asks_again_who_is_making_it_once_it_holds_the_lock(app: Application) -> laravel::Result<()> {
+    account("Root", false).await?;
+    let bob = account("Bob", false).await?;
+    role_with("temp", &["access_admin"]).await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let temp = registrar.find_role("temp", "web", None).await?.id;
+    let session = sign_in(&app, "root@example.test").await;
+    let edit = format!("/admin/users/{}/edit", bob.id);
+    let role = format!("/admin/roles/{temp}/edit");
+
+    // With nothing changing under it, each of these goes through: the first account manages.
+    app.put(&edit)
+        .with_cookies_from(&session)
+        .form(user_form("Bobby", "bob@example.test", ""))
+        .await
+        .assert_redirect_to(&edit);
+    app.put(&role)
+        .with_cookies_from(&session)
+        .form([
+            ("values[name]", "temp"),
+            ("values[can_access_admin]", "1"),
+            ("values[can_list_users]", "1"),
+        ])
+        .await
+        .assert_redirect_to(&role);
+    assert_eq!(by_name("Bobby").await?.id, bob.id);
+    assert_eq!(held_by_role("temp").await?, ["access_admin", "list_users"]);
+
+    // Now the account loses its standing after the request has read it and before the change
+    // is made. What the request read says yes; the change reads again, and is refused.
+    let late = async |sent: laravel::testing::TestRequest| {
+        REVOKED.store(false, Ordering::SeqCst);
+        ARMED.store(true, Ordering::SeqCst);
+        let answered = sent.with_cookies_from(&session).await;
+        ARMED.store(false, Ordering::SeqCst);
+        let fired = REVOKED.swap(false, Ordering::SeqCst);
+        assert!(fired, "the standing went while the request was under way");
+        answered.assert_forbidden();
+    };
+    late(
+        app.post("/admin/users")
+            .form(user_form("Mal", "mal@example.test", "a long password")),
+    )
+    .await;
+    late(app.put(&edit).form(with(
+        user_form("Owned", "owned@evil.test", "a password of mine"),
+        "values[role]",
+        ADMINISTRATOR,
+    )))
+    .await;
+    late(
+        app.post("/admin/users/bulk")
+            .form([("action", "delete".to_owned()), ("ids[]", bob.id.to_string())]),
+    )
+    .await;
+    late(
+        app.post("/admin/roles")
+            .form([("values[name]", "made-late"), ("values[can_access_admin]", "1")]),
+    )
+    .await;
+    late(app.put(&role).form([("values[name]", "renamed-late")])).await;
+    late(
+        app.post("/admin/roles/bulk")
+            .form([("action", "delete".to_owned()), ("ids[]", temp.to_string())]),
+    )
+    .await;
+
+    // Nothing was written by any of them.
+    assert_eq!(Account::query().count().await?, 2);
+    let after = by_name("Bobby").await?;
+    assert_eq!(
+        (after.email.as_str(), after.password.as_str()),
+        ("bob@example.test", bob.password.as_str())
+    );
+    let after = Shifty::query().filter(Shifty::id.eq(bob.id)).first().await?.unwrap();
+    assert!(after.get_role_names().await?.is_empty());
+    assert_eq!(held_by_role("temp").await?, ["access_admin", "list_users"]);
+    assert!(registrar.find_role("made-late", "web", None).await.is_err());
+    assert!(registrar.find_role("renamed-late", "web", None).await.is_err());
 
     Ok(())
 }

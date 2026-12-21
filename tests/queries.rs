@@ -46,14 +46,18 @@ async fn visit(app: &Application, session: &TestResponse, queries: &Queries, pat
 
 /// What each page may run. The signed-in user is one query and their grants are one more, on
 /// every page; the rest is the page's own. Raising a number here is a decision, not a fix.
-const BUDGET: [(&str, usize); 6] = [
+const BUDGET: [(&str, usize); 8] = [
     ("/admin", 2),
     ("/admin/packages", 2),
-    // Roles and what they hold: two.
+    // Roles and what they hold: two. Whether the person manages is answered from those and
+    // from their grants, which are already read.
     ("/admin/roles", 4),
+    ("/admin/roles/new", 4),
     ("/admin/roles/2/edit", 4),
     // Roles: two. The count: one. The page of users with their roles, through Spatie: five.
     ("/admin/users", 10),
+    ("/admin/users/new", 4),
+    // Roles: two. The user with their roles and direct grants, through Spatie: five.
     ("/admin/users/2/edit", 9),
 ];
 

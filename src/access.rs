@@ -14,6 +14,7 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
+use crate::capability::ADMINISTRATOR;
 use crate::roles::{self, Known};
 use crate::user::AdminUser;
 
@@ -175,8 +176,7 @@ impl Access {
         Ok(allowed)
     }
 
-    /// Whether the user holds every one of `capabilities`. Someone may act on a user or a role
-    /// only when they hold everything it does.
+    /// Whether the user holds every one of `capabilities`.
     pub async fn can_all<'a>(&self, capabilities: impl IntoIterator<Item = &'a str>) -> laravel::Result<bool> {
         for capability in capabilities {
             if !self.can(capability).await? {
@@ -185,6 +185,28 @@ impl Access {
         }
 
         Ok(true)
+    }
+
+    /// Whether the user may manage users and roles: they hold everything the Administrator role
+    /// holds, as Spatie answers it.
+    ///
+    /// Adding, editing and deleting users, changing their roles, and changing roles themselves
+    /// are open to nobody else. The capabilities for those screens are each needed, and none of
+    /// them is enough alone: whoever can set a password or give a role can become anyone, so
+    /// the admin doesn't try to judge who is "below" whom from a list of grants.
+    pub async fn manages(&self) -> laravel::Result<bool> {
+        let roles = self.roles().await?;
+        let Some(administrator) = roles.iter().find(|known| known.name() == ADMINISTRATOR) else {
+            return Ok(false);
+        };
+
+        self.holds_all(&administrator.capabilities).await
+    }
+
+    /// Whether the user holds every one of `capabilities`, and there is at least one to hold: a
+    /// role that holds nothing makes nobody a manager.
+    pub(crate) async fn holds_all(&self, capabilities: &BTreeSet<String>) -> laravel::Result<bool> {
+        Ok(!capabilities.is_empty() && self.can_all(capabilities.iter().map(String::as_str)).await?)
     }
 
     /// The signed-in user's key, as text.
@@ -197,6 +219,39 @@ impl Access {
     pub(crate) fn user_name(&self) -> &str {
         &self.0.name
     }
+}
+
+/// Takes the lock that every change to users and roles holds until it is done: the
+/// Administrator role's row. Inside a transaction, it puts those changes one after another, so
+/// that what each one reads about who may do what is still true when it writes.
+pub(crate) async fn lock_management() -> laravel::Result<()> {
+    let guard = registrar().await?.config().default_guard.clone();
+    Role::query()
+        .filter(Role::name.eq(ADMINISTRATOR) & Role::guard_name.eq(guard))
+        .lock_for_update()
+        .first()
+        .await?;
+
+    Ok(())
+}
+
+/// The signed-in user as they are now, read again: themselves and what they may do. A request
+/// carries what was true when it arrived; a change to users or roles asks again, inside its
+/// transaction and behind [`lock_management`], and goes on only for a manager.
+pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
+    let actor = match crate::users::key::<U>(access.user_id()) {
+        Some(key) => U::admin_users().filter(U::META.key.eq(key)).first().await?,
+        None => None,
+    };
+    let Some(actor) = actor else {
+        laravel::abort!(403);
+    };
+    let now = Access::for_user(&actor).await?;
+    if !now.manages().await? {
+        laravel::abort!(403);
+    }
+
+    Ok((actor, now))
 }
 
 /// The signed-in user's access, when they hold `capability`. Anyone else gets a `403`.

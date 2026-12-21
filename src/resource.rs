@@ -17,6 +17,21 @@ pub const MAX_PER_PAGE: u64 = 200;
 /// The longest id the admin passes on to a resource, in bytes.
 pub(crate) const MAX_ID: usize = 191;
 
+/// Whether `key` can name a column, a field, a view or a bulk action: lowercase letters, digits
+/// and `_`, starting with a letter. Keys are names in the address and in the page's own objects.
+///
+/// Of the names every object in a browser already has, that alphabet leaves out all but
+/// `constructor` (`__proto__` starts with `_`, `toString` and the rest have a capital), so that
+/// one is refused by name.
+pub(crate) fn is_key(key: &str) -> bool {
+    key.len() <= 64
+        && key != "constructor"
+        && key.starts_with(|first: char| first.is_ascii_lowercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
 /// One column of a resource's list.
 #[derive(Debug, Clone, Serialize)]
 pub struct Column {
@@ -347,6 +362,13 @@ impl Field {
         self
     }
 
+    /// Lets the field stay empty. A password field is required when adding unless this is set.
+    #[must_use]
+    pub const fn optional(mut self) -> Self {
+        self.required = false;
+        self
+    }
+
     /// Shows the field without letting it be changed. What the browser sends for it is ignored.
     #[must_use]
     pub const fn disabled(mut self) -> Self {
@@ -643,5 +665,37 @@ impl<R: Resource> AnyResource for R {
 impl fmt::Debug for dyn AnyResource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Resource").field("slug", &self.slug()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_key;
+
+    #[test]
+    fn a_key_is_a_plain_name_that_no_object_already_has() {
+        for plain in ["name", "can_edit_users", "line_2", "a"] {
+            assert!(is_key(plain), "{plain}");
+        }
+        let long = "a".repeat(65);
+        for refused in [
+            "",
+            "__proto__",
+            "constructor",
+            "toString",
+            "valueOf",
+            "hasOwnProperty",
+            "Name",
+            "a-b",
+            "a b",
+            "a.b",
+            "values[name]",
+            "9lives",
+            "_private",
+            "naïve",
+            long.as_str(),
+        ] {
+            assert!(!is_key(refused), "{refused}");
+        }
     }
 }

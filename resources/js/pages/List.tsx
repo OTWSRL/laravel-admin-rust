@@ -34,6 +34,14 @@ function queryOf({ view, s, orderby, order, paged }: Address): string {
     return text ? `?${text}` : '';
 }
 
+/**
+ * The text of a row's cell, when the row has one under that name. A plain lookup would also find what every object
+ * inherits, such as `constructor`, and show it as the cell.
+ */
+function cell(row: { cells: Record<string, string> }, key: string): string | undefined {
+    return Object.prototype.hasOwnProperty.call(row.cells, key) ? row.cells[key] : undefined;
+}
+
 /** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
 export default function List({ resource, rows, shown }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
@@ -64,7 +72,7 @@ export default function List({ resource, rows, shown }: Props) {
                   }
                 : undefined,
             render: (row) => {
-                const text = row.cells[column.key] || '—';
+                const text = cell(row, column.key) || '—';
                 if (column !== primary) return text;
                 return (
                     <strong>
@@ -184,7 +192,7 @@ export default function List({ resource, rows, shown }: Props) {
                             ? {
                                   name: 'ids',
                                   value: (row) => row.id,
-                                  label: (row) => (primary && row.cells[primary.key]) || row.id,
+                                  label: (row) => (primary && cell(row, primary.key)) || row.id,
                               }
                             : undefined
                     }

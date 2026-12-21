@@ -84,6 +84,14 @@ function Control({
     }
 }
 
+/**
+ * The value under `key`, when the record has one of its own. A plain lookup would also find what every object
+ * inherits: `constructor`, `toString`, and whatever a key named `__proto__` points at.
+ */
+function own(record: Record<string, string | undefined>, key: string): string | undefined {
+    return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 /** A resource's add or edit screen: WordPress's form table, one row for each field. */
 export default function Edit({ resource, fields, values, id }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
@@ -101,6 +109,16 @@ export default function Edit({ resource, fields, values, id }: Props) {
                 if (field.type === 'password') form.setData((data) => ({ values: { ...data.values, [field.key]: '' } }));
             }
         };
+        // A password goes as a JSON string, quotes included. The server trims every other string it reads, and
+        // would trim a password's own spaces too.
+        form.transform((data) => ({
+            values: Object.fromEntries(
+                fields.map((field) => {
+                    const value = own(data.values, field.key) ?? '';
+                    return [field.key, field.type === 'password' && value !== '' ? JSON.stringify(value) : value];
+                }),
+            ),
+        }));
         if (id === null) form.post(base, { onFinish: forget });
         else form.put(`${base}/${encodeURIComponent(id)}/edit`, { preserveScroll: true, onFinish: forget });
     };
@@ -114,15 +132,15 @@ export default function Edit({ resource, fields, values, id }: Props) {
             </a>
             <hr className="wp-header-end" />
             <AdminNotice />
-            {errors[FORM] && (
+            {own(errors, FORM) && (
                 <Notice type="error" role="alert">
-                    {errors[FORM]}
+                    {own(errors, FORM)}
                 </Notice>
             )}
             <form onSubmit={submit} noValidate>
                 <FormTable>
                     {fields.map((field) => {
-                        const error = errors[field.key];
+                        const error = own(errors, field.key);
                         const helpId = field.help ? `field-${field.key}-help` : undefined;
                         const errorId = error ? `field-${field.key}-error` : undefined;
                         return (
@@ -140,7 +158,7 @@ export default function Edit({ resource, fields, values, id }: Props) {
                             >
                                 <Control
                                     field={field}
-                                    value={form.data.values[field.key] ?? ''}
+                                    value={own(form.data.values, field.key) ?? ''}
                                     invalid={Boolean(error)}
                                     describedBy={[errorId, helpId].filter(Boolean).join(' ') || undefined}
                                     onChange={(value) =>

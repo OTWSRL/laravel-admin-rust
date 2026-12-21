@@ -91,19 +91,24 @@ test('a role is added with its capabilities, edited and deleted', async ({ page 
     await page.getByRole('link', { name: 'All Roles' }).click();
 
     await page.getByRole('link', { name: 'Add Role' }).click();
+    // A name that could read like another role's is not a name: capitals, spaces, letters that look alike.
     await page.getByLabel('Name').fill('Editor');
     await page.getByLabel('Enter the admin').check();
     await page.getByRole('button', { name: 'Add Role' }).click();
+    await expect(page.locator('#field-name-error')).toContainText("A role's name is lowercase letters, digits");
+
+    await page.getByLabel('Name').fill('editor');
+    await page.getByRole('button', { name: 'Add Role' }).click();
     await expect(page.locator('#field-name-error')).toHaveText('A role with this name already exists.');
 
-    await page.getByLabel('Name').fill('Support');
+    await page.getByLabel('Name').fill('support');
     await page.getByLabel('See the list of users').check();
     await page.getByRole('button', { name: 'Add Role' }).click();
     await expect(page.getByRole('status')).toHaveText('Role added.');
-    const support = page.locator('.wp-list-table tbody tr', { hasText: 'Support' });
+    const support = page.locator('.wp-list-table tbody tr', { hasText: 'support' });
     await expect(support.locator('td.column-capabilities')).toHaveText('2');
 
-    await page.getByRole('link', { name: 'Edit Support' }).click();
+    await page.getByRole('link', { name: 'Edit support' }).click();
     await expect(page.getByLabel('See the list of users')).toBeChecked();
     await expect(page.getByLabel('Delete users')).not.toBeChecked();
     await page.getByLabel('See the list of users').uncheck();
@@ -112,7 +117,7 @@ test('a role is added with its capabilities, edited and deleted', async ({ page 
     await expect(page.getByLabel('See the list of users')).not.toBeChecked();
 
     await page.getByRole('link', { name: 'All Roles' }).click();
-    await page.getByRole('checkbox', { name: 'Select Support' }).check();
+    await page.getByRole('checkbox', { name: 'Select support' }).check();
     await page.getByRole('checkbox', { name: 'Select Subscriber' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
     page.once('dialog', (dialog) => {

@@ -152,14 +152,25 @@ async fn visit(app: &Application, session: &TestResponse, path: &str) -> Value {
 
 const SECRET: &str = "sk-live-not-for-browsers";
 
-fn key_form<'a>(name: &'a str, plan: &'a str, secret: &'a str) -> Vec<(&'static str, &'a str)> {
+/// A password as the admin's page sends it: a JSON string, quotes and all, so that the
+/// framework's trimming of every string it reads leaves the password's own spaces alone. An
+/// empty one is sent empty.
+fn typed(password: &str) -> String {
+    if password.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(password).unwrap()
+    }
+}
+
+fn key_form(name: &str, plan: &str, secret: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("values[name]", name),
-        ("values[plan]", plan),
-        ("values[secret]", secret),
-        ("values[active]", "1"),
-        ("values[note]", "line one\nline two"),
-        ("values[internal]", "set by the browser"),
+        ("values[name]", name.to_owned()),
+        ("values[plan]", plan.to_owned()),
+        ("values[secret]", typed(secret)),
+        ("values[active]", "1".to_owned()),
+        ("values[note]", "line one\nline two".to_owned()),
+        ("values[internal]", "set by the browser".to_owned()),
     ]
 }
 
@@ -242,6 +253,30 @@ async fn what_a_resource_is_given_is_what_its_fields_allow() -> laravel::Result<
         assert_eq!(stored["name"], "Spaced");
         assert_eq!(stored["secret"], SECRET);
 
+        // A password is the one value that keeps its spaces, through the framework's trimming.
+        app.post("/admin/keys")
+            .with_cookies_from(&session)
+            .form(key_form("Padded", "pro", "  two spaces each side  "))
+            .await
+            .assert_redirect_to("/admin/keys");
+        assert_eq!(keys.0.lock().unwrap()[1]["secret"], "  two spaces each side  ");
+        // Sent bare, it would have been trimmed on the way, so it isn't taken at all.
+        let mut bare_secret = key_form("Bare", "pro", "");
+        bare_secret.retain(|(key, _)| *key != "values[secret]");
+        bare_secret.push(("values[secret]", "  not as the page sends it  ".to_owned()));
+        let refused = app
+            .post("/admin/keys")
+            .with_cookies_from(&session)
+            .form(bare_secret)
+            .await;
+        refused.assert_redirect_to("/admin/keys/new");
+        let page = visit(&app, &refused, "/admin/keys/new").await;
+        assert_eq!(
+            page["props"]["errors"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["secret"]
+        );
+        keys.0.lock().unwrap().truncate(1);
+
         for (form, field) in [
             (key_form("", "pro", SECRET), "name"),
             (key_form("A name of more than twenty characters", "pro", SECRET), "name"),
@@ -250,6 +285,11 @@ async fn what_a_resource_is_given_is_what_its_fields_allow() -> laravel::Result<
             (key_form("Second", "pro", ""), "secret"),
             (key_form("taken", "pro", SECRET), "name"),
             (key_form("framework", "pro", SECRET), "name"),
+            // A line break or a NUL inside a password, and a name that reads as another.
+            (key_form("Second", "pro", "two\nlines"), "secret"),
+            (key_form("Second", "pro", "cut\u{0}short"), "secret"),
+            (key_form("Seco\u{202E}nd", "pro", SECRET), "name"),
+            (key_form("Second\u{200B}", "pro", SECRET), "name"),
         ] {
             let refused = app
                 .post("/admin/keys")
@@ -317,6 +357,384 @@ async fn a_resource_without_the_screens_does_not_answer_for_them(app: Applicatio
         .form(form)
         .await
         .assert_not_found();
+
+    Ok(())
+}
+
+/// Records under any id at all: whatever the admin passes on is found, and saved.
+#[derive(Default, Clone)]
+struct Things {
+    found: Arc<Mutex<Vec<String>>>,
+    saved: Arc<Mutex<Vec<(String, Values)>>>,
+}
+
+impl Resource for Things {
+    fn slug(&self) -> &str {
+        "things"
+    }
+
+    fn label(&self) -> &str {
+        "Things"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![
+            Field::text("name", "Name"),
+            Field::text("locked", "Locked").disabled(),
+            Field::checkbox("frozen", "Frozen").disabled(),
+        ])
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        self.found.lock().unwrap().push(id.to_owned());
+
+        Ok(Some(Values::from([
+            ("name".to_owned(), id.to_owned()),
+            ("locked".to_owned(), "as stored".to_owned()),
+        ])))
+    }
+
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        self.saved.lock().unwrap().push((id.to_owned(), values.clone()));
+
+        Ok(Some(Ok(())))
+    }
+}
+
+fn with_things() -> (Application, Things) {
+    let things = Things::default();
+    let registered = things.clone();
+    let app = bare()
+        .with_services(move |app| {
+            app.admin().resource(registered.clone());
+        })
+        .create();
+
+    (app, things)
+}
+
+#[laravel::test]
+async fn an_id_longer_than_an_id_never_reaches_the_resource() -> laravel::Result<()> {
+    let (app, things) = with_things();
+    app.scope(async || {
+        let session = sign_in(&app).await?;
+        let form = [("values[name]", "x")];
+        let (longest, too_long) = ("9".repeat(191), "9".repeat(192));
+
+        app.get(format!("/admin/things/{longest}/edit"))
+            .with_cookies_from(&session)
+            .await
+            .assert_ok();
+        app.put(format!("/admin/things/{longest}/edit"))
+            .with_cookies_from(&session)
+            .form(form)
+            .await
+            .assert_redirect_to(format!("/admin/things/{longest}/edit"));
+        assert_eq!(things.saved.lock().unwrap().len(), 1);
+        let asked = things.found.lock().unwrap().len();
+
+        app.get(format!("/admin/things/{too_long}/edit"))
+            .with_cookies_from(&session)
+            .await
+            .assert_not_found();
+        app.put(format!("/admin/things/{too_long}/edit"))
+            .with_cookies_from(&session)
+            .form(form)
+            .await
+            .assert_not_found();
+        assert_eq!(things.found.lock().unwrap().len(), asked, "the resource was not asked");
+        assert_eq!(things.saved.lock().unwrap().len(), 1, "and nothing was saved");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_saved_record_is_shown_again_under_its_own_id() -> laravel::Result<()> {
+    let (app, things) = with_things();
+    app.scope(async || {
+        let session = sign_in(&app).await?;
+
+        // A space is `%20` in the address. As `+` it would name the record `n+3`.
+        for (address, id) in [
+            ("/admin/things/n%203/edit", "n 3"),
+            ("/admin/things/n%2B3/edit", "n+3"),
+            ("/admin/things/a%2Fb%3Fc%23d/edit", "a/b?c#d"),
+            ("/admin/things/%C3%A9/edit", "é"),
+            ("/admin/things/a-b_c.d~e/edit", "a-b_c.d~e"),
+        ] {
+            let saved = app
+                .put(address)
+                .with_cookies_from(&session)
+                .form([("values[name]", "x")])
+                .await;
+            saved.assert_redirect_to(address);
+            assert_eq!(things.saved.lock().unwrap().last().unwrap().0, id);
+            let shown = visit(&app, &saved, address).await;
+            assert_eq!(shown["props"]["id"], id);
+            assert_eq!(shown["props"]["values"]["name"], id);
+            assert_eq!(things.found.lock().unwrap().last().unwrap(), id);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_disabled_field_is_shown_and_what_the_browser_sends_for_it_is_dropped() -> laravel::Result<()> {
+    let (app, things) = with_things();
+    app.scope(async || {
+        let session = sign_in(&app).await?;
+
+        let shown = visit(&app, &session, "/admin/things/7/edit").await;
+        assert_eq!(shown["props"]["values"]["locked"], "as stored");
+        app.put("/admin/things/7/edit")
+            .with_cookies_from(&session)
+            .form([
+                ("values[name]", "Renamed"),
+                ("values[locked]", "set by the browser"),
+                ("values[frozen]", "1"),
+            ])
+            .await
+            .assert_redirect_to("/admin/things/7/edit");
+        let (_, values) = things.saved.lock().unwrap().last().unwrap().clone();
+        assert_eq!(values["name"], "Renamed");
+        assert_eq!(values["locked"], "");
+        assert_eq!(values["frozen"], "");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Notes, where seeing the list, adding and editing each take a capability of their own.
+#[derive(Default, Clone)]
+struct Notes(Arc<Mutex<Vec<Values>>>);
+
+impl Resource for Notes {
+    fn slug(&self) -> &str {
+        "notes"
+    }
+
+    fn label(&self) -> &str {
+        "Notes"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("note", "notes")
+    }
+
+    fn capability(&self, action: Action<'_>) -> &str {
+        match action {
+            Action::Create => "create_notes",
+            Action::Edit => "edit_notes",
+            _ => "list_notes",
+        }
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![Field::text("name", "Name").required()])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        let records = self.0.lock().unwrap();
+
+        Ok(id
+            .strip_prefix("n ")
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| records.get(index).cloned()))
+    }
+
+    /// Ids with a space in them, so the way back to a new record has something to encode.
+    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let mut records = self.0.lock().unwrap();
+        records.push(values.clone());
+
+        Ok(Ok(format!("n {}", records.len() - 1)))
+    }
+}
+
+fn app_with_notes() -> Application {
+    bare()
+        .with_services(|app| {
+            for (name, label) in [
+                ("list_notes", "See notes"),
+                ("create_notes", "Add notes"),
+                ("edit_notes", "Edit notes"),
+            ] {
+                app.admin().capability(name, label);
+            }
+            app.admin().resource(Notes::default());
+        })
+        .create()
+}
+
+/// After adding, a person is sent to a page they may see, where the message has a place.
+#[laravel::test(app = app_with_notes)]
+async fn someone_who_may_add_is_sent_where_they_are_let_in(app: Application) -> laravel::Result<()> {
+    role_with("adder", &["access_admin", "create_notes"]).await?;
+    role_with("writer", &["access_admin", "create_notes", "edit_notes"]).await?;
+    role_with("keeper", &["access_admin", "create_notes", "edit_notes", "list_notes"]).await?;
+    for (name, role) in [("Ivy", "adder"), ("Wes", "writer"), ("Kit", "keeper")] {
+        account_as(name, role).await?;
+    }
+    let form = [("values[name]", "A note")];
+
+    // Only adding: back to the add form, not to a list that would refuse them.
+    let ivy = enter(&app, "Ivy").await;
+    app.get("/admin/notes").with_cookies_from(&ivy).await.assert_forbidden();
+    let added = app.post("/admin/notes").with_cookies_from(&ivy).form(form).await;
+    added.assert_redirect_to("/admin/notes/new");
+    let page = inertia(&app, &added, "/admin/notes/new").await;
+    assert_eq!(page["props"]["admin"]["notice"]["message"], "Note added.");
+
+    // Adding and editing: to the new record's edit screen, its id encoded for a path.
+    let wes = enter(&app, "Wes").await;
+    let added = app.post("/admin/notes").with_cookies_from(&wes).form(form).await;
+    added.assert_redirect_to("/admin/notes/n%201/edit");
+    let page = inertia(&app, &added, "/admin/notes/n%201/edit").await;
+    assert_eq!(page["props"]["admin"]["notice"]["message"], "Note added.");
+    assert_eq!(page["props"]["values"]["name"], "A note");
+
+    // Seeing the list as well: to the list, as before.
+    let kit = enter(&app, "Kit").await;
+    app.post("/admin/notes")
+        .with_cookies_from(&kit)
+        .form(form)
+        .await
+        .assert_redirect_to("/admin/notes");
+
+    Ok(())
+}
+
+/// A resource whose form has a field named `0`.
+struct Misnamed(&'static str, Arc<Mutex<usize>>);
+
+impl Resource for Misnamed {
+    fn slug(&self) -> &str {
+        "misnamed"
+    }
+
+    fn label(&self) -> &str {
+        "Misnamed"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![Field::text("name", "Name"), Field::text(self.0, "Odd")])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn find(&self, _: &Request, _: &str) -> laravel::Result<Option<Values>> {
+        Ok(Some(Values::new()))
+    }
+
+    async fn create(&self, _: &Request, _: &Values) -> laravel::Result<Result<String, Invalid>> {
+        *self.1.lock().unwrap() += 1;
+
+        Ok(Ok("1".to_owned()))
+    }
+
+    async fn update(&self, _: &Request, _: &str, _: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        *self.1.lock().unwrap() += 1;
+
+        Ok(Some(Ok(())))
+    }
+}
+
+/// A field's name is a name in the page's own objects, where some names mean something else.
+#[laravel::test]
+async fn a_field_whose_name_is_not_plain_fails_loudly_and_reaches_nothing() -> laravel::Result<()> {
+    for key in [
+        "__proto__",
+        "constructor",
+        "Name",
+        "a-b",
+        "a b",
+        "",
+        "values[name]",
+        "9lives",
+    ] {
+        let written = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&written);
+        let app = bare()
+            .with_services(move |app| {
+                app.admin().resource(Misnamed(key, Arc::clone(&counted)));
+            })
+            .create();
+        app.scope(async || {
+            let session = sign_in(&app).await?;
+            let form = [("values[name]", "x")];
+
+            for response in [
+                app.get("/admin/misnamed/new").with_cookies_from(&session).await,
+                app.get("/admin/misnamed/1/edit").with_cookies_from(&session).await,
+                app.post("/admin/misnamed").with_cookies_from(&session).form(form).await,
+                app.put("/admin/misnamed/1/edit")
+                    .with_cookies_from(&session)
+                    .form(form)
+                    .await,
+            ] {
+                assert_eq!(response.status().as_u16(), 500, "`{key}`");
+            }
+            assert_eq!(*written.lock().unwrap(), 0, "`{key}`: nothing was written");
+
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    }
 
     Ok(())
 }

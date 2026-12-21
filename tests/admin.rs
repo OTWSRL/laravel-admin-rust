@@ -75,14 +75,12 @@ async fn an_admin_signs_in_sees_the_menu_and_signs_out(app: Application) -> lara
     Ok(())
 }
 
+/// Someone the site signed in, at its own sign-in page, who holds nothing that lets them enter.
 #[laravel::test(app = create)]
 async fn a_user_without_the_right_is_refused_and_learns_nothing(app: Application) -> laravel::Result<()> {
     let user = account("Bob", false).await?;
 
-    let signed_in = app.post("/admin/login").form(login_form(&user.email, PASSWORD)).await;
-    signed_in.assert_authenticated_as(&user);
-
-    let refused = app.get("/admin").with_cookies_from(&signed_in).await;
+    let refused = app.get("/admin").acting_as(&user).await;
     refused.assert_forbidden();
     let html = refused.text();
     assert!(html.contains("\"component\":\"Error\""), "{html}");
@@ -90,11 +88,59 @@ async fn a_user_without_the_right_is_refused_and_learns_nothing(app: Application
     assert!(!html.contains("Reports"));
 
     // The sign-in page stays reachable, so the user can sign out and in as someone else.
-    app.get("/admin/login").with_cookies_from(&signed_in).await.assert_ok();
+    app.get("/admin/login").acting_as(&user).await.assert_ok();
     app.post("/admin/logout")
-        .with_cookies_from(&signed_in)
+        .acting_as(&user)
         .await
         .assert_redirect_to("/admin/login");
+
+    Ok(())
+}
+
+/// The admin's own sign-in opens the session the whole site shares, so it opens none for an
+/// account that may not enter, and says of it what it says of a wrong password.
+#[laravel::test(app = create)]
+async fn the_admins_sign_in_is_only_for_those_who_may_enter(app: Application) -> laravel::Result<()> {
+    let user = account("Bob", false).await?;
+
+    let wrong = app
+        .post("/admin/login")
+        .from("/admin/login")
+        .form(login_form(&user.email, "wrong"))
+        .await;
+    wrong.assert_redirect_back_with_errors(&["email"]);
+    let refused = app
+        .post("/admin/login")
+        .from("/admin/login")
+        .form(login_form(&user.email, PASSWORD))
+        .await;
+    refused.assert_redirect_back_with_errors(&["email"]);
+    refused.assert_guest();
+    assert_eq!(
+        refused.session("errors"),
+        wrong.session("errors"),
+        "the right password of such an account is answered like a wrong one"
+    );
+    assert!(refused.session("errors").is_some(), "the answer carries its message");
+
+    // What the answer left behind is a guest's session, on the admin and on the site.
+    app.get("/admin")
+        .with_cookies_from(&refused)
+        .await
+        .assert_redirect_to("/admin/login");
+    app.get("/admin")
+        .header("accept", "application/json")
+        .with_cookies_from(&refused)
+        .await
+        .assert_unauthorized();
+
+    // Given the right to enter, the same account and password sign in.
+    user.assign_role(otwdesign_admin::capability::SUBSCRIBER).await?;
+    app.post("/admin/login")
+        .form(login_form(&user.email, PASSWORD))
+        .await
+        .assert_redirect_to("/admin")
+        .assert_authenticated_as(&user);
 
     Ok(())
 }
