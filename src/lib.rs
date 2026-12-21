@@ -20,6 +20,7 @@ pub mod http;
 mod install;
 mod list;
 mod packages;
+pub mod profile;
 mod registry;
 mod resource;
 mod roles;
@@ -144,6 +145,8 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                     route.get("/", http::dashboard);
                     route.get("/confirm", confirm::show);
                     route.post("/confirm", confirm::confirm::<U>);
+                    route.get("/profile", profile::show::<U>);
+                    route.put("/profile", profile::update::<U>);
                     // The application's own pages, behind all that the admin's are behind.
                     pages.register(route);
                     route.get("/{resource}", list::index);

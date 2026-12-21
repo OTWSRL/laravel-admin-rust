@@ -12,7 +12,7 @@ use crate::packages::Packages;
 use crate::resource::{Action, AnyResource, Resource};
 
 /// The admin's own pages, which a resource can't be named after.
-const RESERVED: [&str; 3] = ["login", "logout", "confirm"];
+const RESERVED: [&str; 4] = ["login", "logout", "confirm", "profile"];
 
 /// One item of the admin's menu.
 #[derive(Debug, Clone, Serialize)]

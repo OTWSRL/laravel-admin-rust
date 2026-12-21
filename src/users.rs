@@ -211,6 +211,18 @@ async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The fields that say who a user is and how they sign in: the same on the Users screen and on
+/// a person's own Profile, so that neither takes what the other refuses.
+pub(crate) fn identity_fields() -> Vec<Field> {
+    vec![
+        Field::text("name", "Name").required(),
+        Field::email("email", "Email").required(),
+        Field::password("password", "Password").help(format!(
+            "At least {MIN_PASSWORD} characters. When editing, leave it empty to keep the current password."
+        )),
+    ]
+}
+
 /// The role the form asks for: `None` when the form has no role field, `Some(None)` for no role.
 fn asked_role(values: &Values) -> Option<Option<&str>> {
     values
@@ -219,7 +231,7 @@ fn asked_role(values: &Values) -> Option<Option<&str>> {
 }
 
 /// A new password, when one was typed and it can be one.
-fn password(values: &Values) -> Result<Option<Password>, Invalid> {
+pub(crate) fn password(values: &Values) -> Result<Option<Password>, Invalid> {
     let typed = values.get("password").map(String::as_str).unwrap_or_default();
     if typed.is_empty() {
         return Ok(None);
@@ -262,7 +274,7 @@ fn email(values: &Values) -> Result<String, Invalid> {
     Ok(typed.to_lowercase())
 }
 
-fn name(values: &Values) -> String {
+pub(crate) fn name(values: &Values) -> String {
     values.get("name").cloned().unwrap_or_default()
 }
 
@@ -382,13 +394,7 @@ impl<U: AdminUser> Resource for Users<U> {
         if !access.manages().await? {
             laravel::abort!(403);
         }
-        let mut fields = vec![
-            Field::text("name", "Name").required(),
-            Field::email("email", "Email").required(),
-            Field::password("password", "Password").help(format!(
-                "At least {MIN_PASSWORD} characters. When editing, leave it empty to keep the current password."
-            )),
-        ];
+        let mut fields = identity_fields();
         let own = id == Some(access.user_id());
         if !own {
             let roles = access.roles().await?;

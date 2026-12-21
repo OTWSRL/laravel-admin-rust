@@ -25,9 +25,9 @@ use crate::resource::{
 /// What a form sends: its fields' values, by field key.
 #[laravel::input]
 pub struct Save {
-    values: Option<BTreeMap<String, Option<String>>>,
+    pub(crate) values: Option<BTreeMap<String, Option<String>>>,
     /// The fingerprint of the record the form showed, on an edit form.
-    seen: Option<String>,
+    pub(crate) seen: Option<String>,
 }
 
 fn has_control(value: &str, allowed: &[char]) -> bool {
@@ -137,7 +137,7 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
 /// is stored is not judged again: a rule on what may be typed is for what is typed, and a record
 /// from before the rule, or from outside the admin, must still be saveable when something else
 /// on its form changes.
-fn clean(
+pub(crate) fn clean(
     fields: &[Field],
     mut sent: BTreeMap<String, Option<String>>,
     adding: bool,
@@ -238,7 +238,7 @@ async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&st
 }
 
 /// Sends the person back to the form with what was wrong, and nothing of what they typed.
-fn refuse(form: String, invalid: &Invalid) -> Redirect {
+pub(crate) fn refuse(form: String, invalid: &Invalid) -> Redirect {
     let mut errors = InvalidInput::new();
     for (key, message) in &invalid.0 {
         errors.add(key, message);
@@ -247,7 +247,7 @@ fn refuse(form: String, invalid: &Invalid) -> Redirect {
     Redirect::to(form).with_errors(&errors)
 }
 
-fn misshapen() -> Invalid {
+pub(crate) fn misshapen() -> Invalid {
     Invalid::form("That form can't be read. Reload the page and try again.")
 }
 
@@ -388,7 +388,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
 
 /// Sends the person back to the form, drawn again from the record as it is now, with word that
 /// nothing was saved.
-fn changed_since(request: &Request, noun: &str, form: String) -> laravel::Result<Redirect> {
+pub(crate) fn changed_since(request: &Request, noun: &str, form: String) -> laravel::Result<Redirect> {
     request.session()?.flash(
         NOTICE,
         Notice::error(format!(

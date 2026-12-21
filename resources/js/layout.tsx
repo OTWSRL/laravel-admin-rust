@@ -101,6 +101,11 @@ function AccountMenu({ name, root }: { name: string; root: string }) {
                         </span>
                         <span className="display-name">{name}</span>
                     </li>
+                    <li id="wp-admin-bar-edit-profile">
+                        <Link className="ab-item" href={`${root}/profile`} onClick={() => setOpen(false)}>
+                            Edit Profile
+                        </Link>
+                    </li>
                     <li id="wp-admin-bar-logout">
                         <button type="button" className="ab-item" onClick={() => router.post(`${root}/logout`)}>
                             Log Out

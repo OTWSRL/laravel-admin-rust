@@ -152,6 +152,15 @@ def change_behind_the_lock(user, held, role=None):
         f"delete from model_has_roles where model_id = {user}; {give}{sleep}; commit")
 
 
+def write_behind_the_lock(statement, held):
+    """Takes the lock every change to users and roles takes, runs `statement` behind it, and holds the lock
+    for `held` seconds."""
+    sleep = f"select pg_sleep({held})" if POSTGRES else f"select sleep({held})"
+    begin = "begin" if POSTGRES else "start transaction"
+    sql(f"{begin}; select id from roles where name = 'administrator' and guard_name = 'web' for update; "
+        f"{statement}; {sleep}; commit")
+
+
 def shown(session, path):
     """What an admin page was given to show, read from the document that carries it."""
     document = session.open(urllib.request.Request(BASE + path)).read().decode()
@@ -245,6 +254,28 @@ for _ in range(rounds):
     wrong += roles_of(GUS) != ["subscriber"] or name != PEOPLE[GUS][0] or waited < 0.5
 check("A user is changed while a save of an older form waits for the lock: nothing of the older form is saved",
       wrong, rounds)
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    put_back(CARA)
+    set_role(CARA, "editor")
+    sql(f"update accounts set name = '{PEOPLE[CARA][0]}' where id = {CARA}")
+    cara = login(PEOPLE[CARA][1])
+    # Cara's own Profile form shows her name as it is. While her save waits for the lock, a manager's change to
+    # her account lands. Her form, saved as it was drawn, would undo it: nothing of it may be saved.
+    seen = shown(cara, "/admin/profile")["seen"]
+    behind = threading.Thread(target=write_behind_the_lock,
+                              args=(f"update accounts set name = 'Cara by a manager' where id = {CARA}", 1.5))
+    behind.start()
+    time.sleep(0.5)
+    began = time.monotonic()
+    call(cara, "PUT", "/admin/profile", {"values[name]": "Cara by herself", "values[password]": "", "seen": seen})
+    waited = time.monotonic() - began
+    behind.join()
+    wrong += one(f"select name from accounts where id = {CARA}") != "Cara by a manager" or waited < 0.5
+check("A user's account is changed while a save of their own older Profile form waits for the lock: nothing of "
+      "the older form is saved", wrong, rounds)
+sql(f"update accounts set name = '{PEOPLE[CARA][0]}' where id = {CARA}")
 
 put_back(ADA), put_back(CARA), put_back(GUS)
 set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, None)

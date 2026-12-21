@@ -46,9 +46,11 @@ async fn visit(app: &Application, session: &TestResponse, queries: &Queries, pat
 
 /// What each page may run. The signed-in user is one query and their grants are one more, on
 /// every page; the rest is the page's own. Raising a number here is a decision, not a fix.
-const BUDGET: [(&str, usize); 8] = [
+const BUDGET: [(&str, usize); 9] = [
     ("/admin", 2),
     ("/admin/packages", 2),
+    // A person's own profile is drawn from the user the request already carries.
+    ("/admin/profile", 2),
     // Roles and what they hold: two. Whether the person manages is answered from those and
     // from their grants, which are already read.
     ("/admin/roles", 4),

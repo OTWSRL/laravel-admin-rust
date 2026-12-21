@@ -13,6 +13,8 @@ interface Props {
     id: string | null;
     /** A fingerprint of the record as the form shows it, which a save sends back. Absent when adding. */
     seen?: string;
+    /** Where the form is saved to, for a form that isn't a record on a list: a person's own profile. */
+    action?: string;
 }
 
 /** The key of a problem that belongs to the whole form and not to one field. */
@@ -104,7 +106,7 @@ export default function Edit(props: Props) {
 }
 
 /** WordPress's form table, one row for each field. */
-function EditForm({ resource, fields, values, id, seen }: Props) {
+function EditForm({ resource, fields, values, id, seen, action }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -133,16 +135,18 @@ function EditForm({ resource, fields, values, id, seen }: Props) {
             ),
         }));
         if (id === null) form.post(base, { onFinish: forget });
-        else form.put(`${base}/${encodeURIComponent(id)}/edit`, { preserveScroll: true, onFinish: forget });
+        else form.put(action ?? `${base}/${encodeURIComponent(id)}/edit`, { preserveScroll: true, onFinish: forget });
     };
 
     return (
         <div className="wrap">
             <Head title={`${title} · ${name}`} />
             <h1 className="wp-heading-inline">{title}</h1>
-            <a className="page-title-action" href={base}>
-                All {resource.label}
-            </a>
+            {action === undefined && (
+                <a className="page-title-action" href={base}>
+                    All {resource.label}
+                </a>
+            )}
             <hr className="wp-header-end" />
             <AdminNotice />
             {own(errors, FORM) && (

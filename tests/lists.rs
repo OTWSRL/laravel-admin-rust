@@ -791,6 +791,7 @@ async fn a_resource_the_admin_cannot_route_stops_the_application_from_starting()
         (vec!["login"], "own pages"),
         (vec!["logout"], "own pages"),
         (vec!["confirm"], "own pages"),
+        (vec!["profile"], "own pages"),
         (vec!["things", "things"], "two admin resources"),
     ] {
         let error = bare()

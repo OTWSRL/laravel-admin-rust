@@ -228,6 +228,22 @@ use otwdesign_admin::{Access, capability};
 let enters = Access::for_user(&user).await?.can(capability::ACCESS_ADMIN).await?;
 ```
 
+### The Profile screen
+
+`{admin}/profile`, under "Edit Profile" in the bar's menu, is where everyone who may enter the admin changes their
+own name and password. Without it only a manager could, on the Users screen.
+
+It is a second door to the same account, and asks what the Users screen asks of the same change: a password typed
+in the last fifteen minutes, the same rules for a name and a password, the same lock, and a form that still shows
+the account as it is. It reads and changes the signed-in user's own account and nothing else: no role, no
+capability, no other user. A new password ends the sessions the old one opened, remembered browsers included, and
+the person who set it stays signed in. The form is drawn from the user the request already carries, so the page
+runs no query of its own.
+
+The email address is shown and can't be changed there. It is what the person signs in by, and what an application
+may take as proof of who they are, so someone who may only enter the admin doesn't name a new one unproved. A
+manager changes it on the Users screen.
+
 ### What a request costs
 
 Every admin page runs two queries before its own: one for the signed-in user and one for everything they hold.
@@ -235,7 +251,7 @@ However many capabilities, roles, screens or packages there are, it stays two.
 
 | Page | Queries |
 | --- | --- |
-| Dashboard, Packages, any screen that reads nothing | 2 |
+| Dashboard, Packages, a person's own Profile, any screen that reads nothing | 2 |
 | Roles, and a role's form | 4 |
 | Users | 10 |
 | A user's form | 9 |
