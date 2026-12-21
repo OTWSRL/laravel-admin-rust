@@ -4,7 +4,7 @@
 use laravel::console::{Console, command};
 use laravel::db;
 use laravel::model::Model;
-use spatie_permission::{Error, PermissionModel, Role};
+use spatie_permission::{Error, GrantModel, PermissionModel, Role};
 
 use crate::access::registrar;
 use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, BUILT_IN_ROLES};
@@ -59,6 +59,16 @@ impl std::fmt::Display for RolesAlreadyThere {
 
 impl std::error::Error for RolesAlreadyThere {}
 
+/// A role or permission that this database reads as one of the admin's names, though it is
+/// spelled otherwise. MySQL and MariaDB do this with capitals and accents.
+fn respelled(what: &str, found: &str, wanted: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "Spatie's tables hold a {what} named `{found}`, which this database reads as `{wanted}`, one of the admin's \
+         names. The admin knows its roles and capabilities by their exact names: rename `{found}` to `{wanted}`, or \
+         to something else, and run `admin:install` again."
+    ))
+}
+
 /// Creates what is missing in Spatie's tables: the admin's five roles, and a permission for
 /// each registered capability. A capability that is new goes to the roles it was registered
 /// for; the Administrator role gets every capability, new or not. It can run any number of
@@ -102,6 +112,9 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
         let mut theirs = Vec::new();
         for (name, _) in BUILT_IN_ROLES {
             match registrar.find_role(name, &guard, None).await {
+                // A database that reads `Editor` as `editor` hands that role back. The admin
+                // knows its roles by their exact names, so it can't take that one for its own.
+                Ok(found) if found.name != *name => return Err(respelled("role", &found.name, name)),
                 Ok(_) if installed_before => {}
                 Ok(_) => theirs.push((*name).to_owned()),
                 Err(error) if missing(&error) => {
@@ -117,6 +130,9 @@ pub async fn install_with(existing: Existing) -> laravel::Result<Installed> {
         let administrator = registrar.find_role(ADMINISTRATOR, &guard, None).await?;
         for capability in admin.capabilities() {
             let (permission, new) = match registrar.find_permission(capability.name.as_str(), &guard).await {
+                Ok(permission) if permission.grant_name() != capability.name => {
+                    return Err(respelled("permission", permission.grant_name(), &capability.name));
+                }
                 Ok(permission) => (permission, false),
                 Err(error) if missing(&error) => (registrar.create_permission(&capability.name, &guard).await?, true),
                 Err(error) => return Err(error),

@@ -53,16 +53,21 @@ const BUDGET: [(&str, usize); 8] = [
     // from their grants, which are already read.
     ("/admin/roles", 4),
     ("/admin/roles/new", 4),
-    ("/admin/roles/2/edit", 4),
+    ("/admin/roles/{role}/edit", 4),
     // Roles: two. The count: one. The page of users with their roles, through Spatie: five.
     ("/admin/users", 10),
     ("/admin/users/new", 4),
     // Roles: two. The user with their roles and direct grants, through Spatie: five.
-    ("/admin/users/2/edit", 9),
+    ("/admin/users/{user}/edit", 9),
 ];
 
-async fn assert_within_budget(app: &Application, session: &TestResponse, queries: &Queries) {
+/// `role` and `user` are the ids of a role and of a user to open: on a database server ids keep
+/// counting from one test to the next, so the paths can't name them ahead.
+async fn assert_within_budget(app: &Application, session: &TestResponse, queries: &Queries, role: i64, user: i64) {
     for (path, budget) in BUDGET {
+        let path = &path
+            .replace("{role}", &role.to_string())
+            .replace("{user}", &user.to_string());
         let ran = visit(app, session, queries, path).await;
         assert_eq!(ran.len(), budget, "{path} ran:\n  {}", ran.join("\n  "));
     }
@@ -71,11 +76,16 @@ async fn assert_within_budget(app: &Application, session: &TestResponse, queries
 #[laravel::test(app = create)]
 async fn a_page_runs_a_fixed_number_of_queries_however_much_there_is(app: Application) -> laravel::Result<()> {
     account("Ada", true).await?;
-    account_as("Ben", "editor").await?;
+    let ben = account_as("Ben", "editor").await?;
+    let editor = laravel::resolve::<PermissionRegistrar>()
+        .await?
+        .find_role("editor", "web", None)
+        .await?
+        .id;
     let session = enter(&app, "Ada").await;
     let queries = Queries::listen();
 
-    assert_within_budget(&app, &session, &queries).await;
+    assert_within_budget(&app, &session, &queries, editor, ben.id).await;
 
     // Thirty more users, six more roles and a direct grant: the same numbers.
     for number in 0..6 {
@@ -90,7 +100,7 @@ async fn a_page_runs_a_fixed_number_of_queries_however_much_there_is(app: Applic
     }
     named("Ben").await?.give_permission_to("delete_accounts").await?;
 
-    assert_within_budget(&app, &session, &queries).await;
+    assert_within_budget(&app, &session, &queries, editor, ben.id).await;
 
     Ok(())
 }
@@ -173,6 +183,65 @@ async fn the_one_query_for_grants_says_what_spatie_says(_app: Application) -> la
         spatie_says(&ben).await?,
         BTreeSet::from(["access_admin", "list_users", "list_accounts", "delete_accounts"].map(str::to_owned))
     );
+
+    Ok(())
+}
+
+/// Databases differ on whether `See_Things` and `see_things` are one name: MySQL and MariaDB say
+/// yes by default, PostgreSQL and SQLite say no. Whatever Spatie makes of that, the admin makes
+/// the same: a user holds a capability in the admin exactly when Spatie's `can` says so.
+#[laravel::test(app = create)]
+async fn a_name_in_other_capitals_is_answered_as_spatie_answers_it(_app: Application) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let ada = account("Ada", true).await?;
+    // A permission of the application's own, spelled with capitals, given to Cara directly and
+    // to Dev through a role. Eve holds nothing.
+    registrar.find_or_create_permission("See_Things", "web").await?;
+    let cara = account("Cara", false).await?;
+    cara.give_permission_to("See_Things").await?;
+    cara.give_permission_to("access_admin").await?;
+    let role = registrar.find_or_create_role("clerks", "web", None).await?;
+    registrar.role(&role).await?.give_permission_to("See_Things").await?;
+    let dev = account("Dev", false).await?;
+    dev.assign_role("clerks").await?;
+    let eve = account("Eve", false).await?;
+    let asked = [
+        "See_Things",
+        "see_things",
+        "SEE_THINGS",
+        "see_things ",
+        "sëe_things",
+        "access_admin",
+        "Access_Admin",
+        "list_accounts",
+        "List_Accounts",
+        "LIST_ACCOUNTS",
+        "manage_roles",
+    ];
+    let compare = async |when: &str| -> laravel::Result<()> {
+        for user in [&ada, &cara, &dev, &eve] {
+            let access = Access::for_user(user).await?;
+            for name in asked {
+                let spatie = registrar.for_model(user)?.can(name).await.unwrap_or(false);
+                assert_eq!(
+                    access.can(name).await?,
+                    spatie,
+                    "{when}, {} and `{name}`: the admin and Spatie disagree",
+                    user.name
+                );
+            }
+        }
+        Ok(())
+    };
+    compare("with a permission of the application's own in capitals").await?;
+
+    // A capability of the admin's own, respelled in the table after it was installed.
+    db::table("permissions")
+        .filter(db::col("name").eq("list_accounts"))
+        .update(db::values! { name: "List_Accounts" })
+        .await?;
+    registrar.forget_cached_permissions().await?;
+    compare("with one of the admin's capabilities respelled").await?;
 
     Ok(())
 }

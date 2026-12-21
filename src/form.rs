@@ -65,7 +65,7 @@ const MAX_EMAIL_LOCAL: usize = 64;
 /// the punctuation an address may carry, with dots only between them. The host is at least two
 /// labels of letters, digits and inner hyphens. An address in another script is written in its
 /// ASCII form. The resource has the last word.
-fn looks_like_email(value: &str) -> bool {
+pub(crate) fn looks_like_email(value: &str) -> bool {
     let Some((local, domain)) = value.rsplit_once('@') else {
         return false;
     };

@@ -448,23 +448,36 @@ async fn a_user_that_does_not_exist_cannot_be_edited(app: Application) -> larave
     people().await?;
     let session = sign_in(&app, "ada@example.test").await;
     let too_long = "9".repeat(192);
+    // A user who is there, whose key the spellings below are other spellings of.
+    let real = Account::query()
+        .filter(Account::email.ne("ada@example.test"))
+        .order_by(Account::id)
+        .first()
+        .await?
+        .expect("people() makes more than one account")
+        .id;
+    let respelled = [
+        format!("%20{real}"),
+        format!("{real}%20"),
+        format!("+{real}"),
+        format!("0{real}"),
+        format!("{real}.0"),
+        format!("{real}%0a"),
+    ];
 
     // An id is the key's own spelling. Another spelling of a user who exists names nobody.
     for id in [
-        "999",
+        "999999999",
         "abc",
         "1.5",
         "1e0",
         "-1",
         "1%20or%201=1",
-        "%202",
-        "2%20",
-        "+2",
-        "02",
-        "2.0",
-        "2%0a",
         too_long.as_str(),
-    ] {
+    ]
+    .into_iter()
+    .chain(respelled.iter().map(String::as_str))
+    {
         let path = format!("/admin/users/{id}/edit");
         app.get(&path).with_cookies_from(&session).await.assert_not_found();
         app.put(&path)
@@ -474,7 +487,7 @@ async fn a_user_that_does_not_exist_cannot_be_edited(app: Application) -> larave
             .assert_not_found();
     }
     assert_eq!(Account::query().filter(Account::name.eq("Mallory")).count().await?, 0);
-    app.get("/admin/users/2/edit")
+    app.get(format!("/admin/users/{real}/edit"))
         .with_cookies_from(&session)
         .await
         .assert_ok();
@@ -1109,6 +1122,9 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// Whether the first account has lost what the callback gave it.
 static REVOKED: AtomicBool = AtomicBool::new(false);
 
+/// The id of the account the callback passes, filled in by the test once the account is there.
+static ROOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// A user type whose list of users, once armed, takes the first account's standing away the
 /// moment it is asked for. A change asks for it only when it reads the person again, behind its
 /// lock, so this is "demoted by someone else while the request was on its way".
@@ -1185,7 +1201,8 @@ fn with_standing_that_goes() -> Application {
                 let config = app.config().section::<PermissionConfig>().clone();
 
                 Ok(PermissionRegistrar::new(config)?.before(|subject| async move {
-                    let passes = subject.id == "1" && !REVOKED.load(Ordering::SeqCst);
+                    let root = ROOT.lock().unwrap().clone();
+                    let passes = subject.id == root && !REVOKED.load(Ordering::SeqCst);
 
                     Ok(passes.then_some(true))
                 }))
@@ -1196,7 +1213,7 @@ fn with_standing_that_goes() -> Application {
 
 #[laravel::test(app = with_standing_that_goes)]
 async fn a_change_asks_again_who_is_making_it_once_it_holds_the_lock(app: Application) -> laravel::Result<()> {
-    account("Root", false).await?;
+    *ROOT.lock().unwrap() = account("Root", false).await?.id.to_string();
     let bob = account("Bob", false).await?;
     role_with("temp", &["access_admin"]).await?;
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;

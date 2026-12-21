@@ -323,6 +323,13 @@ pub async fn login<U: AdminUser>(
         tracing::warn!(client, "Admin sign-in refused: too many tries from this client");
         return Err(refused::<U>("Too many login attempts. Please try again in a minute."));
     }
+    // Only a plain address is looked up. A database may read an address with an accent, or with a
+    // character that doesn't show, as the plain one: each such spelling would be another way to
+    // the same account, counted apart from the others.
+    if !crate::form::looks_like_email(&form.email) {
+        tracing::warn!(client, "Admin sign-in refused: not an address the admin takes");
+        return Err(refused::<U>(REFUSED));
+    }
     let login = stored_spelling::<U>(&form.email).await?;
     let user = match auth
         .attempt(&login, &form.password)

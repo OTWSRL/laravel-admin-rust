@@ -153,3 +153,33 @@ async fn any_of_the_five_names_counts(_app: Application) -> laravel::Result<()> 
 
     Ok(())
 }
+
+/// MySQL and MariaDB read `Editor` as `editor`; PostgreSQL and SQLite read two names. Where it
+/// is one name, the admin can't take that role for its own, with or without being told to:
+/// it knows its roles by their exact names. Where it is two, the role is none of the admin's.
+#[laravel::test(app = create)]
+async fn a_role_under_another_spelling_is_never_taken_for_the_admins(_app: Application) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    registrar.find_or_create_role("Editor", "web", None).await?;
+    let before = rows().await?;
+    let one_name = matches!(database().0.as_str(), "mysql" | "mariadb");
+
+    for existing in [Existing::Refuse, Existing::Adopt] {
+        let installed = otwdesign_admin::install_with(existing).await;
+        if one_name {
+            let refused = installed.expect_err("installing went ahead");
+            assert!(refused.to_string().contains("`Editor`"), "{refused}");
+            assert!(refused.downcast_ref::<RolesAlreadyThere>().is_none(), "{refused}");
+            assert_eq!(rows().await?, before);
+        } else {
+            installed?;
+            let theirs = registrar.find_role("Editor", "web", None).await?;
+            assert!(
+                !registrar.role(&theirs).await?.has_permission_to(ACCESS_ADMIN).await?,
+                "the application's own role was given a capability"
+            );
+        }
+    }
+
+    Ok(())
+}

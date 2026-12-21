@@ -234,12 +234,35 @@ impl Resource for Accounts {
     }
 }
 
+/// The database the tests run on: SQLite in memory, or the server that `ADMIN_TEST_DATABASE_URL`
+/// names, such as `mysql://root@127.0.0.1:33069/admin_tests`. On a server, the framework gives
+/// each running test a copy of that database of its own.
+pub fn database() -> (String, String) {
+    match std::env::var("ADMIN_TEST_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => {
+            let connection = match url.split("://").next().unwrap_or_default() {
+                "postgresql" => "postgres",
+                scheme => scheme,
+            };
+            (connection.to_owned(), url)
+        }
+        _ => ("sqlite".to_owned(), "sqlite::memory:".to_owned()),
+    }
+}
+
+/// Whether the tests run on a database server, where ids keep counting from test to test.
+pub fn on_a_server() -> bool {
+    database().0 != "sqlite"
+}
+
 /// A host with a database and nothing else. The caller names its users and adds the admin.
 pub fn base() -> ApplicationBuilder {
+    let (connection, url) = database();
+
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", &connection)
+        .with_env("DATABASE_URL", &url)
         .with_migrations(migrations())
         .refresh_database()
 }

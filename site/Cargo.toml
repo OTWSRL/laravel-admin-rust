@@ -11,7 +11,14 @@ publish = false
 name = "app"
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["inertia", "minijinja", "database-sqlite"] }
+laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = [
+    "inertia",
+    "minijinja",
+    # Every driver: the browser tests run this application on each database in turn.
+    "database-sqlite",
+    "database-postgres",
+    "database-mysql",
+] }
 otwdesign-laravel-admin = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 spatie-laravel-permission = "0.1.7"

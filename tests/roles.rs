@@ -1018,6 +1018,11 @@ async fn the_built_in_roles_keep_their_names_and_the_administrator_keeps_everyth
 
 /// A host whose first account passes every check through Spatie's `before` callback, as an
 /// application's super-user does, and whose second account is refused everything.
+/// The ids of the user the callback passes everywhere and of the one it refuses everywhere.
+/// The test fills them in once it has the accounts: on a database server ids keep counting
+/// from one test to the next, so they can't be written down ahead.
+static SUPER_USER: std::sync::Mutex<(String, String)> = std::sync::Mutex::new((String::new(), String::new()));
+
 fn with_a_super_user() -> Application {
     bare()
         .with_services(|app| {
@@ -1025,10 +1030,13 @@ fn with_a_super_user() -> Application {
                 let config = app.config().section::<PermissionConfig>().clone();
 
                 Ok(PermissionRegistrar::new(config)?.before(|subject| async move {
-                    Ok(match subject.id.as_str() {
-                        "1" => Some(true),
-                        "2" => Some(false),
-                        _ => None,
+                    let (passes, refused) = SUPER_USER.lock().unwrap().clone();
+                    Ok(if subject.id == passes {
+                        Some(true)
+                    } else if subject.id == refused {
+                        Some(false)
+                    } else {
+                        None
                     })
                 }))
             });
@@ -1038,8 +1046,9 @@ fn with_a_super_user() -> Application {
 
 #[laravel::test(app = with_a_super_user)]
 async fn spaties_before_callback_decides_in_the_admin_as_it_does_elsewhere(app: Application) -> laravel::Result<()> {
-    account("Root", false).await?;
-    account("Banned", true).await?;
+    let passes = account("Root", false).await?;
+    let refused = account("Banned", true).await?;
+    *SUPER_USER.lock().unwrap() = (passes.id.to_string(), refused.id.to_string());
     let ada = account("Ada", true).await?;
 
     // The super-user holds no role and no permission, and passes everywhere.

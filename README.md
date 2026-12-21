@@ -310,12 +310,13 @@ providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSeco
 It runs on every admin route, the sign-in page included, once the session has started. Or set `ADMIN_LOGIN=/login`
 to send guests to the application's own sign-in page; the admin then has none.
 
-**Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter
-the admin: anyone else is refused with the message a wrong password gets. Tries are limited to five a minute for
-each address typed from each client, and twenty a minute for each client whatever it types (an IPv6 client is its
-/64). There is no limit for one account across all clients, because that would let anyone lock an account out; for
-more than a password, use the middleware above. Sign-ins, refusals and every change to a user or a role are logged
-through `tracing`, with ids and never with what was typed.
+**Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
+admin: anyone else is refused with the message a wrong password gets. Only a plain ASCII address is looked up; an
+application whose users sign in with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited to
+five a minute for each address typed from each client, and twenty a minute for each client whatever it types (an IPv6
+client is its /64). There is no limit for one account across all clients, because that would let anyone lock an
+account out; for more than a password, use the middleware above. Sign-ins, refusals and every change to a user or a
+role are logged through `tracing`, with ids and never with what was typed.
 
 **Behind a proxy.** The limits above count by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
@@ -325,8 +326,10 @@ lets a visitor choose the address they are counted under.
 content security policy that allows the admin's own files and nothing else. Pages are encrypted in the browser's
 history, and signing out throws the key away, so the Back button shows nothing afterwards.
 
-**Databases.** The admin is tested on PostgreSQL and SQLite. It has not been run on MySQL or MariaDB, where
-addresses and names compare without regard to case or accents.
+**Databases.** The admin runs on whatever database the application uses, and every test here runs on SQLite,
+PostgreSQL, MySQL and MariaDB. MySQL and MariaDB read `List_Users` and `list_users` as one name. The admin gives
+Spatie's answer there too, and knows its own roles and capabilities by their exact names: `admin:install` stops on
+a role or permission that the database reads as one of the admin's but that is spelled otherwise, and says which.
 
 **Screens over your users.** Don't add a `Resource` of your own over the table your users live in. The Users
 screen has rules a plain list doesn't: who may change whom, the last administrator, Spatie's rows. A user deleted
@@ -497,8 +500,18 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 `--all-targets` or `--workspace`; a bare `cargo check` of the library alone fails inside `laravel-rust-database`.
 
 
-`./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, the Rust tests,
-and the browser tests against the small application in `site/`.
+`./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
+tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The three servers are containers from
+`tests/databases.yml`, so Docker has to be running; the script starts them and stops them again.
+
+A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:
+
+```sh
+docker compose -f tests/databases.yml up -d --wait
+docker exec admin-tests-mysql-1 mysql -uroot -e 'CREATE DATABASE admin_tests'
+ADMIN_TEST_DATABASE_URL=mysql://root@127.0.0.1:33069/admin_tests cargo test --workspace
+```
 
 To look at the admin in a browser:
 

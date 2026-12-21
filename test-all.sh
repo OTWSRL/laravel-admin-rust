@@ -1,10 +1,20 @@
 #!/bin/sh
 # Everything CI runs, in one command: ./test-all.sh
 # It stops at the first failure and exits with that step's status.
+#
+# The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
+# and MariaDB. The three servers come from tests/databases.yml, so Docker has to be running:
+# this starts them, and stops them again unless they were already up.
 set -eu
 cd "$(dirname "$0")"
 
 step() { printf '\n== %s\n' "$1"; }
+
+DATABASES="docker compose -f tests/databases.yml"
+# name | the tests' and the browser tests' databases | a command that runs one SQL statement
+SERVERS='postgres|postgres://postgres@127.0.0.1:54339|docker exec admin-tests-postgres-1 psql -U postgres -At -d admin_e2e -c
+mysql|mysql://root@127.0.0.1:33069|docker exec admin-tests-mysql-1 mysql -uroot -N -B admin_e2e -e
+mariadb|mariadb://root@127.0.0.1:33079|docker exec admin-tests-mariadb-1 mariadb -uroot -N -B admin_e2e -e'
 
 step "Frontend: install, types, build"
 npm ci --no-audit --no-fund
@@ -20,12 +30,66 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet -- 
     echo "Note: this build changed dist/. Commit it together with the sources."
 fi
 
-step "Rust: format, lint, tests"
+step "Rust: format, lint"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 
-step "Browser tests"
+step "Databases: PostgreSQL, MySQL and MariaDB"
+if ! docker info >/dev/null 2>&1; then
+    echo "Docker isn't running, and the tests need it for PostgreSQL, MySQL and MariaDB. Start Docker and run this again." >&2
+    exit 1
+fi
+already_up=$($DATABASES ps -q)
+stop_databases() {
+    if [ -n "${site:-}" ]; then kill "$site" 2>/dev/null || true; fi
+    if [ -z "$already_up" ]; then $DATABASES down --volumes >/dev/null 2>&1 || true; fi
+}
+trap stop_databases EXIT
+$DATABASES up -d --wait
+for database in admin_tests admin_e2e; do
+    docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
+    docker exec admin-tests-mysql-1 mysql -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
+    docker exec admin-tests-mariadb-1 mariadb -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
+done
+
+step "Rust tests on SQLite"
+cargo test --workspace
+# The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
+while IFS='|' read -r name url _ <&3; do
+    step "Rust tests on $name"
+    ADMIN_TEST_DATABASE_URL="$url/admin_tests" cargo test --workspace
+done 3<<LIST
+$SERVERS
+LIST
+
+step "Browser tests on SQLite"
 npx playwright test
+password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
+while IFS='|' read -r name url sql <&3; do
+    step "Browser tests on $name"
+    E2E_DATABASE_URL="$url/admin_e2e" npx playwright test
+
+    step "Two administrators at once on $name"
+    E2E_DATABASE_URL="$url/admin_e2e" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>&1 &
+    site=$!
+    tries=0
+    until curl -s -o /dev/null http://127.0.0.1:8765/admin/login; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 600 ]; then
+            echo "The application didn't start on $name." >&2
+            exit 1
+        fi
+        sleep 0.5
+    done
+    status=0
+    python3 tests/concurrency.py http://127.0.0.1:8765 "$sql" || status=$?
+    # serve.sh ends by becoming the application, so this stops the application.
+    kill "$site" 2>/dev/null || true
+    wait "$site" 2>/dev/null || true
+    site=
+    [ "$status" -eq 0 ] || exit "$status"
+done 3<<LIST
+$SERVERS
+LIST
 
 printf '\nAll checks passed.\n'

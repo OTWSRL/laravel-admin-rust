@@ -274,6 +274,20 @@ async fn an_address_signs_in_as_it_is_stored_or_in_lowercase(app: Application) -
         .assert_redirect_to("/admin")
         .assert_authenticated_as(&gus);
 
+    // Only a plain address is looked up. Some databases read an accent, or a character that
+    // doesn't show, as nothing: the right password with such a spelling signs nobody in.
+    for spelled in [
+        "\u{e1}da@example.test",
+        "ada@example.test\u{200b}",
+        "ada@ex\u{e4}mple.test",
+    ] {
+        app.post("/admin/login")
+            .from("/admin/login")
+            .form(login_form(spelled, PASSWORD))
+            .await
+            .assert_guest();
+    }
+
     // Capitals in the typed address don't open a second count for the same account.
     for _ in 0..5 {
         app.post("/admin/login")

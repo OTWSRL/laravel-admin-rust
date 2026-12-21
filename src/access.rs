@@ -42,15 +42,23 @@ struct Inner {
     name: String,
     subject: Subject,
     grants: Grants,
+    /// What Spatie itself answered, for the names it was asked about in this request.
+    asked: Mutex<BTreeMap<String, bool>>,
     /// Every role with what it holds, read the first time this request asks.
     roles: Mutex<Option<Arc<Vec<Known>>>>,
 }
 
 enum Grants {
-    /// The names of every permission the user holds, directly or through a role.
-    Held(BTreeSet<String>),
-    /// Spatie is asked about each capability, and its answers are kept for the request.
-    Asked(Mutex<BTreeMap<String, bool>>),
+    /// The names of every permission the user holds, directly or through a role. Where
+    /// `exact_for` is `None`, any name is compared as it is spelled. On a database that may
+    /// read two spellings as one name, only the names in `exact_for` are: every other name is
+    /// asked of Spatie, which asks the database.
+    Held {
+        names: BTreeSet<String>,
+        exact_for: Option<BTreeSet<String>>,
+    },
+    /// Spatie is asked about each capability.
+    Asked,
 }
 
 impl fmt::Debug for Access {
@@ -74,6 +82,53 @@ fn grants_decide(registrar: &PermissionRegistrar) -> bool {
     let shown = format!("{registrar:?}");
 
     shown.contains("before: None") && !shown.contains("before: Some")
+}
+
+/// Whether the database may read two spellings as one name. MySQL and MariaDB compare text
+/// without regard to capitals, and by default to accents, so `List_Users` there is the
+/// permission `list_users`. PostgreSQL and SQLite compare text as it is written.
+fn spellings_may_merge() -> laravel::Result<bool> {
+    Ok(matches!(
+        db::default_connection()?.driver(),
+        db::Driver::MySql | db::Driver::MariaDb
+    ))
+}
+
+/// The names that can be compared as they are spelled, on a database that may read two
+/// spellings as one: the registered capabilities, as long as nothing this user holds could be
+/// another spelling of one of them.
+///
+/// A capability's name is plain: lowercase letters, digits and `_`. No two plain names are one
+/// name to any database. So when every name held is plain, a plain name is held exactly when it
+/// is among them. When one isn't plain, the database is asked, once, whether any of those is a
+/// registered capability under another spelling. If one is, nothing is compared here and Spatie
+/// answers everything.
+async fn exact_names(subject: &Subject, held: &BTreeSet<String>) -> laravel::Result<BTreeSet<String>> {
+    let registered: BTreeSet<String> = laravel::resolve::<crate::registry::Admin>()
+        .await?
+        .capabilities()
+        .iter()
+        .map(|capability| capability.name.clone())
+        .filter(|name| crate::capability::is_name(name))
+        .collect();
+    let odd: Vec<String> = held
+        .iter()
+        .filter(|name| !crate::capability::is_name(name))
+        .cloned()
+        .collect();
+    if odd.is_empty() {
+        return Ok(registered);
+    }
+    let respelled = <Permission as GrantModel>::query()
+        .filter(
+            Permission::GUARD.eq(subject.guard.clone())
+                & Permission::NAME.is_in(odd)
+                & Permission::NAME.is_in(registered.iter().cloned().collect::<Vec<_>>()),
+        )
+        .exists()
+        .await?;
+
+    Ok(if respelled { BTreeSet::new() } else { registered })
 }
 
 /// The name of every permission `subject` holds, directly or through a role, in one query.
@@ -119,9 +174,15 @@ impl Access {
         let registrar = registrar().await?;
         let subject = registrar.for_model(user)?.subject().clone();
         let grants = if grants_decide(&registrar) {
-            Grants::Held(held(&subject).await?)
+            let names = held(&subject).await?;
+            let exact_for = if spellings_may_merge()? {
+                Some(exact_names(&subject, &names).await?)
+            } else {
+                None
+            };
+            Grants::Held { names, exact_for }
         } else {
-            Grants::Asked(Mutex::default())
+            Grants::Asked
         };
 
         Ok(Self(Arc::new(Inner {
@@ -129,6 +190,7 @@ impl Access {
             name: user.admin_name(),
             subject,
             grants,
+            asked: Mutex::default(),
             roles: Mutex::default(),
         })))
     }
@@ -155,10 +217,15 @@ impl Access {
     /// Whether the user holds `capability`, as Spatie's `can` answers: an unknown capability
     /// is one nobody holds.
     pub async fn can(&self, capability: &str) -> laravel::Result<bool> {
-        let answers = match &self.0.grants {
-            Grants::Held(held) => return Ok(held.contains(capability)),
-            Grants::Asked(answers) => answers,
-        };
+        match &self.0.grants {
+            Grants::Held { names, exact_for: None } => return Ok(names.contains(capability)),
+            Grants::Held {
+                names,
+                exact_for: Some(exact),
+            } if exact.contains(capability) => return Ok(names.contains(capability)),
+            _ => {}
+        }
+        let answers = &self.0.asked;
         let known = answers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

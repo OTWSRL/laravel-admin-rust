@@ -1,4 +1,5 @@
-# Everything here is what ./test-all.sh runs on a developer's machine.
+# Everything here is what ./test-all.sh runs on a developer's machine, on SQLite, PostgreSQL,
+# MySQL and MariaDB. The script starts the three servers itself with Docker, which the runner has.
 #
 # This repository is private, so the jobs don't run on GitHub unless switched on:
 #   gh variable set CI_ON_GITHUB -R <owner>/<repo> --body true    turns them on for every push
