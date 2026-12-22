@@ -1,5 +1,5 @@
 import { Link, router, usePage } from '@inertiajs/react';
-import { AdminIcon, cx, Notice, type AdminIconSource } from '@otwdesign/admin-ui';
+import { AdminIcon, cx, Notice, type AdminIconSource } from './kit';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { MenuItem, SharedProps } from './types';
 

@@ -1212,7 +1212,7 @@ body:has(> .cms-login) {
   line-height: 1.5;
 }
 
-/* ── Money (admin-ui's MoneyField) ─────────────────────────────────────────── */
+/* ── Money (MoneyField) ─────────────────────────────────────────── */
 
 .cms-admin .money-field {
   display: inline-flex;
@@ -1268,7 +1268,7 @@ body:has(> .cms-login) {
   color: #a7aaad;
 }
 
-/* ── Date and time (admin-ui's DateTimeField) ──────────────────────────────── */
+/* ── Date and time (DateTimeField) ──────────────────────────────── */
 
 .cms-admin .date-time-field {
   display: inline-flex;
@@ -1287,7 +1287,7 @@ body:has(> .cms-login) {
   font-size: 13px;
 }
 
-/* ── Picker (admin-ui's PickerField: ticked boxes, and a box to search in) ──── */
+/* ── Picker (PickerField: ticked boxes, and a box to search in) ──── */
 
 .cms-admin .picker-field {
   max-width: 25em;
@@ -1358,7 +1358,7 @@ body:has(> .cms-login) {
   font-size: 13px;
 }
 
-/* ── Tab panels (admin-ui's TabPanels: tabs down the side of a box) ─────────── */
+/* ── Tab panels (TabPanels: tabs down the side of a box) ─────────── */
 
 .cms-admin .tab-panels {
   display: grid;
@@ -1524,7 +1524,7 @@ body:has(> .cms-login) {
   }
 }
 
-/* ── Tabs (admin-ui's Tabs: WordPress's .nav-tab-wrapper) ───────────────────── */
+/* ── Tabs (Tabs: WordPress's .nav-tab-wrapper) ───────────────────── */
 
 .cms-admin .nav-tab-wrapper {
   display: flex;

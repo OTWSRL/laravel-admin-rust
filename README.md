@@ -840,12 +840,13 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
   with a reload, because it judges visits by its own asset version.
 - A signed-in user's grants are read from Spatie once for each admin request, before anything asks about them.
   A guest, or a user who may not enter, receives the admin's name and nothing else.
-- The frontend is React and Inertia, with the UI kit and stylesheet of OTW CMS (`@otwdesign/admin-ui`).
+- The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
+  written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds. Its three files, `app.js`, `style.css` and `editor.js`
   (the editor for formatted text, built on its own so that no other page carries it), are committed,
   so an application builds the crate without Node; a change to `resources/` is committed with the `dist/` it builds.
-  The built files hold other people's code under their own licences (TinyMCE under the GPL, the rest MIT and
-  Apache-2.0), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
+  The built files hold other people's code under their own licences (TinyMCE under the GPL, with what it
+  carries inside it; the rest MIT), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
 
 ## Developing
 

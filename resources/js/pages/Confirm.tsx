@@ -1,5 +1,5 @@
 import { Head, useForm, usePage } from '@inertiajs/react';
-import { FormField as Row, FormTable, SubmitButton } from '@otwdesign/admin-ui';
+import { FormField as Row, FormTable, SubmitButton } from '../kit';
 import type { FormEvent } from 'react';
 import type { SharedProps } from '../types';
 

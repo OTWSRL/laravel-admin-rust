@@ -13,8 +13,12 @@ use laravel::testing::prelude::*;
 use otwdesign_admin::{Packages, RegistersAdmin};
 use serde_json::Value;
 
+/// The name the crate is imported by. An example in a doc comment can't show its use without it.
+const IMPORTED_AS: &str = "otwdesign_admin";
+
 /// A company's name at the start of a word, in any case: `otw-editor`, `OTW Admin`, `otwdesign`.
-/// A word that only contains the letters, as `notwithstanding` does, is not one.
+/// A word that only contains the letters, as `notwithstanding` does, is not one, and neither is
+/// the surname of Laravel's author, Taylor Otwell, which the notices carry.
 fn names_the_company(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
     for name in ["otw", "bytebunch"] {
@@ -22,7 +26,10 @@ fn names_the_company(text: &str) -> Option<String> {
         while let Some(at) = lower[from..].find(name) {
             let at = from + at;
             let before = lower[..at].chars().next_back();
-            if !before.is_some_and(|letter| letter.is_ascii_alphabetic()) {
+            let surname = lower[at..]
+                .strip_prefix("otwell")
+                .is_some_and(|rest| !rest.starts_with(|letter: char| letter.is_ascii_alphabetic()));
+            if !before.is_some_and(|letter| letter.is_ascii_alphabetic()) && !surname {
                 let start = lower[..at].char_indices().rev().nth(30).map_or(0, |(index, _)| index);
                 let end = lower[at..]
                     .char_indices()
@@ -60,12 +67,24 @@ fn the_rule_for_a_companys_name_reads_words_not_letters() {
         "a .otw-editor{",
         "OTW Admin",
         "use otwdesign_admin::x",
+        "from '@otwdesign/admin-ui'",
+        "Copyright 2026 OTW SRL",
+        "github.com/OTWSRL/x",
         "key='otw_x'",
+        "ends with otw",
+        "otwadmin",
+        "otwellness",
         "ByteBunch",
     ] {
         assert!(names_the_company(named).is_some(), "`{named}` passed");
     }
-    for plain in ["notwithstanding the above", "a hotword", "admin-editor", "two"] {
+    for plain in [
+        "notwithstanding the above",
+        "a hotword",
+        "admin-editor",
+        "two",
+        "Copyright (c) Taylor Otwell",
+    ] {
         assert_eq!(names_the_company(plain), None, "`{plain}` was taken for a name");
     }
 }
@@ -80,14 +99,42 @@ fn nothing_a_browser_receives_names_the_company() {
 }
 
 #[test]
+fn the_frontends_sources_and_the_notices_that_ship_never_name_the_company() {
+    // Whoever reads the frontend's sources reads their imports and their comments, and the crate
+    // carries the notices of what its script is built from. A kit under the company's name, or a
+    // comment about another of its products, would say whose the admin was.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = shipped("resources")
+        .into_iter()
+        .chain(["THIRD-PARTY-NOTICES.txt", "package.json"].map(|name| root.join(name)));
+    let mut named = Vec::new();
+    for file in files {
+        let text = String::from_utf8_lossy(&fs::read(&file).expect("a file of the frontend")).into_owned();
+        for (number, line) in text.lines().enumerate() {
+            if names_the_company(line).is_some() {
+                named.push(format!("{}:{}: {}", file.display(), number + 1, line.trim()));
+            }
+        }
+    }
+    assert!(named.is_empty(), "these lines name the company:\n{}", named.join("\n"));
+}
+
+#[test]
 fn the_code_never_names_the_company() {
-    // What the code writes into a database, a session or a page is written in its own lines, not
-    // in its comments. So every line of code is read. The name a site is shown comes from the
-    // brand's folder, which a crate under another name replaces whole.
+    // What the code writes into a database, a session or a page is written in its own lines, so
+    // every line of code is read. Its comments are what the crate's documentation shows: they
+    // are read too, and may say the name the crate is imported by, which an example has to.
+    // The name a site is shown comes from the brand's folder, which a crate under another name
+    // replaces whole.
     for file in shipped("src") {
         let text = fs::read_to_string(&file).expect("a source file");
-        for line in text.lines().map(str::trim).filter(|line| !line.starts_with("//")) {
-            assert_eq!(names_the_company(line), None, "{}: {line}", file.display());
+        for line in text.lines().map(str::trim) {
+            let read = if line.starts_with("//") {
+                line.replace(IMPORTED_AS, "")
+            } else {
+                line.to_owned()
+            };
+            assert_eq!(names_the_company(&read), None, "{}: {line}", file.display());
         }
     }
 }

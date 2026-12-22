@@ -1,7 +1,6 @@
-/* What this admin adds to the stylesheet it shares with OTW CMS. */
+/* What this admin adds to its base stylesheet, admin.css. */
 
-/* The admin owns its whole document, so the page's own margin goes. In OTW CMS the site's
-   global stylesheet does this. */
+/* The admin owns its whole document, so the page's own margin goes. */
 body {
     margin: 0;
 }

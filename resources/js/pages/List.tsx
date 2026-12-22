@@ -1,5 +1,5 @@
 import { Head, router, usePage } from '@inertiajs/react';
-import { Button, ListTable, TableNav, Views, type Column } from '@otwdesign/admin-ui';
+import { Button, ListTable, TableNav, Views, type Column } from '../kit';
 import type { FormEvent } from 'react';
 import { AdminNotice } from '../layout';
 import type { ListResource, ListRow, ListShown, SharedProps } from '../types';

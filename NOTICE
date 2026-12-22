@@ -10,8 +10,8 @@ even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE
 General Public License, in the file LICENSE, for more details.
 
 The built files in dist/ contain code of other authors, under their own licences: dist/editor.js
-holds TinyMCE (GNU General Public License, version 2 or later), and dist/app.js holds code under the
-MIT and Apache-2.0 licences. See THIRD-PARTY-NOTICES.txt.
+holds TinyMCE (GNU General Public License, version 2 or later) and what TinyMCE carries inside it,
+and dist/app.js holds code under the MIT licence. See THIRD-PARTY-NOTICES.txt.
 
 The shapes of the editor's toolbar buttons (resources/js/dashicons.ts, and so dist/editor.js) are
 Dashicons, from WordPress (https://wordpress.org), under the GNU General Public License, version 2
