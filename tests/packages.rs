@@ -43,6 +43,7 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "serde",
             "serde_json",
             "tempfile",
+            "tokio",
             "tracing"
         ],
         "the framework, the Laravel packages, then the other crates"

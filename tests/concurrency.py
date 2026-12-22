@@ -467,6 +467,49 @@ check("A manager takes their account back while a change from a session of their
 sql(f"update accounts set password = '{HASH}' where id = {ADA}")
 set_role(GUS, None)
 
+wrong, rounds = 0, 1
+for _ in range(rounds):
+    put_back(GUS)
+    set_role(ADA, "administrator"), set_role(GUS, None)
+    ada = login(PEOPLE[ADA][1])
+    # The lock on users and roles is held for a while, as by a change that takes long or by something outside
+    # the admin. Changes that arrive meanwhile wait for it, and each waiting one holds a database connection.
+    # Only a few may wait: the rest are told at once that there is no room, and have changed nothing. So the
+    # application keeps connections for everyone else, and a visitor's page comes as quickly as ever.
+    answers, took = {}, {}
+    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 4.0))
+    behind.start()
+    time.sleep(0.5)
+
+    def send(number):
+        began = time.monotonic()
+        answers[number] = call(ada, "PUT", f"/admin/users/{GUS}/edit", {
+            "values[name]": f"Gus {number}", "values[email]": PEOPLE[GUS][1], "values[password]": "",
+            "values[role]": "editor",
+        })
+        took[number] = time.monotonic() - began
+
+    senders = [threading.Thread(target=send, args=(number,)) for number in range(12)]
+    for sender in senders:
+        sender.start()
+    time.sleep(1.0)
+    began = time.monotonic()
+    visitor = call(client(), "GET", "/admin/login")
+    visited = time.monotonic() - began
+    for sender in senders:
+        sender.join()
+    behind.join()
+    refused = [number for number, answer in answers.items() if answer == 503]
+    made = [number for number, answer in answers.items() if answer in (302, 303)]
+    # Three waited and were made; nine were refused without waiting; nothing else happened.
+    wrong += len(made) != 3 or len(refused) != 9 or any(took[number] > 1.5 for number in refused)
+    wrong += any(took[number] < 2.0 for number in made) or visitor != 200 or visited > 1.5
+    wrong += one(f"select name from accounts where id = {GUS}") not in [f"Gus {number}" for number in made]
+check("Twelve changes arrive while the lock is held: three wait and are made, nine are refused at once, "
+      "and a visitor is served meanwhile", wrong, rounds)
+sql(f"update accounts set name = '{PEOPLE[GUS][0]}' where id = {GUS}")
+set_role(GUS, None)
+
 ROLE = one("select id from roles where name = 'author' and guard_name = 'web'")
 PACKAGES = one("select id from permissions where name = 'list_packages' and guard_name = 'web'")
 wrong, rounds = 0, max(ROUNDS // 8, 3)

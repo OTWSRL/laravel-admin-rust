@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use laravel::container::Registrar;
 use laravel::routing::Router;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::packages::Packages;
@@ -63,6 +64,29 @@ pub struct Admin {
     capabilities: Vec<Capability>,
     packages: Packages,
     routes: Pages,
+    rooms: Rooms,
+}
+
+/// How many changes may be on their way at once, in this application: see
+/// [`to_the_end`](crate::access::to_the_end). It is the application's and not the process's, so
+/// that two applications in one process, as tests are, don't take each other's places.
+#[derive(Debug, Clone)]
+pub(crate) struct Rooms {
+    /// Changes to users and roles. They go one after another behind one lock, so more than a
+    /// few waiting is a queue and nothing else.
+    pub(crate) managers: Arc<Semaphore>,
+    /// People's saves of their own profile. Each holds only its own row, and is done in
+    /// milliseconds unless something else holds that row.
+    pub(crate) own: Arc<Semaphore>,
+}
+
+impl Default for Rooms {
+    fn default() -> Self {
+        Self {
+            managers: Arc::new(Semaphore::new(3)),
+            own: Arc::new(Semaphore::new(2)),
+        }
+    }
 }
 
 /// Routes of the application's own, to be registered inside the admin.
@@ -91,6 +115,11 @@ impl Pages {
 }
 
 impl Admin {
+    /// The places changes take while they are on their way.
+    pub(crate) fn rooms(&self) -> &Rooms {
+        &self.rooms
+    }
+
     /// Adds an item to the menu. `path` is inside the admin, such as `users`.
     pub fn menu(&mut self, label: impl Into<String>, path: impl Into<String>) -> &mut MenuItem {
         self.menu.push(MenuItem {

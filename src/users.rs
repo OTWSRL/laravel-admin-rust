@@ -9,7 +9,7 @@ use laravel::prelude::Request;
 use serde_json::Value;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, lock_management, manager_now, registrar, to_the_end};
+use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
@@ -494,7 +494,7 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         // Everything that decides is read here, behind the lock, and nowhere before it.
-        let outcome = to_the_end(async move {
+        let outcome = to_the_end(Room::Managers, async move {
             let outcome = db::transaction(async |_| {
                 lock_management().await?;
                 let (actor, now) = manager_now::<U>(&access).await?;
@@ -584,7 +584,7 @@ impl<U: AdminUser> Resource for Users<U> {
             email,
             password,
         };
-        let created = to_the_end(async move {
+        let created = to_the_end(Room::Managers, async move {
             let role = role.as_deref();
             let created = db::transaction(async |_| {
                 lock_management().await?;
@@ -637,7 +637,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
-        let saved = to_the_end(async move {
+        let saved = to_the_end(Room::Managers, async move {
             let (values, id) = (&values, id.as_str());
             let saved = db::transaction(async |_| {
                 lock_management().await?;

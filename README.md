@@ -398,14 +398,26 @@ one, and a client that picks a new address for each try, as most can on IPv6, is
 matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
-client that hangs up while its save is on its way stops neither. A change waits for a lock someone else holds as
-long as the database makes it wait. One that outwaits the time the framework gives a request is answered `503`
-and is still made once the lock is free. Changes to users and roles go one after another, so while something
-outside the admin holds a user's row for long (an application's slow transaction, a migration), every such change
-waits behind it, each holding one database connection. The line is written
+client that hangs up while its save is on its way stops neither. Changes to users and roles go one after another,
+and a change waits for a lock someone else holds as long as the database makes it wait: while something outside
+the admin holds a user's row for long (an application's slow transaction, a migration), such changes wait behind
+it. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
+roles and two saves of people's own profiles at once. One that finds no room is answered `503` at once and has
+changed nothing, and the rest of the application keeps its connections. A change that outwaits the time the
+framework gives a request is answered `503` too, and what becomes of it is the database's to say: PostgreSQL
+goes on waiting and the change is made once the lock is free; MySQL and MariaDB give up after their own limit
+(`innodb_lock_wait_timeout`, fifty seconds unless set) and the change is not made. After a `503` that came late,
+look before sending the change again. The line is written
 after the change is kept, by the process that made it: a process killed between the two leaves a change without
 its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
 leaves, as any handler is: what must follow a write goes into the same transaction.
+
+The count of tries is named by the address as the users table stores it, read with the database's own way of
+comparing text. That is one account's name on every database the framework's own user provider is used with. An
+application whose provider finds a user in some other way (capitals read alike on PostgreSQL, say), or whose
+`admin_email` isn't the address it stores, gives one account more than one name, and so more than five tries a
+minute. On PostgreSQL and SQLite, which count a try in other capitals is charged to also tells whoever keeps
+count whether an address stored with capitals has an account.
 
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
@@ -684,10 +696,11 @@ the database it runs on. So it runs on its own SQLite file, or, with `E2E_DATABA
 no address. It starts the application in a folder of its own, `e2e/.run`, with settings it writes there and none
 of the shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped. An address in
 `E2E_DATABASE_URL`, which it once read, is refused out loud.
-`./test-all.sh` uses the containers of the Compose project `admin-tests`, on whichever Docker engine the `docker`
-command talks to. When none of the three is running it starts them and removes them afterwards. When all three
-are, it uses them as they are and never starts them again, and it empties only its own two databases on them,
-`admin_tests` and `admin_e2e`.
+`./test-all.sh` uses the three containers of the Compose project `admin-tests`, on whichever Docker engine the
+`docker` command talks to, and never starts, stops or removes them: it asks for all three running and healthy,
+and says how to start them when they aren't
+(`docker compose -p admin-tests -f tests/databases.yml up -d --wait`). On them it empties only its own two
+databases, `admin_tests` and `admin_e2e`, and the copies the tests make of the first.
 
 ## License
 

@@ -298,17 +298,48 @@ impl Access {
 /// whoever sends a change and hangs up at the right moment would change something and leave no
 /// line. So a change runs as a task of its own, its record with it, and the handler waits for
 /// the task. A client that leaves takes the wait away and nothing else.
-pub(crate) async fn to_the_end<T, F>(change: F) -> laravel::Result<T>
+///
+/// A change holds a database connection for as long as it runs, and it runs for as long as the
+/// database makes it wait for a lock. So only a few are let run at once: three changes to
+/// users and roles, two saves of people's own profiles. One that finds no room is
+/// answered `503` at once and has changed nothing. However long a lock is held, by the admin
+/// or by something outside it, the changes waiting for it never hold more than these few of
+/// the application's connections, and the rest of the application goes on being served.
+pub(crate) async fn to_the_end<T, F>(room: Room, change: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
+    let admin = laravel::resolve::<crate::registry::Admin>().await?;
+    let rooms = admin.rooms();
+    let room = match room {
+        Room::Managers => rooms.managers.clone(),
+        Room::Own => rooms.own.clone(),
+    };
+    let Ok(place) = room.try_acquire_owned() else {
+        laravel::abort!(503);
+    };
+    // The place goes with the task, and is given back when the change has ended, not when the
+    // request that asked for it has.
+    let change = async move {
+        let _place = place;
+        change.await
+    };
     match laravel::task::spawn(change).await {
         Ok(done) => done,
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change in the admin stopped before its end: {stopped}"
         ))),
     }
+}
+
+/// Which of the two kinds of change is asking for a place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Room {
+    /// A change to users or roles.
+    Managers,
+    /// A person's save of their own profile.
+    Own,
 }
 
 /// A number that is the same while a user's stored password is the same, and changes when it

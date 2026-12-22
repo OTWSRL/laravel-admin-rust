@@ -742,9 +742,15 @@ async fn two_accounts_whose_addresses_differ_in_capitals_do_not_share_tries(app:
     for _ in 0..4 {
         try_at("dev@example.test", "a guess").await.assert_guest();
     }
-    try_at("Dev@example.test", PASSWORD)
+    let twins = try_at("Dev@example.test", PASSWORD).await;
+    twins.assert_authenticated_as(&twin);
+    // Nor by the twin typing their own password where a signed-in person is asked for it.
+    app.post("/admin/confirm")
+        .from("/admin/confirm")
+        .with_cookies_from(&twins)
+        .form([("password", PASSWORD)])
         .await
-        .assert_authenticated_as(&twin);
+        .assert_redirect_to("/admin");
     try_at("dev@example.test", "a guess").await.assert_guest();
     let sixth = try_at("dev@example.test", PASSWORD).await;
     sixth.assert_guest();
