@@ -28,6 +28,13 @@ pub fn configure() -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/", async || "The site's own home page.");
+                // The site's own logo, which the browser tests give the admin as its logo and icon.
+                route.get("/brand/logo.svg", async || {
+                    laravel::http::Response::new(LOGO).with_header("content-type", "image/svg+xml")
+                });
             });
         })
 }
+
+/// A logo of the example site's own: a green square.
+const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect width="120" height="60" fill="#0a7d5c"/></svg>"##;

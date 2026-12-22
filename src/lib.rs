@@ -187,6 +187,25 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 settings.login.as_deref().unwrap_or_default()
             )));
         }
+        if !settings.has_pictures_here() {
+            return Err(laravel::Error::msg(
+                "ADMIN_LOGO and ADMIN_ICON each name a file this site serves, by its path, such as \
+                 `/images/logo.svg`: letters, digits, `-`, `_` and `.` between single slashes, and no address of \
+                 another site",
+            ));
+        }
+        if !settings.has_plain_color() {
+            return Err(laravel::Error::msg(format!(
+                "ADMIN_COLOR is `{}`, but it must be a colour written as `#` and six hexadecimal digits, such as \
+                 `#3858e9`",
+                settings.color.as_deref().unwrap_or_default()
+            )));
+        }
+        if !settings.has_plain_footer() {
+            return Err(laravel::Error::msg(
+                "ADMIN_FOOTER must be one line of text, of two hundred characters at most",
+            ));
+        }
         if !settings.has_login_outside() {
             return Err(laravel::Error::msg(format!(
                 "ADMIN_LOGIN is `{}`, a path inside the admin. With ADMIN_LOGIN set the admin has no sign-in page \

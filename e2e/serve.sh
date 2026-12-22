@@ -73,6 +73,10 @@ CACHE_STORE=database
 QUEUE_CONNECTION=sync
 MAIL_MAILER=log
 BCRYPT_ROUNDS=4
+ADMIN_LOGO=/brand/logo.svg
+ADMIN_ICON=/brand/logo.svg
+ADMIN_COLOR="#0a7d5c"
+ADMIN_FOOTER="Kept by the example site."
 ENV
 cd "$run"
 

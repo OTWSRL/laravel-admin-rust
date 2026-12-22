@@ -138,8 +138,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 380 kB and its stylesheet 52 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 117 kB and 10 kB.
+The admin's script is 389 kB and its stylesheet 54 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 120 kB and 10 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -362,6 +362,10 @@ dependencies, not providers.
 | --- | --- | --- |
 | `ADMIN_PATH` | `admin` | The path the admin lives under. Plain segments only, such as `site/panel`. |
 | `ADMIN_NAME` | `OTW Admin` | The name shown in the admin. |
+| `ADMIN_LOGO` | none | A picture the site serves, such as `/images/logo.svg`, shown on the sign-in page in place of the name. |
+| `ADMIN_ICON` | none | The browser tab's icon: a picture the site serves, such as `/images/icon.png`. |
+| `ADMIN_COLOR` | none | The colour of buttons, links and the current menu item, as `#rrggbb`. In a `.env` file put it in quotes: `"#0a7d5c"`. |
+| `ADMIN_FOOTER` | none | The line at the foot of every screen, in place of "Thank you for creating with …". |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
@@ -369,8 +373,16 @@ dependencies, not providers.
 
 ### Under another name
 
-The admin can be shipped under any name. `ADMIN_NAME` is the name every screen, page title and the footer show, and
-nothing else a person sees, a browser receives or a database keeps says whose the admin was:
+The admin can be shipped under any name, and nobody using it can tell whose it was. `ADMIN_NAME` is the name every
+screen, page title and the footer show. `ADMIN_LOGO`, `ADMIN_ICON`, `ADMIN_COLOR` and `ADMIN_FOOTER` give it the
+site's own logo, tab icon, colour and footer line:
+
+- the logo and the icon are files the site itself serves, named by path. An address on another site stops the
+  application from starting, so the content security policy stays as it is;
+- the colour is `#` and six hexadecimal digits, and the footer is one line of text, shown as text;
+- all four are read when the application starts. A page is told only the ones that are set, and none costs a query.
+
+Nothing else a person sees, a browser receives or a database keeps says whose the admin was:
 
 - class names, element ids and browser storage keys are plain (`admin-editor`, `admin.menu`);
 - so are the session keys, the settings and the console command (`admin.…`, `ADMIN_…`, `admin:install`);
@@ -378,8 +390,9 @@ nothing else a person sees, a browser receives or a database keeps says whose th
 
 The company is named in three places only: the crate's name, this README with the notices, and the default of
 `ADMIN_NAME`. The crate's macros refer to it as `$crate`, so an application may bring it in under a name of its own
-(`desk = { package = "otwdesign-laravel-admin", … }`, then `desk::service_provider`). One screen shows crate names:
-Packages lists what the application is built from, as Cargo names it. `tests/white_label.rs` holds all of this.
+(`desk = { package = "otwdesign-laravel-admin", … }`, then `desk::service_provider`). The Packages screen lists
+what the application is built from by Cargo's names, with one difference: this publisher's crates are shown without
+the publisher's mark, `laravel-admin` for `otwdesign-laravel-admin`. `tests/white_label.rs` holds all of this.
 
 A package that adds to the admin keeps the same rule: no company's name in a table, an index, a capability, a
 class name or a storage key.

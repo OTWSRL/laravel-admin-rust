@@ -1,6 +1,7 @@
 import { Link, router, usePage } from '@inertiajs/react';
 import { AdminIcon, cx, Notice, type AdminIconSource } from '@otwdesign/admin-ui';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { BrandIcon, brandStyle } from './brand';
 import type { MenuItem, SharedProps } from './types';
 
 type MenuPreference = 'auto' | 'folded' | 'unfolded';
@@ -120,12 +121,19 @@ function AccountMenu({ name, root }: { name: string; root: string }) {
 /** WordPress's admin frame: the bar on top, the menu on the left, the screen, and the footer. */
 export function AdminLayout({ children }: { children: ReactNode }) {
     const { props, url } = usePage<SharedProps>();
-    const { name, root, menu, user } = props.admin;
+    const { name, root, menu, user, footer } = props.admin;
     const [preference, setPreference] = useState<MenuPreference>(storedPreference);
     const [menuOpen, setMenuOpen] = useState(false);
 
     // A guest, or a user who may not enter, gets the page alone.
-    if (!user) return children;
+    if (!user) {
+        return (
+            <>
+                <BrandIcon admin={props.admin} />
+                {children}
+            </>
+        );
+    }
 
     const current = currentItem(root, menu, url);
     const toggleFolded = () => {
@@ -139,6 +147,7 @@ export function AdminLayout({ children }: { children: ReactNode }) {
 
     return (
         <div
+            style={brandStyle(props.admin)}
             className={cx(
                 'cms-admin',
                 preference !== 'unfolded' && 'auto-fold',
@@ -149,6 +158,7 @@ export function AdminLayout({ children }: { children: ReactNode }) {
                 if (event.key === 'Escape' && menuOpen) setMenuOpen(false);
             }}
         >
+            <BrandIcon admin={props.admin} />
             <a className="screen-reader-shortcut" href="#wpbody-content">
                 Skip to main content
             </a>
@@ -245,7 +255,7 @@ export function AdminLayout({ children }: { children: ReactNode }) {
                 </main>
             </div>
             <footer id="wpfooter">
-                <p id="footer-left">Thank you for creating with {name}.</p>
+                {footer !== '' && <p id="footer-left">{footer ?? `Thank you for creating with ${name}.`}</p>}
             </footer>
         </div>
     );

@@ -12,7 +12,7 @@ test('the packages screen lists what the application is built from', async ({ pa
     const rows = page.locator('.wp-list-table tbody tr');
     await expect(rows.first().locator('td.column-name strong')).toHaveText('laravel-rust');
     await expect(rows.first().locator('td.column-kind')).toHaveText('Framework');
-    const admin = rows.filter({ hasText: 'otwdesign-laravel-admin' });
+    const admin = rows.filter({ hasText: 'laravel-admin' });
     await expect(admin.locator('td.column-kind')).toHaveText('Laravel package');
     await expect(admin.locator('td.column-source')).toHaveText('local');
 
@@ -24,7 +24,7 @@ test('the packages screen lists what the application is built from', async ({ pa
     await expect(page).toHaveURL('/admin/packages?view=laravel');
     await expect(rows.locator('td.column-name strong')).toHaveText([
         'laravel-rust',
-        'otwdesign-laravel-admin',
+        'laravel-admin',
         'spatie-laravel-permission',
     ]);
 });

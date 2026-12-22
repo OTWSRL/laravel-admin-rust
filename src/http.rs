@@ -139,6 +139,15 @@ impl Middleware for Headers {
 #[derive(serde::Serialize)]
 struct Shared {
     name: String,
+    /// The site's own logo, icon, colour and footer line. One that isn't set isn't sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    footer: Option<String>,
     root: String,
     menu: Vec<MenuItem>,
     user: Option<SharedUser>,
@@ -194,6 +203,10 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
         Ok(props! {
             admin => Shared {
                 name: settings.name.clone(),
+                logo: settings.logo.clone(),
+                icon: settings.icon.clone(),
+                color: settings.color.clone(),
+                footer: settings.footer.clone(),
                 root: settings.root(),
                 menu,
                 user: user.map(|access| SharedUser {
@@ -593,6 +606,10 @@ mod tests {
         AdminConfig {
             path: "admin".to_owned(),
             name: "Test".to_owned(),
+            logo: None,
+            icon: None,
+            color: None,
+            footer: None,
             login: None,
             cookie_sessions: false,
             confirm_password: true,

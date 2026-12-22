@@ -10,6 +10,11 @@ export interface MenuItem {
 /** What every admin page receives. A guest gets the name and the root only. */
 export interface AdminShared {
     name: string;
+    /** The site's own logo and tab icon, as paths on this site; its colour, as `#rrggbb`; its footer line. */
+    logo?: string;
+    icon?: string;
+    color?: string;
+    footer?: string;
     root: string;
     menu: MenuItem[];
     user: { name: string } | null;

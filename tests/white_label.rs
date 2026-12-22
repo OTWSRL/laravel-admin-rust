@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use laravel::testing::prelude::*;
+use otwdesign_admin::{Packages, RegistersAdmin};
 use serde_json::Value;
 
 /// A company's name at the start of a word, in any case: `otw-editor`, `OTW Admin`, `otwdesign`.
@@ -107,14 +108,57 @@ fn addresses(menu: &Value, found: &mut Vec<String>) {
     }
 }
 
-#[laravel::test]
-async fn a_site_under_another_name_shows_that_name_and_no_other() -> laravel::Result<()> {
-    let app = bare().with_env("ADMIN_NAME", "Gloo Desk").create();
-    app.scope(async || {
-        account("Ada", true).await?;
-        Ok::<(), laravel::Error>(())
-    })
-    .await?;
+/// A lock file of an application built from two of this publisher's crates and the framework.
+fn lock() -> String {
+    let own = env!("CARGO_PKG_NAME");
+    let publisher = &own[..=own.find('-').expect("a publisher before the crate's name")];
+    format!(
+        r#"version = 4
+
+[[package]]
+name = "site"
+version = "0.1.0"
+dependencies = [
+ "{own}",
+ "{publisher}laravel-content",
+ "laravel-rust",
+]
+
+[[package]]
+name = "{own}"
+version = "0.1.0"
+dependencies = [
+ "laravel-rust",
+]
+
+[[package]]
+name = "{publisher}laravel-content"
+version = "0.2.0"
+dependencies = [
+ "laravel-rust",
+]
+
+[[package]]
+name = "laravel-rust"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#
+    )
+}
+
+/// A site under another name, built from this publisher's crates and saying so to its admin.
+fn renamed() -> Application {
+    bare()
+        .with_env("ADMIN_NAME", "Gloo Desk")
+        .with_services(|app| {
+            app.admin().packages(Packages::from_lock("site", &lock()));
+        })
+        .create()
+}
+
+#[laravel::test(app = renamed)]
+async fn a_site_under_another_name_shows_that_name_and_no_other(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
 
     let guest = app.get("/admin/login").await;
     guest.assert_ok();
@@ -129,11 +173,10 @@ async fn a_site_under_another_name_shows_that_name_and_no_other() -> laravel::Re
     );
     pages.sort();
     pages.dedup();
+    assert!(pages.iter().any(|path| path == "/admin/packages"), "{pages:?}");
     assert!(pages.len() > 4, "the menu led to few pages: {pages:?}");
 
-    // The Packages screen lists the crates the application is built from by the names Cargo knows
-    // them by, this crate's among them: that screen says what is installed, to whoever may see it.
-    for path in pages.iter().filter(|path| !path.ends_with("/packages")) {
+    for path in &pages {
         // The usual host's menu also names pages it doesn't have: the answer to those is a page of
         // the admin's too, and is read like the rest.
         let page = app.get(path).with_cookies_from(&session).await;
@@ -142,4 +185,90 @@ async fn a_site_under_another_name_shows_that_name_and_no_other() -> laravel::Re
     }
 
     Ok(())
+}
+
+#[laravel::test(app = renamed)]
+async fn the_packages_screen_lists_this_publishers_crates_without_its_mark(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    let page = inertia(&app, &session, "/admin/packages").await;
+    let names: Vec<&str> = page["props"]["rows"]
+        .as_array()
+        .expect("the rows")
+        .iter()
+        .map(|row| row["cells"]["name"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(names, ["laravel-rust", "laravel-admin", "laravel-content"]);
+
+    // The shown name is the one the list is searched by.
+    let found = inertia(&app, &session, "/admin/packages?s=laravel-content").await;
+    assert_eq!(found["props"]["rows"].as_array().map(Vec::len), Some(1));
+
+    Ok(())
+}
+
+/// What every page is told of the admin, as a guest's browser receives it.
+async fn told(app: &Application) -> Value {
+    let version = admin_version(app).await;
+    let page = app
+        .get("/admin/login")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .await;
+    page.assert_ok();
+
+    page.json()["props"]["admin"].clone()
+}
+
+#[laravel::test]
+async fn a_site_gives_the_admin_its_own_logo_icon_colour_and_footer() {
+    let plain = told(&bare().create()).await;
+    for unset in ["logo", "icon", "color", "footer"] {
+        assert!(
+            plain.get(unset).is_none(),
+            "`{unset}` is sent though nothing set it: {plain}"
+        );
+    }
+
+    let app = bare()
+        .with_envs([
+            ("ADMIN_LOGO", "/brand/logo.svg"),
+            ("ADMIN_ICON", "/brand/icon-32.png"),
+            ("ADMIN_COLOR", "#0a7d5c"),
+            ("ADMIN_FOOTER", "Kept by <Gloo> & friends."),
+        ])
+        .create();
+    let branded = told(&app).await;
+    assert_eq!(branded["logo"], "/brand/logo.svg");
+    assert_eq!(branded["icon"], "/brand/icon-32.png");
+    assert_eq!(branded["color"], "#0a7d5c");
+    assert_eq!(branded["footer"], "Kept by <Gloo> & friends.");
+
+    // In the page itself the line is data, never markup.
+    let html = app.get("/admin/login").await.text();
+    assert!(!html.contains("<Gloo>"), "{html}");
+}
+
+#[laravel::test]
+async fn a_logo_icon_colour_or_footer_that_is_not_plain_stops_the_application_from_starting() {
+    for (setting, value) in [
+        ("ADMIN_LOGO", "https://cdn.example/logo.svg"),
+        ("ADMIN_LOGO", "//cdn.example/logo.svg"),
+        ("ADMIN_LOGO", "/images/../logo.svg"),
+        ("ADMIN_LOGO", "/logo.svg?size=2"),
+        ("ADMIN_LOGO", "data:image/svg+xml,x"),
+        ("ADMIN_ICON", "javascript:alert(1)"),
+        ("ADMIN_ICON", "/icon.png\" onload=\"x"),
+        ("ADMIN_ICON", "icon.png"),
+        ("ADMIN_COLOR", "red"),
+        ("ADMIN_COLOR", "#0a7d5c;background:url(//cdn.example/x)"),
+        ("ADMIN_COLOR", "#0a7"),
+        ("ADMIN_FOOTER", "two\nlines"),
+    ] {
+        let booted = bare().with_env(setting, value).create().boot().await;
+        assert!(booted.is_err(), "{setting}=`{value}` was accepted");
+    }
+    let long = "a".repeat(201);
+    assert!(bare().with_env("ADMIN_FOOTER", &long).create().boot().await.is_err());
 }

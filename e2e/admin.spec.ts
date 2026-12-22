@@ -21,6 +21,32 @@ test('a guest lands on the styled sign-in page', async ({ page }) => {
     await expect(page.locator('#adminmenu')).toHaveCount(0);
 });
 
+test("the site's own logo, icon, colour and footer line are the admin's", async ({ page }) => {
+    // The example site names all four (e2e/serve.sh), and serves the picture itself.
+    await page.goto('/admin/login');
+
+    const logo = page.locator('#login h1 img');
+    await expect(logo).toHaveAttribute('src', '/brand/logo.svg');
+    await expect(logo).toHaveAttribute('alt', 'OTW Admin');
+    // The picture loaded, under the admin's content security policy.
+    expect(await logo.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth)).toBe(120);
+    await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('href', '/brand/logo.svg');
+    const green = 'rgb(10, 125, 92)';
+    await expect(page.getByRole('button', { name: 'Log In' })).toHaveCSS('background-color', green);
+
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+
+    await expect(page.locator('#footer-left')).toHaveText('Kept by the example site.');
+    await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('href', '/brand/logo.svg');
+    // The current menu item is in the site's colour, and so is a screen's main button.
+    await expect(page.locator('#adminmenu li.wp-has-current-submenu > a')).toHaveCSS('background-color', green);
+    await page.locator('#adminmenu').getByRole('link', { name: 'Users' }).click();
+    await page.getByRole('link', { name: 'Add User' }).first().click();
+    await expect(page.getByRole('button', { name: 'Add User' })).toHaveCSS('background-color', green);
+});
+
 test('a wrong password is refused with a message', async ({ page }) => {
     await signIn(page, 'admin@example.test', 'not-the-password');
 

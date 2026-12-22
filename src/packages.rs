@@ -12,6 +12,22 @@ use crate::resource::{Action, Column, ListQuery, Listing, Resource, Row, View};
 /// The framework's own crate. A crate that depends on it is a Laravel package.
 const FRAMEWORK: &str = "laravel-rust";
 
+/// What this crate's publisher puts before the names of its crates: this crate's own name up to
+/// its first hyphen. The screen shows those crates without it, so that an admin running under
+/// another name doesn't say on this screen whose it is.
+fn publisher() -> &'static str {
+    let name = env!("CARGO_PKG_NAME");
+    name.find('-').map_or("", |hyphen| &name[..=hyphen])
+}
+
+/// The name a crate is shown by.
+fn shown(name: &str) -> &str {
+    match name.strip_prefix(publisher()) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => name,
+    }
+}
+
 /// The key of the view that shows the framework and the Laravel packages only.
 const LARAVEL: &str = "laravel";
 
@@ -147,7 +163,7 @@ impl Packages {
                 };
 
                 Some(Package {
-                    name: entry.name.to_owned(),
+                    name: shown(entry.name).to_owned(),
                     version: entry.version.to_owned(),
                     source: source(entry.source),
                     kind,
