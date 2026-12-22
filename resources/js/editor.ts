@@ -26,6 +26,8 @@ export interface Options {
 export interface Mounted {
     /** Marks the field as having a problem, or not. */
     invalid(invalid: boolean): void;
+    /** Puts the cursor at the end of the text, for someone who was already writing. */
+    focus(): void;
     destroy(): void;
 }
 
@@ -325,6 +327,7 @@ export function mount(host: HTMLElement, options: Options): Mounted {
 
     return {
         invalid,
+        focus: () => void editor.commands.focus('end'),
         destroy() {
             editor.destroy();
             wrap.remove();

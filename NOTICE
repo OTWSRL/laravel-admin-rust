@@ -1,2 +1,5 @@
 OTW Admin for Laravel Rust
 Copyright 2026 OTW SRL
+
+The built files in dist/ contain code of other authors, under their own licences.
+See THIRD-PARTY-NOTICES.txt.

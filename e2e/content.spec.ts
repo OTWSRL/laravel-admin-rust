@@ -9,6 +9,9 @@ async function signIn(page: Page) {
     await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
 }
 
+/** A title no earlier run of these tests left behind: the notes are kept while the server runs. */
+const run = Date.now().toString(36);
+
 /** Saves the form and waits for the save's own answer and the page it leads to. */
 async function save(page: Page, button: string) {
     const answered = page.waitForResponse((response) => ['POST', 'PUT'].includes(response.request().method()));
@@ -42,7 +45,7 @@ test('formatted text is written in an editor like the classic one, and only its 
     await expect(toolbar).toHaveCSS('display', 'flex');
     await expect(toolbar.getByRole('combobox', { name: 'Paragraph format' })).toHaveValue('p');
 
-    await page.getByLabel('Title').fill('First note');
+    await page.getByLabel('Title').fill(`First note ${run}`);
     await visual.click();
     await page.keyboard.type('A heading');
     await toolbar.getByRole('combobox', { name: 'Paragraph format' }).selectOption('Heading 2');
@@ -107,12 +110,12 @@ test('formatted text is written in an editor like the classic one, and only its 
     await page.getByLabel('Publish on').fill('2026-12-24T09:30');
     await save(page, 'Add Note');
     await expect(page.getByRole('status')).toHaveText('Note added.');
-    const row = page.locator('.wp-list-table tbody tr', { hasText: 'First note' });
+    const row = page.locator('.wp-list-table tbody tr', { hasText: `First note ${run}` });
     await expect(row).toContainText('draft');
     await expect(row).toContainText('2026-12-24 09:30');
 
     // The form of the saved note shows it as it was stored: cleaned.
-    await row.getByRole('link', { name: 'Edit First note' }).click();
+    await row.getByRole('link', { name: `Edit First note ${run}` }).click();
     await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
     await expect(page.getByRole('textbox', { name: 'Body' })).toHaveText('KeptRight x');
     await expect(page.getByLabel('Publish on')).toHaveValue('2026-12-24T09:30');
@@ -175,9 +178,10 @@ test('the editor runs nothing of the text it is given, with or without the page\
 
 test('a list is narrowed by its drop-downs, and stays narrowed', async ({ page }) => {
     await signIn(page);
+    const [out, writing] = [`Out now ${run}`, `Still writing ${run}`];
     for (const [title, status] of [
-        ['Out now', 'Published'],
-        ['Still writing', 'Draft'],
+        [out, 'Published'],
+        [writing, 'Draft'],
     ] as const) {
         await page.goto('/admin/notes/new');
         await page.getByLabel('Title').fill(title);
@@ -186,28 +190,28 @@ test('a list is narrowed by its drop-downs, and stays narrowed', async ({ page }
         await expect(page.getByRole('status')).toHaveText('Note added.');
     }
     const titles = page.locator('.wp-list-table tbody .row-title');
-    await expect(titles.filter({ hasText: 'Out now' })).toHaveCount(1);
-    await expect(titles.filter({ hasText: 'Still writing' })).toHaveCount(1);
+    await expect(titles.filter({ hasText: out })).toHaveCount(1);
+    await expect(titles.filter({ hasText: writing })).toHaveCount(1);
 
     const status = page.getByLabel('Filter by status');
     await expect(status).toHaveValue('');
     await status.selectOption('Published');
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     await expect(page).toHaveURL('/admin/notes?filter%5Bstatus%5D=published');
-    await expect(titles.filter({ hasText: 'Out now' })).toHaveCount(1);
-    await expect(titles.filter({ hasText: 'Still writing' })).toHaveCount(0);
+    await expect(titles.filter({ hasText: out })).toHaveCount(1);
+    await expect(titles.filter({ hasText: writing })).toHaveCount(0);
     await expect(status).toHaveValue('published');
 
     // Opened afresh at that address, the list is as narrow and says so.
     await page.goto('/admin/notes?filter%5Bstatus%5D=draft');
-    await expect(titles.filter({ hasText: 'Still writing' })).toHaveCount(1);
-    await expect(titles.filter({ hasText: 'Out now' })).toHaveCount(0);
+    await expect(titles.filter({ hasText: writing })).toHaveCount(1);
+    await expect(titles.filter({ hasText: out })).toHaveCount(0);
     await expect(status).toHaveValue('draft');
     // And wide again.
     await status.selectOption('');
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     await expect(page).toHaveURL('/admin/notes');
-    await expect(titles.filter({ hasText: 'Out now' })).toHaveCount(1);
+    await expect(titles.filter({ hasText: out })).toHaveCount(1);
 });
 
 test('a row that is not theirs has no way in, and the record says no', async ({ page }) => {
@@ -224,4 +228,32 @@ test('a row that is not theirs has no way in, and the record says no', async ({ 
     expect(answer?.status()).toBe(403);
     await expect(page.locator('#field-title')).toHaveCount(0);
     await expect(page.getByText("Someone else's")).toHaveCount(0);
+});
+
+test('the editor arriving late goes on under the writer\'s hands', async ({ page }) => {
+    // The editor's file is held back while someone starts writing in the plain box.
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    await page.route('**/vendor/admin/editor.js*', async (route) => {
+        await held;
+        await route.continue();
+    });
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    // The plain box, which the editor replaces. (The editor's own Text tab carries the same id.)
+    const plain = page.locator('textarea#field-body.large-text');
+    await expect(plain).toBeVisible();
+    await plain.click();
+    await page.keyboard.type('Started in the plain box');
+    release();
+    // The editor itself, not the plain box, which answers to the same name until it is gone.
+    const visual = page.locator('.otw-editor-content [contenteditable]');
+    await expect(visual).toBeVisible();
+    await expect(plain).toHaveCount(0);
+    await expect(visual).toBeFocused();
+    // What was written is the editor's text, and the next keys land after it.
+    await page.keyboard.type(', and went on.');
+    await expect(visual).toHaveText('Started in the plain box, and went on.');
 });

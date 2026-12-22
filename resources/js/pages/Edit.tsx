@@ -40,7 +40,7 @@ interface EditorFile {
             describedBy?: string;
             onChange(html: string): void;
         },
-    ): { invalid(invalid: boolean): void; destroy(): void };
+    ): { invalid(invalid: boolean): void; focus(): void; destroy(): void };
 }
 
 /**
@@ -61,6 +61,9 @@ function RichText({ field, value, invalid, describedBy, onChange, src }: Control
         (import(/* @vite-ignore */ src) as Promise<EditorFile>)
             .then((file) => {
                 if (gone || !host.current) return;
+                // Someone may be writing in the plain box already. The editor takes its place under
+                // their hands: what they wrote is its text, and the cursor goes on where it was.
+                const writing = document.activeElement?.id === `field-${field.key}`;
                 mounted.current = file.mount(host.current, {
                     id: `field-${field.key}`,
                     label: field.label,
@@ -70,6 +73,7 @@ function RichText({ field, value, invalid, describedBy, onChange, src }: Control
                     describedBy,
                     onChange: (html) => latest.current.onChange(html),
                 });
+                if (writing) mounted.current.focus();
                 setReady(true);
             })
             // Without the editor the plain box stays.

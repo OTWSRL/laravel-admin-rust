@@ -282,6 +282,11 @@ pub async fn bulk(
     if !action.is_empty() && !resource.bulk_actions().iter().any(|known| known.key == action) {
         laravel::abort!(403);
     }
+    // Where the person goes afterwards is worked out before anything is done: a resource whose
+    // views or filters fail must fail the request, not an action that has already run.
+    let views = resource.views(&request).await?;
+    let filters = filters_of(&*resource, &request).await?;
+    let back = address(&slug, &list_query(&*resource, &views, &filters, &params));
     let notice = match refusal(&action, &ids) {
         Some(refusal) => Notice::error(refusal),
         None => {
@@ -294,13 +299,8 @@ pub async fn bulk(
         }
     };
     request.session()?.flash(NOTICE, notice);
-    let views = resource.views(&request).await?;
-    let filters = filters_of(&*resource, &request).await?;
 
-    Ok(Redirect::to(address(
-        &slug,
-        &list_query(&*resource, &views, &filters, &params),
-    )))
+    Ok(Redirect::to(back))
 }
 
 #[cfg(test)]
@@ -389,6 +389,11 @@ mod tests {
         );
         assert_eq!(chosen(&[("author", "3 or 1=1")]), only(&[]));
         assert_eq!(chosen(&[("status", "draft"), ("author", "")]), only(&[]));
+        // An option with no value is "nothing chosen", whoever offers it.
+        let with_none = [Filter::new("kind", "All kinds", [("", "Any"), ("long", "Long")])];
+        let mut asked = params("", "", "", 1);
+        asked.filter = only(&[("kind", "")]);
+        assert!(list_query(&Things, &[], &with_none, &asked).filters.is_empty());
         // With no filters offered, nothing that was sent is passed on.
         let mut asked = params("", "", "", 1);
         asked.filter = only(&[("author", "3")]);

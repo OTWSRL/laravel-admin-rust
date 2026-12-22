@@ -65,6 +65,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet -- 
     fi
     echo "Note: this build changed dist/. Commit it together with the sources."
 fi
+# The built files carry other people's code, whose licences ask to travel with it.
+node tools/third-party.mjs --check
 
 step "Rust: format, lint"
 cargo fmt --all --check

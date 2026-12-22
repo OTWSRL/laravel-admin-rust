@@ -601,8 +601,11 @@ if let Some(author) = query.filters.get("author") { .. }
 
 A record that isn't this person's to open, such as someone else's post for a person who may edit only their
 own, is the resource's to refuse: `laravel::abort!(403)` from `find`, `update` or `bulk` reaches the person as a
-refusal and changes nothing. `Row::new(id).locked()` shows such a row without a link to its edit screen. That is
-what the list shows and no more: the refusal is what keeps the record shut.
+refusal. The admin undoes nothing a resource did before it refused, so a bulk action looks at every ticked record
+before it changes the first. A `403` for a record that is there and a `404` for one that isn't tell the two
+apart: where a person shouldn't learn that a record exists, answer as for one that doesn't (`None` from `find`
+and `update`). `Row::new(id).locked()` shows a row without a link to its edit screen. That is what the list shows
+and no more: the row keeps its tick box, and the refusal is what keeps the record shut.
 
 Register it where the menu is filled:
 
@@ -655,23 +658,41 @@ messages only, never with what was typed.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
-reads it in the zone it keeps its times in.
+reads it in the zone it keeps its times in. Years 1000 to 9999 are taken, which a `DATETIME` column holds on every
+database; a MySQL or MariaDB `TIMESTAMP` column holds 1970 to 2038 only, and a resource that stores into one
+checks the year itself.
 
 **Formatted text** (`Field::rich_text`) is written in an editor like WordPress's classic one: a toolbar for
 headings, bold, italic, lists, quotes, alignment and links, with a Visual and a Text tab. Its value is HTML, up to
 200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT` column).
 
-- The admin cleans the HTML before the resource is given it, for an administrator as for anyone. What the editor
-  makes is kept: `p`, `br`, `h1` to `h6`, `strong`, `b`, `em`, `i`, `u`, `s`, `del`, `ins`, `sub`, `sup`,
+- The admin cleans what is typed before the resource is given it, for an administrator as for anyone. What the
+  editor makes is kept: `p`, `br`, `h1` to `h6`, `strong`, `b`, `em`, `i`, `u`, `s`, `del`, `ins`, `sub`, `sup`,
   `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `hr`, and `a` with `href` and `title`. A link leads to the web,
-  to mail, to a telephone or to a place on the same site, and gets `rel="noopener noreferrer"`. The one style
-  kept is a paragraph's or a heading's `text-align`. Everything else is taken out: scripts, event handlers,
-  frames, forms, images, classes, ids, other styles. There is no role that saves HTML as typed.
+  to mail, to a telephone or to a place on the same site (an address that starts with `//` is another site's),
+  and gets `rel="noopener noreferrer"`. The one style kept is a paragraph's or a heading's `text-align`, which
+  a page of the application's own shows only if its content security policy allows inline styles. Everything
+  else is taken out: scripts, event handlers, frames, forms, images, tables, classes, ids, other styles.
+  Characters that can't be shown are dropped. There is no role that saves HTML as typed.
+- A text is bounded before the cleaner has it, so that nobody can make the server work for long. Its length is
+  asked of what was typed, and again of the cleaned HTML, which can be longer: each link is written out. Its
+  build is asked too: elements sit at most a hundred deep, are closed in the order they were opened, and bold,
+  italic and links wrap text, never a paragraph, a list or a heading. The editor writes nothing else. HTML typed
+  into the Text tab that is built otherwise is sent back with a sentence saying so. One text is cleaned at a
+  time. The longest text that passes takes about 40 ms to clean (57 ms at 500,000 characters).
+- **A text that comes back exactly as the record holds it is passed on untouched**, like any stored text. A body
+  written somewhere else, with images, tables or classes the cleaner would take out, keeps them through a save of
+  the title beside it. Once someone changes the text, what they save is what the editor holds: it shows such a
+  body without what it can't hold, and that is then what is stored. So what a resource stores is clean when it
+  was written through the admin, and is whatever it was when it wasn't.
 - `otwdesign_admin::clean_html(html)` is the same cleaning, for HTML a package takes from somewhere else, such as
-  an import. HTML that reaches a page any other way is the application's to clean before it prints it.
-- The editor is a file of its own, `editor.js` (399 KB, 125 KB compressed). Only a form with a formatted-text
-  field fetches it, once; every other page of the admin loads what it loaded before. Until it has come, and if
-  it never does, the field is a plain box holding the HTML, which saves just the same.
+  an import. A page of the application's own that prints a body cleans, with this, any that the admin didn't
+  write.
+- The editor is a file of its own, `editor.js` (399 KB; 125 KB once a proxy in front of the application
+  compresses it, which the framework itself doesn't). Only a form with a formatted-text field fetches it, once;
+  every other page of the admin loads what it loaded before. Until it has come, and if it never does, the field
+  is a plain box holding the HTML, which saves just the same; someone writing in that box when the editor
+  arrives goes on writing in the editor.
 - The editor is shown text as it is stored, cleaned or not, and runs nothing of it: it reads HTML into its own
   model of headings, paragraphs and marks, and what that model can't hold isn't there.
 
@@ -705,6 +726,8 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
   `npm run build` writes `dist/`, which the crate embeds. Its three files, `app.js`, `style.css` and `editor.js`
   (the editor for formatted text, built on its own so that no other page carries it), are committed,
   so an application builds the crate without Node; a change to `resources/` is committed with the `dist/` it builds.
+  The built files hold other people's code under their own licences (MIT and Apache-2.0), which are given in
+  full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
 
 ## Developing
 

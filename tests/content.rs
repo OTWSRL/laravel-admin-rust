@@ -22,6 +22,8 @@ struct Notes {
     notes: Arc<Mutex<Vec<(String, Values)>>>,
     /// Every list the admin asked for.
     asked: Arc<Mutex<Vec<ListQuery>>>,
+    /// How often the admin asked what there is to filter by.
+    offered: Arc<Mutex<usize>>,
 }
 
 impl Notes {
@@ -73,6 +75,7 @@ impl Resource for Notes {
     }
 
     async fn filters(&self, _: &Request) -> laravel::Result<Vec<Filter>> {
+        *self.offered.lock().unwrap() += 1;
         let notes = self.notes.lock().unwrap();
         let mut owners: Vec<&String> = notes.iter().map(|(owner, _)| owner).collect();
         owners.sort();
@@ -274,6 +277,96 @@ async fn a_list_is_narrowed_by_what_its_filters_offer() -> laravel::Result<()> {
             .with_cookies_from(&adas)
             .await
             .assert_redirect_to(format!("/admin/notes?filter%5Bowner%5D={}", bob.id));
+
+        Ok(())
+    })
+    .await
+}
+
+/// What there is to filter by can say what records there are: an owner's id, a month with
+/// posts in it. Nobody is told who isn't let onto the screen, and the resource isn't asked.
+#[laravel::test]
+async fn filters_are_asked_for_only_once_the_person_is_let_in() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        role_with("visitor", &["list_accounts"]).await?;
+        account_as("Vic", "visitor").await?;
+        let (adas, vics) = (enter(&app, "Ada").await, enter(&app, "Vic").await);
+        let asked = || *notes.offered.lock().unwrap();
+
+        // Vic holds a capability, not the one that lets anyone into the admin.
+        for request in [
+            app.get("/admin/notes?filter[owner]=1").with_cookies_from(&vics),
+            app.post("/admin/notes/bulk?filter[owner]=1")
+                .with_cookies_from(&vics)
+                .form([("action", "delete"), ("ids[]", "0")]),
+            app.get("/admin/notes?filter[owner]=1"),
+        ] {
+            let answer = request.await;
+            assert!(matches!(answer.status().as_u16(), 302 | 403), "{}", answer.status());
+        }
+        assert_eq!(asked(), 0, "the resource was asked for someone who isn't let in");
+        inertia(&app, &adas, "/admin/notes").await;
+        assert_eq!(asked(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A formatted text that was written somewhere else holds what the cleaner would take out. A
+/// save that sends it back as it is, with something else on the form changed, leaves it as it
+/// is. Changed, it is typed text: cleaned, and refused when it is built to cost.
+#[laravel::test]
+async fn a_stored_text_is_left_alone_until_it_is_changed() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        let imported =
+            "<figure class=\"wide\"><img src=\"/a.png\" alt=\"\"></figure>\n<table><tr><td>A1</td></tr></table>";
+        notes.notes.lock().unwrap().push((
+            ada.id.to_string(),
+            Values::from([
+                ("title".to_owned(), "Imported".to_owned()),
+                ("body".to_owned(), imported.to_owned()),
+                ("at".to_owned(), String::new()),
+            ]),
+        ));
+        let stored = || notes.notes.lock().unwrap()[0].1.clone();
+
+        // The form shows it as it is stored.
+        let page = inertia(&app, &adas, "/admin/notes/0/edit").await;
+        assert_eq!(page["props"]["values"]["body"], imported);
+        // The title changes, the body comes back as it went out: nothing of it is lost.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&adas)
+            .form(note_form("Imported, renamed", imported, ""))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored()["title"], "Imported, renamed");
+        assert_eq!(stored()["body"], imported);
+        // The body changes: it is cleaned like anything typed.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&adas)
+            .form(note_form("Imported, renamed", &format!("{imported}<p>More</p>"), ""))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored()["body"], "\nA1<p>More</p>");
+
+        // Built to cost a parser, it is refused before the parser has it, and nothing is saved.
+        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(2_000));
+        let refused = app
+            .put("/admin/notes/0/edit")
+            .with_cookies_from(&adas)
+            .form(note_form("Costly", &costly, ""))
+            .await;
+        refused.assert_redirect_to("/admin/notes/0/edit");
+        let page = inertia(&app, &refused, "/admin/notes/0/edit").await;
+        let problem = page["props"]["errors"]["body"].as_str().unwrap_or_default();
+        assert!(problem.contains("in the order they were opened"), "{problem}");
+        assert_eq!(stored()["title"], "Imported, renamed");
 
         Ok(())
     })
