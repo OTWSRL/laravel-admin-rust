@@ -1,6 +1,6 @@
 [package]
 name = "otwdesign-laravel-admin"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "A WordPress-style admin panel for Laravel Rust applications"
@@ -8,18 +8,30 @@ readme = "README.md"
 license = "GPL-2.0-or-later"
 keywords = ["laravel", "admin", "cms"]
 categories = ["web-programming"]
+# What the crate is built from, and the sources of the script it serves from dist/, with what
+# builds them: the licence asks that whoever gets the built script can get its source with it.
 include = [
     "/src/",
     "/brand/",
-    "/resources/views/",
+    "/resources/",
     "/dist/",
-    "/build.rs",
+    "/package.json",
+    "/package-lock.json",
+    "/tsconfig.json",
+    "/vite.config.ts",
     "/README.md",
     "/LICENSE",
     "/NOTICE",
     "/THIRD-PARTY-NOTICES.txt",
+    # A Mac's file manager leaves these in any folder it has shown.
+    "!.DS_Store",
 ]
 publish = false
+
+# The crate asks Laravel for its backend-neutral `database` feature, which builds only once
+# some crate picks a driver. An application does; a build of the crate alone has to.
+[package.metadata.docs.rs]
+features = ["laravel/database-sqlite"]
 
 [lib]
 name = "otwdesign_admin"

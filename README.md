@@ -378,13 +378,13 @@ dependencies, not providers.
 | `ADMIN_ICON` | the brand's | The browser tab's icon: a picture the site serves, such as `/images/icon.png`. |
 | `ADMIN_COLOR` | the brand's | The colour of buttons, links and the current menu item, as `#rrggbb`. In a `.env` file put it in quotes: `"#0a7d5c"`. |
 | `ADMIN_FOOTER` | the brand's | The line at the foot of every screen, in place of "Thank you for creating with …". |
-
-The brand is the folder `brand/` the crate was built with: see "Under another name". This crate's brand has a name,
-"OTW Admin", and nothing else.
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
+
+The brand is the folder `brand/` the crate was built with: see "Under another name". This crate's brand has a name,
+"OTW Admin", a sign-in picture and a tab icon.
 
 ### Under another name
 
@@ -402,7 +402,9 @@ Only the name is required. The frontend's build copies `brand/public/` into `dis
 the crate and served with the admin's own files, under `/vendor/admin/`. An application that installs the crate
 sets nothing and gets that name, logo, tab icon, colour and footer line. A crate published under another name
 ships another `brand/` folder; the code and the admin's script are the same. `./tools/brand-check.sh` builds the
-crate with the brand in `tests/brands/gloo` and runs `tests/brand.rs`, which holds for any brand.
+crate with the brand in `tests/brands/gloo`, or in the folder it is given, and runs `tests/brand.rs`, which holds
+for any brand: a site that sets nothing shows that brand, its pictures are served as the folder holds them, and
+`dist/` holds no picture of another.
 
 **A site's own look** goes on top. `ADMIN_NAME`, `ADMIN_LOGO`, `ADMIN_ICON`, `ADMIN_COLOR` and `ADMIN_FOOTER` each
 replace the brand's value for one application:
@@ -842,9 +844,11 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
   A guest, or a user who may not enter, receives the admin's name and nothing else.
 - The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
   written with WordPress's class names.
-  `npm run build` writes `dist/`, which the crate embeds. Its three files, `app.js`, `style.css` and `editor.js`
-  (the editor for formatted text, built on its own so that no other page carries it), are committed,
-  so an application builds the crate without Node; a change to `resources/` is committed with the `dist/` it builds.
+  `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
+  formatted text, built on its own so that no other page carries it) and the brand's pictures. All of it is
+  committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
+  with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
+  so whoever has the built script has its source.
   The built files hold other people's code under their own licences (TinyMCE under the GPL, with what it
   carries inside it; the rest MIT), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
 
@@ -857,7 +861,8 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The three servers are containers from
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. It also builds the crate under another brand, and packs
+the crate as it would be published and builds it from the packed files alone. The three servers are containers from
 `tests/databases.yml`, so Docker has to be running; the script starts them and stops them again.
 
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:

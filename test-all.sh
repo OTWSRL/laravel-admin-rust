@@ -136,6 +136,29 @@ LIST
 step "The crate under another brand"
 ./tools/brand-check.sh
 
+step "The crate as it is packed"
+packed=$(cargo package --list --allow-dirty)
+# Only what git keeps is published. The crate ships some folders whole, and a file a tool left in
+# one of them would go out with the rest. Cargo writes the first three itself.
+while IFS= read -r file; do
+    case "$file" in .cargo_vcs_info.json | Cargo.toml.orig | Cargo.lock) continue ;; esac
+    if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+        echo "The crate would publish $file, which git doesn't keep." >&2
+        exit 1
+    fi
+done <<LIST
+$packed
+LIST
+# The built script goes out with the sources it is built from and what builds them.
+git ls-files -- src brand dist resources package.json package-lock.json tsconfig.json vite.config.ts | while IFS= read -r file; do
+    if ! printf '%s\n' "$packed" | grep -qxF -- "$file"; then
+        echo "The crate would be published without $file." >&2
+        exit 1
+    fi
+done
+# And it builds from what is packed and nothing else, with one database driver picked for it.
+cargo package --allow-dirty --features laravel/database-sqlite
+
 step "Browser tests on SQLite"
 npx playwright test
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)

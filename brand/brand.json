@@ -1,3 +1,5 @@
 {
-    "name": "OTW Admin"
+    "name": "OTW Admin",
+    "logo": "logo.jpg",
+    "icon": "icon.png"
 }

@@ -29,16 +29,65 @@ fn brand() -> Brand {
     serde_json::from_str(&fs::read_to_string(folder().join("brand.json")).expect("brand/brand.json")).expect("a brand")
 }
 
-/// The picture is served with the admin's own files, as the brand's folder holds it.
+/// What a browser has to be told a picture is, to draw it: the type its name's ending stands for.
+fn kind(file: &str) -> Option<&'static str> {
+    match file.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+/// The picture is served with the admin's own files, byte for byte as the brand's folder holds
+/// it, and as the kind of picture it is.
 async fn served(app: &Application, file: &str) -> String {
     let address = format!("/vendor/admin/{file}");
     let answer = app.get(&address).await;
     answer.assert_ok();
-    if let Ok(kept) = fs::read_to_string(folder().join("public").join(file)) {
-        assert_eq!(answer.text(), kept, "{address} is not the brand's file");
-    }
+    let kept = fs::read(folder().join("public").join(file)).expect("the brand's picture");
+    assert!(
+        answer.bytes().as_ref() == kept.as_slice(),
+        "{address} is not the brand's file"
+    );
+    let kind = kind(file).unwrap_or_else(|| panic!("`{file}` is not a kind of picture this test knows"));
+    let told = answer.header("content-type").unwrap_or_default();
+    assert!(told.starts_with(kind), "{address} is served as `{told}`, not as {kind}");
 
     address
+}
+
+#[test]
+fn dist_holds_what_the_frontend_builds_and_the_brands_pictures_and_nothing_else() {
+    // A picture left in dist/ from another brand would be served to whoever asks for it by name,
+    // and would say whose the admin was before.
+    let pictures = folder().join("public");
+    let mut expected = vec!["app.js".to_owned(), "editor.js".to_owned(), "style.css".to_owned()];
+    if pictures.is_dir() {
+        for entry in fs::read_dir(&pictures).expect("brand/public") {
+            expected.push(entry.expect("a picture").file_name().to_string_lossy().into_owned());
+        }
+    }
+    let dist = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist"));
+    let mut found: Vec<String> = fs::read_dir(dist)
+        .expect("dist/")
+        .map(|entry| entry.expect("a built file").file_name().to_string_lossy().into_owned())
+        .collect();
+    expected.sort();
+    found.sort();
+    assert_eq!(found, expected);
+    for file in &found {
+        let built = fs::read(dist.join(file)).expect("a built file");
+        if pictures.join(file).is_file() {
+            assert!(
+                built == fs::read(pictures.join(file)).expect("a picture"),
+                "dist/{file} is not the brand's picture"
+            );
+        }
+    }
 }
 
 #[laravel::test(app = create)]

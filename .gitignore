@@ -4,12 +4,5 @@
 /test-results
 /playwright-report
 
-# dist/ is committed so that an application builds the crate without Node. Only the three files the crate
-# embeds belong in git; anything else a build leaves there stays out.
-/dist/*
-!/dist/app.js
-!/dist/style.css
-!/dist/editor.js
-
 # The browser tests' application runs in a folder of its own.
 /e2e/.run
