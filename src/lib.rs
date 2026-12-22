@@ -40,7 +40,7 @@ use spatie_permission::Role;
 pub use access::{Access, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
-pub use html::clean_html;
+pub use html::filter_html;
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
@@ -120,6 +120,9 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         admin.capability(capability::PROMOTE_USERS, "Change users' roles");
         admin.capability(capability::MANAGE_ROLES, "Add, edit and delete roles");
         admin.capability(capability::LIST_PACKAGES, "See the installed packages");
+        admin
+            .capability(capability::UNFILTERED_HTML, "Save any HTML, scripts included")
+            .roles([capability::EDITOR]);
         admin.menu("Dashboard", "").icon("dashboard").order(0);
         admin.resource(users::Users::<U>::new()).icon("users").order(70);
         admin.resource(roles::Roles::<U>::new()).icon("groups").order(71);

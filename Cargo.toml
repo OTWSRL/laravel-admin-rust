@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "A WordPress-style admin panel for Laravel Rust applications"
 readme = "README.md"
-license = "Apache-2.0"
+license = "GPL-2.0-or-later"
 keywords = ["laravel", "admin", "cms"]
 categories = ["web-programming"]
 include = [
@@ -31,13 +31,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Held to the exact release the admin was tested with. `access::grants_decide` reads how this
 # release reports its hooks, and a later one may report them differently.
-# Cleans the HTML of a rich-text field when it is saved. The floor is the release the cleaning
-# was run against: 4.1 wrote `<` and `>` unescaped inside attribute values.
-ammonia = "4.2.6"
 spatie-laravel-permission = "=0.1.7"
-# The framework's own runtime, named here for two things: counting the changes that are on
-# their way, so that only a few can be waiting at once, and the turn a formatted text waits for
-# before it is cleaned.
+# The framework's own runtime, named here for one thing: counting the changes that are on
+# their way, so that only a few can be waiting at once.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
 

@@ -22,6 +22,10 @@ pub const PROMOTE_USERS: &str = "promote_users";
 pub const MANAGE_ROLES: &str = "manage_roles";
 /// See the Packages screen: what the application is built from.
 pub const LIST_PACKAGES: &str = "list_packages";
+/// Save any HTML into a formatted text, scripts and styles included, as WordPress's capability
+/// of the same name. The Administrator and Editor roles get it. What anyone else saves is
+/// filtered first: see [`filter_html`](crate::filter_html).
+pub const UNFILTERED_HTML: &str = "unfiltered_html";
 
 /// The role that holds every capability registered with the admin.
 pub const ADMINISTRATOR: &str = "administrator";

@@ -15,6 +15,7 @@ use otwdesign_admin::{
     Row, Values,
 };
 use serde_json::{Value, json};
+use spatie_permission::PermissionRegistrar;
 
 /// Notes, each with an owner. Everyone who may enter sees them all, and opens only their own.
 #[derive(Default, Clone)]
@@ -315,19 +316,18 @@ async fn filters_are_asked_for_only_once_the_person_is_let_in() -> laravel::Resu
     .await
 }
 
-/// A formatted text that was written somewhere else holds what the cleaner would take out. A
-/// save that sends it back as it is, with something else on the form changed, leaves it as it
-/// is. Changed, it is typed text: cleaned, and refused when it is built to cost.
+/// A record's formatted text that comes back from the form as it is stored is left exactly as
+/// it is, whoever saves: a contributor who changes a title doesn't take the scripts out of a body
+/// someone trusted wrote. Changed, it is their typed text, and filtered.
 #[laravel::test]
 async fn a_stored_text_is_left_alone_until_it_is_changed() -> laravel::Result<()> {
     let (app, notes) = with_notes();
     app.scope(async || {
-        let ada = account("Ada", true).await?;
-        let adas = enter(&app, "Ada").await;
-        let imported =
-            "<figure class=\"wide\"><img src=\"/a.png\" alt=\"\"></figure>\n<table><tr><td>A1</td></tr></table>";
+        let con = account_as("Con", "contributor").await?;
+        let cons = enter(&app, "Con").await;
+        let imported = "<script>track()</script>\n<table class=\"wide\"><tr><td>A1</td></tr></table>";
         notes.notes.lock().unwrap().push((
-            ada.id.to_string(),
+            con.id.to_string(),
             Values::from([
                 ("title".to_owned(), "Imported".to_owned()),
                 ("body".to_owned(), imported.to_owned()),
@@ -337,36 +337,41 @@ async fn a_stored_text_is_left_alone_until_it_is_changed() -> laravel::Result<()
         let stored = || notes.notes.lock().unwrap()[0].1.clone();
 
         // The form shows it as it is stored.
-        let page = inertia(&app, &adas, "/admin/notes/0/edit").await;
+        let page = inertia(&app, &cons, "/admin/notes/0/edit").await;
         assert_eq!(page["props"]["values"]["body"], imported);
         // The title changes, the body comes back as it went out: nothing of it is lost.
         app.put("/admin/notes/0/edit")
-            .with_cookies_from(&adas)
+            .with_cookies_from(&cons)
             .form(note_form("Imported, renamed", imported, ""))
             .await
             .assert_redirect_to("/admin/notes/0/edit");
         assert_eq!(stored()["title"], "Imported, renamed");
         assert_eq!(stored()["body"], imported);
-        // The body changes: it is cleaned like anything typed.
+        // The body changes: it is filtered like anything a contributor types.
         app.put("/admin/notes/0/edit")
-            .with_cookies_from(&adas)
+            .with_cookies_from(&cons)
             .form(note_form("Imported, renamed", &format!("{imported}<p>More</p>"), ""))
             .await
             .assert_redirect_to("/admin/notes/0/edit");
-        assert_eq!(stored()["body"], "\nA1<p>More</p>");
+        assert_eq!(
+            stored()["body"],
+            "track()\n<table><tr><td>A1</td></tr></table><p>More</p>"
+        );
 
-        // Built to cost a parser, it is refused before the parser has it, and nothing is saved.
-        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(2_000));
-        let refused = app
-            .put("/admin/notes/0/edit")
-            .with_cookies_from(&adas)
+        // A text built to cost a reader its time is read like any other: once.
+        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(40_000));
+        let began = std::time::Instant::now();
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
             .form(note_form("Costly", &costly, ""))
-            .await;
-        refused.assert_redirect_to("/admin/notes/0/edit");
-        let page = inertia(&app, &refused, "/admin/notes/0/edit").await;
-        let problem = page["props"]["errors"]["body"].as_str().unwrap_or_default();
-        assert!(problem.contains("in the order they were opened"), "{problem}");
-        assert_eq!(stored()["title"], "Imported, renamed");
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(stored()["title"], "Costly");
 
         Ok(())
     })
@@ -485,38 +490,131 @@ async fn a_record_that_is_not_theirs_is_shown_locked_and_refused() -> laravel::R
     .await
 }
 
-/// Formatted text is HTML that other people will be shown. By the time the resource has it,
-/// the admin has taken out everything that runs, loads or styles, for an administrator as for
-/// anyone, and a date is a real one in one spelling.
+/// As in WordPress, whoever holds `unfiltered_html` saves the HTML they wrote, and everyone
+/// else's is filtered: when a record is added and when it is saved, by the capability and not
+/// by a role's name, and for nobody once the application has switched it off.
 #[laravel::test]
-async fn formatted_text_reaches_the_resource_clean_and_a_date_is_a_date() -> laravel::Result<()> {
+async fn what_a_formatted_text_keeps_goes_by_who_saves_it() -> laravel::Result<()> {
+    const WRITTEN: &str = "<h2 style=\"text-align:center;color:red\" onclick=\"steal()\">Hello</h2>\
+                           <p>A <strong>bold</strong> <a href=\"javascript:steal()\" target=\"_blank\">link</a> and \
+                           <a href=\"https://example.com/\">another</a>.</p>\
+                           <script>steal()</script><img src=x onerror=steal()><iframe src=\"https://example.com\"></iframe>";
+    const FILTERED: &str = "<h2 style=\"text-align: center;\">Hello</h2>\
+                            <p>A <strong>bold</strong> <a target=\"_blank\" rel=\"noopener noreferrer\">link</a> and \
+                            <a href=\"https://example.com/\" rel=\"noopener noreferrer\">another</a>.</p>\
+                            steal()<img src=\"x\" alt=\"\">";
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Bob", "editor").await?;
+        account_as("Amy", "author").await?;
+        account_as("Con", "contributor").await?;
+        account_as("Sue", "subscriber").await?;
+        role_with("writer", &["access_admin", "unfiltered_html"]).await?;
+        account_as("Wes", "writer").await?;
+        let stored = |index: usize| notes.notes.lock().unwrap()[index].1.clone();
+
+        // Adding: the Administrator, the Editor and whoever else holds the capability.
+        for (index, (name, kept)) in [
+            ("Ada", WRITTEN),
+            ("Bob", WRITTEN),
+            ("Wes", WRITTEN),
+            ("Amy", FILTERED),
+            ("Con", FILTERED),
+            ("Sue", FILTERED),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = enter(&app, name).await;
+            add(&app, &session, name, WRITTEN, "")
+                .await
+                .assert_redirect_to("/admin/notes");
+            assert_eq!(stored(index)["body"], kept, "{name} adding");
+            // Saving, with the body changed by a word.
+            let changed = format!("{WRITTEN}<p>More</p>");
+            let path = format!("/admin/notes/{index}/edit");
+            app.put(&path)
+                .with_cookies_from(&session)
+                .form(note_form(name, &changed, ""))
+                .await
+                .assert_redirect_to(&path);
+            let kept = format!("{kept}<p>More</p>");
+            assert_eq!(stored(index)["body"], kept, "{name} saving");
+            // And the form tells the page which of the two this person is.
+            for form in ["/admin/notes/new", path.as_str()] {
+                let page = inertia(&app, &session, form).await;
+                assert_eq!(
+                    page["props"]["unfiltered"],
+                    kept.contains("<script>"),
+                    "{name} at {form}"
+                );
+            }
+        }
+
+        // The capability decides, not the role's name: taken from the Editor role, Bob's HTML is
+        // filtered like anyone's, at his next request.
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let editor = registrar.find_role("editor", "web", None).await?;
+        registrar
+            .role(&editor)
+            .await?
+            .revoke_permission_to("unfiltered_html")
+            .await?;
+        let bobs = enter(&app, "Bob").await;
+        add(&app, &bobs, "Bob again", WRITTEN, "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(stored(6)["body"], FILTERED);
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // Switched off by the application, nobody's HTML is left unfiltered, the Administrator's
+    // included, and what is stored stays as it is until it is changed.
+    let notes = Notes::default();
+    let registered = notes.clone();
+    let app = bare()
+        .with_env("ADMIN_UNFILTERED_HTML", "false")
+        .with_services(move |app| {
+            app.admin().resource(registered.clone());
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        add(&app, &adas, "Ada", WRITTEN, "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(notes.notes.lock().unwrap()[0].1["body"], FILTERED);
+        let page = inertia(&app, &adas, "/admin/notes/new").await;
+        assert_eq!(page["props"]["unfiltered"], false);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A date is a real one, in one spelling, and may be left empty.
+#[laravel::test]
+async fn a_date_is_a_date() -> laravel::Result<()> {
     let (app, notes) = with_notes();
     app.scope(async || {
         account("Ada", true).await?;
         let adas = enter(&app, "Ada").await;
         let stored = |index: usize| notes.notes.lock().unwrap()[index].1.clone();
-
-        let written = "<h2 style=\"text-align:center;color:red\" onclick=\"steal()\">Hello</h2>\
-                       <p>A <strong>bold</strong> <a href=\"javascript:steal()\" target=\"_blank\">link</a> and \
-                       <a href=\"https://example.com/\">another</a>.</p>\
-                       <script>steal()</script><img src=x onerror=steal()><iframe src=\"https://example.com\"></iframe>";
-        add(&app, &adas, "First", written, "2026-12-22T14:30:45")
+        add(&app, &adas, "First", "<p>Hello</p>", "2026-12-22T14:30:45")
             .await
             .assert_redirect_to("/admin/notes");
-        assert_eq!(
-            stored(0)["body"],
-            "<h2 style=\"text-align:center\">Hello</h2><p>A <strong>bold</strong> \
-             <a rel=\"noopener noreferrer\">link</a> and \
-             <a href=\"https://example.com/\" rel=\"noopener noreferrer\">another</a>.</p>"
-        );
         assert_eq!(stored(0)["at"], "2026-12-22T14:30");
 
-        // The edit form shows what is stored, and a save cleans again.
+        // The edit form shows what is stored.
         let page = inertia(&app, &adas, "/admin/notes/0/edit").await;
         assert_eq!(page["props"]["values"]["body"], stored(0)["body"]);
         assert_eq!(page["props"]["values"]["at"], "2026-12-22T14:30");
         let seen = page["props"]["seen"].as_str().unwrap().to_owned();
-        let mut again = note_form("First", "<p onmouseover=\"steal()\">Changed</p>", "").to_vec();
+        let mut again = note_form("First", "<p>Changed</p>", "").to_vec();
         again.push(("seen", seen));
         app.put("/admin/notes/0/edit")
             .with_cookies_from(&adas)

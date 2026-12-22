@@ -596,6 +596,7 @@ mod tests {
             login: None,
             cookie_sessions: false,
             confirm_password: true,
+            unfiltered_html: true,
         }
     }
 

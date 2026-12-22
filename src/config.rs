@@ -28,6 +28,12 @@ pub struct AdminConfig {
     /// in the middleware given to the admin.
     #[env("ADMIN_CONFIRM_PASSWORD", default = true)]
     pub confirm_password: bool,
+    /// Whether whoever holds the `unfiltered_html` capability saves the HTML they write as
+    /// they wrote it, scripts and styles included, as in WordPress. Switched off, everyone's
+    /// formatted text is filtered when it is saved, as WordPress's `DISALLOW_UNFILTERED_HTML`
+    /// does. What is already stored stays as it is.
+    #[env("ADMIN_UNFILTERED_HTML", default = true)]
+    pub unfiltered_html: bool,
 }
 
 /// First segments the framework serves itself. An admin under one of them would be hidden
@@ -107,6 +113,7 @@ mod tests {
             login: login.map(str::to_owned),
             cookie_sessions: false,
             confirm_password: true,
+            unfiltered_html: true,
         }
     }
 

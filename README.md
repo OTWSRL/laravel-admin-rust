@@ -159,7 +159,7 @@ cache.
 
 `admin:install` creates WordPress's five roles: `administrator`, `editor`, `author`, `contributor` and `subscriber`.
 The Administrator role holds every capability registered with the admin; the other four start with `access_admin`
-only, as WordPress gives every role `read`. A new user starts as a subscriber unless another role is chosen. A user
+only, as WordPress gives every role `read`, and the Editor role with `unfiltered_html` besides, as in WordPress. A new user starts as a subscriber unless another role is chosen. A user
 with no role can't enter.
 
 | Capability | Lets a person |
@@ -172,6 +172,7 @@ with no role can't enter.
 | `promote_users` | change users' roles |
 | `manage_roles` | add, edit and delete roles |
 | `list_packages` | see the Packages screen |
+| `unfiltered_html` | save any HTML into a formatted text, scripts included (Administrator and Editor) |
 
 Managing users and roles takes more than one capability. Adding, editing and deleting users, changing a user's
 role, and adding, editing and deleting roles are open only to a **manager**: someone who holds everything the
@@ -364,6 +365,7 @@ dependencies, not providers.
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
+| `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
 
 ## Security
 
@@ -662,39 +664,62 @@ reads it in the zone it keeps its times in. Years 1000 to 9999 are taken, which 
 database; a MySQL or MariaDB `TIMESTAMP` column holds 1970 to 2038 only, and a resource that stores into one
 checks the year itself.
 
-**Formatted text** (`Field::rich_text`) is written in an editor like WordPress's classic one: a toolbar for
-headings, bold, italic, lists, quotes, alignment and links, with a Visual and a Text tab. Its value is HTML, up to
-200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT` column).
+**Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
+headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
+value is HTML, up to 200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT`
+column).
 
-- The admin cleans what is typed before the resource is given it, for an administrator as for anyone. What the
-  editor makes is kept: `p`, `br`, `h1` to `h6`, `strong`, `b`, `em`, `i`, `u`, `s`, `del`, `ins`, `sub`, `sup`,
-  `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `hr`, and `a` with `href` and `title`. A link leads to the web,
-  to mail, to a telephone or to a place on the same site (an address that starts with `//` is another site's),
-  and gets `rel="noopener noreferrer"`. The one style kept is a paragraph's or a heading's `text-align`, which
-  a page of the application's own shows only if its content security policy allows inline styles. Everything
-  else is taken out: scripts, event handlers, frames, forms, images, tables, classes, ids, other styles.
-  Characters that can't be shown are dropped. There is no role that saves HTML as typed.
-- A text is bounded before the cleaner has it, so that nobody can make the server work for long. Its length is
-  asked of what was typed, and again of the cleaned HTML, which can be longer: each link is written out. Its
-  build is asked too: elements sit at most a hundred deep, are closed in the order they were opened, and bold,
-  italic and links wrap text, never a paragraph, a list or a heading. The editor writes nothing else. HTML typed
-  into the Text tab that is built otherwise is sent back with a sentence saying so. One text is cleaned at a
-  time. The longest text that passes takes about 40 ms to clean (57 ms at 500,000 characters).
-- **A text that comes back exactly as the record holds it is passed on untouched**, like any stored text. A body
-  written somewhere else, with images, tables or classes the cleaner would take out, keeps them through a save of
-  the title beside it. Once someone changes the text, what they save is what the editor holds: it shows such a
-  body without what it can't hold, and that is then what is stored. So what a resource stores is clean when it
-  was written through the admin, and is whatever it was when it wasn't.
-- `otwdesign_admin::clean_html(html)` is the same cleaning, for HTML a package takes from somewhere else, such as
-  an import. A page of the application's own that prints a body cleans, with this, any that the admin didn't
-  write.
-- The editor is a file of its own, `editor.js` (399 KB; 125 KB once a proxy in front of the application
-  compresses it, which the framework itself doesn't). Only a form with a formatted-text field fetches it, once;
-  every other page of the admin loads what it loaded before. Until it has come, and if it never does, the field
-  is a plain box holding the HTML, which saves just the same; someone writing in that box when the editor
-  arrives goes on writing in the editor.
-- The editor is shown text as it is stored, cleaned or not, and runs nothing of it: it reads HTML into its own
-  model of headings, paragraphs and marks, and what that model can't hold isn't there.
+Who may save what follows WordPress:
+
+- **Whoever holds `unfiltered_html` saves the HTML they wrote, as they wrote it**: scripts, styles, frames,
+  forms, classes, handlers, anything. `admin:install` gives the capability to the Administrator and Editor
+  roles, and the Roles screen can give it to another role or take it away. These are people the application
+  trusts with its pages: a script one of them saves runs for every visitor of a page that prints the text, an
+  administrator signed in to the same site included. Give the capability to nobody you wouldn't give the site to.
+- **Everyone else's HTML is filtered when it is saved** (`otwdesign_admin::filter_html`). Kept: `p`, `br`, `hr`,
+  `h1` to `h6`, `div`, `span`, `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
+  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`), `figure`, `figcaption`,
+  the usual ways to mark words (`strong`, `b`, `em`, `i`, `u`, `s`, `strike`, `del`, `ins`, `sub`, `sup`, `small`,
+  `mark`, `abbr`, `cite`, `q`, `kbd`, `var`), `a` with `href`, `title` and `target="_blank"`, and `img` with `src`,
+  `alt`, `title`, `width` and `height`. A link leads to the web, to mail, to a telephone or to a place on the same
+  site, and gets `rel="noopener noreferrer"`; a picture comes from the web or from the same site. The one style
+  kept is which side a block's text is aligned to. Everything else is left out, and the text inside a tag that is
+  left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
+  editor to anyone whose HTML is filtered.
+- `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's
+  `DISALLOW_UNFILTERED_HTML` does. What is already stored stays as it is.
+- An application installed before this capability existed gets it at its next `admin:install`. Until then nobody
+  holds it and everyone's HTML is filtered. A role made to hold everything the Administrator role holds needs it
+  too, to go on managing users and roles.
+
+What a resource stores is therefore HTML to print as it is: written by someone trusted with the site's pages,
+or written by the filter. Print the title beside it escaped, like any text.
+
+- **The filter reads a text once, front to back.** It builds no tree and calls no HTML parser, so its work grows
+  with the length of the text and with nothing else, whatever the text is built like: the longest text a field
+  takes is filtered in under 6 ms (38 ms in an unoptimised build), and 2 MB, the most the framework reads of a
+  request, in about 30 ms, measured on an Apple M2. Nothing waits for anything else. What makes its answer safe is what it writes, not
+  how it reads: text with every `<` and `>` as an entity, and tags it writes itself from the list above, never
+  a tag copied from what was typed. Elements are closed in the order they were opened, at most fifty deep.
+  A text's length is asked before it is read, and again of what the filter wrote, which can be longer: each link
+  is written out with its `rel`.
+- Control characters are dropped for everyone; a database refuses some of them.
+- **A text that comes back exactly as the record holds it is passed on untouched**, whoever saves. Someone whose
+  HTML is filtered can change a title without taking the scripts out of a body an editor wrote. Once they change
+  the body, what they save is theirs, and filtered.
+- `otwdesign_admin::filter_html(html)` is the same filter, for HTML a package takes from somewhere it doesn't
+  trust, such as an import or a comment form. It is safe to call on text of any size.
+- **The editor is a file of its own**, `editor.js` (1.53 MB; 446 KB once a proxy in front of the application
+  compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
+  with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
+  it loaded before. Until it has come, and if it never does, the field is a plain box holding the HTML, which
+  saves just the same; someone writing in that box when the editor arrives goes on writing, on the Text tab, with
+  the cursor where it was.
+- **The Visual tab runs nothing of the text it is shown**, and doesn't keep everything: TinyMCE takes scripts
+  and handlers out of what it shows, and shuts frames. So a text with code in it opens on the Text tab, and the
+  Visual tab says, before anything is typed there, that changing the text there removes or changes that code.
+  A text that is opened, looked at in both tabs and saved is saved as it was, to the character: the text changes
+  only when the person changes it.
 
 What the admin checks before a resource is asked anything:
 
@@ -726,8 +751,8 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
   `npm run build` writes `dist/`, which the crate embeds. Its three files, `app.js`, `style.css` and `editor.js`
   (the editor for formatted text, built on its own so that no other page carries it), are committed,
   so an application builds the crate without Node; a change to `resources/` is committed with the `dist/` it builds.
-  The built files hold other people's code under their own licences (MIT and Apache-2.0), which are given in
-  full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
+  The built files hold other people's code under their own licences (TinyMCE under the GPL, the rest MIT and
+  Apache-2.0), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
 
 ## Developing
 
@@ -769,4 +794,11 @@ databases, `admin_tests` and `admin_e2e`, and the copies the tests make of the f
 
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 OTW SRL.
+GNU General Public License, version 2 or (at your option) any later version; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE). Copyright 2026 OTW SRL.
+
+The editor for formatted text is TinyMCE, which is under the same licence, and that is why the admin is. Two
+things follow for an application. Built with this crate and handed to someone else, the application's program
+is under the GPL too; running it on your own servers hands it to nobody. And some crates the framework itself
+is built with are under the Apache License 2.0 alone, which goes with version 3 of the GPL and not with
+version 2, so such a program is distributed under version 3 or later.

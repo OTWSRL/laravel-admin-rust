@@ -11,7 +11,7 @@ use otwdesign_admin::{Action, Column, ListQuery, Listing, RegistersAdmin, Resour
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
 
-const CORE: [&str; 8] = [
+const CORE: [&str; 9] = [
     "access_admin",
     "list_users",
     "create_users",
@@ -20,10 +20,11 @@ const CORE: [&str; 8] = [
     "promote_users",
     "manage_roles",
     "list_packages",
+    "unfiltered_html",
 ];
 
 /// Everything the Administrator role holds on this host: the admin's own and the host's two.
-const EVERYTHING: [&str; 10] = [
+const EVERYTHING: [&str; 11] = [
     "access_admin",
     "list_users",
     "create_users",
@@ -32,6 +33,7 @@ const EVERYTHING: [&str; 10] = [
     "promote_users",
     "manage_roles",
     "list_packages",
+    "unfiltered_html",
     "list_accounts",
     "delete_accounts",
 ];
@@ -206,8 +208,8 @@ async fn install_writes_the_roles_and_capabilities_to_spatie_once(app: Applicati
     let first = otwdesign_admin::install().await?;
     assert_eq!(
         (first.roles, first.capabilities),
-        (5, 10),
-        "eight of the admin's, two of the host's"
+        (5, 11),
+        "nine of the admin's, two of the host's"
     );
 
     let mut everything: Vec<&str> = CORE.to_vec();
@@ -216,24 +218,57 @@ async fn install_writes_the_roles_and_capabilities_to_spatie_once(app: Applicati
     let mut held = held_by_role(ADMINISTRATOR).await?;
     held.sort_unstable();
     assert_eq!(held, everything);
-    for role in [EDITOR, "author", "contributor", SUBSCRIBER] {
+    for role in ["author", "contributor", SUBSCRIBER] {
         assert_eq!(held_by_role(role).await?, ["access_admin"], "{role}");
     }
+    // As in WordPress, the Editor is trusted with any HTML, and nobody below is.
+    let mut editors = held_by_role(EDITOR).await?;
+    editors.sort_unstable();
+    assert_eq!(editors, ["access_admin", "unfiltered_html"]);
 
     // What the Roles screen or the application changed afterwards stays changed.
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;
     let editor = registrar.find_role(EDITOR, "web", None).await?;
-    registrar
-        .role(&editor)
-        .await?
-        .revoke_permission_to("access_admin")
-        .await?;
+    for taken in ["access_admin", "unfiltered_html"] {
+        registrar.role(&editor).await?.revoke_permission_to(taken).await?;
+    }
     let again = otwdesign_admin::install().await?;
     assert_eq!((again.roles, again.capabilities), (0, 0));
     assert!(held_by_role(EDITOR).await?.is_empty());
 
     app.command("admin:install").await.assert_successful();
     assert!(held_by_role(EDITOR).await?.is_empty());
+
+    // An application installed before a capability existed gets it at its next install, with
+    // the roles it is for: until then nobody holds it, and nobody's HTML goes unfiltered.
+    let unfiltered = registrar.find_permission("unfiltered_html", "web").await?;
+    db::table("role_has_permissions")
+        .filter(db::col("permission_id").eq(unfiltered.id))
+        .delete()
+        .await?;
+    db::table("permissions")
+        .filter(db::col("id").eq(unfiltered.id))
+        .delete()
+        .await?;
+    laravel::resolve::<PermissionRegistrar>()
+        .await?
+        .forget_cached_permissions()
+        .await?;
+    assert!(
+        !held_by_role(ADMINISTRATOR)
+            .await?
+            .contains(&"unfiltered_html".to_owned())
+    );
+    let later = otwdesign_admin::install().await?;
+    assert_eq!((later.roles, later.capabilities), (0, 1));
+    assert!(
+        held_by_role(ADMINISTRATOR)
+            .await?
+            .contains(&"unfiltered_html".to_owned())
+    );
+    assert_eq!(held_by_role(EDITOR).await?, ["unfiltered_html"]);
+    assert!(held_by_role("author").await?.contains(&"access_admin".to_owned()));
+    assert!(!held_by_role("author").await?.contains(&"unfiltered_html".to_owned()));
 
     Ok(())
 }
@@ -810,14 +845,14 @@ async fn an_administrator_adds_edits_and_deletes_roles(app: Application) -> lara
         names,
         ["Administrator", "Editor", "Author", "Contributor", "Subscriber"]
     );
-    assert_eq!(list["props"]["rows"][0]["cells"]["capabilities"], "10");
+    assert_eq!(list["props"]["rows"][0]["cells"]["capabilities"], "11");
     assert!(menu(&list).contains(&"Roles"));
 
     let new = inertia(&app, &session, "/admin/roles/new").await;
     assert_eq!(keys(&new)[..3], ["name", "can_access_admin", "can_list_users"]);
     assert_eq!(
         keys(&new).len(),
-        11,
+        12,
         "the name, and a box for each registered capability"
     );
 
@@ -989,7 +1024,7 @@ async fn the_built_in_roles_keep_their_names_and_the_administrator_keeps_everyth
         errors(&refused)["_form"],
         "The Administrator role always holds every capability, so it can't be changed."
     );
-    assert_eq!(held_by_role(ADMINISTRATOR).await?.len(), 10);
+    assert_eq!(held_by_role(ADMINISTRATOR).await?.len(), 11);
     assert!(!role_exists("owner").await?);
 
     let editor = role_id(EDITOR).await?;

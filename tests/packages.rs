@@ -38,7 +38,6 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
         [
             "laravel-rust",
             "spatie-laravel-permission",
-            "ammonia",
             "form_urlencoded",
             "percent-encoding",
             "serde",

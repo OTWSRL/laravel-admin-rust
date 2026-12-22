@@ -14,9 +14,10 @@ use serde::Serialize;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::access::authorize;
+use crate::access::{Access, authorize};
+use crate::capability::UNFILTERED_HTML;
 use crate::confirm;
-use crate::html::{Unfit, blank, clean_html, unfit};
+use crate::html::{blank, filter_html};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
@@ -167,65 +168,37 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
     }
 }
 
-/// A formatted text as it is handed on: cleaned, or what is wrong with it.
+/// A formatted text as it is handed on, or what is wrong with it.
 ///
-/// Its length is asked first, of what was typed, so that the cleaner's work has a bound; its
-/// build is asked next, for the same reason ([`unfit`]); and its length is asked again of the
-/// cleaned HTML, which is what a column has to hold and can be longer than what was typed: each
-/// link is written out with its `rel`.
+/// `unfiltered` says whether the person saving holds `unfiltered_html`. Then the HTML is theirs
+/// to write, scripts and styles included, and it is handed on as typed. Anyone else's goes
+/// through [`filter_html`] first.
 ///
-/// Characters that can't be shown are dropped, not refused: text pasted from a word processor
-/// carries them, and nothing is lost with them. The marks that set the direction text is read
-/// in are kept: in a body written in Arabic, Hebrew or Urdu they are part of the writing.
-fn rich_text(field: &Field, typed: &str) -> Result<String, String> {
+/// The length is asked of what was typed before anything reads it, and again of what the filter
+/// wrote, which is what a column has to hold and can be longer: each link is written out with
+/// its `rel`. Control characters are dropped for everyone: text pasted from a word processor
+/// carries them, a database refuses some of them, and nothing is lost with them.
+fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, String> {
     let label = &field.label;
-    let too_long = || format!("{label} can be at most {} characters.", field.max);
     if typed.chars().count() > field.max {
-        return Err(too_long());
+        return Err(format!("{label} can be at most {} characters.", field.max));
     }
     let typed: String = typed
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect();
-    match unfit(&typed) {
-        Some(Unfit::TooDeep) => {
-            return Err(format!(
-                "{label} has formatting inside formatting too many times over. Close some of it."
-            ));
-        }
-        Some(Unfit::OutOfOrder) => {
-            return Err(format!(
-                "{label} has HTML the editor can't take as it is. Close tags in the order they were opened, and close \
-                 bold, italic and links before a paragraph, a list or a heading begins or ends."
-            ));
-        }
-        None => {}
-    }
-    let cleaned = clean_html(&typed);
-    if blank(&cleaned) {
+    let written = if unfiltered { typed } else { filter_html(&typed) };
+    if blank(&written) {
         return Ok(String::new());
     }
-    if cleaned.chars().count() > field.max {
+    if written.chars().count() > field.max {
         return Err(format!(
             "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
             field.max
         ));
     }
 
-    Ok(cleaned)
-}
-
-/// The turn a form with formatted text waits for before its values are cleaned: one at a time.
-/// Cleaning is quick for what people write and bounded for anything else, and it runs where the
-/// request is handled. Taken in turn, the most a flood of the longest texts can hold is one
-/// worker, and everything else the application serves goes on.
-pub(crate) async fn cleaning_turn(fields: &[Field]) -> Option<tokio::sync::SemaphorePermit<'static>> {
-    static TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    if !fields.iter().any(|field| field.kind == FieldKind::RichText) {
-        return None;
-    }
-
-    TURN.acquire().await.ok()
+    Ok(written)
 }
 
 /// The values a resource is given: one for each of its fields and for nothing else, each within
@@ -235,11 +208,14 @@ pub(crate) async fn cleaning_turn(fields: &[Field]) -> Option<tokio::sync::Semap
 /// is stored is not judged again: a rule on what may be typed is for what is typed, and a record
 /// from before the rule, or from outside the admin, must still be saveable when something else
 /// on its form changes.
+///
+/// `unfiltered` is whether the person saving may write any HTML into a formatted text.
 pub(crate) fn clean(
     fields: &[Field],
     mut sent: BTreeMap<String, Option<String>>,
     adding: bool,
     stored: Option<&Values>,
+    unfiltered: bool,
 ) -> Result<Values, Invalid> {
     let mut values = Values::new();
     let mut invalid = Invalid::default();
@@ -251,9 +227,10 @@ pub(crate) fn clean(
             continue;
         }
         // Sent back as the record holds it, a formatted text is passed on untouched, like any
-        // stored text: a save of something else on the form must not rewrite a body that was
-        // written elsewhere, with what the cleaner would take out of it. The framework trims
-        // what it reads, so the two are compared trimmed, and the record's own is what goes on.
+        // stored text: a save of something else on the form, by someone whose own HTML is
+        // filtered, must not take the scripts out of a body someone else was trusted to write.
+        // The framework trims what it reads, so the two are compared trimmed, and the record's
+        // own is what goes on.
         if field.kind == FieldKind::RichText
             && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
             && !held.trim().is_empty()
@@ -278,10 +255,10 @@ pub(crate) fn clean(
                 let ticked = matches!(typed.trim(), "1" | "true" | "on");
                 if ticked { "1" } else { "" }.to_owned()
             }
-            // Anything else is cleaned before the resource has it: what a rich-text field hands
-            // on that the record didn't already hold is HTML the admin made safe to show.
-            FieldKind::RichText => match rich_text(field, typed.trim()) {
-                Ok(cleaned) => cleaned,
+            // What a rich-text field hands on that the record didn't already hold is HTML from
+            // someone trusted to write any, or HTML the filter wrote.
+            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered) {
+                Ok(written) => written,
                 Err(problem) => {
                     invalid = invalid.and(&field.key, problem);
                     values.insert(field.key.clone(), String::new());
@@ -353,6 +330,20 @@ fn editor_for(fields: &[Field]) -> Option<String> {
         .iter()
         .any(|field| field.kind == FieldKind::RichText)
         .then(|| local(&laravel::url::vendor_asset("admin", "editor.js")).to_owned())
+}
+
+/// Whether the person asking may save any HTML they write into a formatted text: they hold
+/// `unfiltered_html`, and the application hasn't switched that off for everyone. Asked only for
+/// a form that has such a field, and answered from what the request already knows of them.
+async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool> {
+    if !fields.iter().any(|field| field.kind == FieldKind::RichText) || !settings().unfiltered_html {
+        return Ok(false);
+    }
+
+    match Access::of(request) {
+        Some(access) => access.can(UNFILTERED_HTML).await,
+        None => Ok(false),
+    }
 }
 
 async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
@@ -435,6 +426,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         props! {
             resource => About::of(&slug, &*resource),
             editor => editor_for(&fields),
+            unfiltered => unfiltered(&request, &fields).await?,
             fields => fields,
             values => values,
             id => None::<String>,
@@ -458,11 +450,8 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
         return Ok(refuse(form, &misshapen()));
     };
     let fields = fields_of(&*resource, &request, None).await?;
-    let cleaned = {
-        let _turn = cleaning_turn(&fields).await;
-        clean(&fields, sent.values.unwrap_or_default(), true, None)
-    };
-    let values = match cleaned {
+    let unfiltered = unfiltered(&request, &fields).await?;
+    let values = match clean(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
@@ -511,6 +500,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
         props! {
             resource => About::of(&slug, &*resource),
             editor => editor_for(&fields),
+            unfiltered => unfiltered(&request, &fields).await?,
             fields => fields,
             values => values,
             id => Some(id),
@@ -563,11 +553,14 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     {
         return changed_since(&request, &noun, form);
     }
-    let cleaned = {
-        let _turn = cleaning_turn(&fields).await;
-        clean(&fields, sent.values.unwrap_or_default(), false, Some(&found))
-    };
-    let values = match cleaned {
+    let unfiltered = unfiltered(&request, &fields).await?;
+    let values = match clean(
+        &fields,
+        sent.values.unwrap_or_default(),
+        false,
+        Some(&found),
+        unfiltered,
+    ) {
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
@@ -614,7 +607,7 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), Some((*value).to_owned())))
             .collect();
-        match clean(&fields(), sent, adding, None) {
+        match clean(&fields(), sent, adding, None, false) {
             Ok(_) => Vec::new(),
             Err(invalid) => invalid.0.into_keys().collect(),
         }
@@ -634,6 +627,7 @@ mod tests {
             ]),
             true,
             None,
+            false,
         )
         .unwrap();
 
@@ -715,7 +709,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), Some((*value).to_owned())))
                 .collect();
-            match clean(&fields(), sent, false, Some(&stored)) {
+            match clean(&fields(), sent, false, Some(&stored), false) {
                 Ok(_) => Vec::new(),
                 Err(invalid) => invalid.0.into_keys().collect::<Vec<_>>(),
             }
@@ -796,12 +790,12 @@ mod tests {
     }
 
     #[test]
-    fn a_date_field_takes_a_date_and_a_rich_text_field_hands_on_clean_html() {
+    fn a_date_field_takes_a_date_and_a_rich_text_field_hands_on_filtered_html() {
         let fields = [
             Field::date_time("at", "Publish on"),
             Field::rich_text("body", "Body").required().max(40),
         ];
-        let cleaned = |at: &str, body: &str| clean(&fields, sent([("at", at), ("body", body)]), true, None);
+        let cleaned = |at: &str, body: &str| clean(&fields, sent([("at", at), ("body", body)]), true, None, false);
 
         // A date may stay empty; seconds are dropped; anything else is refused by name.
         let values = cleaned("", "<p>a</p>").unwrap();
@@ -815,132 +809,118 @@ mod tests {
         };
         assert_eq!(invalid.0["at"], "Enter a date and a time for Publish on.");
 
-        // What reaches the resource is what the cleaner leaves.
+        // What reaches the resource is what the filter wrote: a script's source is text.
         let values = cleaned("", "<p onclick=\"x()\">a<script>b</script></p>").unwrap();
-        assert_eq!(values["body"], "<p>a</p>");
+        assert_eq!(values["body"], "<p>ab</p>");
         // Line breaks are part of written text.
         assert_eq!(cleaned("", "<p>a</p>\n<p>b</p>").unwrap()["body"], "<p>a</p>\n<p>b</p>");
     }
 
     #[test]
-    fn a_formatted_text_is_bounded_before_it_is_cleaned_and_after() {
+    fn a_formatted_text_is_bounded_before_it_is_read_and_after() {
         let field = [Field::rich_text("body", "Body").required().max(60)];
-        let cleaned = |body: &str| clean(&field, sent([("body", body)]), true, None);
-        let problem = |body: &str| match cleaned(body) {
+        let saved = |body: &str, unfiltered: bool| clean(&field, sent([("body", body)]), true, None, unfiltered);
+        let problem = |body: &str, unfiltered: bool| match saved(body, unfiltered) {
             Ok(values) => panic!("taken: {:?}", values["body"]),
             Err(invalid) => invalid.0["body"].clone(),
         };
 
-        // Its length is asked of what was typed, before any cleaning: text the cleaner would
-        // have emptied is refused for what it is.
+        // Its length is asked of what was typed, whoever typed it, before anything reads it.
         let long = format!("<script>{}</script>", "x".repeat(60));
-        assert_eq!(problem(&long), "Body can be at most 60 characters.");
-        // And again of the cleaned HTML, which a column has to hold: a link is written out.
+        for unfiltered in [false, true] {
+            assert_eq!(problem(&long, unfiltered), "Body can be at most 60 characters.");
+        }
+        // And again of what the filter wrote, which a column has to hold: a link is written out.
         let links = "<a href=\"/a\">a</a>".repeat(3);
-        assert!(links.chars().count() <= 60 && clean_html(&links).chars().count() > 60);
+        assert!(links.chars().count() <= 60 && filter_html(&links).chars().count() > 60);
         assert_eq!(
-            problem(&links),
+            problem(&links, false),
             "Body is too long once its links and formatting are written out: at most 60 characters of HTML."
         );
-        // Elements left open over and over, or closed out of order, are what makes a parser
-        // work by the square of the text. They are refused before the parser sees them.
-        let field = [Field::rich_text("body", "Body")];
-        let cleaned = |body: &str| clean(&field, sent([("body", body)]), true, None);
-        let problem = |body: &str| match cleaned(body) {
-            Ok(values) => panic!("taken: {} characters", values["body"].len()),
-            Err(invalid) => invalid.0["body"].clone(),
-        };
-        for deep in ["<div>", "<blockquote>", "<ul><li>", "<b><i>", "<table><tr><td>"] {
-            assert!(problem(&deep.repeat(2_000)).contains("too many times over"), "{deep}");
-        }
-        // Formatting left open is opened again by a parser in every block that follows.
-        let wrong_order = "in the order they were opened";
-        for reopened in [
-            format!("<p>{}</p>{}", "<b>".repeat(40), "<p>x</p>".repeat(2_000)),
-            format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(2_000)),
-            format!("<p>{}x{}", "<i>".repeat(40), "<div>y</div>".repeat(2_000)),
-            format!("<table>{}{}", "<b>".repeat(40), "<tr><td>x".repeat(2_000)),
-            "<a href=\"/x\">".repeat(2_000),
-            "<b><i>x</b></i>".to_owned(),
-            "<a href=\"/x\"><div>a block in a link</div></a>".to_owned(),
-        ] {
-            let shown: String = reopened.chars().take(40).collect();
-            assert!(problem(&reopened).contains(wrong_order), "{shown}");
-        }
-        // What people write goes through: paragraphs and list items left open, an end tag
-        // that closes nothing, a `<` that is no tag, a hundred elements deep and no more.
-        for written in [
-            "<p>one<p>two<ul><li>a<li>b</ul><p>three",
-            "<p>a</p></div><p>b</p>",
-            "<p>1 < 2 and 3 > 2, <3</p>",
-            "<p title=\"a > b\">quoted</p>",
-            "<p>line<br>break</p><hr><p>after</p>",
-            "<p><a href=\"/x\"><strong>bold <em>and</em> <span>more</span></strong></a></p>",
-            "<blockquote><p>quoted <code>code</code></p><ul><li><p>item</p></li></ul></blockquote>",
-        ] {
-            assert!(cleaned(written).is_ok(), "{written}");
-        }
-        let hundred = format!("{}x{}", "<em>".repeat(100), "</em>".repeat(100));
-        assert!(cleaned(&hundred).is_ok());
-        let one_more = format!("{}x{}", "<em>".repeat(101), "</em>".repeat(101));
-        assert!(problem(&one_more).contains("too many times over"));
+        // Unfiltered, it is stored as typed, so it is as long as it was typed.
+        assert_eq!(saved(&links, true).unwrap()["body"], links);
     }
 
     #[test]
-    fn a_formatted_text_keeps_its_writing_and_loses_what_cannot_be_shown() {
+    fn whoever_holds_unfiltered_html_saves_what_they_wrote_and_nobody_else_does() {
         let field = [Field::rich_text("body", "Body").required()];
-        let cleaned = |body: &str| clean(&field, sent([("body", body)]), true, None);
+        let saved = |body: &str, unfiltered: bool| clean(&field, sent([("body", body)]), true, None, unfiltered);
 
-        // Characters that can't be shown, as a word processor leaves them, are dropped.
-        let pasted = cleaned("<p>soft\u{b}break, a\u{0}NUL, a\u{7f}DEL and a\u{85}C1</p>").unwrap();
-        assert_eq!(pasted["body"], "<p>softbreak, aNUL, aDEL and aC1</p>");
-        // The marks that set a text's direction are part of writing in some languages.
-        let hebrew = "<p>\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{202a}+972 3 555 0100\u{202c}</p>";
-        assert_eq!(cleaned(hebrew).unwrap()["body"], hebrew);
-        // Nothing to read is nothing: an empty paragraph doesn't fill a required field.
-        for empty in [
-            "<p></p>",
-            "<p> </p><p><br></p>",
-            "<br>",
-            "<p>&nbsp;</p>",
-            "<script>only this</script>",
-            "  ",
-        ] {
-            let Err(invalid) = cleaned(empty) else {
-                panic!("{empty:?} filled a required field");
-            };
-            assert_eq!(invalid.0["body"], "Body is required.", "{empty:?}");
+        let theirs = "<script>track()</script><style>p{color:red}</style>\n<p onclick=\"x()\" class=\"lead\">a</p>\
+                      <iframe src=\"https://example.com\"></iframe><!-- a note --><svg><circle r=\"4\"/></svg>";
+        assert_eq!(saved(theirs, true).unwrap()["body"], theirs);
+        assert_eq!(saved(theirs, false).unwrap()["body"], "track()p{color:red}\n<p>a</p>");
+
+        // Control characters, as a word processor leaves them, are dropped for everyone: a
+        // database refuses some of them.
+        for unfiltered in [false, true] {
+            let pasted = saved("<p>soft\u{b}break, a\u{0}NUL, a\u{7f}DEL and a\u{85}C1</p>", unfiltered).unwrap();
+            assert_eq!(pasted["body"], "<p>softbreak, aNUL, aDEL and aC1</p>");
+            // The marks that set a text's direction are part of writing in some languages.
+            let hebrew = "<p>\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{202a}+972 3 555 0100\u{202c}</p>";
+            assert_eq!(saved(hebrew, unfiltered).unwrap()["body"], hebrew);
+            // Nothing to read is nothing: an empty paragraph doesn't fill a required field.
+            for empty in [
+                "<p></p>",
+                "<p> </p><p><br></p>",
+                "<br>",
+                "<p>&nbsp;</p>",
+                "  ",
+                "<!-- x -->",
+            ] {
+                let Err(invalid) = saved(empty, unfiltered) else {
+                    panic!("{empty:?} filled a required field");
+                };
+                assert_eq!(invalid.0["body"], "Body is required.", "{empty:?}");
+            }
+            // A line across the page is something.
+            assert_eq!(saved("<hr>", unfiltered).unwrap()["body"], "<hr>");
         }
-        // A line across the page is something.
-        assert_eq!(cleaned("<hr>").unwrap()["body"], "<hr>");
+        // A script and nothing else is something to whoever may write one.
+        assert_eq!(
+            saved("<script src=\"/a.js\"></script>", true).unwrap()["body"],
+            "<script src=\"/a.js\"></script>"
+        );
+        assert!(saved("<script src=\"/a.js\"></script>", false).is_err());
     }
 
     #[test]
     fn a_formatted_text_sent_back_as_stored_is_passed_on_untouched() {
         let field = [Field::rich_text("body", "Body").max(40), Field::text("title", "Title")];
-        // Written elsewhere: with what the cleaner would take out, and longer than the field.
-        let held = "<figure class=\"wide\"><img src=\"/a.png\"></figure>\n<table><tr><td>A1</td></tr></table>\n";
+        // Written by someone trusted with any HTML, or elsewhere: with what the filter would
+        // take out, and longer than the field.
+        let held = "<script>track()</script>\n<table class=\"wide\"><tr><td>A1</td></tr></table>\n";
         let stored = Values::from([
             ("body".to_owned(), held.to_owned()),
             ("title".to_owned(), "Old".to_owned()),
         ]);
-        let saved = |body: &str| clean(&field, sent([("body", body), ("title", "New")]), false, Some(&stored));
+        let saved = |body: &str| {
+            clean(
+                &field,
+                sent([("body", body), ("title", "New")]),
+                false,
+                Some(&stored),
+                false,
+            )
+        };
 
-        // As the framework hands it over, trimmed: the record's own text goes on, to the byte.
+        // As the framework hands it over, trimmed: the record's own text goes on, to the byte,
+        // though the person saving is one whose own HTML is filtered.
         assert_eq!(saved(held.trim()).unwrap()["body"], held);
-        // Changed by a character, it is typed text: bounded and cleaned like any other.
+        // Changed by a character, it is typed text: bounded and filtered like any other.
         assert!(saved(&format!("{}!", held.trim())).is_err());
         let field = [Field::rich_text("body", "Body")];
         let changed = clean(
             &field,
-            sent([("body", "<p>New</p><img src=\"/a.png\">")]),
+            sent([("body", "<p>New</p><script>track()</script>")]),
             false,
             Some(&stored),
+            false,
         );
-        assert_eq!(changed.unwrap()["body"], "<p>New</p>");
+        assert_eq!(changed.unwrap()["body"], "<p>New</p>track()");
         // And a record being added has nothing stored to be left as.
-        let added = clean(&field, sent([("body", held.trim())]), true, None).unwrap();
-        assert_eq!(added["body"], "\nA1");
+        let added = clean(&field, sent([("body", held.trim())]), true, None, false).unwrap();
+        assert_eq!(added["body"], "track()\n<table><tr><td>A1</td></tr></table>");
     }
 
     #[test]
@@ -949,7 +929,7 @@ mod tests {
         // "as stored" and no less missing.
         let stored = Values::from([("name".to_owned(), String::new()), ("email".to_owned(), String::new())]);
         let sent = sent([("name", ""), ("email", ""), ("bio", "")]);
-        let Err(invalid) = clean(&fields(), sent, false, Some(&stored)) else {
+        let Err(invalid) = clean(&fields(), sent, false, Some(&stored), false) else {
             panic!("an empty required field was taken");
         };
 
@@ -1064,6 +1044,7 @@ mod tests {
                     .collect(),
                 true,
                 None,
+                false,
             )
         };
 
@@ -1085,7 +1066,7 @@ mod tests {
             Field::text("name", "Name").required().disabled(),
             Field::checkbox("on", "On").disabled(),
         ];
-        let values = clean(&fields, sent([("name", "Mallory"), ("on", "1")]), false, None).unwrap();
+        let values = clean(&fields, sent([("name", "Mallory"), ("on", "1")]), false, None, false).unwrap();
 
         assert_eq!(values["name"], "");
         assert_eq!(values["on"], "");
@@ -1121,7 +1102,7 @@ mod tests {
                 ("password", "\"x\""),
                 ("active", value),
             ]);
-            clean(&fields(), sent, true, None).unwrap()["active"].clone()
+            clean(&fields(), sent, true, None, false).unwrap()["active"].clone()
         };
 
         assert_eq!(

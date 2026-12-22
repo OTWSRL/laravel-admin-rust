@@ -17,6 +17,8 @@ interface Props {
     action?: string;
     /** Where the editor for formatted text is fetched from, when the form has such a field. */
     editor?: string | null;
+    /** Whether this person saves the HTML they write as they wrote it. Anyone else's is filtered. */
+    unfiltered?: boolean;
 }
 
 interface ControlProps {
@@ -38,16 +40,26 @@ interface EditorFile {
             disabled: boolean;
             invalid: boolean;
             describedBy?: string;
+            filtered: boolean;
+            writing?: { start: number; end: number };
             onChange(html: string): void;
         },
-    ): { invalid(invalid: boolean): void; focus(): void; destroy(): void };
+    ): { invalid(invalid: boolean): void; destroy(): void };
 }
 
 /**
  * Formatted text. The editor is a file of its own, fetched here and nowhere else. Until it has come, and if it
  * never does, the field is a plain box holding the text's HTML, which saves just the same.
  */
-function RichText({ field, value, invalid, describedBy, onChange, src }: ControlProps & { src: string | null }) {
+function RichText({
+    field,
+    value,
+    invalid,
+    describedBy,
+    onChange,
+    src,
+    filtered,
+}: ControlProps & { src: string | null; filtered: boolean }) {
     const host = useRef<HTMLDivElement>(null);
     const mounted = useRef<ReturnType<EditorFile['mount']> | null>(null);
     const [ready, setReady] = useState(false);
@@ -62,8 +74,13 @@ function RichText({ field, value, invalid, describedBy, onChange, src }: Control
             .then((file) => {
                 if (gone || !host.current) return;
                 // Someone may be writing in the plain box already. The editor takes its place under
-                // their hands: what they wrote is its text, and the cursor goes on where it was.
-                const writing = document.activeElement?.id === `field-${field.key}`;
+                // their hands, on its Text tab: what they wrote is its text as they wrote it, and the
+                // cursor stays where it was.
+                const box = document.activeElement;
+                const writing =
+                    box instanceof HTMLTextAreaElement && box.id === `field-${field.key}`
+                        ? { start: box.selectionStart, end: box.selectionEnd }
+                        : undefined;
                 mounted.current = file.mount(host.current, {
                     id: `field-${field.key}`,
                     label: field.label,
@@ -71,9 +88,10 @@ function RichText({ field, value, invalid, describedBy, onChange, src }: Control
                     disabled: field.disabled,
                     invalid: latest.current.invalid,
                     describedBy,
+                    filtered,
+                    writing,
                     onChange: (html) => latest.current.onChange(html),
                 });
-                if (writing) mounted.current.focus();
                 setReady(true);
             })
             // Without the editor the plain box stays.
@@ -194,7 +212,7 @@ export default function Edit(props: Props) {
 }
 
 /** WordPress's form table, one row for each field. */
-function EditForm({ resource, fields, values, id, seen, action, editor }: Props) {
+function EditForm({ resource, fields, values, id, seen, action, editor, unfiltered }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -263,7 +281,7 @@ function EditForm({ resource, fields, values, id, seen, action, editor }: Props)
                             >
                                 {((control: ControlProps) =>
                                     field.type === 'richtext' ? (
-                                        <RichText {...control} src={editor ?? null} />
+                                        <RichText {...control} src={editor ?? null} filtered={!unfiltered} />
                                     ) : (
                                         <Control {...control} />
                                     ))({

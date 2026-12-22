@@ -6,15 +6,15 @@ use std::sync::{LazyLock, Mutex};
 use laravel::prelude::Request;
 use otwdesign_admin::{Action, Column, Field, Filter, Invalid, ListQuery, Listing, Resource, Row, Values};
 
-/// The notes, starting with one from before the admin cleaned what it stores: its text holds
-/// what a save would take out. The editor is shown it as it is.
+/// The notes, starting with one whose text holds code, as someone trusted with any HTML may
+/// write it. The editor is shown it as it is, and runs none of it.
 static NOTES: LazyLock<Mutex<Vec<Values>>> = LazyLock::new(|| {
     let old = [
         ("title", "From before"),
         (
             "body",
-            "<p onclick=\"steal()\">Old text <img src=\"x\" onerror=\"steal()\"><script>steal()</script>\
-             <a href=\"javascript:steal()\">a link</a></p><iframe srcdoc=\"<script>parent.steal()</script>\"></iframe>",
+            "<p onclick=\"top.steal()\">Old text <img src=\"x\" onerror=\"top.steal()\"><script>top.steal()</script>\
+             <a href=\"javascript:top.steal()\">a link</a></p><iframe srcdoc=\"<script>top.steal()</script>\"></iframe>",
         ),
         ("status", "published"),
         ("at", ""),

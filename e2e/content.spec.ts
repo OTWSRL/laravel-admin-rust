@@ -1,9 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 
-async function signIn(page: Page) {
+async function signIn(page: Page, email = 'admin@example.test') {
     await page.goto('/admin');
-    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Email Address').fill(email);
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Log In' }).click();
     await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
@@ -20,11 +20,43 @@ async function save(page: Page, button: string) {
     await answer.request().redirectedTo()?.response();
 }
 
+/** The Visual tab's text: TinyMCE keeps it in a frame of its own. */
+const visualOf = (page: Page) => page.frameLocator('iframe.tox-edit-area__iframe').locator('body');
+/** The Text tab's box. */
+const sourceOf = (page: Page) => page.locator('textarea.otw-editor-source');
+
+/** Counts whatever of a text runs: the text's own code calls `top.steal()`. */
+async function watch(page: Page) {
+    await page.addInitScript(() => {
+        if (window.top !== window) return;
+        const marked = window as unknown as { ran: number; steal(): void };
+        marked.ran = 0;
+        marked.steal = () => {
+            marked.ran += 1;
+        };
+    });
+
+    return () => page.evaluate(() => (window as unknown as { ran: number }).ran);
+}
+
+const CODE = '<h3>Kept</h3>\n<p onclick="top.steal()" class="lead">Mine</p>\n<script>top.steal()</script>\n<!-- a note -->';
+
 test('formatted text is written in an editor like the classic one, and only its form fetches the editor', async ({ page }) => {
     const scripts: string[] = [];
     page.on('request', (request) => {
         if (request.resourceType() === 'script') scripts.push(new URL(request.url()).pathname);
     });
+    const problems: string[] = [];
+    page.on('console', (message) => {
+        // The browser says the page's policy stopped a handler when the editor only reads a text that has one,
+        // without ever putting it where it could run. The next test takes the policy away and shows none runs.
+        if (message.text().startsWith('Executing inline event handler violates')) return;
+        if (['error', 'warning'].includes(message.type())) problems.push(message.text());
+    });
+    page.on('response', (response) => {
+        if (response.status() >= 400) problems.push(`${response.status()} ${response.url()}`);
+    });
+    const ran = await watch(page);
     await signIn(page);
     // Nothing so far has fetched the editor: not the sign-in, not the dashboard, not a list, not another form.
     await page.goto('/admin/notes');
@@ -35,76 +67,48 @@ test('formatted text is written in an editor like the classic one, and only its 
 
     await page.goto('/admin/notes/new');
     await expect(page.getByRole('heading', { name: 'Add Note', level: 1 })).toBeVisible();
-    const visual = page.getByRole('textbox', { name: 'Body' });
+    const visual = visualOf(page);
     await expect(visual).toBeVisible();
+    // One file, with the editor, its skin and its icons inside: nothing else is fetched for it, and the
+    // page's policy let all of it through.
     expect(scripts.filter((path) => path.endsWith('/editor.js'))).toHaveLength(1);
-    // The classic editor's two tabs and its toolbar, drawn with the editor's own styles: the page's policy
-    // let them through.
+    expect(scripts.filter((path) => /tinymce|theme|skin|plugin/.test(path))).toEqual([]);
     await expect(page.getByRole('tab', { name: 'Visual' })).toHaveAttribute('aria-selected', 'true');
-    const toolbar = page.getByRole('toolbar', { name: 'Body formatting' });
-    await expect(toolbar).toHaveCSS('display', 'flex');
-    await expect(toolbar.getByRole('combobox', { name: 'Paragraph format' })).toHaveValue('p');
+    await expect(page.locator('.tox-toolbar__group').first()).toBeVisible();
+    // An Administrator's HTML is saved as written, so nothing says it will be filtered.
+    await expect(page.locator('.otw-editor-filtered')).toHaveCount(0);
 
     await page.getByLabel('Title').fill(`First note ${run}`);
     await visual.click();
     await page.keyboard.type('A heading');
-    await toolbar.getByRole('combobox', { name: 'Paragraph format' }).selectOption('Heading 2');
-    await toolbar.getByRole('button', { name: 'Align center' }).click();
-    await expect(toolbar.getByRole('button', { name: 'Align center' })).toHaveAttribute('aria-pressed', 'true');
+    await page.locator('button[data-mce-name="blocks"]').click();
+    await page.locator('.tox-collection__item', { hasText: 'Heading 2' }).click();
+    await page.getByRole('button', { name: 'Align center' }).click();
     await page.keyboard.press('Enter');
-    // The next paragraph starts as the last one ended, as in any editor. The same button takes it off again.
-    await toolbar.getByRole('button', { name: 'Align center' }).click();
-    await expect(toolbar.getByRole('button', { name: 'Align center' })).toHaveAttribute('aria-pressed', 'false');
     await page.keyboard.type('Plain and ');
-    await toolbar.getByRole('button', { name: 'Bold' }).click();
-    await expect(toolbar.getByRole('button', { name: 'Bold' })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: 'Bold' }).click();
     await page.keyboard.type('bold');
-    await toolbar.getByRole('button', { name: 'Bold' }).click();
+    await page.getByRole('button', { name: 'Bold' }).click();
     await page.keyboard.type(' text.');
-    await page.keyboard.press('Enter');
-    await toolbar.getByRole('button', { name: 'Bulleted list' }).click();
-    await page.keyboard.type('one');
-    await page.keyboard.press('Enter');
-    await page.keyboard.type('two');
-
-    // A link is given an address in the bar under the toolbar. Enter there is the link's, not the form's.
-    await page.keyboard.press('Enter');
     await page.keyboard.press('Enter');
     await page.keyboard.type('a link');
     for (let letter = 0; letter < 'a link'.length; letter += 1) await page.keyboard.press('Shift+ArrowLeft');
-    await toolbar.getByRole('button', { name: 'Insert or edit link' }).click();
-    const address = page.getByRole('textbox', { name: 'Link address' });
-    await address.fill('javascript:alert(1)');
-    await address.press('Enter');
-    await expect(address).toHaveAttribute('aria-invalid', 'true');
-    await address.fill('https://example.com/page');
-    await address.press('Enter');
-    await expect(address).toBeHidden();
-    await expect(page).toHaveURL('/admin/notes/new');
-    // A link in the editor is text to edit: a click on it goes nowhere, in this tab or another.
-    await visual.getByRole('link', { name: 'a link' }).click();
-    await page.waitForTimeout(300);
-    expect(page.context().pages()).toHaveLength(1);
+    await page.getByRole('button', { name: 'Insert/edit link' }).click();
+    await page.getByRole('dialog').getByLabel('URL').fill('https://example.com/page?a=1&b=2');
+    await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(page).toHaveURL('/admin/notes/new');
 
     // The Text tab shows the HTML of what was written.
     await page.getByRole('tab', { name: 'Text' }).click();
-    const source = page.locator('#field-body');
+    const source = sourceOf(page);
     await expect(source).toBeVisible();
     await expect(source).toHaveValue(
-        '<h2 style="text-align: center;">A heading</h2><p>Plain and <strong>bold</strong> text.</p>' +
-            '<ul><li><p>one</p></li><li><p>two</p></li></ul>' +
-            '<p><a rel="noopener noreferrer" href="https://example.com/page">a link</a></p>',
+        '<h2 style="text-align: center;">A heading</h2>\n<p>Plain and <strong>bold</strong> text.</p>\n' +
+            '<p><a href="https://example.com/page?a=1&amp;b=2">a link</a></p>',
     );
-    // What is typed there is the text too, and whatever the editor can't hold doesn't come back from it.
-    await source.fill('<p onclick="steal()">Typed as <em>HTML</em></p><script>steal()</script><img src=x onerror="steal()">');
-    await page.getByRole('tab', { name: 'Visual' }).click();
-    await expect(visual).toHaveText('Typed as HTML');
-    await page.getByRole('tab', { name: 'Text' }).click();
-    await expect(source).toHaveValue('<p>Typed as <em>HTML</em></p>');
-    // Sent as typed in the Text tab, the server cleans it all the same.
-    await source.fill('<h3>Kept</h3><p style="text-align:right;position:fixed">Right <a href="javascript:steal()">x</a></p><script>steal()</script>');
-
+    // What is typed there is the text: an Administrator's own code included.
+    await source.fill(CODE);
     // A date is picked in the browser's own date-and-time box.
     await expect(page.getByLabel('Publish on')).toHaveAttribute('type', 'datetime-local');
     await page.getByLabel('Publish on').fill('2026-12-24T09:30');
@@ -114,14 +118,38 @@ test('formatted text is written in an editor like the classic one, and only its 
     await expect(row).toContainText('draft');
     await expect(row).toContainText('2026-12-24 09:30');
 
-    // The form of the saved note shows it as it was stored: cleaned.
+    // The form of the saved note opens on the Text tab, because its text has code in it, and shows it as
+    // it was written, to the character.
     await row.getByRole('link', { name: `Edit First note ${run}` }).click();
     await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
-    await expect(page.getByRole('textbox', { name: 'Body' })).toHaveText('KeptRight x');
+    await expect(page.getByRole('tab', { name: 'Text' })).toHaveAttribute('aria-selected', 'true');
+    await expect(sourceOf(page)).toHaveValue(CODE);
     await expect(page.getByLabel('Publish on')).toHaveValue('2026-12-24T09:30');
+    // Looked at in the Visual tab, which says what it doesn't keep, and back: nothing was typed, so nothing
+    // has changed, and a save of the title alone leaves the text as it was.
+    await page.getByRole('tab', { name: 'Visual' }).click();
+    await expect(page.locator('.otw-editor-note')).toBeVisible();
+    await expect(visualOf(page)).toContainText('Mine');
+    await visualOf(page).getByText('Mine').click();
     await page.getByRole('tab', { name: 'Text' }).click();
-    // The editor's own reading of what the server stored: a link that leads nowhere is plain text to it.
-    await expect(page.locator('#field-body')).toHaveValue('<h3>Kept</h3><p style="text-align: right;">Right x</p>');
+    await expect(sourceOf(page)).toHaveValue(CODE);
+    await page.getByRole('tab', { name: 'Visual' }).click();
+    await page.getByLabel('Title').fill(`First note ${run}, renamed`);
+    await save(page, 'Update Note');
+    await expect(page.getByRole('status')).toHaveText('Note updated.');
+    await expect(sourceOf(page)).toHaveValue(CODE);
+
+    // Changed in the Visual tab, it is the Visual tab's text: the code it doesn't keep is gone, as it said.
+    await page.getByRole('tab', { name: 'Visual' }).click();
+    await visualOf(page).getByText('Mine').click();
+    await page.keyboard.press('End');
+    await page.keyboard.type(' too');
+    await page.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(page)).toHaveValue('<h3>Kept</h3>\n<p class="lead">Mine too</p>\n<!-- a note -->');
+
+    // Nothing of the text ran in the admin, and the editor had nothing to complain of.
+    expect(await ran()).toBe(0);
+    expect(problems).toEqual([]);
 });
 
 test('the editor runs nothing of the text it is given, with or without the page\'s policy', async ({ page }) => {
@@ -133,39 +161,39 @@ test('the editor runs nothing of the text it is given, with or without the page\
         delete headers['content-security-policy'];
         await route.fulfill({ response, headers });
     });
-    await page.addInitScript(() => {
-        const marked = window as unknown as { ran: number; steal(): void };
-        marked.ran = 0;
-        marked.steal = () => {
-            marked.ran += 1;
-        };
-    });
-    const ran = () => page.evaluate(() => (window as unknown as { ran: number }).ran);
+    const ran = await watch(page);
 
     await signIn(page);
-    // A note stored before the admin cleaned what it saves: handlers, a script, a frame, a script link.
+    // A note whose text holds handlers, a script, a frame and a script link, as stored.
     await page.goto('/admin/notes');
     await page.getByRole('link', { name: 'Edit From before' }).click();
     await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
-    const visual = page.getByRole('textbox', { name: 'Body' });
+    await expect(sourceOf(page)).toHaveValue(/Old text/);
+    await page.getByRole('tab', { name: 'Visual' }).click();
+    const visual = visualOf(page);
     await expect(visual).toContainText('Old text');
-    await expect(visual.locator('img, script, iframe, [onclick]')).toHaveCount(0);
+    // What it keeps of a frame is the frame alone, shut: no content of its own, and no scripts allowed in it.
+    await expect(visual.locator('script, [onclick], [onerror], [href^="javascript"], iframe[srcdoc], iframe:not([sandbox=""])')).toHaveCount(0);
     // Clicking through the text, the link included, goes nowhere and runs nothing.
+    await visual.getByText('Old text').click();
     await visual.getByText('a link').click();
     await expect(page).toHaveURL(/\/admin\/notes\/0\/edit$/);
 
     // The same typed into the Text tab and taken over by the Visual one.
     await page.getByRole('tab', { name: 'Text' }).click();
-    await page
-        .locator('#field-body')
-        .fill('<p onclick="steal()">Typed <img src="x" onerror="steal()"><svg onload="steal()"></svg></p><script>steal()</script>');
+    await sourceOf(page).fill(
+        '<p onclick="top.steal()">Typed <img src="x" onerror="top.steal()"><svg onload="top.steal()"></svg></p>' +
+            '<script>top.steal()</script><a href="javascript:top.steal()">go</a><iframe srcdoc="<script>top.steal()</script>"></iframe>',
+    );
     await page.getByRole('tab', { name: 'Visual' }).click();
-    await expect(visual).toHaveText('Typed');
+    await expect(visual).toContainText('Typed');
     await visual.getByText('Typed').click();
+    await visual.getByText('go').click();
     // Time for anything that was going to load or run to have done so.
     await page.waitForTimeout(500);
     expect(await ran()).toBe(0);
-    // The check above could have failed: with the policy off, a handler written into this page does run.
+    // The check above could have failed: with the policy off, a handler written into this page does run,
+    // and so would one inside the editor's own frame.
     await page.evaluate(() => {
         const button = document.createElement('button');
         button.setAttribute('onclick', 'steal()');
@@ -174,6 +202,72 @@ test('the editor runs nothing of the text it is given, with or without the page\
         button.remove();
     });
     expect(await ran()).toBe(1);
+    await visual.evaluate((body) => {
+        const button = body.ownerDocument.createElement('button');
+        button.setAttribute('onclick', 'top.steal()');
+        body.append(button);
+        button.click();
+        button.remove();
+    });
+    expect(await ran()).toBe(2);
+});
+
+test('someone whose HTML is filtered is told so, and what they save is filtered', async ({ page, browser }) => {
+    const menu = page.locator('#adminmenu');
+    // Ada makes a role that opens Notes and holds no right to unfiltered HTML, and gives it to Eli.
+    await signIn(page);
+    await menu.getByRole('link', { name: 'Roles' }).click();
+    await page.getByRole('link', { name: 'Add Role' }).click();
+    await page.getByLabel('Name').fill('note-writers');
+    for (const capability of ['Enter the admin', 'See accounts']) await page.getByLabel(capability, { exact: true }).check();
+    await expect(page.getByLabel('Save any HTML, scripts included', { exact: true })).not.toBeChecked();
+    await page.getByRole('button', { name: 'Add Role' }).click();
+    await expect(page.getByRole('status')).toHaveText('Role added.');
+    await menu.getByRole('link', { name: 'Users' }).click();
+    await page.getByRole('link', { name: 'Edit Eli Evans' }).click();
+    let saved = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await page.locator('#field-role').selectOption('note-writers');
+    await page.getByRole('button', { name: 'Update User' }).click();
+    await saved;
+
+    const theirs = await browser.newContext();
+    const eli = await theirs.newPage();
+    const ran = await watch(eli);
+    await signIn(eli, 'eli@example.test');
+    await eli.goto('/admin/notes/new');
+    await expect(visualOf(eli)).toBeVisible();
+    await expect(eli.locator('.otw-editor-filtered')).toHaveText(
+        'Scripts, styles, embeds and anything else your role may not save are removed when you save.',
+    );
+    await eli.getByLabel('Title').fill(`Filtered note ${run}`);
+    await eli.getByRole('tab', { name: 'Text' }).click();
+    await sourceOf(eli).fill(
+        '<p onclick="top.steal()" style="text-align: right; position: fixed">Mine <b>bold</b> ' +
+            '<a href="javascript:top.steal()">x</a> <a href="https://example.com/">y</a></p><script>top.steal()</script>',
+    );
+    await save(eli, 'Add Note');
+    await expect(eli.getByRole('status')).toHaveText('Note added.');
+    await eli.getByRole('link', { name: `Edit Filtered note ${run}` }).click();
+    await expect(eli.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
+    await eli.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(eli)).toHaveValue(
+        '<p style="text-align: right;">Mine <b>bold</b> <a rel="noopener noreferrer">x</a> ' +
+            '<a href="https://example.com/" rel="noopener noreferrer">y</a></p>top.steal()',
+    );
+    expect(await ran()).toBe(0);
+    await theirs.close();
+
+    // Left as it was found: Eli with no role, and the role gone.
+    saved = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await page.locator('#field-role').selectOption('_none');
+    await page.getByRole('button', { name: 'Update User' }).click();
+    await saved;
+    await menu.getByRole('link', { name: 'Roles' }).click();
+    await page.getByRole('checkbox', { name: 'Select note-writers' }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Apply' }).first().click();
+    await expect(page.getByRole('status')).toContainText('deleted');
 });
 
 test('a list is narrowed by its drop-downs, and stays narrowed', async ({ page }) => {
@@ -246,14 +340,17 @@ test('the editor arriving late goes on under the writer\'s hands', async ({ page
     const plain = page.locator('textarea#field-body.large-text');
     await expect(plain).toBeVisible();
     await plain.click();
-    await page.keyboard.type('Started in the plain box');
+    // Half a tag, as someone writing HTML by hand has at any moment, and the cursor in the middle of it.
+    await page.keyboard.type('Hello <stro');
+    for (let letter = 0; letter < '<stro'.length; letter += 1) await page.keyboard.press('ArrowLeft');
     release();
-    // The editor itself, not the plain box, which answers to the same name until it is gone.
-    const visual = page.locator('.otw-editor-content [contenteditable]');
-    await expect(visual).toBeVisible();
+    // The editor comes on its Text tab, with what was written as it was written and the cursor where it was.
+    const source = sourceOf(page);
+    await expect(source).toBeVisible();
     await expect(plain).toHaveCount(0);
-    await expect(visual).toBeFocused();
-    // What was written is the editor's text, and the next keys land after it.
-    await page.keyboard.type(', and went on.');
-    await expect(visual).toHaveText('Started in the plain box, and went on.');
+    await expect(page.getByRole('tab', { name: 'Text' })).toHaveAttribute('aria-selected', 'true');
+    await expect(source).toBeFocused();
+    await expect(source).toHaveValue('Hello <stro');
+    await page.keyboard.type('there ');
+    await expect(source).toHaveValue('Hello there <stro');
 });

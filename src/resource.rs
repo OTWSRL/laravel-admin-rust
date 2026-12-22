@@ -316,8 +316,13 @@ pub enum FieldKind {
     /// resource reads it in the zone it keeps its times in.
     #[serde(rename = "datetime")]
     DateTime,
-    /// Formatted text, written in an editor with a toolbar and stored as HTML. The admin cleans
-    /// the HTML before the resource is given it, for everyone: see [`clean_html`](crate::clean_html).
+    /// Formatted text, written in an editor with a Visual and a Text tab and stored as HTML.
+    ///
+    /// As in WordPress, whoever holds the `unfiltered_html` capability (the Administrator and
+    /// Editor roles, as installed) saves the HTML they wrote, scripts and styles included.
+    /// Everyone else's is filtered before the resource is given it: see
+    /// [`filter_html`](crate::filter_html). So what such a field holds is HTML to show as it
+    /// is, written by people the application trusts with its pages or made safe for them.
     #[serde(rename = "richtext")]
     RichText,
 }

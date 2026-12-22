@@ -1,351 +1,716 @@
-//! The HTML of a rich-text field, cleaned when it is saved.
+//! Formatted text from someone who isn't trusted with any HTML.
 //!
-//! What a person writes in the editor is shown again to other people, in the admin and on the
-//! application's own pages. So the admin keeps only what the editor makes: paragraphs, headings,
-//! emphasis, lists, quotes, links and the like. Everything else is taken out before a resource
-//! is handed the value, for every role: scripts, event handlers, styles other than a text's
-//! alignment, frames, forms, and links that aren't web, mail or telephone links.
+//! The admin follows WordPress: whoever holds `unfiltered_html` (the Administrator and Editor
+//! roles, as installed) saves the HTML they wrote, scripts and styles included, and nothing here
+//! touches it. Everyone else's text goes through [`filter_html`] when it is saved.
+//!
+//! The filter reads what was typed once, front to back, and never goes back over a character. It
+//! builds no tree and calls no parser, so its work and its memory grow with the length of the
+//! text and with nothing else.
+//!
+//! What keeps a page safe is what the filter writes, not how well it reads. Its answer is made
+//! of two things only: text, in which every `<` and `>` is written as an entity, and tags the
+//! filter writes itself, from a list of names, with values it has escaped. Nothing that was
+//! typed is ever copied out as a tag. So whatever a browser makes of the typed text, and however
+//! the filter's reading of it differs from a browser's, the tags a browser finds in the answer
+//! are the ones written here.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
-use ammonia::{Builder, UrlRelative};
+/// How many elements may be open inside one another. Past it, an opening tag is left out and
+/// its text stays. Browsers do work for each open element when the next one starts, so this is
+/// also what bounds the work a visitor's browser does on a filtered text.
+const MAX_OPEN: usize = 50;
 
-/// The elements that are kept. Everything else is dropped, its text left in place; a script's
-/// and a stylesheet's own text goes with it.
-const TAGS: [&str; 26] = [
-    "p",
-    "br",
+/// Elements that hold other things, and that the filter writes.
+const HOLDING: [&str; 47] = [
+    "a",
+    "abbr",
+    "b",
+    "blockquote",
+    "caption",
+    "cite",
+    "code",
+    "dd",
+    "del",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
     "h1",
     "h2",
     "h3",
     "h4",
     "h5",
     "h6",
-    "strong",
-    "b",
-    "em",
     "i",
-    "u",
-    "s",
-    "del",
     "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "pre",
+    "q",
+    "s",
+    "small",
+    "span",
+    "strike",
+    "strong",
     "sub",
     "sup",
-    "blockquote",
-    "pre",
-    "code",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "u",
     "ul",
-    "ol",
-    "li",
-    "a",
-    "hr",
+    "var",
 ];
 
-/// The elements whose text can be aligned.
-const ALIGNED: [&str; 7] = ["p", "h1", "h2", "h3", "h4", "h5", "h6"];
+/// Elements that hold nothing, and that the filter writes.
+const ALONE: [&str; 3] = ["br", "hr", "img"];
 
-/// The one style that is kept, on the elements above, with one of these values.
-const ALIGNMENTS: [&str; 4] = ["left", "center", "right", "justify"];
+/// Elements that say nothing by themselves: a text made of these and of spaces is no text.
+const SILENT: [&str; 25] = [
+    "a",
+    "b",
+    "blockquote",
+    "br",
+    "code",
+    "div",
+    "em",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "i",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "s",
+    "span",
+    "strong",
+    "sub",
+    "sup",
+    "u",
+    "ul",
+];
 
-/// What a link may lead to. A relative address is kept as well: it leads to the same site.
-const SCHEMES: [&str; 4] = ["http", "https", "mailto", "tel"];
+/// Where a link may lead: these, or an address on the site itself.
+const LINK_SCHEMES: [&str; 4] = ["http", "https", "mailto", "tel"];
 
-/// The alignment a `style` asks for, if it asks for one, as one of four fixed texts. Whatever
-/// else the style says is dropped: nothing of what was sent is ever written back.
+/// Where a picture may come from: these, or an address on the site itself.
+const PICTURE_SCHEMES: [&str; 2] = ["http", "https"];
+
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+/// One piece of a text, in the order they stand in it.
+enum Piece<'a> {
+    /// Text between tags. It holds no `<`.
+    Text(&'a str),
+    /// A `<` that begins no tag: a browser shows it.
+    Less,
+    /// A tag. `name` is as typed; `rest` is what stands between the name and the closing `>`.
+    Tag {
+        name: &'a str,
+        closing: bool,
+        rest: &'a str,
+    },
+}
+
+/// Goes through a text once and hands out its pieces. `at` only ever grows.
+struct Pieces<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Pieces<'a> {
+    fn of(text: &'a str) -> Self {
+        Self { text, at: 0 }
+    }
+
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.text.as_bytes().get(at).copied()
+    }
+
+    /// Moves to just after the next `>`, or to the end.
+    fn past_the_next_close(&mut self) {
+        let rest = &self.text.as_bytes()[self.at..];
+        self.at = rest
+            .iter()
+            .position(|byte| *byte == b'>')
+            .map_or(self.text.len(), |found| self.at + found + 1);
+    }
+
+    /// Moves past a comment whose `<!--` has been read, or to the end.
+    fn past_the_comment(&mut self) {
+        let bytes = self.text.as_bytes();
+        // `<!-->` and `<!--->` are whole comments.
+        if bytes.get(self.at) == Some(&b'>') {
+            self.at += 1;
+            return;
+        }
+        if bytes.get(self.at) == Some(&b'-') && bytes.get(self.at + 1) == Some(&b'>') {
+            self.at += 2;
+            return;
+        }
+        let mut at = self.at;
+        while at < bytes.len() {
+            if bytes[at] == b'-' && bytes.get(at + 1) == Some(&b'-') {
+                match (bytes.get(at + 2), bytes.get(at + 3)) {
+                    (Some(b'>'), _) => {
+                        self.at = at + 3;
+                        return;
+                    }
+                    (Some(b'!'), Some(b'>')) => {
+                        self.at = at + 4;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        self.at = bytes.len();
+    }
+
+    /// Reads a tag whose name starts at `self.at`. `None` when the text ends inside it: a
+    /// browser drops such a tag and everything in it, and so does this.
+    fn tag(&mut self, closing: bool) -> Option<Piece<'a>> {
+        let bytes = self.text.as_bytes();
+        let start = self.at;
+        while self.at < bytes.len() && !is_space(bytes[self.at]) && !matches!(bytes[self.at], b'/' | b'>') {
+            self.at += 1;
+        }
+        let name = &self.text[start..self.at];
+        let rest_from = self.at;
+        let mut attributes = Attributes {
+            text: self.text,
+            at: self.at,
+            ended: false,
+        };
+        while attributes.next().is_some() {}
+        self.at = attributes.at;
+        if !attributes.ended {
+            return None;
+        }
+
+        Some(Piece::Tag {
+            name,
+            closing,
+            // Up to the `>` that ended it.
+            rest: &self.text[rest_from..self.at - 1],
+        })
+    }
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+
+    fn next(&mut self) -> Option<Piece<'a>> {
+        loop {
+            let bytes = self.text.as_bytes();
+            if self.at >= bytes.len() {
+                return None;
+            }
+            if bytes[self.at] != b'<' {
+                let start = self.at;
+                let rest = &bytes[start..];
+                self.at = rest
+                    .iter()
+                    .position(|byte| *byte == b'<')
+                    .map_or(bytes.len(), |found| start + found);
+                return Some(Piece::Text(&self.text[start..self.at]));
+            }
+            match self.byte(self.at + 1) {
+                Some(next) if next.is_ascii_alphabetic() => {
+                    self.at += 1;
+                    return self.tag(false);
+                }
+                Some(b'/') => match self.byte(self.at + 2) {
+                    Some(next) if next.is_ascii_alphabetic() => {
+                        self.at += 2;
+                        return self.tag(true);
+                    }
+                    // `</>` is nothing at all.
+                    Some(b'>') => self.at += 3,
+                    // `</` at the very end is shown as it stands.
+                    None => {
+                        self.at += 1;
+                        return Some(Piece::Less);
+                    }
+                    Some(_) => {
+                        self.at += 2;
+                        self.past_the_next_close();
+                    }
+                },
+                Some(b'!') => {
+                    if self.text[self.at..].starts_with("<!--") {
+                        self.at += 4;
+                        self.past_the_comment();
+                    } else {
+                        self.at += 2;
+                        self.past_the_next_close();
+                    }
+                }
+                Some(b'?') => {
+                    self.at += 2;
+                    self.past_the_next_close();
+                }
+                _ => {
+                    self.at += 1;
+                    return Some(Piece::Less);
+                }
+            }
+        }
+    }
+}
+
+/// A tag's attributes as `(name, value)`, both as typed. `at` only ever grows. `ended` says
+/// whether the tag's `>` was reached; when it wasn't, the text ended inside the tag.
+struct Attributes<'a> {
+    text: &'a str,
+    at: usize,
+    ended: bool,
+}
+
+impl<'a> Attributes<'a> {
+    /// The attributes in `rest`, which a tag handed out as what stood before its `>`.
+    fn of(rest: &'a str) -> Self {
+        Self {
+            text: rest,
+            at: 0,
+            ended: false,
+        }
+    }
+
+    fn skip_spaces(&mut self) {
+        let bytes = self.text.as_bytes();
+        while self.at < bytes.len() && is_space(bytes[self.at]) {
+            self.at += 1;
+        }
+    }
+}
+
+impl<'a> Iterator for Attributes<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<(&'a str, &'a str)> {
+        let bytes = self.text.as_bytes();
+        loop {
+            self.skip_spaces();
+            match bytes.get(self.at) {
+                None => return None,
+                Some(b'>') => {
+                    self.at += 1;
+                    self.ended = true;
+                    return None;
+                }
+                Some(b'/') => self.at += 1,
+                Some(_) => break,
+            }
+        }
+        // A name's first character is part of it whatever it is, an `=` too.
+        let start = self.at;
+        self.at += 1;
+        while self.at < bytes.len() && !is_space(bytes[self.at]) && !matches!(bytes[self.at], b'/' | b'>' | b'=') {
+            self.at += 1;
+        }
+        let name = &self.text[start..self.at];
+        self.skip_spaces();
+        if bytes.get(self.at) != Some(&b'=') {
+            return Some((name, ""));
+        }
+        self.at += 1;
+        self.skip_spaces();
+        let value = match bytes.get(self.at) {
+            Some(quote @ (b'"' | b'\'')) => {
+                let from = self.at + 1;
+                match bytes[from..].iter().position(|byte| byte == quote) {
+                    Some(length) => {
+                        self.at = from + length + 1;
+                        &self.text[from..from + length]
+                    }
+                    // The quote is never closed: the tag runs to the end of the text.
+                    None => {
+                        self.at = bytes.len();
+                        return None;
+                    }
+                }
+            }
+            Some(b'>') | None => "",
+            Some(_) => {
+                let from = self.at;
+                while self.at < bytes.len() && !is_space(bytes[self.at]) && bytes[self.at] != b'>' {
+                    self.at += 1;
+                }
+                &self.text[from..self.at]
+            }
+        };
+
+        Some((name, value))
+    }
+}
+
+/// How long a character reference at the start of `text` is, when there is one: `&name;`,
+/// `&#123;` or `&#x1f;`. Only so far is looked as a reference can reach.
+fn reference(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    let (from, fits): (usize, fn(&u8) -> bool) = match (bytes.get(1), bytes.get(2)) {
+        (Some(b'#'), Some(b'x' | b'X')) => (3, u8::is_ascii_hexdigit),
+        (Some(b'#'), _) => (2, u8::is_ascii_digit),
+        (Some(first), _) if first.is_ascii_alphabetic() => (1, u8::is_ascii_alphanumeric),
+        _ => return None,
+    };
+    let length = bytes[from..].iter().take(32).take_while(|byte| fits(byte)).count();
+    (length > 0 && bytes.get(from + length) == Some(&b';')).then_some(from + length + 1)
+}
+
+/// Writes text that stood between tags, or inside an attribute that is only ever read as text
+/// (`quoted`). A reference stays a reference; any other `&`, every `<` and `>`, and inside an
+/// attribute every `"`, is written as one.
+fn write_text(out: &mut String, text: &str, quoted: bool) {
+    let mut from = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        let entity = match byte {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' if quoted => "&quot;",
+            b'&' if reference(&text[at..]).is_none() => "&amp;",
+            _ => continue,
+        };
+        out.push_str(&text[from..at]);
+        out.push_str(entity);
+        from = at + 1;
+    }
+    out.push_str(&text[from..]);
+}
+
+/// Writes a value the filter has read for itself, with nothing left for a browser to read
+/// again: every `&` is written as an entity, so what a browser decodes is the value as it is.
+fn write_value(out: &mut String, value: &str) {
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// An address as a browser reads it out of an attribute, as far as the filter reads: numeric
+/// references and the five named ones every writer uses. Any other reference stays as its
+/// letters, and is written back so that a browser reads those letters too.
+fn decoded(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let rest = &raw[at..];
+        let Some(length) = reference(rest) else {
+            let c = rest.chars().next().unwrap_or('\u{fffd}');
+            out.push(c);
+            at += c.len_utf8();
+            continue;
+        };
+        let name = &rest[1..length - 1];
+        let character = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => name.strip_prefix('#').map(|digits| {
+                let number = match digits.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => digits.parse::<u32>().ok(),
+                };
+                // A number that names no character is read as the replacement character.
+                number.and_then(char::from_u32).unwrap_or('\u{fffd}')
+            }),
+        };
+        match character {
+            Some(character) => out.push(character),
+            None => out.push_str(&rest[..length]),
+        }
+        at += length;
+    }
+
+    Cow::Owned(out)
+}
+
+/// The address a link or a picture may carry, or `None` when it may carry none of what was
+/// typed. What comes back is what is written: the address a browser would go to, with the tabs
+/// and line ends a browser drops already dropped.
+fn address(raw: &str, schemes: &[&str]) -> Option<String> {
+    let read: String = decoded(raw)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let read = read.trim_matches(|c: char| c <= ' ');
+    if read.is_empty() || read.chars().any(char::is_control) {
+        return None;
+    }
+    // A `:` before any `/`, `?` or `#` may be read as the end of a scheme. Then what stands
+    // before it has to be a scheme on the list, whatever a browser would make of it.
+    let first = read.find([':', '/', '?', '#']);
+    if let Some(colon) = first.filter(|at| read[*at..].starts_with(':')) {
+        let scheme = &read[..colon];
+        if !schemes.iter().any(|known| scheme.eq_ignore_ascii_case(known)) {
+            return None;
+        }
+    }
+
+    Some(read.to_owned())
+}
+
+/// The side a `style` aligns its text to, when it names one. Nothing else of a style is kept.
 fn alignment(style: &str) -> Option<&'static str> {
-    style.split(';').find_map(|declaration| {
-        let (property, value) = declaration.split_once(':')?;
+    style.split(';').find_map(|rule| {
+        let (property, value) = rule.split_once(':')?;
         if !property.trim().eq_ignore_ascii_case("text-align") {
             return None;
         }
         let value = value.trim();
-
-        ALIGNMENTS
+        ["left", "center", "right", "justify"]
             .into_iter()
-            .find(|known| value.eq_ignore_ascii_case(known))
-            .map(|known| match known {
-                "left" => "text-align:left",
-                "center" => "text-align:center",
-                "right" => "text-align:right",
-                _ => "text-align:justify",
-            })
+            .find(|side| value.eq_ignore_ascii_case(side))
     })
 }
 
-/// How deep the elements of a formatted text may sit inside each other. Text that people write
-/// is a few deep: a list in a quote, bold inside a link.
-const MAX_DEPTH: usize = 100;
-
-/// Elements that are never closed, so they open nothing.
-const VOID: [&str; 13] = [
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
-];
-
-/// The elements a parser keeps a list of so that it can open them again: bold, italic, links
-/// and their like. They are what makes misbuilt HTML costly.
-const FORMATTING: [&str; 14] = [
-    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
-];
-
-/// What may sit inside one of those besides another of them: elements that run with the text,
-/// and that close nothing when they open.
-const INLINE: [&str; 20] = [
-    "abbr", "bdi", "bdo", "cite", "data", "del", "dfn", "ins", "kbd", "label", "mark", "q", "rp", "rt", "ruby", "samp",
-    "span", "sub", "sup", "var",
-];
-
-fn one_of(names: &[&str], name: &str) -> bool {
-    names.iter().any(|known| name.eq_ignore_ascii_case(known))
+/// A whole number of one to `digits` digits, as typed.
+fn number(value: &str, digits: usize) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= digits && value.bytes().all(|byte| byte.is_ascii_digit())).then_some(value)
 }
 
-/// Why HTML is refused before it is cleaned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unfit {
-    /// Elements sit more than [`MAX_DEPTH`] deep.
-    TooDeep,
-    /// An element is closed while another, opened inside it, is still open; or a paragraph, a
-    /// list or another block starts inside bold, italic or a link.
-    OutOfOrder,
+/// What a tag may carry, read in one pass over its attributes: of each name the first value
+/// typed, as a browser takes the first of two.
+#[derive(Default)]
+struct Carried<'a> {
+    href: Option<&'a str>,
+    target: Option<&'a str>,
+    src: Option<&'a str>,
+    alt: Option<&'a str>,
+    width: Option<&'a str>,
+    height: Option<&'a str>,
+    colspan: Option<&'a str>,
+    rowspan: Option<&'a str>,
+    title: Option<&'a str>,
+    style: Option<&'a str>,
 }
 
-/// Whether `html` is built in a way the cleaner should not be handed: a quick look, in one pass,
-/// before the parser does its work.
-///
-/// A browser's parser forgives everything, and what it forgives is what costs. Formatting left
-/// open when a paragraph ends is opened again in the next one, and the next: forty such
-/// elements and ten thousand paragraphs are four hundred thousand elements. Elements left open
-/// a thousand deep are walked through at every tag. Time and memory then grow far faster than
-/// the text. The editor never writes such HTML. So three things are asked: elements sit at most
-/// [`MAX_DEPTH`] deep, they are closed in the order they were opened, and formatting (bold,
-/// italic, a link) wraps text and never a paragraph, a list or another block. Anything else is
-/// sent back to be put right.
-///
-/// A paragraph or a list item may be left open, as people write them: the next one closes it.
-/// An end tag that closes nothing is passed over, as a parser passes over it. This is not a
-/// parser and doesn't decide what is safe: [`clean_html`] does that. It only bounds the work,
-/// and where it reads HTML otherwise than a parser would, it counts more open, never fewer.
-pub(crate) fn unfit(html: &str) -> Option<Unfit> {
-    let bytes = html.as_bytes();
-    let mut open: Vec<&str> = Vec::new();
-    // How many of the open elements are formatting.
-    let mut formatting = 0_usize;
-    let mut at = 0;
-    while let Some(found) = bytes[at..].iter().position(|byte| *byte == b'<') {
-        let start = at + found + 1;
-        let Some(tag) = Tag::read(html, start) else {
-            at = skipped(bytes, start);
-            continue;
-        };
-        at = tag.end;
-        let name = tag.name;
-        if one_of(&VOID, name) {
-            continue;
-        }
-        let left_open = |opened: &&str| one_of(&["p", "li"], opened);
-        if tag.closing {
-            let Some(place) = open.iter().rposition(|opened| opened.eq_ignore_ascii_case(name)) else {
+impl<'a> Carried<'a> {
+    fn of(rest: &'a str) -> Self {
+        let mut carried = Self::default();
+        for (name, value) in Attributes::of(rest) {
+            // No name the filter knows is longer than this, and a long one isn't lowercased.
+            if name.len() > 8 {
                 continue;
+            }
+            let slot = match name.to_ascii_lowercase().as_str() {
+                "href" => &mut carried.href,
+                "target" => &mut carried.target,
+                "src" => &mut carried.src,
+                "alt" => &mut carried.alt,
+                "width" => &mut carried.width,
+                "height" => &mut carried.height,
+                "colspan" => &mut carried.colspan,
+                "rowspan" => &mut carried.rowspan,
+                "title" => &mut carried.title,
+                "style" => &mut carried.style,
+                _ => continue,
             };
-            if !open[place + 1..].iter().all(left_open) {
-                return Some(Unfit::OutOfOrder);
-            }
-            formatting -= usize::from(one_of(&FORMATTING, name));
-            open.truncate(place);
-            continue;
+            slot.get_or_insert(value);
         }
-        let is_formatting = one_of(&FORMATTING, name);
-        if formatting > 0 {
-            // Inside formatting: only what runs with the text, and no link inside a link.
-            let again = one_of(&["a", "nobr"], name) && open.iter().any(|opened| opened.eq_ignore_ascii_case(name));
-            if again || !(is_formatting || one_of(&INLINE, name)) {
-                return Some(Unfit::OutOfOrder);
-            }
-        } else if open
-            .last()
-            .is_some_and(|top| left_open(top) && top.eq_ignore_ascii_case(name))
-        {
-            // A paragraph after a paragraph left open, a list item after a list item.
-            open.pop();
-        }
-        formatting += usize::from(is_formatting);
-        open.push(name);
-        if open.len() > MAX_DEPTH {
-            return Some(Unfit::TooDeep);
-        }
+
+        carried
     }
-
-    None
 }
 
-/// A start or end tag, read the way a browser's tokenizer reads one. Where this and a parser
-/// disagreed about where a tag ends, markup could be hidden from this look and not from the
-/// parser, so the steps are the tokenizer's own: a name up to a space, `/` or `>`; then
-/// attributes, whose values are quoted, or run to the next space or `>`; a quote anywhere else
-/// is an ordinary character.
-struct Tag<'a> {
-    name: &'a str,
-    closing: bool,
-    /// Where the text after the tag begins.
-    end: usize,
+fn write_number(out: &mut String, name: &str, value: Option<&str>, digits: usize) {
+    if let Some(value) = value.and_then(|value| number(value, digits)) {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        out.push_str(value);
+        out.push('"');
+    }
 }
 
-impl<'a> Tag<'a> {
-    /// The tag whose `<` is just before `start`, or `None` when what follows is no tag.
-    fn read(html: &'a str, start: usize) -> Option<Self> {
-        let bytes = html.as_bytes();
-        let closing = bytes.get(start) == Some(&b'/');
-        let name_from = start + usize::from(closing);
-        if !bytes.get(name_from).is_some_and(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        let ends_name = |byte: &u8| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>');
-        let mut at = name_from
-            + bytes[name_from..]
-                .iter()
-                .position(ends_name)
-                .unwrap_or(bytes.len() - name_from);
-        let name = &html[name_from..at];
-        let space = |at: &mut usize| {
-            while bytes
-                .get(*at)
-                .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'/')
+/// Writes the opening tag of `name` with what it may carry of `rest`. `false` when the element
+/// is left out altogether: a picture with no address it may have.
+fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
+    let carried = Carried::of(rest);
+    let from = out.len();
+    out.push('<');
+    out.push_str(name);
+    match name {
+        "a" => {
+            if let Some(href) = carried.href.and_then(|raw| address(raw, &LINK_SCHEMES)) {
+                out.push_str(" href=\"");
+                write_value(out, &href);
+                out.push('"');
+            }
+            if carried
+                .target
+                .is_some_and(|target| target.trim().eq_ignore_ascii_case("_blank"))
             {
-                *at += 1;
+                out.push_str(" target=\"_blank\"");
             }
-        };
-        loop {
-            space(&mut at);
-            match bytes.get(at) {
-                None => break,
-                Some(b'>') => {
-                    at += 1;
-                    break;
-                }
-                Some(_) => {}
-            }
-            // An attribute's name: its first character whatever it is, then up to a space,
-            // `/`, `>` or `=`.
-            at += 1;
-            while bytes.get(at).is_some_and(|byte| !ends_name(byte) && *byte != b'=') {
-                at += 1;
-            }
-            space(&mut at);
-            if bytes.get(at) != Some(&b'=') {
-                continue;
-            }
-            at += 1;
-            while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-                at += 1;
-            }
-            match bytes.get(at) {
-                Some(quote @ (b'"' | b'\'')) => {
-                    let closes = bytes[at + 1..].iter().position(|byte| byte == quote);
-                    at = closes.map_or(bytes.len(), |closes| at + 1 + closes + 1);
-                }
-                // `=>`: a missing value, and the tag's end.
-                Some(b'>') | None => {}
-                Some(_) => {
-                    while bytes
-                        .get(at)
-                        .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>')
-                    {
-                        at += 1;
-                    }
-                }
-            }
+            out.push_str(" rel=\"noopener noreferrer\"");
         }
-
-        Some(Self { name, closing, end: at })
-    }
-}
-
-/// Where to go on reading after a `<` that opened no tag: past a comment or a declaration, whose
-/// inside a parser doesn't read as markup, or just past the `<` when it was text.
-fn skipped(bytes: &[u8], start: usize) -> usize {
-    let rest = &bytes[start..];
-    let to = |end: Option<usize>, length: usize| end.map_or(bytes.len(), |end| start + end + length);
-    let find = |from: usize, needle: &[u8]| {
-        rest[from..]
-            .windows(needle.len())
-            .position(|window| window == needle)
-            .map(|found| from + found)
-    };
-    if rest.starts_with(b"!--") {
-        // `<!-->` and `<!--->` are whole comments.
-        if rest[3..].starts_with(b">") {
-            return start + 4;
+        "img" => {
+            let Some(src) = carried.src.and_then(|raw| address(raw, &PICTURE_SCHEMES)) else {
+                out.truncate(from);
+                return false;
+            };
+            out.push_str(" src=\"");
+            write_value(out, &src);
+            out.push_str("\" alt=\"");
+            write_text(out, carried.alt.unwrap_or_default(), true);
+            out.push('"');
+            write_number(out, "width", carried.width, 5);
+            write_number(out, "height", carried.height, 5);
         }
-        if rest[3..].starts_with(b"->") {
-            return start + 5;
+        "td" | "th" => {
+            write_number(out, "colspan", carried.colspan, 2);
+            write_number(out, "rowspan", carried.rowspan, 2);
         }
-        let plain = find(3, b"-->");
-        let banged = find(3, b"--!>");
-        return match (plain, banged) {
-            (Some(plain), Some(banged)) if banged < plain => start + banged + 4,
-            (Some(plain), _) => start + plain + 3,
-            (None, banged) => to(banged, 4),
-        };
+        _ => {}
     }
-    // A declaration, a processing instruction, or `</` before something that is no name: each
-    // is a comment to a parser, up to the next `>`.
-    let bogus =
-        rest.starts_with(b"!") || rest.starts_with(b"?") || (rest.starts_with(b"/") && !rest[1..].starts_with(b">"));
-    if bogus {
-        return to(find(0, b">"), 1);
+    if matches!(name, "a" | "abbr" | "img")
+        && let Some(title) = carried.title
+    {
+        out.push_str(" title=\"");
+        write_text(out, title, true);
+        out.push('"');
     }
-
-    start
-}
-
-/// Whether cleaned HTML holds nothing to read: no text, and no line across the page.
-pub(crate) fn blank(html: &str) -> bool {
-    let mut in_tag = false;
-    for (at, c) in html.char_indices() {
-        match c {
-            '<' => {
-                if html[at..].starts_with("<hr") {
-                    return false;
-                }
-                in_tag = true;
-            }
-            '>' => in_tag = false,
-            c if !in_tag && !c.is_whitespace() => return html[at..].starts_with("&nbsp;") && blank(&html[at + 6..]),
-            _ => {}
-        }
+    if matches!(
+        name,
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "li"
+    ) && let Some(side) = carried.style.and_then(alignment)
+    {
+        out.push_str(" style=\"text-align: ");
+        out.push_str(side);
+        out.push_str(";\"");
     }
+    out.push('>');
 
     true
 }
 
-/// Cleans HTML as the admin cleans a rich-text field's value: what the editor can make is kept,
-/// and nothing that runs, loads or styles. A package that takes HTML from somewhere else, such
-/// as an import, cleans it with this before storing it.
+/// HTML that is safe to show, made of what `html` says.
 ///
-/// The rules are built for each call and kept nowhere: a save is rare, and memory is not.
+/// Kept: paragraphs, headings, lists, quotes, tables, links, pictures by address, and the usual
+/// ways to mark words. Of attributes: a link's address, title and `target="_blank"`; a
+/// picture's address, text and size; a cell's span; and which side a block's text is aligned
+/// to. Everything else is left out, and the text inside a tag that is left out stays, as in
+/// WordPress: a script's source is shown as text, and never run.
+///
+/// The work is one pass over `html` and the answer is at most a few times as long, so this is
+/// safe to call on text of any size from anyone.
 #[must_use]
-pub fn clean_html(html: &str) -> String {
-    let mut attributes: HashMap<&str, HashSet<&str>> = HashMap::new();
-    attributes.insert("a", HashSet::from(["href", "title"]));
-    for tag in ALIGNED {
-        attributes.insert(tag, HashSet::from(["style"]));
+pub fn filter_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + html.len() / 8);
+    // The elements open now, innermost last, as places in `HOLDING`.
+    let mut open: Vec<usize> = Vec::new();
+    // How many of each are open, and how many of each were left out for want of room.
+    let mut opened = [0usize; HOLDING.len()];
+    let mut left_out = [0usize; HOLDING.len()];
+    for piece in Pieces::of(html) {
+        match piece {
+            Piece::Text(text) => write_text(&mut out, text, false),
+            Piece::Less => out.push_str("&lt;"),
+            Piece::Tag { name, closing, rest } => {
+                // No name on the lists is longer than this, and a long one isn't lowercased.
+                if name.len() > 10 {
+                    continue;
+                }
+                let name = name.to_ascii_lowercase();
+                if let Some(alone) = ALONE.iter().find(|alone| **alone == name) {
+                    if !closing {
+                        write_open(&mut out, alone, rest);
+                    }
+                    continue;
+                }
+                let Ok(place) = HOLDING.binary_search(&name.as_str()) else {
+                    continue;
+                };
+                if !closing {
+                    if open.len() == MAX_OPEN {
+                        left_out[place] += 1;
+                    } else if write_open(&mut out, HOLDING[place], rest) {
+                        open.push(place);
+                        opened[place] += 1;
+                    }
+                } else if left_out[place] > 0 {
+                    left_out[place] -= 1;
+                } else if opened[place] > 0 {
+                    // Whatever was opened inside it and not closed is closed with it.
+                    while let Some(inner) = open.pop() {
+                        out.push_str("</");
+                        out.push_str(HOLDING[inner]);
+                        out.push('>');
+                        opened[inner] -= 1;
+                        if inner == place {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(inner) = open.pop() {
+        out.push_str("</");
+        out.push_str(HOLDING[inner]);
+        out.push('>');
     }
 
-    Builder::new()
-        .tags(HashSet::from(TAGS))
-        .tag_attributes(attributes)
-        .generic_attributes(HashSet::new())
-        .url_schemes(HashSet::from(SCHEMES))
-        .url_relative(UrlRelative::PassThrough)
-        // A page a link opens gets no handle on the page it came from.
-        .link_rel(Some("noopener noreferrer"))
-        .filter_style_properties(HashSet::from(["text-align"]))
-        .attribute_filter(|_, attribute, value| match attribute {
-            "style" => alignment(value).map(Cow::Borrowed),
-            _ => Some(Cow::Borrowed(value)),
-        })
-        .clean(html)
-        .to_string()
+    out
+}
+
+/// Whether `text` is spaces and nothing else, the no-break kind and its references included.
+fn is_spaces(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
+        let Some(after) = ["&nbsp;", "&#160;", "&#xa0;", "&#xA0;"]
+            .iter()
+            .find_map(|space| rest.strip_prefix(space))
+        else {
+            return rest.is_empty();
+        };
+        rest = after;
+    }
+}
+
+/// Whether `html` says nothing: no text but spaces, and no element that shows something by
+/// itself. One pass, on any HTML, the unfiltered kind too.
+pub(crate) fn blank(html: &str) -> bool {
+    Pieces::of(html).all(|piece| match piece {
+        Piece::Text(text) => is_spaces(text),
+        Piece::Less => false,
+        Piece::Tag { name, .. } => name.len() <= 10 && SILENT.contains(&name.to_ascii_lowercase().as_str()),
+    })
 }
 
 #[cfg(test)]
@@ -353,261 +718,346 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_editor_makes_is_kept() {
+    fn the_lists_are_in_order_and_share_nothing() {
+        assert!(HOLDING.is_sorted(), "HOLDING is searched by halves");
+        assert!(SILENT.is_sorted());
+        assert!(HOLDING.iter().chain(&ALONE).chain(&SILENT).all(|name| name.len() <= 10));
+        for name in ALONE {
+            assert!(!HOLDING.contains(&name), "{name}");
+        }
+        // Nothing whose inside a browser reads by other rules than text and tags.
+        for name in [
+            "script",
+            "style",
+            "textarea",
+            "title",
+            "xmp",
+            "iframe",
+            "noembed",
+            "noframes",
+            "noscript",
+            "plaintext",
+            "svg",
+            "math",
+            "template",
+            "select",
+            "option",
+            "object",
+            "embed",
+            "form",
+            "input",
+            "button",
+            "base",
+            "link",
+            "meta",
+            "frame",
+            "frameset",
+            "applet",
+            "video",
+            "audio",
+            "source",
+            "col",
+            "colgroup",
+        ] {
+            assert!(!HOLDING.contains(&name) && !ALONE.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_an_editor_writes_is_kept() {
         for kept in [
-            "<p>Plain <strong>bold</strong> <em>italic</em> <u>under</u> <s>struck</s> <code>code</code></p>",
-            "<h2>Heading</h2><h3>Smaller</h3>",
-            "<ul><li><p>one</p></li><li><p>two</p></li></ul><ol><li><p>first</p></li></ol>",
-            "<blockquote><p>quoted</p></blockquote><pre><code>fn main() {}</code></pre><hr>",
-            "<p>line<br>break</p>",
-            "<p style=\"text-align:center\">centred</p><h2 style=\"text-align:right\">right</h2>",
-            "<p><a href=\"https://example.com/a?b=1&amp;c=2\" rel=\"noopener noreferrer\">a link</a></p>",
-            "<p><a href=\"/about\" rel=\"noopener noreferrer\">here</a> <a href=\"mailto:a@example.com\" rel=\"noopener noreferrer\">mail</a></p>",
-            "<p>Zoë — “quoted” &amp; &lt;not a tag&gt;</p>",
+            "<p>Hello <strong>there</strong>, <em>you</em>.</p>",
+            "<h2>Heading</h2><p style=\"text-align: center;\">Centred</p>",
+            "<ul><li>One</li><li>Two</li></ul><ol><li>First</li></ol>",
+            "<blockquote><p>Quoted</p></blockquote><hr><pre>a  b</pre>",
+            "<p><a href=\"https://example.com/?a=1&amp;b=2\" rel=\"noopener noreferrer\">link</a></p>",
+            "<p>5 &lt; 6 &amp; 7 &gt; 2 &nbsp; &copy; &#8212; &#x2014;</p>",
+            "<table><thead><tr><th colspan=\"2\">H</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+            "<p><img src=\"/uploads/a.png\" alt=\"A &quot;cat&quot;\" width=\"300\" height=\"200\"></p>",
+            "<p>Line<br>break, <u>under</u>, <s>struck</s>, <sub>1</sub><sup>2</sup>, <code>x</code></p>",
         ] {
-            assert_eq!(clean_html(kept), kept);
+            assert_eq!(filter_html(kept), kept);
         }
     }
 
     #[test]
-    fn nothing_that_runs_loads_or_styles_is_kept() {
-        for (sent, kept) in [
-            ("<p>a</p><script>alert(1)</script>", "<p>a</p>"),
-            ("<p onclick=\"alert(1)\">a</p>", "<p>a</p>"),
-            ("<img src=x onerror=alert(1)>", ""),
-            ("<svg onload=alert(1)><circle/></svg>", ""),
+    fn a_tag_is_only_ever_written_by_the_filter() {
+        for (typed, written) in [
+            ("<script>alert(1)</script>", "alert(1)"),
+            ("<style>p{color:red}</style><p>x</p>", "p{color:red}<p>x</p>"),
+            ("<p onclick=\"alert(1)\" class=\"x\" id=\"y\">x</p>", "<p>x</p>"),
+            ("<img src=x onerror=alert(1)>", "<img src=\"x\" alt=\"\">"),
+            ("<img onerror=alert(1)>", ""),
+            ("<svg><script>alert(1)</script></svg>", "alert(1)"),
             ("<iframe src=\"https://example.com\"></iframe>", ""),
-            ("<style>p{color:red}</style><p>a</p>", "<p>a</p>"),
-            ("<form action=\"/x\"><input name=a><button>go</button></form>", "go"),
             (
-                "<a href=\"javascript:alert(1)\">x</a>",
+                "<p style=\"background:url(javascript:alert(1));text-align:right\">x</p>",
+                "<p style=\"text-align: right;\">x</p>",
+            ),
+            ("<p style=\"position:fixed\">x</p>", "<p>x</p>"),
+            ("<p style=\"float:left; vertical-align: center\">x</p>", "<p>x</p>"),
+            ("<P>Upper</P>", "<p>Upper</p>"),
+            ("a < b and c > d", "a &lt; b and c &gt; d"),
+            ("<p title=\"x\">y</p>", "<p>y</p>"),
+            (
+                "<a title='say \"hi\" <b>' href=/x>t</a>",
+                "<a href=\"/x\" rel=\"noopener noreferrer\" title=\"say &quot;hi&quot; &lt;b&gt;\">t</a>",
+            ),
+            ("<textarea><p>x</p></textarea>", "<p>x</p>"),
+            ("x<!-- <p> -->y<!doctype html>z<?php ?>w</>v", "xyzwv"),
+            ("<!--><p>a</p><!---><p>b</p>", "<p>a</p><p>b</p>"),
+            (
+                "<a target=_BLANK href='https://example.com'>x</a>",
+                "<a href=\"https://example.com\" target=\"_blank\" rel=\"noopener noreferrer\">x</a>",
+            ),
+            ("<a target=_top>x</a>", "<a rel=\"noopener noreferrer\">x</a>"),
+            (
+                "<a href='/x\"y<z>&w'>t</a>",
+                "<a href=\"/x&quot;y&lt;z&gt;&amp;w\" rel=\"noopener noreferrer\">t</a>",
+            ),
+            (
+                "<img src='/x\"y' alt='a\"b'>",
+                "<img src=\"/x&quot;y\" alt=\"a&quot;b\">",
+            ),
+            (
+                "<a href=/first href=javascript:x>x</a>",
+                "<a href=\"/first\" rel=\"noopener noreferrer\">x</a>",
+            ),
+            (
+                "<a href=javascript:x href=/second>x</a>",
                 "<a rel=\"noopener noreferrer\">x</a>",
             ),
+            ("<td colspan=3 rowspan=999 width=10>x</td>", "<td colspan=\"3\">x</td>"),
             (
-                "<a href=\"JaVaScRiPt:alert(1)\">x</a>",
-                "<a rel=\"noopener noreferrer\">x</a>",
+                "<img src=/a.png width=100% height=1e9>",
+                "<img src=\"/a.png\" alt=\"\">",
             ),
             (
-                "<a href=\" java\tscript:alert(1)\">x</a>",
-                "<a rel=\"noopener noreferrer\">x</a>",
+                "&amp &lt; &bogus &#; &#x; &#xZZ; &toolongtoolongtoolongtoolongtoolongtoo; &ok;",
+                "&amp;amp &lt; &amp;bogus &amp;#; &amp;#x; &amp;#xZZ; &amp;toolongtoolongtoolongtoolongtoolongtoo; &ok;",
             ),
-            (
-                "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>",
-                "<a rel=\"noopener noreferrer\">x</a>",
-            ),
-            ("<a href=\"vbscript:x\">x</a>", "<a rel=\"noopener noreferrer\">x</a>"),
-            (
-                "<a href=\"https://example.com\" target=\"_blank\" rel=\"opener\" onmouseover=\"x()\">x</a>",
-                "<a href=\"https://example.com\" rel=\"noopener noreferrer\">x</a>",
-            ),
-            ("<p style=\"color:red\">a</p>", "<p>a</p>"),
-            (
-                "<p style=\"text-align:center;background:url(https://example.com/x)\">a</p>",
-                "<p style=\"text-align:center\">a</p>",
-            ),
-            ("<p style=\"background:url(x;text-align:center)\">a</p>", "<p>a</p>"),
-            (
-                "<p style=\"color:red;TEXT-ALIGN : right ;position:fixed\">a</p>",
-                "<p style=\"text-align:right\">a</p>",
-            ),
-            ("<p style=\"text-align: expression(alert(1))\">a</p>", "<p>a</p>"),
-            ("<p style=\"position:fixed;top:0;left:0\">a</p>", "<p>a</p>"),
-            (
-                "<p style=\"TEXT-ALIGN: Center;\">a</p>",
-                "<p style=\"text-align:center\">a</p>",
-            ),
-            ("<span style=\"text-align:center\">a</span>", "a"),
-            ("<p class=\"wp-block\" id=\"x\" data-x=\"1\">a</p>", "<p>a</p>"),
-            ("<math><mi xlink:href=\"javascript:alert(1)\">x</mi></math>", ""),
-            ("<p>a<!-- a comment --></p>", "<p>a</p>"),
-            ("<base href=\"https://evil.example/\"><p>a</p>", "<p>a</p>"),
-            (
-                "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"><p>a</p>",
-                "<p>a</p>",
-            ),
-            ("<object data=\"x\"></object><embed src=\"x\"><p>a</p>", "<p>a</p>"),
-            ("<p>unclosed <strong>bold", "<p>unclosed <strong>bold</strong></p>"),
         ] {
-            assert_eq!(clean_html(sent), kept, "{sent}");
+            assert_eq!(filter_html(typed), written, "{typed}");
         }
     }
 
     #[test]
-    fn what_is_not_on_the_list_is_not_kept() {
-        // Elements: their text stays where the element isn't one that holds text of its own.
-        for (sent, kept) in [
-            ("<table><tr><td>A1</td><td>B1</td></tr></table>", "A1B1"),
-            ("<details><summary>s</summary>d</details>", "sd"),
-            (
-                "<video src=\"/v.mp4\" controls></video><audio src=\"/a.mp3\"></audio>",
-                "",
-            ),
-            (
-                "<figure><img src=\"/a.png\" alt=\"a\"><figcaption>c</figcaption></figure>",
-                "c",
-            ),
-            ("<span>s</span><div>d</div><section>x</section>", "sdx"),
-            ("<textarea>t</textarea><title>T</title><noscript>n</noscript>", "tTn"),
-            (
-                "<button>b</button><select><option>o</option></select><input value=\"v\">",
-                "bo",
-            ),
-            (
-                "<marquee>m</marquee><font color=\"red\">f</font><center>c</center>",
-                "mfc",
-            ),
+    fn filtering_again_changes_nothing() {
+        for typed in [
+            "<p>say \"hi\" & 'bye' &amp; &lt;b&gt; &bogus; &#106;</p>",
+            "<a href=\"/a?x=1&y=2&amp;z=3&colon;\" title='\"&quot;&amp;quot;'>t</a>",
+            "<img src=/a.png alt=\"a > b & c\"><b><i>x</b>",
+            "<script>if (a < b && c > d) alert(\"x\")</script>",
+            "</p><x a/=\"><p style='TEXT-ALIGN : Center'>x",
         ] {
-            let cleaned = clean_html(sent);
-            assert!(!cleaned.contains('<'), "{sent} left {cleaned}");
-            assert_eq!(cleaned, kept, "{sent}");
+            let once = filter_html(typed);
+            assert_eq!(filter_html(&once), once, "{typed}");
         }
-        // Attributes: none but a link's address and title, and a paragraph's or heading's alignment.
-        for (sent, kept) in [
-            (
-                "<a href=\"/x\" name=\"n\" id=\"i\" class=\"c\" download>x</a>",
-                "<a href=\"/x\" rel=\"noopener noreferrer\">x</a>",
-            ),
-            ("<p dir=\"rtl\" lang=\"ar\" title=\"t\" hidden>x</p>", "<p>x</p>"),
-            ("<em title=\"t\" id=\"i\">x</em>", "<em>x</em>"),
-            (
-                "<ol start=\"3\" type=\"a\"><li value=\"7\">x</li></ol>",
-                "<ol><li>x</li></ol>",
-            ),
-            ("<li style=\"text-align:center\">x</li>", "<li>x</li>"),
-            (
-                "<blockquote style=\"text-align:right\">x</blockquote>",
-                "<blockquote>x</blockquote>",
-            ),
-            (
-                "<a href=\"/x\" style=\"text-align:center\">x</a>",
-                "<a href=\"/x\" rel=\"noopener noreferrer\">x</a>",
-            ),
-        ] {
-            assert_eq!(clean_html(sent), kept, "{sent}");
-        }
-        // Addresses: the web, mail, a telephone, a place on this site, and nothing else.
-        for address in [
-            "ftp://host/f",
-            "sms:+15550100",
-            "file:///etc/passwd",
-            "blob:x",
-            "ws://host",
-            "intent://x",
-        ] {
-            let sent = format!("<a href=\"{address}\">x</a>");
-            assert_eq!(clean_html(&sent), "<a rel=\"noopener noreferrer\">x</a>", "{address}");
-        }
-        for address in [
-            "https://example.com/a",
-            "http://example.com",
-            "mailto:a@example.com",
+        assert_eq!(filter_html("say \"hi\""), "say \"hi\"");
+        // The most an answer outgrows what was typed: links, which are written out with their `rel`.
+        let links = format!("<b>{}</b>", "<a>".repeat(MAX_OPEN - 1)).repeat(100);
+        let written = filter_html(&links);
+        assert!(written.len() > links.len() * 10 && written.len() < links.len() * 11);
+    }
+
+    #[test]
+    fn a_link_leads_only_where_links_may() {
+        for good in [
+            "https://example.com/a?b=1#c",
+            "HTTP://EXAMPLE.COM",
+            "mailto:someone@example.com",
             "tel:+15550100",
-            "/a",
+            "/a/b",
             "a/b",
             "#top",
-            "?p=1",
+            "?page=2",
+            "//example.com/x",
         ] {
-            let sent = format!("<a href=\"{address}\" rel=\"noopener noreferrer\">x</a>");
-            assert_eq!(clean_html(&sent), sent, "{address}");
+            assert_eq!(address(good, &LINK_SCHEMES).as_deref(), Some(good), "{good}");
         }
-    }
-
-    #[test]
-    fn the_look_before_cleaning_reads_tags_as_a_parser_does() {
-        // Forty kinds of bold left open in a paragraph, and then paragraph after paragraph: a
-        // parser opens the forty again in each.
-        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(50));
-        assert_eq!(unfit(&costly), Some(Unfit::OutOfOrder));
-        // Nothing put in front of it, or between its parts, hides it: each of these reads to a
-        // parser as text, a comment or one whole tag, and the costly part comes after.
-        for front in [
-            "<x \">",
-            "<x '>",
-            "<x a=\">\" \">",
-            "<x a=b\">",
-            "<x =\">",
-            "<!-->",
-            "<!--->",
-            "<!-- a comment -->",
-            "<!-- --!>",
-            "<!doctype html>",
-            "<?php \" ?>",
-            "</ \">",
-            "</>",
-            "1 < 2 \"",
-            "<3 \"",
+        for bad in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            " javascript:alert(1)",
+            "\u{1}javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "java\nscript:alert(1)",
+            "java&#9;script:alert(1)",
+            "&#106;avascript:alert(1)",
+            "&#x6A;avascript:alert(1)",
+            "javascript&#58;alert(1)",
+            "javascript&#x3a;alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:x",
+            "\\javascript:alert(1)",
+            "\u{a0}javascript:alert(1)",
+            "x:y",
+            "feed:javascript:alert(1)",
+            "",
+            "   ",
+            "http://exa\u{0}mple.com",
+            "http://exa&#0;mple.com&#x1b;",
         ] {
-            assert_eq!(unfit(&format!("{front}{costly}")), Some(Unfit::OutOfOrder), "{front}");
+            assert_eq!(address(bad, &LINK_SCHEMES), None, "{bad:?}");
         }
-        // End tags inside a comment close nothing.
-        let closed_in_a_comment = format!(
-            "<p>{}<!-- {} -->{}",
-            "<b>".repeat(40),
-            "</b>".repeat(40),
-            "<p>y".repeat(50)
+        // What is written is what was read, so a browser reads the address that was judged.
+        assert_eq!(address(" /a\tb\n", &LINK_SCHEMES).as_deref(), Some("/ab"));
+        assert_eq!(address("/a?x=1&amp;y=2", &LINK_SCHEMES).as_deref(), Some("/a?x=1&y=2"));
+        assert_eq!(
+            filter_html("<a href=\"/a?x=1&amp;y=2&para=3&colon;\">t</a>"),
+            "<a href=\"/a?x=1&amp;y=2&amp;para=3&amp;colon;\" rel=\"noopener noreferrer\">t</a>"
         );
-        assert_eq!(unfit(&closed_in_a_comment), Some(Unfit::OutOfOrder));
-        assert_eq!(unfit("<p><b></ </b>><p>y"), Some(Unfit::OutOfOrder));
-        // And what is built as the editor builds it goes on, whatever its attributes hold.
-        for fit in [
-            "<p title=\"a > b\"><b>x</b></p><p>y</p>",
-            "<p title=\"x><b>\">a</p><p>b</p>",
-            "<p title='x><b>'>a</p><p>b</p>",
-            "<p title='a > b'><a href=/x>x</a></p>",
-            "<p data-a=\"'\" data-b='\"'>x</p><ul><li>a<li>b</ul>",
-            "<p>a<!-- <b> --></p><p>b</p>",
-            "<P><B>x</B></P><p>y</p>",
-            "<br/><hr /><img src=x><p>y</p>",
+        // A reference the filter doesn't read stays letters, for the browser too: it is written
+        // with its `&` as an entity, so a browser reads `&colon;` as seven characters of a path
+        // on the site, and no scheme.
+        assert_eq!(
+            filter_html("<a href=\"javascript&colon;alert(1)\">t</a>"),
+            "<a href=\"javascript&amp;colon;alert(1)\" rel=\"noopener noreferrer\">t</a>"
+        );
+        // A number needs no `;` in a browser. Unread here, it stays letters there too.
+        assert_eq!(
+            filter_html("<a href=\"&#106avascript:alert(1)\">t</a>"),
+            "<a href=\"&amp;#106avascript:alert(1)\" rel=\"noopener noreferrer\">t</a>"
+        );
+        assert_eq!(address("mailto:x@example.com", &PICTURE_SCHEMES), None);
+        assert_eq!(filter_html("<img src=\"data:image/png;base64,AAAA\">"), "");
+    }
+
+    #[test]
+    fn what_is_opened_is_closed_in_order_and_only_so_deep() {
+        for (typed, written) in [
+            ("<p><b>x", "<p><b>x</b></p>"),
+            ("<b><i>x</b>y</i>", "<b><i>x</i></b>y"),
+            ("x</p></b>y", "xy"),
+            // An end of something that isn't open ends nothing that is.
+            ("<b>x</p>y</b>", "<b>xy</b>"),
+            ("<ul><li>a<li>b</ul>c", "<ul><li>a<li>b</li></li></ul>c"),
+            ("<br></br><hr/>", "<br><hr>"),
         ] {
-            assert_eq!(unfit(fit), None, "{fit}");
+            assert_eq!(filter_html(typed), written, "{typed}");
+        }
+        let deep = filter_html(&"<div>".repeat(MAX_OPEN + 30));
+        assert_eq!(deep.matches("<div>").count(), MAX_OPEN);
+        assert_eq!(deep.matches("</div>").count(), MAX_OPEN);
+        // A tag left out for want of room takes its own end with it, not someone else's.
+        let typed = format!("<b>{}x{}z</b>y", "<i>".repeat(MAX_OPEN + 5), "</i>".repeat(6));
+        let written = filter_html(&typed);
+        assert!(
+            written.contains("xz</i>"),
+            "the six ends were those of the six left out"
+        );
+        assert_eq!(written.matches("<i>").count(), MAX_OPEN - 1);
+        assert!(written.ends_with("</b>y"), "{}", &written[written.len() - 40..]);
+        assert_eq!(written.matches("</i>").count(), MAX_OPEN - 1);
+    }
+
+    #[test]
+    fn a_tag_the_text_ends_in_is_gone_with_what_it_held() {
+        for (typed, written) in [
+            ("<p>a</p><b title=\"never closed>x</b>", "<p>a</p>"),
+            ("<p>a</p><b", "<p>a</p>"),
+            ("<p>a</p><", "<p>a</p>&lt;"),
+            ("<p>a</p></", "<p>a</p>&lt;/"),
+            ("<p>a</p><!-- never closed", "<p>a</p>"),
+            ("<x a/=\"><p>b</p>", "<p>b</p>"),
+        ] {
+            assert_eq!(filter_html(typed), written, "{typed}");
         }
     }
 
-    /// Prints how long the longest texts that pass the look take to clean. Run by hand:
-    /// `cargo test --release --lib longest -- --ignored --nocapture`.
     #[test]
-    #[ignore = "prints timings"]
-    fn longest_fit_texts_timed() {
-        type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 8] = [
-            ("paragraphs left open", |n| "<p>x".repeat(n / 4)),
-            ("list items left open", |n| format!("<ul>{}", "<li>x".repeat(n / 5))),
-            ("links", |n| "<a href=\"/x\">a</a>".repeat(n / 18)),
-            ("ninety-nine deep, then spans", |n| {
-                format!("{}{}", "<em>".repeat(99), "<span>x</span>".repeat((n - 400) / 14))
-            }),
-            ("a hundred quotes deep, again and again", |n| {
-                format!("{}x{}", "<blockquote>".repeat(100), "</blockquote>".repeat(100)).repeat(n / 2501)
-            }),
-            ("bold in a paragraph", |n| format!("<p>{}", "<b>x</b>".repeat(n / 8))),
-            ("plain text", |n| "word ".repeat(n / 5)),
-            ("stray end tags", |n| "</div>".repeat(n / 6)),
-        ];
-        for length in [200_000, 500_000] {
-            for (name, shape) in shapes {
-                let html = shape(length);
-                assert!(html.len() <= length + 500 && unfit(&html).is_none(), "{name}");
-                let began = std::time::Instant::now();
-                let cleaned = clean_html(&html);
-                println!(
-                    "{length:>7} {name:<40} {:>8.1} ms, {} out",
-                    began.elapsed().as_secs_f64() * 1000.0,
-                    cleaned.len()
-                );
-            }
+    fn nothing_is_said_by_spaces_and_empty_formatting() {
+        for nothing in [
+            "",
+            "  \n ",
+            "<p></p>",
+            "<p><br></p>",
+            "<p>&nbsp;</p><p>&#160;&#xa0;\u{a0}</p>",
+            "<div><strong> </strong></div>",
+            "<!-- only a note -->",
+        ] {
+            assert!(blank(nothing), "{nothing:?}");
+        }
+        for something in [
+            "x",
+            "<p>.</p>",
+            "<hr>",
+            "<img src=\"/a.png\">",
+            "<script>track()</script>",
+            "<script src=\"/a.js\"></script>",
+            "<style>p{}</style>",
+            "<iframe src=\"https://example.com\"></iframe>",
+            "<table></table>",
+            "&amp;",
+            "<",
+        ] {
+            assert!(!blank(something), "{something:?}");
         }
     }
 
-    /// One text, cleaned and cleaned again. It is an example and no more: a parser rebuilds
-    /// some misbuilt HTML differently the second time round (a heading inside a paragraph, a
-    /// line break at the start of preformatted text). What comes of it is still only listed
-    /// elements, so nothing rests on a second cleaning changing nothing.
+    /// The longest texts the filter can be given, of the kinds that have made HTML readers slow:
+    /// each is read in a time that grows with its length and with nothing else.
     #[test]
-    fn this_text_cleaned_twice_is_as_it_was_cleaned_once() {
-        let sent = "<div><p style=\"text-align:center;color:red\" onclick=x>a <b>b</b><script>x</script></p>\
-                    <a href=\"/x\" target=_blank>l</a><table><tr><td>cell</td></tr></table></div>";
-        let once = clean_html(sent);
-
-        assert_eq!(clean_html(&once), once);
+    fn the_work_grows_with_the_length_and_nothing_else() {
+        fn shapes(length: usize) -> Vec<(&'static str, String)> {
+            let fill = |unit: &str| unit.repeat(length / unit.len() + 1);
+            vec![
+                ("opened and never closed", fill("<div>")),
+                (
+                    "formatting reopened",
+                    format!("{}{}", "<b><i><u><s><em>".repeat(40), fill("<p>y")),
+                ),
+                ("ends with no start", fill("</x>")),
+                ("ampersands", fill("&")),
+                ("no-break spaces", format!("<p>{}", fill("\u{a0}"))),
+                ("entities", fill("&nbsp;")),
+                ("attributes", format!("<p {}>", fill("a=1 "))),
+                ("attributes that are known", format!("<a {}>", fill("href=x "))),
+                ("comments", fill("<!--a-->")),
+                ("comments never closed", fill("<!--a")),
+                ("quotes never closed", fill("<a \"")),
+                ("less-than signs", fill("<")),
+                ("ends of nothing", fill("</")),
+                ("a slash before the value", format!("<x a/=\">{}", fill("<div>"))),
+                ("raw text", format!("<textarea><!--</textarea>{}", fill("<div>"))),
+                ("table columns", format!("<table>{}", fill("<col>x"))),
+                (
+                    "foreign names",
+                    format!("<svg>{}{}", "<col>".repeat(1000), fill("</x>")),
+                ),
+                ("links", fill("<a href=\"&#106;&#97;v&#x61;script&colon;x\">")),
+                ("pictures", fill("<img src=x alt=\"&quot;\">")),
+                ("styles", format!("<p style=\"{}\">", fill("a:b;"))),
+                ("closing what is open", format!("{}{}", fill("<b>"), fill("</b>"))),
+                ("one long name", format!("<{}>", fill("a"))),
+                ("one long attribute name", format!("<p {}=1>", fill("a"))),
+            ]
+        }
+        let time = |text: &str| {
+            let started = std::time::Instant::now();
+            let written = filter_html(text);
+            assert!(
+                written.len() <= text.len() * 12 + 64,
+                "an answer many times its question"
+            );
+            let _ = blank(text);
+            let _ = blank(&written);
+            started.elapsed()
+        };
+        for ((name, small), (_, large)) in shapes(50_000).into_iter().zip(shapes(800_000)) {
+            // The best of three, so that another test's work on the machine isn't counted.
+            let quick = (0..3).map(|_| time(&small)).min().unwrap_or_default();
+            let slow = (0..3).map(|_| time(&large)).min().unwrap_or_default();
+            // Sixteen times the text. Work that grew by the square would take 256 times as long.
+            let bound = quick.max(std::time::Duration::from_micros(500)) * 64;
+            assert!(
+                slow <= bound,
+                "{name}: {quick:?} for 50,000 characters, {slow:?} for 800,000"
+            );
+            assert!(
+                slow <= std::time::Duration::from_secs(2),
+                "{name}: {slow:?} for 800,000 characters, unoptimised"
+            );
+        }
     }
 }

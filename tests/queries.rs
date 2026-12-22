@@ -145,6 +145,9 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
                 ("values[name]", "editor"),
                 ("values[can_access_admin]", "1"),
                 ("values[can_list_packages]", "1"),
+                // The Editor role holds this one as installed, and keeps it here: the save gives
+                // one capability and takes none.
+                ("values[can_unfiltered_html]", "1"),
             ],
         ),
     ];
@@ -243,7 +246,16 @@ async fn the_one_query_for_grants_says_what_spatie_says(_app: Application) -> la
     assert!(spatie_says(&dev).await?.is_empty());
     assert_eq!(
         spatie_says(&ben).await?,
-        BTreeSet::from(["access_admin", "list_users", "list_accounts", "delete_accounts"].map(str::to_owned))
+        BTreeSet::from(
+            [
+                "access_admin",
+                "list_users",
+                "list_accounts",
+                "delete_accounts",
+                "unfiltered_html"
+            ]
+            .map(str::to_owned)
+        )
     );
 
     Ok(())

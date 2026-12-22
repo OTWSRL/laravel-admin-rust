@@ -27,7 +27,12 @@ walk(tree.dependencies);
 
 const text = (folder) => {
     const file = readdirSync(folder).find((entry) => /^(licen[sc]e|copying)(\.(md|txt))?$/i.test(entry));
-    return file ? readFileSync(join(folder, file), 'utf8').trim() : null;
+    if (!file) return null;
+    // A package that carries others inside it says so in a file of its own, and that goes along.
+    const inside = readdirSync(folder).find((entry) => /^notices?(\.(md|txt))?$/i.test(entry));
+    const licence = readFileSync(join(folder, file), 'utf8').trim();
+
+    return inside ? `${licence}\n\n${readFileSync(join(folder, inside), 'utf8').trim()}` : licence;
 };
 const sections = [...found.values()]
     .sort((one, other) => one.name.localeCompare(other.name) || one.version.localeCompare(other.version))

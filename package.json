@@ -1,7 +1,7 @@
 {
     "name": "otwdesign-laravel-admin-frontend",
     "private": true,
-    "license": "Apache-2.0",
+    "license": "GPL-2.0-or-later",
     "type": "module",
     "scripts": {
         "build": "vite build",
@@ -11,12 +11,9 @@
     "dependencies": {
         "@inertiajs/react": "^3.11.0",
         "@otwdesign/admin-ui": "1.26.0",
-        "@tiptap/core": "3.35.3",
-        "@tiptap/extension-text-align": "3.35.3",
-        "@tiptap/pm": "3.35.3",
-        "@tiptap/starter-kit": "3.35.3",
         "react": "^19.3.0",
-        "react-dom": "^19.3.0"
+        "react-dom": "^19.3.0",
+        "tinymce": "8.12.0"
     },
     "devDependencies": {
         "@playwright/test": "1.64.1",

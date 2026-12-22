@@ -1,5 +1,19 @@
 OTW Admin for Laravel Rust
 Copyright 2026 OTW SRL
 
-The built files in dist/ contain code of other authors, under their own licences.
-See THIRD-PARTY-NOTICES.txt.
+This program is free software; you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation; either version 2 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License, in the file LICENSE, for more details.
+
+The built files in dist/ contain code of other authors, under their own licences: dist/editor.js
+holds TinyMCE (GNU General Public License, version 2 or later), and dist/app.js holds code under the
+MIT and Apache-2.0 licences. See THIRD-PARTY-NOTICES.txt.
+
+Some of the crates this one is built with are under the Apache License 2.0 alone, which the Free
+Software Foundation holds compatible with version 3 of the GNU General Public License and not with
+version 2. A program built from this crate and those is therefore distributed under version 3 or
+later, as "any later version" allows.
