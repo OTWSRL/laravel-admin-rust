@@ -112,7 +112,7 @@ test('formatted text is written in an editor like the classic one, and only its 
     // A date is picked in the browser's own date-and-time box.
     await expect(page.getByLabel('Publish on')).toHaveAttribute('type', 'datetime-local');
     await page.getByLabel('Publish on').fill('2026-12-24T09:30');
-    await save(page, 'Add Note');
+    await save(page, 'Save Draft');
     await expect(page.getByRole('status')).toHaveText('Note added.');
     const row = page.locator('.wp-list-table tbody tr', { hasText: `First note ${run}` });
     await expect(row).toContainText('draft');
@@ -135,7 +135,7 @@ test('formatted text is written in an editor like the classic one, and only its 
     await expect(sourceOf(page)).toHaveValue(CODE);
     await page.getByRole('tab', { name: 'Visual' }).click();
     await page.getByLabel('Title').fill(`First note ${run}, renamed`);
-    await save(page, 'Update Note');
+    await save(page, 'Save Draft');
     await expect(page.getByRole('status')).toHaveText('Note updated.');
     await expect(sourceOf(page)).toHaveValue(CODE);
 
@@ -165,7 +165,14 @@ test('a screen with a title is laid out as WordPress lays out a post', async ({ 
     await expect(publish.getByRole('heading', { name: 'Publish' })).toBeVisible();
     await expect(publish.getByLabel('Status')).toHaveValue('draft');
     await expect(publish.getByLabel('Publish on')).toHaveAttribute('type', 'datetime-local');
-    await expect(publish.getByRole('button', { name: 'Add Note' })).toBeVisible();
+    // WordPress's two buttons for something not yet published.
+    await expect(publish.getByRole('button', { name: 'Save Draft' })).toBeVisible();
+    await expect(publish.getByRole('button', { name: 'Publish', exact: true })).toBeVisible();
+    // A date that lies ahead is when it will be published.
+    await publish.getByLabel('Publish on').fill('2099-01-01T09:00');
+    await expect(publish.getByRole('button', { name: 'Schedule' })).toBeVisible();
+    await publish.getByLabel('Publish on').fill('');
+    await expect(publish.getByRole('button', { name: 'Publish', exact: true })).toBeVisible();
     const column = await page.locator('#post-body-content').boundingBox();
     const side = await publish.boundingBox();
     expect(side!.x).toBeGreaterThan(column!.x + column!.width);
@@ -202,11 +209,25 @@ test('a screen with a title is laid out as WordPress lays out a post', async ({ 
     await expect(source).toHaveValue('<p><strong>Three</strong> words here</p>');
     // And it is the text that is saved.
     await page.getByLabel('Title').fill(`Laid out ${run}`);
-    await save(page, 'Add Note');
+    await save(page, 'Save Draft');
     await expect(page.getByRole('status')).toHaveText('Note added.');
-    await page.getByRole('link', { name: `Edit Laid out ${run}` }).click();
+    const row = page.locator('.wp-list-table tbody tr', { hasText: `Laid out ${run}` });
+    await expect(row).toContainText('draft');
+    await row.getByRole('link', { name: `Edit Laid out ${run}` }).click();
     await page.getByRole('tab', { name: 'Text' }).click();
     await expect(sourceOf(page)).toHaveValue('<p><strong>Three</strong> words here</p>');
+    // Publish publishes, whatever the Status box still says, and what is published has one button: Update.
+    await expect(page.locator('#submitdiv').getByLabel('Status')).toHaveValue('draft');
+    await save(page, 'Publish');
+    await expect(page.getByRole('status')).toHaveText('Note updated.');
+    await expect(page.locator('#submitdiv').getByLabel('Status')).toHaveValue('published');
+    await expect(page.locator('#submitdiv').getByRole('button', { name: 'Update' })).toBeVisible();
+    await expect(page.locator('#submitdiv').getByRole('button', { name: 'Save Draft' })).toHaveCount(0);
+    // Update saves the form as it stands: set back to Draft, it is a draft again.
+    await page.locator('#submitdiv').getByLabel('Status').selectOption('draft');
+    await save(page, 'Update');
+    await expect(page.locator('#submitdiv').getByLabel('Status')).toHaveValue('draft');
+    await expect(page.locator('#submitdiv').getByRole('button', { name: 'Save Draft' })).toBeVisible();
 });
 
 test('the editor runs nothing of the text it is given, with or without the page\'s policy', async ({ page }) => {
@@ -302,7 +323,7 @@ test('someone whose HTML is filtered is told so, and what they save is filtered'
         '<p onclick="top.steal()" style="text-align: right; position: fixed">Mine <b>bold</b> ' +
             '<a href="javascript:top.steal()">x</a> <a href="https://example.com/">y</a></p><script>top.steal()</script>',
     );
-    await save(eli, 'Add Note');
+    await save(eli, 'Save Draft');
     await expect(eli.getByRole('status')).toHaveText('Note added.');
     await eli.getByRole('link', { name: `Edit Filtered note ${run}` }).click();
     await expect(eli.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
@@ -337,7 +358,7 @@ test('a list is narrowed by its drop-downs, and stays narrowed', async ({ page }
         await page.goto('/admin/notes/new');
         await page.getByLabel('Title').fill(title);
         await page.getByLabel('Status').selectOption(status);
-        await save(page, 'Add Note');
+        await save(page, status === 'Published' ? 'Publish' : 'Save Draft');
         await expect(page.getByRole('status')).toHaveText('Note added.');
     }
     const titles = page.locator('.wp-list-table tbody .row-title');

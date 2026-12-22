@@ -51,6 +51,8 @@ export interface FormField {
     place: 'row' | 'title' | 'under' | 'side';
     /** The box at the side it stands in, when its place is `side`. */
     group: string | null;
+    /** Set on the field that is the status of what the screen saves: which of its values mean what. */
+    status: { draft: string; pending: string; published: string } | null;
 }
 
 export interface ListRow {

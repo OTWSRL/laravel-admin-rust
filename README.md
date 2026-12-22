@@ -709,7 +709,7 @@ or written by the filter. Print the title beside it escaped, like any text.
   the body, what they save is theirs, and filtered.
 - `otwdesign_admin::filter_html(html)` is the same filter, for HTML a package takes from somewhere it doesn't
   trust, such as an import or a comment form. It is safe to call on text of any size.
-- **The editor is a file of its own**, `editor.js` (1.54 MB; 454 KB once a proxy in front of the application
+- **The editor is a file of its own**, `editor.js` (1.55 MB; 457 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
   it loaded before. Until it has come, and if it never does, the field is a plain box holding the HTML, which
@@ -738,7 +738,14 @@ vec![
 ]
 ```
 
-The editor itself looks and works as WordPress's classic one: the Visual and Text tabs at its top right, the
+A select at the side can be the status of what the screen saves:
+`Field::select("status", ..).side("Publish").post_status("draft", "pending", "published")`. The Publish box then
+has WordPress's buttons in place of one: `Save Draft` (or `Save as Pending`) beside `Publish`; `Schedule` when a
+date in the same box lies ahead; `Submit for Review` for someone whose choices don't include the published value;
+and `Update` alone once the record is published. The buttons choose among the values the field offers that
+person and nothing else.
+
+The editor itself looks and works as WordPress's classic one, with WordPress's own icons: the Visual and Text tabs at its top right, the
 toolbar in one row with a second behind its last button (which the browser remembers), the Text tab's buttons
 (`b`, `i`, `link`, `b-quote`, `del`, `ins`, `img`, `ul`, `ol`, `li`, `code`), and the line at the bottom with the
 place of the cursor and the number of words.

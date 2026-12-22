@@ -13,6 +13,11 @@ The built files in dist/ contain code of other authors, under their own licences
 holds TinyMCE (GNU General Public License, version 2 or later), and dist/app.js holds code under the
 MIT and Apache-2.0 licences. See THIRD-PARTY-NOTICES.txt.
 
+The shapes of the editor's toolbar buttons (resources/js/dashicons.ts, and so dist/editor.js) are
+Dashicons, from WordPress (https://wordpress.org), under the GNU General Public License, version 2
+or later. The layout rules of the post screen in resources/css/extra.css follow WordPress's own
+stylesheets, under the same licence.
+
 Some of the crates this one is built with are under the Apache License 2.0 alone, which the Free
 Software Foundation holds compatible with version 3 of the GNU General Public License and not with
 version 2. A program built from this crate and those is therefore distributed under version 3 or

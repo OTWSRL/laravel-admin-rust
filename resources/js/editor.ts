@@ -19,6 +19,7 @@ import 'tinymce/plugins/link';
 import 'tinymce/plugins/lists';
 import 'tinymce/plugins/image';
 import 'tinymce/plugins/wordcount';
+import { DASHICONS } from './dashicons';
 
 export interface Options {
     /** The field's id: the Text tab's box carries it, so the field's label leads there. */
@@ -73,7 +74,7 @@ const STYLE = `
 .otw-editor .tox .tox-toolbar__group{padding:0;margin:0;border:0;flex-wrap:wrap}
 .otw-editor .tox .tox-toolbar__group:not(:last-of-type){border-right:0}
 .otw-editor .tox .tox-tbtn{box-sizing:border-box;width:30px;height:28px;margin:2px;padding:0;border:1px solid transparent;border-radius:2px;background:none;color:#50575e;cursor:pointer}
-.otw-editor .tox .tox-tbtn svg{fill:#50575e;transform:scale(.92)}
+.otw-editor .tox .tox-tbtn svg{fill:#50575e}
 .otw-editor .tox .tox-tbtn:hover,.otw-editor .tox .tox-tbtn:focus{border-color:#50575e;background:#f0f0f1;color:#1d2327;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
 .otw-editor .tox .tox-tbtn:hover svg,.otw-editor .tox .tox-tbtn:focus svg{fill:#1d2327}
 .otw-editor .tox .tox-tbtn--enabled,.otw-editor .tox .tox-tbtn--enabled:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 2px 5px -3px rgba(0,0,0,.3)}
@@ -331,8 +332,12 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             readonly: options.disabled,
             iframe_aria_text: options.label,
             setup(made) {
+                // The buttons' shapes are WordPress's own.
+                for (const [name, outline] of Object.entries(DASHICONS)) {
+                    made.ui.registry.addIcon(name, `<svg width="20" height="20" viewBox="0 0 20 20"><path d="${outline}"/></svg>`);
+                }
                 made.ui.registry.addToggleButton('wpadv', {
-                    icon: 'more-drawer',
+                    icon: 'wp-adv',
                     tooltip: 'Toolbar Toggle',
                     onAction: (api) => {
                         const wide = frame.classList.toggle('is-wide');

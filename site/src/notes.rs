@@ -90,7 +90,8 @@ impl Resource for Notes {
             Field::select("status", "Status", STATUSES)
                 .required()
                 .initial("draft")
-                .side("Publish"),
+                .side("Publish")
+                .post_status("draft", "pending", "published"),
             Field::date_time("at", "Publish on").side("Publish"),
         ])
     }

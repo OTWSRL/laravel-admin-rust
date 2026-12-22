@@ -219,9 +219,14 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
     const base = `${root}/${resource.slug}`;
     const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
     const title = id === null ? `Add ${singular}` : `Edit ${singular}`;
+    // A value the button that was pressed chose for a field, over what its box holds: Publish, on a
+    // screen whose status is still Draft.
+    const chosen = useRef<Record<string, string>>({});
 
     const submit = (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
+        const pressed = chosen.current;
+        chosen.current = {};
         // Passwords leave the form once it is sent, whether or not it was accepted.
         const forget = () => {
             for (const field of fields) {
@@ -235,7 +240,7 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
             ...(seen === undefined ? {} : { seen }),
             values: Object.fromEntries(
                 fields.map((field) => {
-                    const value = own(data.values, field.key) ?? '';
+                    const value = own(pressed, field.key) ?? own(data.values, field.key) ?? '';
                     return [field.key, field.type === 'password' && value !== '' ? JSON.stringify(value) : value];
                 }),
             ),
@@ -294,7 +299,17 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
             )}
             <form onSubmit={submit} noValidate>
                 {heading ? (
-                    <PostScreen fields={fields} heading={heading} part={part} save={save} saving={form.processing} />
+                    <PostScreen
+                        fields={fields}
+                        heading={heading}
+                        part={part}
+                        save={save}
+                        saving={form.processing}
+                        stored={id === null ? null : values}
+                        press={(values) => {
+                            chosen.current = values;
+                        }}
+                    />
                 ) : (
                     <>
                         <FormTable>
@@ -359,12 +374,18 @@ function PostScreen({
     part,
     save,
     saving,
+    stored,
+    press,
 }: {
     fields: FormField[];
     heading: FormField;
     part(field: FormField): Part;
     save: string;
     saving: boolean;
+    /** The record's values as the form was drawn, or null when one is being added. */
+    stored: Record<string, string> | null;
+    /** Tells the form which values the button being pressed chose. */
+    press(values: Record<string, string>): void;
 }) {
     const under = fields.filter((field) => field.place === 'under');
     const editors = fields.filter((field) => field.place === 'row' && field.type === 'richtext');
@@ -379,6 +400,7 @@ function PostScreen({
     }
     if (sides.length === 0) sides.push(['Publish', []]);
     const top = part(heading);
+    const buttons = publishing(sides[0]?.[1] ?? [], part, stored, save);
 
     return (
         <div id="poststuff">
@@ -445,6 +467,16 @@ function PostScreen({
                             </div>
                             <div className="inside">
                                 <div className={index === 0 ? 'submitbox' : undefined}>
+                                    {index === 0 && buttons.beside && (
+                                        <div id="minor-publishing-actions">
+                                            <div id="save-action">
+                                                <button type="submit" className="button" disabled={saving}>
+                                                    {buttons.beside}
+                                                </button>
+                                            </div>
+                                            <div className="clear" />
+                                        </div>
+                                    )}
                                     <div className="misc-publishing-actions">
                                         {inside.map((field) => {
                                             const { control, problem, helpId } = part(field);
@@ -467,8 +499,9 @@ function PostScreen({
                                                     type="submit"
                                                     className="button button-primary button-large"
                                                     disabled={saving}
+                                                    onClick={() => press(buttons.chooses)}
                                                 >
-                                                    {save}
+                                                    {buttons.main}
                                                 </button>
                                             </div>
                                             <div className="clear" />
@@ -504,4 +537,37 @@ function PostScreen({
             <br className="clear" />
         </div>
     );
+}
+
+/**
+ * WordPress's buttons for the Publish box, when one of its fields is the status of what the screen saves: what
+ * the main button says and which status it chooses, and what the button beside it says, if there is one. The
+ * button beside it saves the form as it stands.
+ */
+function publishing(
+    inside: FormField[],
+    part: (field: FormField) => Part,
+    stored: Record<string, string> | null,
+    save: string,
+): { main: string; chooses: Record<string, string>; beside: string | null } {
+    const field = inside.find((field) => field.status && field.type === 'select' && !field.disabled);
+    if (!field?.status) return { main: save, chooses: {}, beside: null };
+    const { draft, pending, published } = field.status;
+    const offered = (value: string) => field.options?.some(([option]) => option === value) ?? false;
+    const was = stored ? own(stored, field.key) : undefined;
+    const now = part(field).props.value;
+    // Once it is published, there is one button, and it saves the form as it stands.
+    if (was === published) return { main: 'Update', chooses: {}, beside: null };
+    const beside = now === pending ? 'Save as Pending' : now === draft ? 'Save Draft' : null;
+    if (offered(published)) {
+        // A date in the same box that lies ahead is when it will be published.
+        const ahead = inside.some((other) => {
+            const at = other.type === 'datetime' ? Date.parse(part(other).props.value) : Number.NaN;
+            return !Number.isNaN(at) && at > Date.now();
+        });
+        return { main: ahead ? 'Schedule' : 'Publish', chooses: { [field.key]: published }, beside };
+    }
+    if (offered(pending)) return { main: 'Submit for Review', chooses: { [field.key]: pending }, beside: now === draft ? 'Save Draft' : null };
+
+    return { main: save, chooses: {}, beside: null };
 }

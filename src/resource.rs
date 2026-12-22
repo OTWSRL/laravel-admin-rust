@@ -344,6 +344,18 @@ pub enum Place {
     Side,
 }
 
+/// Which of a status field's values mean what, on a screen laid out like WordPress's post
+/// screen: see [`Field::post_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PostStatus {
+    /// The value of a draft.
+    pub draft: String,
+    /// The value of something waiting to be looked at by whoever may publish it.
+    pub pending: String,
+    /// The value of something published.
+    pub published: String,
+}
+
 /// One field of a resource's add and edit screens.
 #[derive(Debug, Clone, Serialize)]
 pub struct Field {
@@ -369,6 +381,9 @@ pub struct Field {
     pub place: Place,
     /// The box at the side it stands in, when its place is [`Place::Side`].
     pub group: Option<String>,
+    /// Set on the field that is the status of what the screen saves: see
+    /// [`post_status`](Self::post_status).
+    pub status: Option<PostStatus>,
 }
 
 impl Field {
@@ -384,6 +399,7 @@ impl Field {
             initial: String::new(),
             place: Place::Row,
             group: None,
+            status: None,
         }
     }
 
@@ -505,6 +521,30 @@ impl Field {
     pub fn side(mut self, name: impl Into<String>) -> Self {
         self.place = Place::Side;
         self.group = Some(name.into());
+        self
+    }
+
+    /// Says that this select, in the first box at the side, is the status of what the screen
+    /// saves, and which of its values are a draft, something pending and something published.
+    /// The box then has WordPress's buttons in place of one: `Save Draft` (or `Save as
+    /// Pending`) beside `Publish`, `Schedule` when a date in the same box lies ahead, `Submit
+    /// for Review` for someone whose choices don't include the published value, and `Update`
+    /// once the record is published.
+    ///
+    /// The buttons only choose among the values the field offers this person. What may be
+    /// saved is still the resource's to decide, as with any select.
+    #[must_use]
+    pub fn post_status(
+        mut self,
+        draft: impl Into<String>,
+        pending: impl Into<String>,
+        published: impl Into<String>,
+    ) -> Self {
+        self.status = Some(PostStatus {
+            draft: draft.into(),
+            pending: pending.into(),
+            published: published.into(),
+        });
         self
     }
 }
