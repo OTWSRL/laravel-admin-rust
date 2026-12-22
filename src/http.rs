@@ -367,11 +367,13 @@ fn public(address: IpAddr) -> bool {
 /// its account's password than the sign-in page gives everyone. Taken first, a try is counted
 /// whether or not others arrive beside it, so a thousand sent together are five looked at.
 ///
+/// `login` is the account's address as it is stored: one account, one count.
+///
 /// `Ok` carries the count's name, for [`rate_limit::clear`] once the password was right. `Err`
 /// says how long until there is a try again.
 pub(crate) async fn password_try(login: &str, address: IpAddr) -> laravel::Result<Result<String, ExactDuration>> {
     let client = client(address);
-    let key = format!("admin-login:{}|{client}", login.to_lowercase());
+    let key = format!("admin-login:{login}|{client}");
     let tries = within(
         &key,
         Limit::per_minute(ACCOUNT_TRIES),
@@ -426,20 +428,23 @@ async fn emit<E: Send + Sync + 'static>(event: E) {
     }
 }
 
-/// The spelling of the typed address to look the account up by. The Users screen stores
-/// addresses in lowercase, and an application may store them as they were typed, so the typed
-/// spelling is used when an account has exactly that, and the lowercase one otherwise.
+/// The address an account is stored under, as the database itself reads `typed`: the typed
+/// spelling when an account has it, the lowercase one otherwise. The Users screen stores
+/// addresses in lowercase, and an application may store them as they were typed.
+///
+/// It is read from the database and not made here, because the count of tries is named by it
+/// ([`password_try`]), and that name has to be one account's and no other's. MySQL and MariaDB
+/// read every capitalisation of an address as one account: named by what was typed, each
+/// capitalisation would be a count of its own. PostgreSQL and SQLite read two capitalisations as
+/// two accounts: named in lowercase, the two would share a count, and one's right password
+/// would give the other's guesser new tries.
 async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<String> {
-    let lowered = typed.to_lowercase();
-    if lowered == typed {
-        return Ok(lowered);
-    }
-    let exact = db::table(U::META.table)
+    let stored: Option<String> = db::table(U::META.table)
         .filter(db::col(U::LOGIN_FIELD).eq(typed.to_owned()))
-        .exists()
+        .value(U::LOGIN_FIELD)
         .await?;
 
-    Ok(if exact { typed.to_owned() } else { lowered })
+    Ok(stored.unwrap_or_else(|| typed.to_lowercase()))
 }
 
 fn refused<U: AdminUser>(message: impl Into<String>) -> laravel::Error {

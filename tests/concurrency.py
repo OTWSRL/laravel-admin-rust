@@ -467,30 +467,6 @@ check("A manager takes their account back while a change from a session of their
 sql(f"update accounts set password = '{HASH}' where id = {ADA}")
 set_role(GUS, None)
 
-wrong, rounds = 0, 1
-for _ in range(rounds):
-    put_back(GUS)
-    set_role(ADA, "administrator"), set_role(GUS, None)
-    ada = login(PEOPLE[ADA][1])
-    # A change waits for a lock only so long. One that gives up has changed nothing, says so, and is not
-    # made later, when nobody is waiting for its answer any more.
-    answers = {}
-    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 11.0))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    save(ada, GUS, "Gus the late", PEOPLE[GUS][1], "editor", answers, "change")
-    waited = time.monotonic() - began
-    behind.join()
-    time.sleep(1.5)
-    unchanged = one(f"select name from accounts where id = {GUS}") == PEOPLE[GUS][0] and roles_of(GUS) == []
-    wrong += answers["change"] != 503 or not unchanged or not 6 < waited < 10.5
-    # And the next change is made as any other.
-    save(ada, GUS, *PEOPLE[GUS], "editor", answers, "next")
-    wrong += answers["next"] not in (302, 303) or roles_of(GUS) != ["editor"]
-check("A change that waits too long for a lock gives up, says so, and is not made later", wrong, rounds)
-set_role(GUS, None)
-
 ROLE = one("select id from roles where name = 'author' and guard_name = 'web'")
 PACKAGES = one("select id from permissions where name = 'list_packages' and guard_name = 'web'")
 wrong, rounds = 0, max(ROUNDS // 8, 3)

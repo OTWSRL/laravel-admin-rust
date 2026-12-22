@@ -179,6 +179,8 @@ async fn everyone_who_may_enter_edits_their_own_account_and_no_other(app: Applic
 
 #[laravel::test(app = create)]
 async fn a_new_password_is_theirs_at_once_and_ends_their_other_sessions(app: Application) -> laravel::Result<()> {
+    // Someone else is there first, so that "signed in again" can be asked as whom.
+    account("Ada", true).await?;
     let eve = account_as("Eve", EDITOR).await?;
     let (here, elsewhere) = (enter(&app, "Eve").await, enter(&app, "Eve").await);
     // A browser that asked to be remembered, somewhere else again.
@@ -202,9 +204,12 @@ async fn a_new_password_is_theirs_at_once_and_ends_their_other_sessions(app: App
     assert_ne!(after.password.as_str(), eve.password.as_str());
     assert!(!after.password.as_str().contains(new), "the password is stored hashed");
 
-    // She stays signed in where she set it, and has typed her password as far as the admin goes.
+    // She stays signed in where she set it, as herself and nobody else, and has typed her
+    // password as far as the admin goes.
     app.get("/admin").with_cookies_from(&saved).await.assert_ok();
-    app.get(PROFILE).with_cookies_from(&saved).await.assert_ok();
+    let hers = inertia(&app, &saved, PROFILE).await;
+    assert_eq!(hers["props"]["values"]["email"], "eve@example.test");
+    assert_eq!(hers["props"]["admin"]["user"]["name"], "Eve");
     // The sessions the old password opened elsewhere are over, and a remember cookie from
     // before opens no new one.
     for other in [&elsewhere, &remembered] {

@@ -712,6 +712,55 @@ async fn an_address_signs_in_as_it_is_stored_or_in_lowercase(app: Application) -
     Ok(())
 }
 
+/// On PostgreSQL and SQLite two addresses that differ only in capitals are two accounts. Each
+/// has its own count of tries: the holder of one can't use their own right password to give
+/// whoever guesses at the other new tries. (MySQL and MariaDB read them as one address, and
+/// hold one account by it.)
+#[laravel::test(app = create)]
+async fn two_accounts_whose_addresses_differ_in_capitals_do_not_share_tries(app: Application) -> laravel::Result<()> {
+    if matches!(database().0.as_str(), "mysql" | "mariadb") {
+        return Ok(());
+    }
+    account("Dev", true).await?;
+    let twin = create!(Account {
+        name: "Twin",
+        email: "Dev@example.test",
+        password: PASSWORD,
+        staff: false,
+    })
+    .await?;
+    twin.assign_role(SUBSCRIBER).await?;
+    let try_at = async |address: &str, password: &str| {
+        app.post("/admin/login")
+            .from("/admin/login")
+            .form(login_form(address, password))
+            .await
+    };
+
+    // Four guesses at one, then the other's own sign-in, and again: the count is not started
+    // again by it, and the sixth guess is not looked at.
+    for _ in 0..4 {
+        try_at("dev@example.test", "a guess").await.assert_guest();
+    }
+    try_at("Dev@example.test", PASSWORD)
+        .await
+        .assert_authenticated_as(&twin);
+    try_at("dev@example.test", "a guess").await.assert_guest();
+    let sixth = try_at("dev@example.test", PASSWORD).await;
+    sixth.assert_guest();
+    assert!(
+        refusal(&sixth).contains("Too many login attempts"),
+        "{}",
+        refusal(&sixth)
+    );
+    // The twin's own tries are their own: used up by none of that.
+    try_at("Dev@example.test", PASSWORD)
+        .await
+        .assert_authenticated_as(&twin);
+
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn only_a_plain_admin_page_is_returned_to_after_signing_in(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;

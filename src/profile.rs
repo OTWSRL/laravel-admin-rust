@@ -22,7 +22,7 @@ use laravel::hash::Password;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
-use crate::access::{lock_wait, password_mark, to_the_end};
+use crate::access::{password_mark, to_the_end};
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
 use crate::http::{NOTICE, TOO_MANY, settings};
@@ -189,7 +189,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             // change to users and roles takes: someone who may only enter the admin doesn't get to
             // make every manager wait.
             let own = || U::admin_users().filter(U::META.key.eq(key.clone()));
-            let Some(user) = lock_wait(own().lock_for_update().first()).await? else {
+            let Some(user) = own().lock_for_update().first().await? else {
                 return Ok(Saved::NotTheAdmins);
             };
             // A password reset is how a session is taken from whoever holds it. A save that was let
@@ -218,7 +218,18 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             // The account as it was just written, read while its row is still held. The session
             // is signed in as this and as nothing read later: a reset that lands after this
             // save must find a session opened by this save's password, and end it.
-            let with_new_password = if new_password { own().first().await? } else { None };
+            let with_new_password = if new_password {
+                // The row is held, so it is there. Were it not, the save is taken back: a
+                // password set for a session that can't be signed in as its account is no save.
+                let Some(written) = own().first().await? else {
+                    return Err(laravel::Error::msg(
+                        "an account was not there after its own Profile save",
+                    ));
+                };
+                Some(written)
+            } else {
+                None
+            };
 
             Ok(Saved::Done { with_new_password })
         })

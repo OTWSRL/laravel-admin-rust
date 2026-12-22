@@ -199,8 +199,13 @@ to people who may do anything to any user.
   the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
   no role. A password typed there is a try at the account's password like one typed at the sign-in page, and is
   counted with those: five a minute for an account from one client, each counted before it is looked at, so tries
-  sent together are five looked at and not more. A session gives whoever holds it no guesses the sign-in page
-  doesn't give everyone, and nobody is signed out for wrong ones.
+  sent together are five looked at and not more. Nobody is signed out for wrong ones. The other side of one count:
+  once a client's five tries at an account are used, by anyone at that client's address, the account's owner at
+  the same address is refused there for the rest of the minute, with the right password too, as at the sign-in
+  page. And whoever holds a session of an account has these five a minute at its password. Where the admin's own
+  sign-in page is in use that is what the sign-in page gives everyone. With a sign-in page of the application's own
+  (`ADMIN_LOGIN`) it is a way to try passwords that the application's sign-in doesn't see or count: such an
+  application switches the confirmation off (`ADMIN_CONFIRM_PASSWORD=false`) and asks in its own middleware.
   `ADMIN_CONFIRM_PASSWORD=false` switches all of this off, for an application whose users sign in without a
   password.
 - A new user holds the role chosen for them and nothing else, in any guard.
@@ -258,7 +263,9 @@ that is looked for: a change that was let in and then waits is still made after 
 person's own Profile save after their role was taken away.
 
 An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
-from changing them too: the form is drawn, and a save says that nothing was saved.
+from changing them too: the form is drawn, and a save says that nothing was saved. Such an account, when it
+holds the Administrator role, is shown the Users and Roles screens and every change it sends there is refused
+with a bare `403`: the admin acts only for the users it is given.
 
 A name is for people to read. Two users may carry the same one, and a person may give themselves any: the address
 beside it in the list is what says who someone is.
@@ -391,8 +398,11 @@ one, and a client that picks a new address for each try, as most can on IPv6, is
 matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
-client that hangs up while its save is on its way stops neither. It waits eight seconds at most for a lock someone
-else holds; past that it has changed nothing, says so with a `503`, and is not made later. The line is written
+client that hangs up while its save is on its way stops neither. A change waits for a lock someone else holds as
+long as the database makes it wait. One that outwaits the time the framework gives a request is answered `503`
+and is still made once the lock is free. Changes to users and roles go one after another, so while something
+outside the admin holds a user's row for long (an application's slow transaction, a migration), every such change
+waits behind it, each holding one database connection. The line is written
 after the change is kept, by the process that made it: a process killed between the two leaves a change without
 its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
 leaves, as any handler is: what must follow a write goes into the same transaction.
@@ -672,9 +682,12 @@ Then open http://127.0.0.1:8765/admin and sign in as `admin@example.test` with t
 the database it runs on. So it runs on its own SQLite file, or, with `E2E_DATABASE` set to `postgres`, `mysql` or
 `mariadb`, on the database named `admin_e2e` on that server of `tests/databases.yml`, and on nothing else: it takes
 no address. It starts the application in a folder of its own, `e2e/.run`, with settings it writes there and none
-of the shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped.
-`./test-all.sh` starts, empties and removes the containers of the Compose project `admin-tests`, on whichever
-Docker engine the `docker` command talks to.
+of the shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped. An address in
+`E2E_DATABASE_URL`, which it once read, is refused out loud.
+`./test-all.sh` uses the containers of the Compose project `admin-tests`, on whichever Docker engine the `docker`
+command talks to. When none of the three is running it starts them and removes them afterwards. When all three
+are, it uses them as they are and never starts them again, and it empties only its own two databases on them,
+`admin_tests` and `admin_e2e`.
 
 ## License
 

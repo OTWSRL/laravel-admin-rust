@@ -267,6 +267,26 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
     let line = logged("changed their own profile");
     assert_eq!(line.len(), 1, "{line:?}");
     assert!(line[0].contains(&format!("user={} ", bob.id)), "{line:?}");
+    assert!(line[0].contains("password_changed=false"), "{line:?}");
+    // A new password is said to be one.
+    let dee = account_as("Dee", EDITOR).await?;
+    let dees = enter(&app, "Dee").await;
+    logged("");
+    app.put("/admin/profile")
+        .with_cookies_from(&dees)
+        .form([
+            ("values[name]", "Dee".to_owned()),
+            ("values[current_password]", typed(PASSWORD)),
+            ("values[password]", typed("a password of her own")),
+        ])
+        .await
+        .assert_redirect_to("/admin/profile");
+    let line = logged("changed their own profile");
+    assert_eq!(line.len(), 1, "{line:?}");
+    assert!(
+        line[0].contains(&format!("user={} ", dee.id)) && line[0].contains("password_changed=true"),
+        "{line:?}"
+    );
 
     // A client that leaves, wherever in the save it does. On a database server this can't be asked
     // of a test's application: a query cut before its answer makes the framework throw away the

@@ -6,7 +6,12 @@
 # and MariaDB. The three servers come from tests/databases.yml, so Docker has to be running:
 # this starts them, and stops them again unless they were already up.
 set -eu
+# A shell that sets this would send `cd` to another folder of the same name.
+unset CDPATH
 cd "$(dirname "$0")"
+# The application this script starts, once it has started one. Nothing a shell exported under
+# this name is ever stopped by the script.
+site=
 
 step() { printf '\n== %s\n' "$1"; }
 
@@ -35,6 +40,19 @@ for asked in 'postgres://postgres@127.0.0.1:54339/admin_e2e' 'mysql${E2E_PASSWOR
     esac
 done
 
+# An address in the variable the script once read is refused out loud, not passed over.
+if said=$(E2E_DATABASE_URL='postgres://postgres@127.0.0.1:54339/admin_e2e' E2E_PASSWORD=x ./e2e/serve.sh 2>&1); then
+    echo "e2e/serve.sh ran with E2E_DATABASE_URL set" >&2
+    exit 1
+fi
+case "$said" in
+    "E2E_DATABASE_URL is not read"*) ;;
+    *)
+        echo "e2e/serve.sh did not refuse E2E_DATABASE_URL: $said" >&2
+        exit 1
+        ;;
+esac
+
 step "Frontend: install, types, build"
 npm ci --no-audit --no-fund
 npx tsc --noEmit
@@ -58,7 +76,19 @@ if ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the tests need it for PostgreSQL, MySQL and MariaDB. Start Docker and run this again." >&2
     exit 1
 fi
-already_up=$($DATABASES ps -q)
+# The three servers are this script's to start when none of them is running, and then to remove.
+# Running already, they are someone's who is using them: they are used as they are, never
+# started again, since Compose replaces a running container, data and all, when the file it is
+# started from differs by a line from the one it was made from.
+running=$($DATABASES ps -q --status running | wc -l | tr -d ' ')
+case "$running" in
+    0) already_up= ;;
+    3) already_up=yes ;;
+    *)
+        echo "$running of the three database containers are running. Start all three or stop them, and run this again." >&2
+        exit 1
+        ;;
+esac
 # The copies of the tests' database that the framework makes, one for each test running at once.
 drop_copies() {
     for copy in $(docker exec admin-tests-postgres-1 psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
@@ -81,7 +111,9 @@ stop_databases() {
 trap stop_databases EXIT
 # An interrupt ends the script through the same door, so nothing it started is left running.
 trap 'exit 130' INT TERM
-$DATABASES up -d --wait
+if [ -z "$already_up" ]; then
+    $DATABASES up -d --wait
+fi
 drop_copies
 for database in admin_tests admin_e2e; do
     docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"

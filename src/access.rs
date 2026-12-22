@@ -10,7 +10,6 @@ use laravel::db::{self, col};
 use laravel::http::{Middleware, Next};
 use laravel::model::Model;
 use laravel::prelude::*;
-use laravel::time::ToSpan;
 use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
@@ -325,31 +324,20 @@ pub(crate) fn password_mark<U: AdminUser>(user: &U) -> u64 {
     hasher.finish()
 }
 
-/// How long a change waits for a lock someone else holds. A change runs to its end whatever
-/// becomes of its request ([`to_the_end`]), so it must not be able to wait for ever: one that
-/// outwaited its request would be made after its sender was told it failed, and would hold a
-/// database connection all the while. It is well under the time the framework gives a request.
-const LOCK_WAIT_SECONDS: i64 = 8;
-
-/// Waits for a lock, for [`LOCK_WAIT_SECONDS`] at most. Every lock a change takes is taken
-/// before its first write, so a change that gives up here has changed nothing, and says so
-/// with a `503`.
-pub(crate) async fn lock_wait<T>(lock: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    match laravel::task::timeout(LOCK_WAIT_SECONDS.seconds(), lock).await {
-        Ok(taken) => taken,
-        Err(_) => laravel::abort!(503),
-    }
-}
-
 /// Takes the lock that every change to users and roles holds until it is done: the
 /// Administrator role's row. Inside a transaction, it puts those changes one after another, so
 /// that what each one reads about who may do what is still true when it writes.
 pub(crate) async fn lock_management() -> laravel::Result<()> {
     let guard = registrar().await?.config().default_guard.clone();
-    let administrator = Role::query()
+    // A change waits here, and for the rows it holds, as long as the database makes it wait.
+    // A limit of the admin's own on that wait was tried and taken out: giving up on a
+    // statement doesn't take it out of the database's queue, where it went on holding this
+    // lock for a change that had already been answered.
+    Role::query()
         .filter(Role::name.eq(ADMINISTRATOR) & Role::guard_name.eq(guard))
-        .lock_for_update();
-    lock_wait(administrator.first()).await?;
+        .lock_for_update()
+        .first()
+        .await?;
 
     Ok(())
 }
@@ -365,7 +353,7 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     let actor = match crate::users::key::<U>(access.user_id()) {
         Some(key) => {
             let own = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
-            lock_wait(own.first()).await?
+            own.first().await?
         }
         None => None,
     };

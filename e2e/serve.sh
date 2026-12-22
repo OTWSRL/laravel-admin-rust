@@ -19,6 +19,12 @@ cd "$(dirname "$0")"
 here=$(pwd)
 run="$here/.run"
 
+if [ -n "${E2E_DATABASE_URL:-}" ]; then
+    echo "E2E_DATABASE_URL is not read any more: this script takes no address. Unset it, and set" >&2
+    echo "E2E_DATABASE to postgres, mysql or mariadb to run on that server of tests/databases.yml." >&2
+    exit 1
+fi
+
 case "${E2E_DATABASE:-sqlite}" in
     sqlite)
         connection=sqlite
