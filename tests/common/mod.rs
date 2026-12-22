@@ -2,20 +2,16 @@
 #![allow(dead_code)]
 
 use laravel::auth::{Authenticatable, RememberToken};
-use laravel::db::{Builder, Condition, Order};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::inertia::{self, Page, RootPage, props};
-use laravel::model::{self, create, model, update};
+use laravel::model::{self, create, model};
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::view::Html;
 use otwdesign_admin::capability::ADMINISTRATOR;
-use otwdesign_admin::{
-    Action, AdminUser, BulkAction, Column, ListQuery, Listing, NewUser, Notice, RegistersAdmin, Resource, Row, Sort,
-    UserChanges, UserColumn,
-};
+use otwdesign_admin::{Action, BulkAction, Column, ListQuery, Listing, Notice, RegistersAdmin, Resource, Row, Sort};
 use serde_json::Value;
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
@@ -37,59 +33,8 @@ pub struct Account {
     pub staff: bool,
 }
 
-impl AdminUser for Account {
-    fn admin_name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn admin_email(&self) -> String {
-        self.email.clone()
-    }
-
-    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
-        create!(Account {
-            name: new.name,
-            email: new.email,
-            password: new.password,
-            staff: false,
-        })
-        .await
-    }
-
-    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
-        update!(self {
-            name: changes.name,
-            email: changes.email
-        })
-        .await?;
-        if let Some(password) = changes.password {
-            update!(self { password: password }).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn admin_delete(self) -> laravel::Result<()> {
-        self.delete().await
-    }
-
-    fn admin_users() -> Builder<Self> {
-        Self::query()
-    }
-
-    fn admin_search(search: &str) -> Option<Condition> {
-        Some(Self::name.contains(search) | Self::email.contains(search))
-    }
-
-    fn admin_order(column: UserColumn, descending: bool) -> Option<Order> {
-        Some(match (column, descending) {
-            (UserColumn::Name, false) => Self::name.asc(),
-            (UserColumn::Name, true) => Self::name.desc(),
-            (UserColumn::Email, false) => Self::email.asc(),
-            (UserColumn::Email, true) => Self::email.desc(),
-        })
-    }
-}
+// The one line an application writes. Every test's users go through what it makes.
+otwdesign_admin::admin_user!(Account, new { staff: false });
 
 /// An account. An administrator gets that role; anyone else gets none, and so can't enter.
 pub async fn account(name: &str, administrator: bool) -> laravel::Result<Account> {

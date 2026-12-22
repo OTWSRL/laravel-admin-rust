@@ -50,6 +50,10 @@ pub use resource::{
 };
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
 
+/// The framework, under a name the crate's macros can reach whatever the application calls it.
+#[doc(hidden)]
+pub use laravel as __laravel;
+
 /// The admin's service provider, for an application whose users are `U`.
 pub struct AdminServiceProvider<U> {
     middleware: MiddlewareGroup,

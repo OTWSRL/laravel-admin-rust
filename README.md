@@ -24,7 +24,18 @@ otwdesign-laravel-admin = { path = "../laravel-admin-rust" }
 spatie-laravel-permission = "0.1.7"
 ```
 
-Tell the admin about the application's user model:
+Tell the admin about the application's user model. For a model of the usual shape, with a `name`, an `email` and a
+`PasswordHash` `password`, that is one line:
+
+```rust
+otwdesign_admin::admin_user!(User);
+```
+
+The Users screen then lists every user, searches by name and email, and sorts by either. Other fields a new user
+must start with are named: `admin_user!(Account, new { staff: false })`.
+
+A model shaped otherwise, or one whose users are not all the admin's to show, implements the trait itself. This is
+what the line above writes:
 
 ```rust
 use laravel::db::{Builder, Condition, Order};
@@ -115,7 +126,8 @@ cargo run -- admin:install                               # the roles and capabil
 cargo run -- permission:assign-role administrator 1      # Spatie's own command: role, then the user's id
 ```
 
-`admin:install` can run any number of times. Run it again after adding a package that brings capabilities.
+`admin:install` can run any number of times, and after a first install it says the third line itself. Run it again
+after adding a package that brings capabilities.
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`

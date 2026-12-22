@@ -143,6 +143,23 @@ async fn the_console_command_adopts_roles_only_when_told_to(app: Application) ->
 }
 
 #[laravel::test(app = create)]
+async fn a_first_install_says_what_to_do_next_and_a_later_one_does_not(app: Application) {
+    // Nobody may enter after a first install, so the command names Spatie's own, which lets someone.
+    let first = app.command("admin:install").await;
+    first.assert_successful();
+    let told = one_line(&format!("{} {}", first.output(), first.error_output()));
+    assert!(
+        told.contains("`permission:assign-role administrator <your user's id>`"),
+        "{told}"
+    );
+
+    let again = app.command("admin:install").await;
+    again.assert_successful();
+    let told = format!("{} {}", again.output(), again.error_output());
+    assert!(!told.contains("permission:assign-role"), "{told}");
+}
+
+#[laravel::test(app = create)]
 async fn installing_on_a_clean_application_and_again_needs_no_word(app: Application) -> laravel::Result<()> {
     let first = otwdesign_admin::install().await?;
     assert_eq!(first.roles, 5);

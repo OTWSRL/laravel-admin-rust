@@ -111,3 +111,84 @@ pub trait AdminUser: Authenticatable<Id: ToString> + Model + Send + Sync + 'stat
         None
     }
 }
+
+/// Tells the admin about a user model of the usual shape, in one line: a `name`, an `email` and
+/// a `PasswordHash` `password`.
+///
+/// ```ignore
+/// otwdesign_admin::admin_user!(User);
+/// ```
+///
+/// The Users screen then lists every user, searches by name and email, and sorts by either. A
+/// model with other fields that a new user must start with names them:
+///
+/// ```ignore
+/// otwdesign_admin::admin_user!(Account, new { staff: false, plan: Plan::Free });
+/// ```
+///
+/// A model shaped otherwise, or one whose users are not all the admin's to show, implements
+/// [`AdminUser`] itself.
+#[macro_export]
+macro_rules! admin_user {
+    ($user:ident) => {
+        $crate::admin_user!($user, new {});
+    };
+    ($user:ident, new { $($field:ident: $value:expr),* $(,)? }) => {
+        impl $crate::AdminUser for $user {
+            fn admin_name(&self) -> ::std::string::String {
+                ::std::clone::Clone::clone(&self.name)
+            }
+
+            fn admin_email(&self) -> ::std::string::String {
+                ::std::clone::Clone::clone(&self.email)
+            }
+
+            fn admin_users() -> $crate::__laravel::db::Builder<Self> {
+                Self::query()
+            }
+
+            async fn admin_create(new: $crate::NewUser) -> $crate::__laravel::Result<Self> {
+                $crate::__laravel::model::create!($user {
+                    name: new.name,
+                    email: new.email,
+                    password: new.password,
+                    $($field: $value,)*
+                })
+                .await
+            }
+
+            async fn admin_update(mut self, changes: $crate::UserChanges) -> $crate::__laravel::Result<()> {
+                $crate::__laravel::model::update!(self {
+                    name: changes.name,
+                    email: changes.email
+                })
+                .await?;
+                if let ::std::option::Option::Some(password) = changes.password {
+                    $crate::__laravel::model::update!(self { password: password }).await?;
+                }
+
+                ::std::result::Result::Ok(())
+            }
+
+            async fn admin_delete(self) -> $crate::__laravel::Result<()> {
+                self.delete().await
+            }
+
+            fn admin_search(search: &str) -> ::std::option::Option<$crate::__laravel::db::Condition> {
+                ::std::option::Option::Some(Self::name.contains(search) | Self::email.contains(search))
+            }
+
+            fn admin_order(
+                column: $crate::UserColumn,
+                descending: bool,
+            ) -> ::std::option::Option<$crate::__laravel::db::Order> {
+                ::std::option::Option::Some(match (column, descending) {
+                    ($crate::UserColumn::Name, false) => Self::name.asc(),
+                    ($crate::UserColumn::Name, true) => Self::name.desc(),
+                    ($crate::UserColumn::Email, false) => Self::email.asc(),
+                    ($crate::UserColumn::Email, true) => Self::email.desc(),
+                })
+            }
+        }
+    };
+}
