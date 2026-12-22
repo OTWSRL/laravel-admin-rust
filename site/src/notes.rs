@@ -84,10 +84,14 @@ impl Resource for Notes {
 
     async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
         Ok(vec![
-            Field::text("title", "Title").required(),
+            // Laid out as WordPress lays out a post: the title on top, the editor, Publish at the side.
+            Field::text("title", "Title").required().title(),
             Field::rich_text("body", "Body"),
-            Field::select("status", "Status", STATUSES).required().initial("draft"),
-            Field::date_time("at", "Publish on"),
+            Field::select("status", "Status", STATUSES)
+                .required()
+                .initial("draft")
+                .side("Publish"),
+            Field::date_time("at", "Publish on").side("Publish"),
         ])
     }
 

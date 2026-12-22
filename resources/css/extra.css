@@ -35,3 +35,169 @@ body {
     color: #50575e;
     font-size: 14px;
 }
+
+/* WordPress's post screen: the title, the editor and the boxes in one column, and a narrow column
+   of boxes at the side. The measures are those of WordPress's own edit.css and common.css. */
+#poststuff {
+    padding-top: 10px;
+    min-width: 763px;
+}
+
+#poststuff #post-body {
+    padding: 0;
+}
+
+#poststuff #post-body.columns-2 {
+    margin-right: 300px;
+}
+
+#post-body-content {
+    float: left;
+    width: 100%;
+    margin-bottom: 20px;
+}
+
+#poststuff .postbox-container {
+    float: left;
+    width: 100%;
+}
+
+#post-body.columns-2 #postbox-container-1 {
+    float: right;
+    width: 280px;
+    margin-right: -300px;
+}
+
+#poststuff .postbox {
+    margin-bottom: 20px;
+}
+
+#poststuff h2.hndle {
+    margin: 0;
+    padding: 8px 12px;
+    font-size: 14px;
+    line-height: 1.4;
+}
+
+#poststuff h2.hndle label {
+    cursor: default;
+}
+
+#poststuff .postbox .inside {
+    margin: 6px 0 0;
+    padding: 0 12px 12px;
+}
+
+#poststuff #submitdiv .inside {
+    margin: 0;
+    padding: 0;
+}
+
+#titlediv {
+    position: relative;
+    margin-bottom: 10px;
+}
+
+#titlediv #titlewrap input {
+    width: 100%;
+    height: 1.7em;
+    margin: 0 0 3px;
+    padding: 3px 8px;
+    background-color: #fff;
+    font-size: 1.7em;
+    line-height: 1;
+    outline: none;
+}
+
+#titlediv .inside {
+    margin: 0;
+}
+
+#titlediv .edit-slug-box {
+    min-height: 25px;
+    margin-top: 5px;
+    padding: 0 10px;
+    color: #646970;
+    line-height: 1.84615384;
+}
+
+#titlediv .edit-slug-box input[type='text'] {
+    width: 16em;
+    max-width: 100%;
+    min-height: 24px;
+    padding: 0 5px;
+    font-size: 13px;
+    line-height: 1.8;
+}
+
+#titlediv .edit-slug-box .description {
+    margin: 2px 0 0;
+    font-size: 12px;
+}
+
+#poststuff .postarea {
+    margin-bottom: 20px;
+}
+
+#poststuff .postarea .otw-editor {
+    max-width: none;
+}
+
+#poststuff .misc-pub-section {
+    padding: 6px 10px 8px;
+}
+
+#poststuff .misc-pub-section label {
+    color: #1d2327;
+}
+
+#poststuff .misc-pub-section select,
+#poststuff .misc-pub-section input[type='text'],
+#poststuff .misc-pub-section input[type='datetime-local'] {
+    max-width: 100%;
+    margin-top: 2px;
+}
+
+#poststuff .misc-pub-section .description {
+    margin: 4px 0 0;
+    font-size: 12px;
+}
+
+#poststuff #major-publishing-actions {
+    margin-top: -1px;
+    padding: 10px;
+    border-top: 1px solid #dcdcde;
+    background: #f6f7f7;
+}
+
+#poststuff #publishing-action {
+    float: right;
+    text-align: right;
+}
+
+#poststuff .postbox .inside > textarea,
+#poststuff .postbox .inside > input[type='text'] {
+    width: 100%;
+    margin: 0;
+}
+
+#poststuff .clear {
+    clear: both;
+}
+
+/* One column on a narrow screen, as WordPress goes at 850px. */
+@media only screen and (max-width: 850px) {
+    #poststuff {
+        min-width: 0;
+    }
+
+    #poststuff #post-body.columns-2 {
+        margin-right: 0;
+    }
+
+    #post-body.columns-2 #postbox-container-1 {
+        float: none;
+        width: 100%;
+        margin-right: 0;
+    }
+}

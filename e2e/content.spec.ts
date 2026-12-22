@@ -152,6 +152,63 @@ test('formatted text is written in an editor like the classic one, and only its 
     expect(problems).toEqual([]);
 });
 
+test('a screen with a title is laid out as WordPress lays out a post', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    await expect(visualOf(page)).toBeVisible();
+    // The title large at the top, with WordPress's own prompt; the editor under it; Publish at the side, with
+    // the fields that were put there and the button that saves.
+    const title = page.locator('#titlediv input');
+    await expect(title).toHaveAttribute('placeholder', 'Add title');
+    await expect(page.getByLabel('Title')).toHaveId('field-title');
+    const publish = page.locator('#postbox-container-1 #submitdiv');
+    await expect(publish.getByRole('heading', { name: 'Publish' })).toBeVisible();
+    await expect(publish.getByLabel('Status')).toHaveValue('draft');
+    await expect(publish.getByLabel('Publish on')).toHaveAttribute('type', 'datetime-local');
+    await expect(publish.getByRole('button', { name: 'Add Note' })).toBeVisible();
+    const column = await page.locator('#post-body-content').boundingBox();
+    const side = await publish.boundingBox();
+    expect(side!.x).toBeGreaterThan(column!.x + column!.width);
+    // A screen without a title field is still a table of rows.
+    await page.goto('/admin/users/new');
+    await expect(page.locator('.form-table')).toBeVisible();
+    await expect(page.locator('#poststuff')).toHaveCount(0);
+
+    // The toolbar is WordPress's: one row, and a second behind its last button, which the browser remembers.
+    await page.goto('/admin/notes/new');
+    await expect(visualOf(page)).toBeVisible();
+    const strike = page.getByRole('button', { name: 'Strikethrough' });
+    await expect(page.getByRole('button', { name: 'Bold' })).toBeVisible();
+    await expect(strike).toBeHidden();
+    await page.locator('button[data-mce-name="wpadv"]').click();
+    await expect(strike).toBeVisible();
+    await page.reload();
+    await expect(visualOf(page)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Strikethrough' })).toBeVisible();
+    await page.locator('button[data-mce-name="wpadv"]').click();
+    await expect(page.getByRole('button', { name: 'Strikethrough' })).toBeHidden();
+    // The line at the bottom counts the words.
+    await visualOf(page).click();
+    await page.keyboard.type('Three words here');
+    await expect(page.locator('.tox-statusbar__wordcount')).toHaveText('3 words');
+
+    // The Text tab has WordPress's buttons: each puts its tag round what is selected.
+    await page.getByRole('tab', { name: 'Text' }).click();
+    const source = sourceOf(page);
+    await expect(source).toHaveValue('<p>Three words here</p>');
+    await source.focus();
+    await source.evaluate((box: HTMLTextAreaElement) => box.setSelectionRange(3, 8));
+    await page.getByRole('toolbar', { name: 'Body tags' }).getByRole('button', { name: 'b', exact: true }).click();
+    await expect(source).toHaveValue('<p><strong>Three</strong> words here</p>');
+    // And it is the text that is saved.
+    await page.getByLabel('Title').fill(`Laid out ${run}`);
+    await save(page, 'Add Note');
+    await expect(page.getByRole('status')).toHaveText('Note added.');
+    await page.getByRole('link', { name: `Edit Laid out ${run}` }).click();
+    await page.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(page)).toHaveValue('<p><strong>Three</strong> words here</p>');
+});
+
 test('the editor runs nothing of the text it is given, with or without the page\'s policy', async ({ page }) => {
     // The page's policy would stop a script in the text from running. The editor must not need it to: here the
     // policy is taken off the answers, and anything in the text that ran would say so.

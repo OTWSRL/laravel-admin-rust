@@ -47,6 +47,10 @@ export interface FormField {
     help: string | null;
     /** Shown but not changeable. The server never reads a disabled field. */
     disabled: boolean;
+    /** Where it stands on a screen laid out like WordPress's post screen. A screen is one when a field is its title. */
+    place: 'row' | 'title' | 'under' | 'side';
+    /** The box at the side it stands in, when its place is `side`. */
+    group: string | null;
 }
 
 export interface ListRow {

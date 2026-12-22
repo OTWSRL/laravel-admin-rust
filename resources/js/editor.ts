@@ -18,6 +18,7 @@ import 'tinymce/skins/content/default/content.js';
 import 'tinymce/plugins/link';
 import 'tinymce/plugins/lists';
 import 'tinymce/plugins/image';
+import 'tinymce/plugins/wordcount';
 
 export interface Options {
     /** The field's id: the Text tab's box carries it, so the field's label leads there. */
@@ -47,18 +48,60 @@ export interface Mounted {
     destroy(): void;
 }
 
+// WordPress's classic editor, in looks: the two tabs at the top right, the grey toolbar with its second row
+// behind the last button, the buttons of the Text tab, and the line at the bottom with the path and the word
+// count. The measures and colours are those of WordPress's own stylesheets (wp-includes/css/editor.css and its
+// TinyMCE skin), laid over TinyMCE's.
 const STYLE = `
-.otw-editor{max-width:900px}
-.otw-editor-tabs{display:flex;justify-content:flex-end;gap:4px}
-.otw-editor-tab{margin:0;padding:3px 10px 4px;border:1px solid #dcdcde;border-bottom:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46;cursor:pointer}
-.otw-editor-tab[aria-selected=true]{background:#f6f7f7;color:#50575e;border-bottom:1px solid #f6f7f7;margin-bottom:-1px}
-.otw-editor-box{border:1px solid #dcdcde;background:#fff}
+.otw-editor{position:relative}
+.otw-editor-tabs{display:flex;justify-content:flex-end;padding:0;height:31px;align-items:flex-end}
+.otw-editor-tab{box-sizing:content-box;position:relative;top:1px;height:20px;margin:5px 0 0 5px;padding:3px 8px 4px;border:1px solid #dcdcde;border-radius:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46153846;cursor:pointer}
+.otw-editor-tab:hover{background:#fff;color:#1d2327}
+.otw-editor-tab[aria-selected=true]{background:#f6f7f7;color:#50575e;border-bottom-color:#f6f7f7}
+.otw-editor-box{border:1px solid #dcdcde;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.04)}
 .otw-editor-box.is-invalid{border-color:#d63638}
-.otw-editor-box .tox-tinymce{border:0;border-radius:0}
 .otw-editor-note{margin:0;padding:6px 10px;border-bottom:1px solid #dcdcde;background:#fcf9e8;color:#50575e;font-size:13px;line-height:1.5}
-.otw-editor-source{display:block;width:100%;min-height:420px;margin:0;padding:10px;border:0;box-shadow:none;border-radius:0;font:13px/1.5 Consolas,Monaco,monospace;resize:vertical}
 .otw-editor-filtered{margin:6px 0 0;color:#646970;font-size:13px}
 .otw-editor [hidden]{display:none!important}
+
+.otw-editor .tox-tinymce{border:0;border-radius:0;box-shadow:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen-Sans,Ubuntu,Cantarell,"Helvetica Neue",sans-serif}
+.otw-editor .tox .tox-editor-header{padding:0;border-bottom:1px solid #dcdcde;background:#f6f7f7;box-shadow:none;z-index:1}
+.otw-editor .tox:not(.tox-tinymce-inline) .tox-editor-header{padding:0;box-shadow:none;border-bottom:1px solid #dcdcde}
+.otw-editor .tox .tox-toolbar-overlord,.otw-editor .tox .tox-toolbar,.otw-editor .tox .tox-toolbar__primary,.otw-editor .tox .tox-toolbar__overflow{background:#f6f7f7;background-image:none}
+.otw-editor .tox .tox-toolbar__primary{padding:3px 3px 0}
+.otw-editor .tox .tox-toolbar-overlord>.tox-toolbar:last-child .tox-toolbar__primary,.otw-editor .tox .tox-toolbar-overlord>.tox-toolbar__primary{padding-bottom:3px}
+.otw-editor .tox .tox-toolbar__group{padding:0;margin:0;border:0;flex-wrap:wrap}
+.otw-editor .tox .tox-toolbar__group:not(:last-of-type){border-right:0}
+.otw-editor .tox .tox-tbtn{box-sizing:border-box;width:30px;height:28px;margin:2px;padding:0;border:1px solid transparent;border-radius:2px;background:none;color:#50575e;cursor:pointer}
+.otw-editor .tox .tox-tbtn svg{fill:#50575e;transform:scale(.92)}
+.otw-editor .tox .tox-tbtn:hover,.otw-editor .tox .tox-tbtn:focus{border-color:#50575e;background:#f0f0f1;color:#1d2327;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
+.otw-editor .tox .tox-tbtn:hover svg,.otw-editor .tox .tox-tbtn:focus svg{fill:#1d2327}
+.otw-editor .tox .tox-tbtn--enabled,.otw-editor .tox .tox-tbtn--enabled:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 2px 5px -3px rgba(0,0,0,.3)}
+.otw-editor .tox .tox-tbtn--disabled svg,.otw-editor .tox .tox-tbtn--disabled:hover svg{fill:#a7aaad}
+.otw-editor .tox .tox-tbtn--disabled:hover{border-color:transparent;background:none;box-shadow:none;cursor:default}
+.otw-editor .tox .tox-tbtn--select{width:auto;min-width:112px;height:28px;margin:2px 6px 2px 2px;padding:0 0 0 8px;border:1px solid #dcdcde;border-radius:2px;background:#fff;color:#2c3338}
+.otw-editor .tox .tox-tbtn--select:hover,.otw-editor .tox .tox-tbtn--select:focus{border-color:#8c8f94;background:#fff;box-shadow:none}
+.otw-editor .tox .tox-tbtn--select .tox-tbtn__select-label{width:auto;min-width:74px;font-size:13px;font-weight:400;cursor:pointer}
+.otw-editor .tox .tox-tbtn--bespoke{background:#fff}
+.otw-editor .tox .tox-tbtn .tox-tbtn__select-chevron svg{fill:#50575e;transform:none}
+.otw-editor .tox .tox-split-button{margin:2px;border:1px solid transparent;border-radius:2px}
+.otw-editor .tox .tox-split-button .tox-tbtn{margin:0;border:0}
+.otw-editor .tox .tox-split-button:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
+.otw-editor:not(.is-wide) .tox .tox-toolbar-overlord>.tox-toolbar:nth-child(n+2){display:none}
+.otw-editor:not(.is-wide) .tox .tox-toolbar-overlord>.tox-toolbar:first-child .tox-toolbar__primary{padding-bottom:3px}
+.otw-editor .tox .tox-edit-area::before{border:0}
+.otw-editor .tox .tox-edit-area__iframe{background:#fff}
+.otw-editor .tox .tox-statusbar{height:auto;min-height:24px;padding:0 10px;border-top:1px solid #dcdcde;background:#fff;color:#50575e;font-size:12px}
+.otw-editor .tox .tox-statusbar__path-item,.otw-editor .tox .tox-statusbar__wordcount{color:#50575e;font-size:12px}
+.otw-editor .tox .tox-statusbar__text-container{align-items:center}
+
+.otw-quicktags{min-height:30px;padding:3px;border-bottom:1px solid #dcdcde;background:#f6f7f7}
+.otw-quicktags button{display:inline-block;min-height:26px;margin:2px;padding:0 8px;border:1px solid #2271b1;border-radius:3px;background:#f6f7f7;color:#2271b1;font-size:11px;line-height:2.18181818;cursor:pointer;vertical-align:top}
+.otw-quicktags button:hover{border-color:#0a4b78;background:#f0f0f1;color:#0a4b78}
+.otw-quicktags button:disabled{border-color:#dcdcde;color:#a7aaad;cursor:default}
+.otw-quicktags .is-strong{font-weight:700}.otw-quicktags .is-em{font-style:italic}.otw-quicktags .is-del{text-decoration:line-through}.otw-quicktags .is-link{text-decoration:underline}
+.otw-editor-source{display:block;box-sizing:border-box;width:100%;min-height:420px;margin:1px 0 0;padding:10px;border:0;box-shadow:none;border-radius:0;outline:0;background:#fff;color:#2c3338;font-family:Consolas,Monaco,monospace;font-size:13px;line-height:150%;resize:vertical}
+.otw-editor-source:focus{border:0!important;box-shadow:none!important;outline:0!important}
 `;
 
 /** How the text looks in the Visual tab: as WordPress's classic editor shows it. */
@@ -109,21 +152,23 @@ export function mount(host: HTMLElement, options: Options): Mounted {
     );
     const target = element('textarea', { 'aria-hidden': 'true', tabindex: '-1' });
     const visual = element('div', { class: 'otw-editor-visual' }, note, target);
+    const quicktags = element('div', { class: 'otw-quicktags', role: 'toolbar', 'aria-label': `${options.label} tags` });
     const source = element('textarea', {
         class: 'otw-editor-source',
         id: options.id,
         spellcheck: 'false',
         ...(options.describedBy ? { 'aria-describedby': options.describedBy } : {}),
     });
-    const box = element('div', { class: 'otw-editor-box' }, visual, source);
-    const wrap = element(
+    const textual = element('div', { class: 'otw-editor-textual' }, quicktags, source);
+    const box = element('div', { class: 'otw-editor-box' }, visual, textual);
+    const frame = element(
         'div',
         { class: 'otw-editor' },
         element('div', { class: 'otw-editor-tabs', role: 'tablist', 'aria-label': `${options.label} editor` }, visualTab, textTab),
         box,
     );
     if (options.filtered) {
-        wrap.append(
+        frame.append(
             element(
                 'p',
                 { class: 'otw-editor-filtered' },
@@ -160,11 +205,14 @@ export function mount(host: HTMLElement, options: Options): Mounted {
         visualTab.setAttribute('aria-selected', String(tab === 'visual'));
         textTab.setAttribute('aria-selected', String(tab === 'text'));
         visual.hidden = tab !== 'visual';
-        source.hidden = tab !== 'text';
+        textual.hidden = tab !== 'text';
         if (tab === 'visual') {
             note.hidden = !code(text);
             give();
+            editor?.ui.show();
         } else {
+            // Whatever of the Visual tab floats over the page, a button's tip or an open list, goes with it.
+            editor?.ui.hide();
             source.value = text;
         }
     }
@@ -177,12 +225,66 @@ export function mount(host: HTMLElement, options: Options): Mounted {
         show('text');
         source.focus();
     });
-    source.addEventListener('input', () => {
+    const typed = () => {
         text = source.value;
         options.onChange(text);
-    });
+    };
+    source.addEventListener('input', typed);
 
-    host.replaceChildren(wrap);
+    // The Text tab's buttons, as WordPress has them: each puts its tag round what is selected, or an empty
+    // pair where the cursor is, with the cursor between the two.
+    const put = (open: string, close: string) => {
+        const { selectionStart: start, selectionEnd: end, value } = source;
+        const inside = value.slice(start, end);
+        source.value = value.slice(0, start) + open + inside + close + value.slice(end);
+        const at = inside ? start + open.length + inside.length + close.length : start + open.length;
+        source.focus();
+        source.setSelectionRange(at, at);
+        typed();
+    };
+    const tags: [string, string, () => void][] = [
+        ['b', 'is-strong', () => put('<strong>', '</strong>')],
+        ['i', 'is-em', () => put('<em>', '</em>')],
+        [
+            'link',
+            'is-link',
+            () => {
+                const address = window.prompt('Enter the URL', 'https://');
+                if (address) put(`<a href="${address.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">`, '</a>');
+            },
+        ],
+        ['b-quote', '', () => put('\n\n<blockquote>', '</blockquote>\n\n')],
+        ['del', 'is-del', () => put('<del>', '</del>')],
+        ['ins', '', () => put('<ins>', '</ins>')],
+        [
+            'img',
+            '',
+            () => {
+                const address = window.prompt('Enter the URL of the image', 'https://');
+                if (!address) return;
+                const says = window.prompt('Enter a description of the image', '') ?? '';
+                const escaped = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+                put(`<img src="${escaped(address)}" alt="${escaped(says)}" />`, '');
+            },
+        ],
+        ['ul', '', () => put('<ul>\n', '</ul>\n\n')],
+        ['ol', '', () => put('<ol>\n', '</ol>\n\n')],
+        ['li', '', () => put('\t<li>', '</li>\n')],
+        ['code', '', () => put('<code>', '</code>')],
+    ];
+    for (const [label, look, act] of tags) {
+        const button = element('button', { type: 'button', ...(look ? { class: look } : {}) }, label);
+        button.disabled = options.disabled;
+        button.addEventListener('click', act);
+        quicktags.append(button);
+    }
+
+    try {
+        if (window.localStorage.getItem('otw-editor-wide')) frame.classList.add('is-wide');
+    } catch {
+        // One row, then.
+    }
+    host.replaceChildren(frame);
     show(tab);
     if (options.writing) {
         source.focus();
@@ -200,15 +302,20 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             menubar: false,
             branding: false,
             promotion: false,
-            elementpath: false,
+            // The line at the bottom, as in WordPress: where the cursor is, and how many words there are.
+            statusbar: true,
+            elementpath: true,
             contextmenu: false,
             height: 420,
             min_height: 240,
             resize: true,
             toolbar_mode: 'wrap',
-            plugins: 'link lists image',
-            toolbar:
-                'blocks | bold italic underline strikethrough | bullist numlist blockquote | alignleft aligncenter alignright | link unlink image hr | removeformat | undo redo',
+            plugins: 'link lists image wordcount',
+            // WordPress's two rows. The second is shown by the last button of the first.
+            toolbar: [
+                'blocks bold italic bullist numlist blockquote alignleft aligncenter alignright link unlink wpadv',
+                'strikethrough hr forecolor pastetext removeformat image outdent indent undo redo',
+            ],
             block_formats:
                 'Paragraph=p; Heading 1=h1; Heading 2=h2; Heading 3=h3; Heading 4=h4; Heading 5=h5; Heading 6=h6; Preformatted=pre',
             // Underlined text as the element of that name, which the server's filter keeps.
@@ -224,6 +331,23 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             readonly: options.disabled,
             iframe_aria_text: options.label,
             setup(made) {
+                made.ui.registry.addToggleButton('wpadv', {
+                    icon: 'more-drawer',
+                    tooltip: 'Toolbar Toggle',
+                    onAction: (api) => {
+                        const wide = frame.classList.toggle('is-wide');
+                        api.setActive(wide);
+                        try {
+                            window.localStorage.setItem('otw-editor-wide', wide ? '1' : '');
+                        } catch {
+                            // Where nothing can be kept, the toolbar starts as one row each time.
+                        }
+                    },
+                    onSetup: (api) => {
+                        api.setActive(frame.classList.contains('is-wide'));
+                        return () => undefined;
+                    },
+                });
                 // Only what the person does in the Visual tab is a change. Being handed the text is not.
                 made.on('input change undo redo ExecCommand', () => {
                     if (giving || tab !== 'visual' || !made.isDirty()) return;
@@ -253,7 +377,7 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             gone = true;
             editor?.remove();
             editor = null;
-            wrap.remove();
+            frame.remove();
         },
     };
 }

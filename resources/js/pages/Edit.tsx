@@ -1,6 +1,6 @@
 import { Head, useForm, usePage } from '@inertiajs/react';
 import { FormField as Row, FormTable, Notice, SubmitButton } from '@otwdesign/admin-ui';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdminNotice } from '../layout';
 import type { FormField, SharedProps } from '../types';
 
@@ -244,6 +244,38 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
         else form.put(action ?? `${base}/${encodeURIComponent(id)}/edit`, { preserveScroll: true, onFinish: forget });
     };
 
+    /** One field's box, its problem and its help, without the row or the box round them. */
+    const part = (field: FormField): Part => {
+        const error = own(errors, field.key);
+        const helpId = field.help ? `field-${field.key}-help` : undefined;
+        const errorId = error ? `field-${field.key}-error` : undefined;
+        const props: ControlProps = {
+            field,
+            value: own(form.data.values, field.key) ?? '',
+            invalid: Boolean(error),
+            describedBy: [errorId, helpId].filter(Boolean).join(' ') || undefined,
+            onChange: (value) => form.setData((data) => ({ values: { ...data.values, [field.key]: value } })),
+        };
+
+        return {
+            helpId,
+            props,
+            control:
+                field.type === 'richtext' ? (
+                    <RichText {...props} src={editor ?? null} filtered={!unfiltered} />
+                ) : (
+                    <Control {...props} />
+                ),
+            problem: error ? (
+                <p className="field-error" id={errorId} role="alert">
+                    {error}
+                </p>
+            ) : null,
+        };
+    };
+    const save = id === null ? title : `Update ${singular}`;
+    const heading = fields.find((field) => field.place === 'title');
+
     return (
         <div className="wrap">
             <Head title={`${title} · ${name}`} />
@@ -261,48 +293,215 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
                 </Notice>
             )}
             <form onSubmit={submit} noValidate>
-                <FormTable>
-                    {fields.map((field) => {
-                        const error = own(errors, field.key);
-                        const helpId = field.help ? `field-${field.key}-help` : undefined;
-                        const errorId = error ? `field-${field.key}-error` : undefined;
+                {heading ? (
+                    <PostScreen fields={fields} heading={heading} part={part} save={save} saving={form.processing} />
+                ) : (
+                    <>
+                        <FormTable>
+                            {fields.map((field) => {
+                                const { control, problem, helpId } = part(field);
+                                return (
+                                    <Row
+                                        key={field.key}
+                                        htmlFor={`field-${field.key}`}
+                                        label={<Label field={field} />}
+                                        description={field.help ?? undefined}
+                                        descriptionId={helpId}
+                                    >
+                                        {control}
+                                        {problem}
+                                    </Row>
+                                );
+                            })}
+                        </FormTable>
+                        <SubmitButton disabled={form.processing}>{save}</SubmitButton>
+                    </>
+                )}
+            </form>
+        </div>
+    );
+}
+
+/** A field's label, with a word for a field that must be filled in. */
+function Label({ field }: { field: FormField }) {
+    return (
+        <>
+            {field.label}
+            {field.required && <span className="description"> (required)</span>}
+        </>
+    );
+}
+
+/** A line of help under a field. */
+function Help({ field, id }: { field: FormField; id: string | undefined }) {
+    return field.help ? (
+        <p className="description" id={id}>
+            {field.help}
+        </p>
+    ) : null;
+}
+
+/** One field, ready to stand wherever the screen puts it. */
+interface Part {
+    helpId: string | undefined;
+    props: ControlProps;
+    control: ReactNode;
+    problem: ReactNode;
+}
+
+/**
+ * WordPress's post screen: the title large at the top with a line under it, the editor, a box for each other
+ * field, and a column at the side whose first box holds the button that saves.
+ */
+function PostScreen({
+    fields,
+    heading,
+    part,
+    save,
+    saving,
+}: {
+    fields: FormField[];
+    heading: FormField;
+    part(field: FormField): Part;
+    save: string;
+    saving: boolean;
+}) {
+    const under = fields.filter((field) => field.place === 'under');
+    const editors = fields.filter((field) => field.place === 'row' && field.type === 'richtext');
+    const boxes = fields.filter((field) => field.place === 'row' && field.type !== 'richtext');
+    // The boxes at the side, in the order their first fields come.
+    const sides: [string, FormField[]][] = [];
+    for (const field of fields.filter((field) => field.place === 'side')) {
+        const name = field.group ?? '';
+        const box = sides.find(([known]) => known === name);
+        if (box) box[1].push(field);
+        else sides.push([name, [field]]);
+    }
+    if (sides.length === 0) sides.push(['Publish', []]);
+    const top = part(heading);
+
+    return (
+        <div id="poststuff">
+            <div id="post-body" className="metabox-holder columns-2">
+                <div id="post-body-content">
+                    <div id="titlediv">
+                        <div id="titlewrap">
+                            <label className="screen-reader-text" htmlFor={`field-${heading.key}`}>
+                                <Label field={heading} />
+                            </label>
+                            <input
+                                id={`field-${heading.key}`}
+                                name={heading.key}
+                                type="text"
+                                size={30}
+                                spellCheck
+                                autoComplete="off"
+                                placeholder="Add title"
+                                maxLength={heading.max}
+                                aria-invalid={top.props.invalid || undefined}
+                                aria-describedby={top.props.describedBy}
+                                disabled={heading.disabled || undefined}
+                                value={top.props.value}
+                                onChange={(event) => top.props.onChange(event.target.value)}
+                            />
+                        </div>
+                        {top.problem}
+                        <Help field={heading} id={top.helpId} />
+                        {under.map((field) => {
+                            const { control, problem, helpId } = part(field);
+                            return (
+                                <div className="inside" key={field.key}>
+                                    <div className="edit-slug-box">
+                                        <label htmlFor={`field-${field.key}`}>
+                                            <strong>{field.label}:</strong>
+                                        </label>{' '}
+                                        {control}
+                                        {problem}
+                                        <Help field={field} id={helpId} />
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                    {editors.map((field) => {
+                        const { control, problem, helpId } = part(field);
                         return (
-                            <Row
-                                key={field.key}
-                                htmlFor={`field-${field.key}`}
-                                label={
-                                    <>
-                                        {field.label}
-                                        {field.required && <span className="description"> (required)</span>}
-                                    </>
-                                }
-                                description={field.help ?? undefined}
-                                descriptionId={helpId}
-                            >
-                                {((control: ControlProps) =>
-                                    field.type === 'richtext' ? (
-                                        <RichText {...control} src={editor ?? null} filtered={!unfiltered} />
-                                    ) : (
-                                        <Control {...control} />
-                                    ))({
-                                    field,
-                                    value: own(form.data.values, field.key) ?? '',
-                                    invalid: Boolean(error),
-                                    describedBy: [errorId, helpId].filter(Boolean).join(' ') || undefined,
-                                    onChange: (value) =>
-                                        form.setData((data) => ({ values: { ...data.values, [field.key]: value } })),
-                                })}
-                                {error && (
-                                    <p className="field-error" id={errorId} role="alert">
-                                        {error}
-                                    </p>
-                                )}
-                            </Row>
+                            <div className="postarea" key={field.key}>
+                                <label className="screen-reader-text" htmlFor={`field-${field.key}`}>
+                                    <Label field={field} />
+                                </label>
+                                {control}
+                                {problem}
+                                <Help field={field} id={helpId} />
+                            </div>
                         );
                     })}
-                </FormTable>
-                <SubmitButton disabled={form.processing}>{id === null ? title : `Update ${singular}`}</SubmitButton>
-            </form>
+                </div>
+                <div id="postbox-container-1" className="postbox-container">
+                    {sides.map(([name, inside], index) => (
+                        <div className="postbox" id={index === 0 ? 'submitdiv' : undefined} key={name}>
+                            <div className="postbox-header">
+                                <h2 className="hndle">{name}</h2>
+                            </div>
+                            <div className="inside">
+                                <div className={index === 0 ? 'submitbox' : undefined}>
+                                    <div className="misc-publishing-actions">
+                                        {inside.map((field) => {
+                                            const { control, problem, helpId } = part(field);
+                                            return (
+                                                <div className="misc-pub-section" key={field.key}>
+                                                    <label htmlFor={`field-${field.key}`}>
+                                                        <Label field={field} />:
+                                                    </label>{' '}
+                                                    {control}
+                                                    {problem}
+                                                    <Help field={field} id={helpId} />
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                    {index === 0 && (
+                                        <div id="major-publishing-actions">
+                                            <div id="publishing-action">
+                                                <button
+                                                    type="submit"
+                                                    className="button button-primary button-large"
+                                                    disabled={saving}
+                                                >
+                                                    {save}
+                                                </button>
+                                            </div>
+                                            <div className="clear" />
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+                <div id="postbox-container-2" className="postbox-container">
+                    {boxes.map((field) => {
+                        const { control, problem, helpId } = part(field);
+                        return (
+                            <div className="postbox" key={field.key}>
+                                <div className="postbox-header">
+                                    <h2 className="hndle">
+                                        <label htmlFor={`field-${field.key}`}>
+                                            <Label field={field} />
+                                        </label>
+                                    </h2>
+                                </div>
+                                <div className="inside">
+                                    {control}
+                                    {problem}
+                                    <Help field={field} id={helpId} />
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            </div>
+            <br className="clear" />
         </div>
     );
 }

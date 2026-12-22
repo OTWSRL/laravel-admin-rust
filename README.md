@@ -709,7 +709,7 @@ or written by the filter. Print the title beside it escaped, like any text.
   the body, what they save is theirs, and filtered.
 - `otwdesign_admin::filter_html(html)` is the same filter, for HTML a package takes from somewhere it doesn't
   trust, such as an import or a comment form. It is safe to call on text of any size.
-- **The editor is a file of its own**, `editor.js` (1.53 MB; 446 KB once a proxy in front of the application
+- **The editor is a file of its own**, `editor.js` (1.54 MB; 454 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
   it loaded before. Until it has come, and if it never does, the field is a plain box holding the HTML, which
@@ -720,6 +720,28 @@ or written by the filter. Print the title beside it escaped, like any text.
   Visual tab says, before anything is typed there, that changing the text there removes or changes that code.
   A text that is opened, looked at in both tabs and saved is saved as it was, to the character: the text changes
   only when the person changes it.
+
+**A screen laid out like WordPress's post screen.** Mark one text field as the screen's title and the add and
+edit screens are drawn as WordPress draws a post: the title large at the top, the editor under it, a box for each
+other field below, and a column at the side whose first box holds the button that saves. A screen with no title
+field stays a table of rows.
+
+```rust
+vec![
+    Field::text("title", "Title").required().title(),
+    Field::text("slug", "Slug").under_title(),          // one line under the title, as a permalink is
+    Field::rich_text("body", "Body"),                   // the editor
+    Field::textarea("excerpt", "Excerpt"),              // a box of its own in the main column
+    Field::select("status", "Status", statuses).side("Publish"),
+    Field::date_time("at", "Publish on").side("Publish"),
+    Field::select("parent", "Parent", pages).side("Page Attributes"),
+]
+```
+
+The editor itself looks and works as WordPress's classic one: the Visual and Text tabs at its top right, the
+toolbar in one row with a second behind its last button (which the browser remembers), the Text tab's buttons
+(`b`, `i`, `link`, `b-quote`, `del`, `ins`, `img`, `ul`, `ol`, `li`, `code`), and the line at the bottom with the
+place of the cursor and the number of words.
 
 What the admin checks before a resource is asked anything:
 

@@ -327,6 +327,23 @@ pub enum FieldKind {
     RichText,
 }
 
+/// Where a field stands on a screen laid out like WordPress's post screen: see
+/// [`Field::title`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    /// A row of the form table, or on a post screen a box of its own in the main column,
+    /// named by the field's label. Formatted text stands there without a box, as the editor.
+    #[default]
+    Row,
+    /// The screen's title: the large box at the top.
+    Title,
+    /// Right under the title, on one line, as WordPress shows a post's permalink.
+    Under,
+    /// A box in the column at the side, such as Publish. Fields that name the same box share it.
+    Side,
+}
+
 /// One field of a resource's add and edit screens.
 #[derive(Debug, Clone, Serialize)]
 pub struct Field {
@@ -348,6 +365,10 @@ pub struct Field {
     pub disabled: bool,
     /// The value the add screen starts with.
     pub initial: String,
+    /// Where it stands on a screen laid out like WordPress's post screen.
+    pub place: Place,
+    /// The box at the side it stands in, when its place is [`Place::Side`].
+    pub group: Option<String>,
 }
 
 impl Field {
@@ -361,6 +382,8 @@ impl Field {
             help: None,
             disabled: false,
             initial: String::new(),
+            place: Place::Row,
+            group: None,
         }
     }
 
@@ -456,6 +479,32 @@ impl Field {
     #[must_use]
     pub fn initial(mut self, value: impl Into<String>) -> Self {
         self.initial = value.into();
+        self
+    }
+
+    /// Makes this field the screen's title, and the screen one laid out like WordPress's post
+    /// screen: the title large at the top, the editor under it, boxes for the other fields
+    /// below, and a column at the side whose first box holds the button that saves. A screen
+    /// with no title field stays a table of rows.
+    #[must_use]
+    pub const fn title(mut self) -> Self {
+        self.place = Place::Title;
+        self
+    }
+
+    /// Puts the field on one line right under the title, as WordPress shows a post's permalink.
+    #[must_use]
+    pub const fn under_title(mut self) -> Self {
+        self.place = Place::Under;
+        self
+    }
+
+    /// Puts the field into the box named `name` in the column at the side, such as `Publish`.
+    /// The first box named holds the button that saves.
+    #[must_use]
+    pub fn side(mut self, name: impl Into<String>) -> Self {
+        self.place = Place::Side;
+        self.group = Some(name.into());
         self
     }
 }
@@ -838,7 +887,33 @@ impl fmt::Debug for dyn AnyResource {
 
 #[cfg(test)]
 mod tests {
-    use super::is_key;
+    use super::{Field, is_key};
+
+    #[test]
+    fn a_field_says_where_it_stands_on_a_post_screen() {
+        let fields = [
+            Field::text("title", "Title").title(),
+            Field::text("slug", "Slug").under_title(),
+            Field::rich_text("body", "Body"),
+            Field::select("status", "Status", [("draft", "Draft")]).side("Publish"),
+        ];
+        let told = serde_json::to_value(&fields).unwrap();
+        let places: Vec<_> = told
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| (field["place"].as_str().unwrap().to_owned(), field["group"].clone()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("title".to_owned(), serde_json::Value::Null),
+                ("under".to_owned(), serde_json::Value::Null),
+                ("row".to_owned(), serde_json::Value::Null),
+                ("side".to_owned(), serde_json::json!("Publish")),
+            ]
+        );
+    }
 
     #[test]
     fn a_key_is_a_plain_name_that_no_object_already_has() {
