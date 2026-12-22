@@ -123,7 +123,7 @@ stops and names them. Installing would make them the admin's own: whoever holds 
 capabilities, and whoever holds such a permission would be let in by it. Rename them, or run
 `admin:install --adopt-existing` when their holders are meant to have them.
 
-The installer knows what it made by a mark it leaves: a permission named `otwdesign_admin_installed`, which nobody
+The installer knows what it made by a mark it leaves: a permission named `admin_package_installed`, which nobody
 holds and no screen shows. Without the mark, nothing in the tables can say whose a role is: an application can
 have every role and permission an install makes. So there is no flag that takes them for an earlier install's.
 `--adopt-existing` is the one way to use what is there, and it gives each capability to the roles it is registered
@@ -366,6 +366,23 @@ dependencies, not providers.
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
+
+### Under another name
+
+The admin can be shipped under any name. `ADMIN_NAME` is the name every screen, page title and the footer show, and
+nothing else a person sees, a browser receives or a database keeps says whose the admin was:
+
+- class names, element ids and browser storage keys are plain (`admin-editor`, `admin.menu`);
+- so are the session keys, the settings and the console command (`admin.…`, `ADMIN_…`, `admin:install`);
+- the installer's mark in Spatie's tables is the permission `admin_package_installed`.
+
+The company is named in three places only: the crate's name, this README with the notices, and the default of
+`ADMIN_NAME`. The crate's macros refer to it as `$crate`, so an application may bring it in under a name of its own
+(`desk = { package = "otwdesign-laravel-admin", … }`, then `desk::service_provider`). One screen shows crate names:
+Packages lists what the application is built from, as Cargo names it. `tests/white_label.rs` holds all of this.
+
+A package that adds to the admin keeps the same rule: no company's name in a table, an index, a capability, a
+class name or a storage key.
 
 ## Security
 

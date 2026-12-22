@@ -31,7 +31,7 @@ fn theirs(refused: &laravel::Error) -> &AlreadyThere {
 }
 
 /// The permission the installer leaves to say it has been here.
-const MARK: &str = "otwdesign_admin_installed";
+const MARK: &str = "admin_package_installed";
 
 async fn account_with_role(name: &str, role: &str) -> laravel::Result<Account> {
     let account = laravel::model::create!(Account {
@@ -407,7 +407,7 @@ async fn a_permission_or_a_mark_under_another_spelling_is_never_taken_for_the_ad
     let one_name = matches!(database().0.as_str(), "mysql" | "mariadb");
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;
 
-    for respelled in ["Access_Admin", "OTWDESIGN_ADMIN_INSTALLED"] {
+    for respelled in ["Access_Admin", "ADMIN_PACKAGE_INSTALLED"] {
         registrar.find_or_create_permission(respelled, "web").await?;
         let before = rows().await?;
         for existing in [Existing::Refuse, Existing::Adopt] {

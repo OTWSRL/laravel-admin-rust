@@ -54,55 +54,55 @@ export interface Mounted {
 // count. The measures and colours are those of WordPress's own stylesheets (wp-includes/css/editor.css and its
 // TinyMCE skin), laid over TinyMCE's.
 const STYLE = `
-.otw-editor{position:relative}
-.otw-editor-tabs{display:flex;justify-content:flex-end;padding:0;height:31px;align-items:flex-end}
-.otw-editor-tab{box-sizing:content-box;position:relative;top:1px;height:20px;margin:5px 0 0 5px;padding:3px 8px 4px;border:1px solid #dcdcde;border-radius:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46153846;cursor:pointer}
-.otw-editor-tab:hover{background:#fff;color:#1d2327}
-.otw-editor-tab[aria-selected=true]{background:#f6f7f7;color:#50575e;border-bottom-color:#f6f7f7}
-.otw-editor-box{border:1px solid #dcdcde;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.04)}
-.otw-editor-box.is-invalid{border-color:#d63638}
-.otw-editor-note{margin:0;padding:6px 10px;border-bottom:1px solid #dcdcde;background:#fcf9e8;color:#50575e;font-size:13px;line-height:1.5}
-.otw-editor-filtered{margin:6px 0 0;color:#646970;font-size:13px}
-.otw-editor [hidden]{display:none!important}
+.admin-editor{position:relative}
+.admin-editor-tabs{display:flex;justify-content:flex-end;padding:0;height:31px;align-items:flex-end}
+.admin-editor-tab{box-sizing:content-box;position:relative;top:1px;height:20px;margin:5px 0 0 5px;padding:3px 8px 4px;border:1px solid #dcdcde;border-radius:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46153846;cursor:pointer}
+.admin-editor-tab:hover{background:#fff;color:#1d2327}
+.admin-editor-tab[aria-selected=true]{background:#f6f7f7;color:#50575e;border-bottom-color:#f6f7f7}
+.admin-editor-box{border:1px solid #dcdcde;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.04)}
+.admin-editor-box.is-invalid{border-color:#d63638}
+.admin-editor-note{margin:0;padding:6px 10px;border-bottom:1px solid #dcdcde;background:#fcf9e8;color:#50575e;font-size:13px;line-height:1.5}
+.admin-editor-filtered{margin:6px 0 0;color:#646970;font-size:13px}
+.admin-editor [hidden]{display:none!important}
 
-.otw-editor .tox-tinymce{border:0;border-radius:0;box-shadow:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen-Sans,Ubuntu,Cantarell,"Helvetica Neue",sans-serif}
-.otw-editor .tox .tox-editor-header{padding:0;border-bottom:1px solid #dcdcde;background:#f6f7f7;box-shadow:none;z-index:1}
-.otw-editor .tox:not(.tox-tinymce-inline) .tox-editor-header{padding:0;box-shadow:none;border-bottom:1px solid #dcdcde}
-.otw-editor .tox .tox-toolbar-overlord,.otw-editor .tox .tox-toolbar,.otw-editor .tox .tox-toolbar__primary,.otw-editor .tox .tox-toolbar__overflow{background:#f6f7f7;background-image:none}
-.otw-editor .tox .tox-toolbar__primary{padding:3px 3px 0}
-.otw-editor .tox .tox-toolbar-overlord>.tox-toolbar:last-child .tox-toolbar__primary,.otw-editor .tox .tox-toolbar-overlord>.tox-toolbar__primary{padding-bottom:3px}
-.otw-editor .tox .tox-toolbar__group{padding:0;margin:0;border:0;flex-wrap:wrap}
-.otw-editor .tox .tox-toolbar__group:not(:last-of-type){border-right:0}
-.otw-editor .tox .tox-tbtn{box-sizing:border-box;width:30px;height:28px;margin:2px;padding:0;border:1px solid transparent;border-radius:2px;background:none;color:#50575e;cursor:pointer}
-.otw-editor .tox .tox-tbtn svg{fill:#50575e}
-.otw-editor .tox .tox-tbtn:hover,.otw-editor .tox .tox-tbtn:focus{border-color:#50575e;background:#f0f0f1;color:#1d2327;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
-.otw-editor .tox .tox-tbtn:hover svg,.otw-editor .tox .tox-tbtn:focus svg{fill:#1d2327}
-.otw-editor .tox .tox-tbtn--enabled,.otw-editor .tox .tox-tbtn--enabled:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 2px 5px -3px rgba(0,0,0,.3)}
-.otw-editor .tox .tox-tbtn--disabled svg,.otw-editor .tox .tox-tbtn--disabled:hover svg{fill:#a7aaad}
-.otw-editor .tox .tox-tbtn--disabled:hover{border-color:transparent;background:none;box-shadow:none;cursor:default}
-.otw-editor .tox .tox-tbtn--select{width:auto;min-width:112px;height:28px;margin:2px 6px 2px 2px;padding:0 0 0 8px;border:1px solid #dcdcde;border-radius:2px;background:#fff;color:#2c3338}
-.otw-editor .tox .tox-tbtn--select:hover,.otw-editor .tox .tox-tbtn--select:focus{border-color:#8c8f94;background:#fff;box-shadow:none}
-.otw-editor .tox .tox-tbtn--select .tox-tbtn__select-label{width:auto;min-width:74px;font-size:13px;font-weight:400;cursor:pointer}
-.otw-editor .tox .tox-tbtn--bespoke{background:#fff}
-.otw-editor .tox .tox-tbtn .tox-tbtn__select-chevron svg{fill:#50575e;transform:none}
-.otw-editor .tox .tox-split-button{margin:2px;border:1px solid transparent;border-radius:2px}
-.otw-editor .tox .tox-split-button .tox-tbtn{margin:0;border:0}
-.otw-editor .tox .tox-split-button:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
-.otw-editor:not(.is-wide) .tox .tox-toolbar-overlord>.tox-toolbar:nth-child(n+2){display:none}
-.otw-editor:not(.is-wide) .tox .tox-toolbar-overlord>.tox-toolbar:first-child .tox-toolbar__primary{padding-bottom:3px}
-.otw-editor .tox .tox-edit-area::before{border:0}
-.otw-editor .tox .tox-edit-area__iframe{background:#fff}
-.otw-editor .tox .tox-statusbar{height:auto;min-height:24px;padding:0 10px;border-top:1px solid #dcdcde;background:#fff;color:#50575e;font-size:12px}
-.otw-editor .tox .tox-statusbar__path-item,.otw-editor .tox .tox-statusbar__wordcount{color:#50575e;font-size:12px}
-.otw-editor .tox .tox-statusbar__text-container{align-items:center}
+.admin-editor .tox-tinymce{border:0;border-radius:0;box-shadow:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen-Sans,Ubuntu,Cantarell,"Helvetica Neue",sans-serif}
+.admin-editor .tox .tox-editor-header{padding:0;border-bottom:1px solid #dcdcde;background:#f6f7f7;box-shadow:none;z-index:1}
+.admin-editor .tox:not(.tox-tinymce-inline) .tox-editor-header{padding:0;box-shadow:none;border-bottom:1px solid #dcdcde}
+.admin-editor .tox .tox-toolbar-overlord,.admin-editor .tox .tox-toolbar,.admin-editor .tox .tox-toolbar__primary,.admin-editor .tox .tox-toolbar__overflow{background:#f6f7f7;background-image:none}
+.admin-editor .tox .tox-toolbar__primary{padding:3px 3px 0}
+.admin-editor .tox .tox-toolbar-overlord>.tox-toolbar:last-child .tox-toolbar__primary,.admin-editor .tox .tox-toolbar-overlord>.tox-toolbar__primary{padding-bottom:3px}
+.admin-editor .tox .tox-toolbar__group{padding:0;margin:0;border:0;flex-wrap:wrap}
+.admin-editor .tox .tox-toolbar__group:not(:last-of-type){border-right:0}
+.admin-editor .tox .tox-tbtn{box-sizing:border-box;width:30px;height:28px;margin:2px;padding:0;border:1px solid transparent;border-radius:2px;background:none;color:#50575e;cursor:pointer}
+.admin-editor .tox .tox-tbtn svg{fill:#50575e}
+.admin-editor .tox .tox-tbtn:hover,.admin-editor .tox .tox-tbtn:focus{border-color:#50575e;background:#f0f0f1;color:#1d2327;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
+.admin-editor .tox .tox-tbtn:hover svg,.admin-editor .tox .tox-tbtn:focus svg{fill:#1d2327}
+.admin-editor .tox .tox-tbtn--enabled,.admin-editor .tox .tox-tbtn--enabled:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 2px 5px -3px rgba(0,0,0,.3)}
+.admin-editor .tox .tox-tbtn--disabled svg,.admin-editor .tox .tox-tbtn--disabled:hover svg{fill:#a7aaad}
+.admin-editor .tox .tox-tbtn--disabled:hover{border-color:transparent;background:none;box-shadow:none;cursor:default}
+.admin-editor .tox .tox-tbtn--select{width:auto;min-width:112px;height:28px;margin:2px 6px 2px 2px;padding:0 0 0 8px;border:1px solid #dcdcde;border-radius:2px;background:#fff;color:#2c3338}
+.admin-editor .tox .tox-tbtn--select:hover,.admin-editor .tox .tox-tbtn--select:focus{border-color:#8c8f94;background:#fff;box-shadow:none}
+.admin-editor .tox .tox-tbtn--select .tox-tbtn__select-label{width:auto;min-width:74px;font-size:13px;font-weight:400;cursor:pointer}
+.admin-editor .tox .tox-tbtn--bespoke{background:#fff}
+.admin-editor .tox .tox-tbtn .tox-tbtn__select-chevron svg{fill:#50575e;transform:none}
+.admin-editor .tox .tox-split-button{margin:2px;border:1px solid transparent;border-radius:2px}
+.admin-editor .tox .tox-split-button .tox-tbtn{margin:0;border:0}
+.admin-editor .tox .tox-split-button:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
+.admin-editor:not(.is-wide) .tox .tox-toolbar-overlord>.tox-toolbar:nth-child(n+2){display:none}
+.admin-editor:not(.is-wide) .tox .tox-toolbar-overlord>.tox-toolbar:first-child .tox-toolbar__primary{padding-bottom:3px}
+.admin-editor .tox .tox-edit-area::before{border:0}
+.admin-editor .tox .tox-edit-area__iframe{background:#fff}
+.admin-editor .tox .tox-statusbar{height:auto;min-height:24px;padding:0 10px;border-top:1px solid #dcdcde;background:#fff;color:#50575e;font-size:12px}
+.admin-editor .tox .tox-statusbar__path-item,.admin-editor .tox .tox-statusbar__wordcount{color:#50575e;font-size:12px}
+.admin-editor .tox .tox-statusbar__text-container{align-items:center}
 
-.otw-quicktags{min-height:30px;padding:3px;border-bottom:1px solid #dcdcde;background:#f6f7f7}
-.otw-quicktags button{display:inline-block;min-height:26px;margin:2px;padding:0 8px;border:1px solid #2271b1;border-radius:3px;background:#f6f7f7;color:#2271b1;font-size:11px;line-height:2.18181818;cursor:pointer;vertical-align:top}
-.otw-quicktags button:hover{border-color:#0a4b78;background:#f0f0f1;color:#0a4b78}
-.otw-quicktags button:disabled{border-color:#dcdcde;color:#a7aaad;cursor:default}
-.otw-quicktags .is-strong{font-weight:700}.otw-quicktags .is-em{font-style:italic}.otw-quicktags .is-del{text-decoration:line-through}.otw-quicktags .is-link{text-decoration:underline}
-.otw-editor-source{display:block;box-sizing:border-box;width:100%;min-height:420px;margin:1px 0 0;padding:10px;border:0;box-shadow:none;border-radius:0;outline:0;background:#fff;color:#2c3338;font-family:Consolas,Monaco,monospace;font-size:13px;line-height:150%;resize:vertical}
-.otw-editor-source:focus{border:0!important;box-shadow:none!important;outline:0!important}
+.admin-quicktags{min-height:30px;padding:3px;border-bottom:1px solid #dcdcde;background:#f6f7f7}
+.admin-quicktags button{display:inline-block;min-height:26px;margin:2px;padding:0 8px;border:1px solid #2271b1;border-radius:3px;background:#f6f7f7;color:#2271b1;font-size:11px;line-height:2.18181818;cursor:pointer;vertical-align:top}
+.admin-quicktags button:hover{border-color:#0a4b78;background:#f0f0f1;color:#0a4b78}
+.admin-quicktags button:disabled{border-color:#dcdcde;color:#a7aaad;cursor:default}
+.admin-quicktags .is-strong{font-weight:700}.admin-quicktags .is-em{font-style:italic}.admin-quicktags .is-del{text-decoration:line-through}.admin-quicktags .is-link{text-decoration:underline}
+.admin-editor-source{display:block;box-sizing:border-box;width:100%;min-height:420px;margin:1px 0 0;padding:10px;border:0;box-shadow:none;border-radius:0;outline:0;background:#fff;color:#2c3338;font-family:Consolas,Monaco,monospace;font-size:13px;line-height:150%;resize:vertical}
+.admin-editor-source:focus{border:0!important;box-shadow:none!important;outline:0!important}
 `;
 
 /** How the text looks in the Visual tab: as WordPress's classic editor shows it. */
@@ -111,9 +111,9 @@ const CONTENT_STYLE =
     'img{max-width:100%;height:auto}';
 
 function style() {
-    if (document.getElementById('otw-editor-style')) return;
+    if (document.getElementById('admin-editor-style')) return;
     const sheet = document.createElement('style');
-    sheet.id = 'otw-editor-style';
+    sheet.id = 'admin-editor-style';
     sheet.textContent = STYLE;
     document.head.append(sheet);
 }
@@ -143,36 +143,36 @@ function code(html: string): boolean {
 /** Puts the editor into `host`. */
 export function mount(host: HTMLElement, options: Options): Mounted {
     style();
-    const visualTab = element('button', { type: 'button', class: 'otw-editor-tab', role: 'tab' }, 'Visual');
-    const textTab = element('button', { type: 'button', class: 'otw-editor-tab', role: 'tab' }, 'Text');
+    const visualTab = element('button', { type: 'button', class: 'admin-editor-tab', role: 'tab' }, 'Visual');
+    const textTab = element('button', { type: 'button', class: 'admin-editor-tab', role: 'tab' }, 'Text');
     const note = element(
         'p',
-        { class: 'otw-editor-note', hidden: '' },
+        { class: 'admin-editor-note', hidden: '' },
         'This text has code in it (a script, a style, an embed, a form or a handler) that the Visual editor doesn’t keep as it is. ' +
             'Change the text here and that code is removed or changed; change it in the Text tab and it stays.',
     );
     const target = element('textarea', { 'aria-hidden': 'true', tabindex: '-1' });
-    const visual = element('div', { class: 'otw-editor-visual' }, note, target);
-    const quicktags = element('div', { class: 'otw-quicktags', role: 'toolbar', 'aria-label': `${options.label} tags` });
+    const visual = element('div', { class: 'admin-editor-visual' }, note, target);
+    const quicktags = element('div', { class: 'admin-quicktags', role: 'toolbar', 'aria-label': `${options.label} tags` });
     const source = element('textarea', {
-        class: 'otw-editor-source',
+        class: 'admin-editor-source',
         id: options.id,
         spellcheck: 'false',
         ...(options.describedBy ? { 'aria-describedby': options.describedBy } : {}),
     });
-    const textual = element('div', { class: 'otw-editor-textual' }, quicktags, source);
-    const box = element('div', { class: 'otw-editor-box' }, visual, textual);
+    const textual = element('div', { class: 'admin-editor-textual' }, quicktags, source);
+    const box = element('div', { class: 'admin-editor-box' }, visual, textual);
     const frame = element(
         'div',
-        { class: 'otw-editor' },
-        element('div', { class: 'otw-editor-tabs', role: 'tablist', 'aria-label': `${options.label} editor` }, visualTab, textTab),
+        { class: 'admin-editor' },
+        element('div', { class: 'admin-editor-tabs', role: 'tablist', 'aria-label': `${options.label} editor` }, visualTab, textTab),
         box,
     );
     if (options.filtered) {
         frame.append(
             element(
                 'p',
-                { class: 'otw-editor-filtered' },
+                { class: 'admin-editor-filtered' },
                 'Scripts, styles, embeds and anything else your role may not save are removed when you save.',
             ),
         );
@@ -281,7 +281,7 @@ export function mount(host: HTMLElement, options: Options): Mounted {
     }
 
     try {
-        if (window.localStorage.getItem('otw-editor-wide')) frame.classList.add('is-wide');
+        if (window.localStorage.getItem('admin.editor.wide')) frame.classList.add('is-wide');
     } catch {
         // One row, then.
     }
@@ -343,7 +343,7 @@ export function mount(host: HTMLElement, options: Options): Mounted {
                         const wide = frame.classList.toggle('is-wide');
                         api.setActive(wide);
                         try {
-                            window.localStorage.setItem('otw-editor-wide', wide ? '1' : '');
+                            window.localStorage.setItem('admin.editor.wide', wide ? '1' : '');
                         } catch {
                             // Where nothing can be kept, the toolbar starts as one row each time.
                         }

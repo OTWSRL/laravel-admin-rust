@@ -90,7 +90,7 @@ impl std::error::Error for AlreadyThere {}
 /// The permission that says the admin was installed here. Nobody is given it, and no screen
 /// shows it. The admin's roles and capabilities have ordinary names that an application may have
 /// used first, so none of them can say it.
-const INSTALLED: &str = "otwdesign_admin_installed";
+const INSTALLED: &str = "admin_package_installed";
 
 /// A role or permission that this database reads as one of the admin's names, though it is
 /// spelled otherwise. MySQL and MariaDB do this with capitals and accents.

@@ -23,7 +23,7 @@ async function save(page: Page, button: string) {
 /** The Visual tab's text: TinyMCE keeps it in a frame of its own. */
 const visualOf = (page: Page) => page.frameLocator('iframe.tox-edit-area__iframe').locator('body');
 /** The Text tab's box. */
-const sourceOf = (page: Page) => page.locator('textarea.otw-editor-source');
+const sourceOf = (page: Page) => page.locator('textarea.admin-editor-source');
 
 /** Counts whatever of a text runs: the text's own code calls `top.steal()`. */
 async function watch(page: Page) {
@@ -76,7 +76,7 @@ test('formatted text is written in an editor like the classic one, and only its 
     await expect(page.getByRole('tab', { name: 'Visual' })).toHaveAttribute('aria-selected', 'true');
     await expect(page.locator('.tox-toolbar__group').first()).toBeVisible();
     // An Administrator's HTML is saved as written, so nothing says it will be filtered.
-    await expect(page.locator('.otw-editor-filtered')).toHaveCount(0);
+    await expect(page.locator('.admin-editor-filtered')).toHaveCount(0);
 
     await page.getByLabel('Title').fill(`First note ${run}`);
     await visual.click();
@@ -128,7 +128,7 @@ test('formatted text is written in an editor like the classic one, and only its 
     // Looked at in the Visual tab, which says what it doesn't keep, and back: nothing was typed, so nothing
     // has changed, and a save of the title alone leaves the text as it was.
     await page.getByRole('tab', { name: 'Visual' }).click();
-    await expect(page.locator('.otw-editor-note')).toBeVisible();
+    await expect(page.locator('.admin-editor-note')).toBeVisible();
     await expect(visualOf(page)).toContainText('Mine');
     await visualOf(page).getByText('Mine').click();
     await page.getByRole('tab', { name: 'Text' }).click();
@@ -314,7 +314,7 @@ test('someone whose HTML is filtered is told so, and what they save is filtered'
     await signIn(eli, 'eli@example.test');
     await eli.goto('/admin/notes/new');
     await expect(visualOf(eli)).toBeVisible();
-    await expect(eli.locator('.otw-editor-filtered')).toHaveText(
+    await expect(eli.locator('.admin-editor-filtered')).toHaveText(
         'Scripts, styles, embeds and anything else your role may not save are removed when you save.',
     );
     await eli.getByLabel('Title').fill(`Filtered note ${run}`);
