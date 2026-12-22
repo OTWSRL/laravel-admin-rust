@@ -26,7 +26,6 @@ include = [
     # A Mac's file manager leaves these in any folder it has shown.
     "!.DS_Store",
 ]
-publish = false
 
 # The crate asks Laravel for its backend-neutral `database` feature, which builds only once
 # some crate picks a driver. An application does; a build of the crate alone has to.

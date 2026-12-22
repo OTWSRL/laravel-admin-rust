@@ -16,11 +16,11 @@ Spatie, the admin honours, and the other way round.
 
 ## Installing
 
-Add the crate (a path dependency while it is unpublished):
+Add the crate, and Spatie's permission crate beside it:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = { path = "../laravel-admin-rust" }
+otwdesign-laravel-admin = "0.1"
 spatie-laravel-permission = "0.1.7"
 ```
 
