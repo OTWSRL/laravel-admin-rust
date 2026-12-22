@@ -862,7 +862,11 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
 same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. It also builds the crate under another brand, and packs
-the crate as it would be published and builds it from the packed files alone. The three servers are containers from
+the crate as it would be published and builds it from the packed files alone.
+
+`./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
+format, lint, the Rust tests on SQLite, the other brand and the packed crate. Run it before a push, and the whole
+script before a release. The three servers are containers from
 `tests/databases.yml`, so Docker has to be running; the script starts them and stops them again.
 
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:

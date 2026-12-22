@@ -2,6 +2,11 @@
 # Everything CI runs, in one command: ./test-all.sh
 # It stops at the first failure and exits with that step's status.
 #
+# ./test-all.sh --quick runs the part that needs no database server and no browser, in a few
+# minutes: the frontend's types and build, format, lint, the Rust tests on SQLite, the crate
+# under another brand and the crate as it is packed. It is the check before a push; the whole
+# script is the check before a release.
+#
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB. The three servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
@@ -12,6 +17,15 @@ unset CDPATH
 # exported for it earlier, the address it once read included, plays no part.
 unset E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")"
+quick=
+case "${1:-}" in
+    '') ;;
+    --quick) quick=1 ;;
+    *)
+        echo "usage: ./test-all.sh [--quick]" >&2
+        exit 2
+        ;;
+esac
 # The application this script starts, once it has started one. Nothing a shell exported under
 # this name is ever stopped by the script.
 site=
@@ -71,6 +85,46 @@ node tools/third-party.mjs --check
 step "Rust: format, lint"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+
+# The crate as it would be published.
+packed_crate() {
+    step "The crate as it is packed"
+    packed=$(cargo package --list --allow-dirty)
+    # Only what git keeps is published. The crate ships some folders whole, and a file a tool left in
+    # one of them would go out with the rest. Cargo writes the first three itself.
+    while IFS= read -r file; do
+        case "$file" in .cargo_vcs_info.json | Cargo.toml.orig | Cargo.lock) continue ;; esac
+        if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+            echo "The crate would publish $file, which git doesn't keep." >&2
+            exit 1
+        fi
+    done <<LIST
+$packed
+LIST
+    # The built script goes out with the sources it is built from and what builds them.
+    git ls-files -- src brand dist resources package.json package-lock.json tsconfig.json vite.config.ts | while IFS= read -r file; do
+        if ! printf '%s\n' "$packed" | grep -qxF -- "$file"; then
+            echo "The crate would be published without $file." >&2
+            exit 1
+        fi
+    done
+    # And it builds from what is packed and nothing else, with one database driver picked for it.
+    cargo package --allow-dirty --features laravel/database-sqlite
+}
+
+other_brand() {
+    step "The crate under another brand"
+    ./tools/brand-check.sh
+}
+
+if [ -n "$quick" ]; then
+    step "Rust tests on SQLite"
+    cargo test --workspace
+    other_brand
+    packed_crate
+    printf '\nQuick: the three database servers and the browser tests were not run.\n'
+    exit 0
+fi
 
 step "Databases: PostgreSQL, MySQL and MariaDB"
 if ! docker info >/dev/null 2>&1; then
@@ -133,31 +187,9 @@ done 3<<LIST
 $SERVERS
 LIST
 
-step "The crate under another brand"
-./tools/brand-check.sh
+other_brand
 
-step "The crate as it is packed"
-packed=$(cargo package --list --allow-dirty)
-# Only what git keeps is published. The crate ships some folders whole, and a file a tool left in
-# one of them would go out with the rest. Cargo writes the first three itself.
-while IFS= read -r file; do
-    case "$file" in .cargo_vcs_info.json | Cargo.toml.orig | Cargo.lock) continue ;; esac
-    if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
-        echo "The crate would publish $file, which git doesn't keep." >&2
-        exit 1
-    fi
-done <<LIST
-$packed
-LIST
-# The built script goes out with the sources it is built from and what builds them.
-git ls-files -- src brand dist resources package.json package-lock.json tsconfig.json vite.config.ts | while IFS= read -r file; do
-    if ! printf '%s\n' "$packed" | grep -qxF -- "$file"; then
-        echo "The crate would be published without $file." >&2
-        exit 1
-    fi
-done
-# And it builds from what is packed and nothing else, with one database driver picked for it.
-cargo package --allow-dirty --features laravel/database-sqlite
+packed_crate
 
 step "Browser tests on SQLite"
 npx playwright test
