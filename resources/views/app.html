@@ -6,6 +6,8 @@
             request claimed, into a page a cache may keep or a proxy may serve over TLS. -#}
         <link rel="stylesheet" href="{{ "/vendor/" ~ (vendor_asset("admin", "style.css") | split("/vendor/") | last) }}">
         <script type="module" src="{{ "/vendor/" ~ (vendor_asset("admin", "app.js") | split("/vendor/") | last) }}"></script>
+        {#- The site's own tab icon and colour, after the stylesheet so that the colour is the later of the two. -#}
+        {{ look }}
         {{ inertia_head }}
     </head>
     <body>

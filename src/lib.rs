@@ -12,6 +12,7 @@
 //! own routes and frontend alone.
 
 mod access;
+mod brand;
 pub mod capability;
 mod config;
 pub mod confirm;
@@ -104,6 +105,11 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+        // What the site set stays; the rest is the brand's. A brand that can't be read is
+        // reported by `boot`, which can refuse to start.
+        if let Ok(brand) = brand::Brand::shipped() {
+            brand.fill(config.section_mut::<AdminConfig>());
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -177,6 +183,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        brand::Brand::shipped()?;
         let settings = app.config().section::<AdminConfig>();
         if !settings.has_plain_path() {
             return Err(laravel::Error::msg(format!(

@@ -1,12 +1,10 @@
 import { Head, useForm, usePage } from '@inertiajs/react';
 import type { FormEvent } from 'react';
-import { BrandIcon, brandStyle } from '../brand';
 import type { SharedProps } from '../types';
 
 /** wp-login.php: a narrow column centred on grey. */
 export default function Login() {
-    const admin = usePage<SharedProps>().props.admin;
-    const { name, root, logo } = admin;
+    const { name, root, logo } = usePage<SharedProps>().props.admin;
     const form = useForm({ email: '', password: '', remember: false });
 
     const submit = (event: FormEvent) => {
@@ -15,9 +13,8 @@ export default function Login() {
     };
 
     return (
-        <main className="cms-login" style={brandStyle(admin)}>
+        <main className="cms-login">
             <Head title={`Log In · ${name}`} />
-            <BrandIcon admin={admin} />
             <div id="login">
                 <h1 className="login-title">{logo ? <img className="login-logo" src={logo} alt={name} /> : name}</h1>
                 {form.errors.email && (

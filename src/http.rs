@@ -57,6 +57,34 @@ pub(crate) fn settings() -> AdminConfig {
     laravel::config().section::<AdminConfig>().clone()
 }
 
+/// The site's own tab icon and colour, as the document's head carries them. They are part of
+/// the document a browser loads once, so no visit after the first is told them again.
+///
+/// Both were judged when the application started, and are judged here again, where they become
+/// markup: an icon that is not a plain path or a colour that is not six hexadecimal digits is
+/// left out.
+fn look(settings: &AdminConfig) -> String {
+    let mut head = String::new();
+    if let Some(icon) = settings.icon.as_deref().filter(|_| settings.has_pictures_here()) {
+        head.push_str("<link rel=\"icon\" href=\"");
+        head.push_str(icon);
+        head.push_str("\">");
+    }
+    if let Some(color) = settings.color.as_deref().filter(|_| settings.has_plain_color()) {
+        // The three numbers the stylesheet makes its see-through colours from.
+        let channel = |at: usize| u8::from_str_radix(&color[at..at + 2], 16).unwrap_or_default();
+        let (red, green, blue) = (channel(1), channel(3), channel(5));
+        // The stylesheet names darker and lighter shades of its colour: they are mixed from this one.
+        head.push_str(&format!(
+            "<style>.cms-admin,.cms-login{{--wp-highlight:{color};--wp-highlight-rgb:{red} {green} {blue};\
+             --wp-highlight-10:color-mix(in srgb,{color} 90%,#000);--wp-highlight-20:color-mix(in srgb,{color} 80%,#000);\
+             --wp-link-hover:color-mix(in srgb,{color} 80%,#000);--wp-submenu-focus:color-mix(in srgb,{color} 65%,#fff)}}</style>"
+        ));
+    }
+
+    head
+}
+
 /// The middleware every admin route runs: the `web` group's own, then the admin's Inertia.
 ///
 /// The admin's routes sit outside the `web` group. An application that runs its own Inertia
@@ -139,13 +167,12 @@ impl Middleware for Headers {
 #[derive(serde::Serialize)]
 struct Shared {
     name: String,
-    /// The site's own logo, icon, colour and footer line. One that isn't set isn't sent.
+    /// The logo, which the sign-in page shows: a guest is told it, and nobody else.
     #[serde(skip_serializing_if = "Option::is_none")]
     logo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    icon: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    color: Option<String>,
+    /// The footer's line, when the site or the brand has one of its own: told to whoever is
+    /// inside, since a guest's page has no footer. The icon and the colour are in the document
+    /// itself (see [`look`]), so no page is told them.
     #[serde(skip_serializing_if = "Option::is_none")]
     footer: Option<String>,
     root: String,
@@ -164,7 +191,9 @@ struct AdminInertia<U>(PhantomData<fn() -> U>);
 
 impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
-        page.view("admin::app").render()
+        page.view("admin::app")
+            .with_html("look", Html::raw(look(&settings())))
+            .render()
     }
 
     /// The bundle's address carries a hash of its content, so a new bundle is a new version.
@@ -203,10 +232,8 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
         Ok(props! {
             admin => Shared {
                 name: settings.name.clone(),
-                logo: settings.logo.clone(),
-                icon: settings.icon.clone(),
-                color: settings.color.clone(),
-                footer: settings.footer.clone(),
+                logo: settings.logo.clone().filter(|_| user.is_none()),
+                footer: settings.footer.clone().filter(|_| user.is_some()),
                 root: settings.root(),
                 menu,
                 user: user.map(|access| SharedUser {
@@ -614,6 +641,42 @@ mod tests {
             cookie_sessions: false,
             confirm_password: true,
             unfiltered_html: true,
+        }
+    }
+
+    #[test]
+    fn the_documents_head_carries_the_icon_and_the_colour_and_nothing_that_is_not_one() {
+        assert_eq!(look(&settings()), "");
+
+        let mut named = settings();
+        named.icon = Some("/vendor/admin/icon.png".to_owned());
+        named.color = Some("#0A7d5c".to_owned());
+        let head = look(&named);
+        assert!(
+            head.starts_with("<link rel=\"icon\" href=\"/vendor/admin/icon.png\"><style>"),
+            "{head}"
+        );
+        assert!(
+            head.contains("{--wp-highlight:#0A7d5c;--wp-highlight-rgb:10 125 92;"),
+            "{head}"
+        );
+        assert!(head.ends_with("</style>"), "{head}");
+
+        // A value that got here unjudged, as one put into the settings after the application
+        // started would, is left out of the markup.
+        for icon in [
+            "/i.png\"><script>alert(1)</script>",
+            "https://cdn.example/i.png",
+            "javascript:alert(1)",
+        ] {
+            let mut named = settings();
+            named.icon = Some(icon.to_owned());
+            assert_eq!(look(&named), "", "{icon}");
+        }
+        for color in ["red", "#12345", "#0a7d5c}</style><script>alert(1)</script>", "#ééé"] {
+            let mut named = settings();
+            named.color = Some(color.to_owned());
+            assert_eq!(look(&named), "", "{color}");
         }
     }
 

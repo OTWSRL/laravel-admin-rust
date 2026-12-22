@@ -10,6 +10,7 @@ keywords = ["laravel", "admin", "cms"]
 categories = ["web-programming"]
 include = [
     "/src/",
+    "/brand/",
     "/resources/views/",
     "/dist/",
     "/build.rs",

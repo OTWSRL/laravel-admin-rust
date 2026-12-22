@@ -1,7 +1,6 @@
 import { Link, router, usePage } from '@inertiajs/react';
 import { AdminIcon, cx, Notice, type AdminIconSource } from '@otwdesign/admin-ui';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { BrandIcon, brandStyle } from './brand';
 import type { MenuItem, SharedProps } from './types';
 
 type MenuPreference = 'auto' | 'folded' | 'unfolded';
@@ -126,14 +125,7 @@ export function AdminLayout({ children }: { children: ReactNode }) {
     const [menuOpen, setMenuOpen] = useState(false);
 
     // A guest, or a user who may not enter, gets the page alone.
-    if (!user) {
-        return (
-            <>
-                <BrandIcon admin={props.admin} />
-                {children}
-            </>
-        );
-    }
+    if (!user) return children;
 
     const current = currentItem(root, menu, url);
     const toggleFolded = () => {
@@ -147,7 +139,6 @@ export function AdminLayout({ children }: { children: ReactNode }) {
 
     return (
         <div
-            style={brandStyle(props.admin)}
             className={cx(
                 'cms-admin',
                 preference !== 'unfolded' && 'auto-fold',
@@ -158,7 +149,6 @@ export function AdminLayout({ children }: { children: ReactNode }) {
                 if (event.key === 'Escape' && menuOpen) setMenuOpen(false);
             }}
         >
-            <BrandIcon admin={props.admin} />
             <a className="screen-reader-shortcut" href="#wpbody-content">
                 Skip to main content
             </a>

@@ -35,7 +35,8 @@ function editor(): Plugin {
 // serves under /vendor/admin. An application that installs the crate needs no Node.
 export default defineConfig({
     base: '/vendor/admin/',
-    publicDir: false,
+    // The brand's pictures (brand/public/) are copied into dist/ as they are, beside the script.
+    publicDir: 'brand/public',
     plugins: [react(), editor()],
     build: {
         outDir: 'dist',

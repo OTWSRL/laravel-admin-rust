@@ -9,8 +9,10 @@ pub struct AdminConfig {
     /// The path the admin lives under, without slashes around it.
     #[env("ADMIN_PATH", default = "admin")]
     pub path: String,
-    /// The name shown in the admin, which a white-labelled site replaces.
-    #[env("ADMIN_NAME", default = "OTW Admin")]
+    /// The name shown in the admin. Left unset, it is the name of the brand the crate ships
+    /// with, as are the four settings below: the admin's provider fills each one a site leaves
+    /// alone, so once the application has started the name is never empty.
+    #[env("ADMIN_NAME", default = "")]
     pub name: String,
     /// A picture the application serves, such as `/images/logo.svg`, shown on the sign-in page
     /// in place of the name.

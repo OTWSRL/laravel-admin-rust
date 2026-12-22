@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::*;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{Packages, RegistersAdmin};
 use serde_json::Value;
@@ -79,19 +80,16 @@ fn nothing_a_browser_receives_names_the_company() {
 }
 
 #[test]
-fn the_code_names_the_company_once_as_the_default_of_the_name() {
+fn the_code_never_names_the_company() {
     // What the code writes into a database, a session or a page is written in its own lines, not
-    // in its comments. So every line of code is read, and one is let through.
-    let mut naming = Vec::new();
+    // in its comments. So every line of code is read. The name a site is shown comes from the
+    // brand's folder, which a crate under another name replaces whole.
     for file in shipped("src") {
         let text = fs::read_to_string(&file).expect("a source file");
         for line in text.lines().map(str::trim).filter(|line| !line.starts_with("//")) {
-            if names_the_company(line).is_some() {
-                naming.push(line.to_owned());
-            }
+            assert_eq!(names_the_company(line), None, "{}: {line}", file.display());
         }
     }
-    assert_eq!(naming, [r#"#[env("ADMIN_NAME", default = "OTW Admin")]"#]);
 }
 
 /// Every address the menu leads to: an item says its path under the admin's own.
@@ -208,29 +206,25 @@ async fn the_packages_screen_lists_this_publishers_crates_without_its_mark(app: 
     Ok(())
 }
 
-/// What every page is told of the admin, as a guest's browser receives it.
-async fn told(app: &Application) -> Value {
+/// What a page is told of the admin, as the browser of whoever holds `session` receives it.
+async fn told(app: &Application, session: Option<&TestResponse>, path: &str) -> Value {
     let version = admin_version(app).await;
-    let page = app
-        .get("/admin/login")
+    let mut visit = app
+        .get(path)
         .header("x-inertia", "true")
-        .header("x-inertia-version", &version)
-        .await;
+        .header("x-inertia-version", &version);
+    if let Some(session) = session {
+        visit = visit.with_cookies_from(session);
+    }
+    let page = visit.await;
     page.assert_ok();
 
     page.json()["props"]["admin"].clone()
 }
 
 #[laravel::test]
-async fn a_site_gives_the_admin_its_own_logo_icon_colour_and_footer() {
-    let plain = told(&bare().create()).await;
-    for unset in ["logo", "icon", "color", "footer"] {
-        assert!(
-            plain.get(unset).is_none(),
-            "`{unset}` is sent though nothing set it: {plain}"
-        );
-    }
-
+async fn a_site_gives_the_admin_its_own_logo_icon_colour_and_footer() -> laravel::Result<()> {
+    // What a site that sets nothing is shown is the brand's, and `tests/brand.rs` holds it.
     let app = bare()
         .with_envs([
             ("ADMIN_LOGO", "/brand/logo.svg"),
@@ -239,15 +233,45 @@ async fn a_site_gives_the_admin_its_own_logo_icon_colour_and_footer() {
             ("ADMIN_FOOTER", "Kept by <Gloo> & friends."),
         ])
         .create();
-    let branded = told(&app).await;
-    assert_eq!(branded["logo"], "/brand/logo.svg");
-    assert_eq!(branded["icon"], "/brand/icon-32.png");
-    assert_eq!(branded["color"], "#0a7d5c");
-    assert_eq!(branded["footer"], "Kept by <Gloo> & friends.");
+    app.scope(async || {
+        account("Ada", true).await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
 
-    // In the page itself the line is data, never markup.
-    let html = app.get("/admin/login").await.text();
-    assert!(!html.contains("<Gloo>"), "{html}");
+    // The icon and the colour are in the document a browser loads once, after the stylesheet,
+    // with the shades the stylesheet names mixed from the one colour.
+    let document = app.get("/admin/login").await.text();
+    let stylesheet = document.find("rel=\"stylesheet\"").expect("the stylesheet");
+    let icon = document
+        .find("<link rel=\"icon\" href=\"/brand/icon-32.png\">")
+        .expect("the icon");
+    let colour = document
+        .find("<style>.cms-admin,.cms-login{--wp-highlight:#0a7d5c;--wp-highlight-rgb:10 125 92;")
+        .expect("the colour");
+    assert!(stylesheet < icon && stylesheet < colour, "{document}");
+    assert!(document.contains("--wp-highlight-20:color-mix(in srgb,#0a7d5c 80%,#000)"));
+    // In the page itself the footer's line is data, never markup.
+    assert!(!document.contains("<Gloo>"), "{document}");
+
+    // A guest is told the logo, for the sign-in page, and nothing else of the four.
+    let guest = told(&app, None, "/admin/login").await;
+    assert_eq!(guest["logo"], "/brand/logo.svg");
+    for elsewhere in ["icon", "color", "footer"] {
+        assert!(guest.get(elsewhere).is_none(), "a guest is told `{elsewhere}`: {guest}");
+    }
+    // Whoever is inside is told the footer's line, and nothing else of the four.
+    let session = enter(&app, "Ada").await;
+    let inside = told(&app, Some(&session), "/admin").await;
+    assert_eq!(inside["footer"], "Kept by <Gloo> & friends.");
+    for elsewhere in ["logo", "icon", "color"] {
+        assert!(
+            inside.get(elsewhere).is_none(),
+            "a page inside is told `{elsewhere}`: {inside}"
+        );
+    }
+
+    Ok(())
 }
 
 #[laravel::test]

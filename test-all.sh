@@ -133,6 +133,9 @@ done 3<<LIST
 $SERVERS
 LIST
 
+step "The crate under another brand"
+./tools/brand-check.sh
+
 step "Browser tests on SQLite"
 npx playwright test
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
