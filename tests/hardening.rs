@@ -911,6 +911,9 @@ async fn an_application_can_keep_its_own_sign_in_as_the_one_way_in(app: Applicat
     // that takes one would send it, leaves a guest a guest.
     for (method, path) in [
         ("POST", "/admin/login"),
+        ("POST", "/admin/login/"),
+        ("PUT", "/admin/login"),
+        ("POST", "/admin/login?_method=POST"),
         ("POST", "/admin/confirm"),
         ("PUT", "/admin/profile"),
         ("POST", "/admin/users"),
@@ -928,9 +931,9 @@ async fn an_application_can_keep_its_own_sign_in_as_the_one_way_in(app: Applicat
             _ => app.post(path).form(form).await,
         };
         assert!(!sent.status().is_success(), "{method} {path}: {}", sent.status());
-        // An address the admin doesn't serve by that method is the framework's to answer, with
-        // no session at all.
-        if sent.status().as_u16() == 405 {
+        // An address the admin doesn't serve by that method is the framework's to answer, and
+        // one with a slash after it is refused before a session is asked for: no session at all.
+        if sent.status().as_u16() == 405 || path.ends_with('/') {
             assert!(sent.headers().get("set-cookie").is_none(), "{method} {path}");
         } else {
             sent.assert_guest();

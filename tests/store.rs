@@ -7,8 +7,10 @@
 
 mod common;
 
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use common::*;
@@ -16,18 +18,28 @@ use laravel::cache::{DiscardStore, MemoryStore, Store};
 use laravel::config::cache::{Cache, StoreConfig};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 
-/// A store that keeps what it is given, counts what is asked of it, and can be made to fail.
+/// A store that keeps what it is given, counts what is asked of it, and can be made to fail, to
+/// take its time, or to give no answer at all.
 #[derive(Clone, Default)]
 struct Watched {
     kept: Arc<MemoryStore>,
     asked: Arc<AtomicUsize>,
     down: Arc<AtomicBool>,
+    slow: Arc<AtomicBool>,
+    hangs: Arc<AtomicBool>,
 }
 
 impl Watched {
-    fn up(&self) -> laravel::Result<()> {
+    async fn up(&self) -> laravel::Result<()> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.slow.load(Ordering::SeqCst) {
+            laravel::task::sleep(2.milliseconds()).await;
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(laravel::Error::msg("the store is down"));
         }
@@ -38,32 +50,32 @@ impl Watched {
 
 impl Store for Watched {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
-        self.up()?;
+        self.up().await?;
         self.kept.get(key).await
     }
 
     async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
-        self.up()?;
+        self.up().await?;
         self.kept.put(key, value, ttl).await
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
-        self.up()?;
+        self.up().await?;
         self.kept.add(key, value, ttl).await
     }
 
     async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
-        self.up()?;
+        self.up().await?;
         self.kept.increment(key, by).await
     }
 
     async fn forget(&self, key: &str) -> laravel::Result<bool> {
-        self.up()?;
+        self.up().await?;
         self.kept.forget(key).await
     }
 
     async fn flush(&self) -> laravel::Result<()> {
-        self.up()?;
+        self.up().await?;
         self.kept.flush().await
     }
 
@@ -74,7 +86,7 @@ impl Store for Watched {
         new: String,
         ttl: Duration,
     ) -> laravel::Result<bool> {
-        self.up()?;
+        self.up().await?;
         self.kept.compare_and_swap(key, current, new, ttl).await
     }
 
@@ -89,6 +101,32 @@ impl Store for Watched {
     async fn force_release_lock(&self, name: &str) -> laravel::Result<()> {
         self.kept.force_release_lock(name).await
     }
+}
+
+/// Runs `futures` at the same time, on this task, and hands back what each answered.
+async fn together<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut running: Vec<_> = futures
+        .into_iter()
+        .map(|future| (Box::pin(future), None::<F::Output>))
+        .collect();
+    std::future::poll_fn(|context| {
+        let mut waiting = false;
+        for (future, done) in &mut running {
+            if done.is_none() {
+                match future.as_mut().poll(context) {
+                    Poll::Ready(answer) => *done = Some(answer),
+                    Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting { Poll::Pending } else { Poll::Ready(()) }
+    })
+    .await;
+
+    running
+        .into_iter()
+        .map(|(_, done)| done.expect("every one answered"))
+        .collect()
 }
 
 fn site(builder: ApplicationBuilder) -> ApplicationBuilder {
@@ -129,13 +167,24 @@ fn with_stores<const N: usize>(default: &'static str, stores: [(&'static str, St
 
 /// An application whose default cache store is `watched`.
 fn watching(watched: &Watched) -> Application {
+    listing(watched, None)
+}
+
+/// An application with the store `watched` under the name `mine`. Its default cache store is
+/// that store, or a list of stores tried in turn when one is given.
+fn listing(watched: &Watched, list: Option<[&'static str; 2]>) -> Application {
     let watched = watched.clone();
     site(
         bare()
-            .with_config(|config, _| {
+            .with_config(move |config, _| {
                 let cache = config.section_mut::<Cache>();
                 cache.add_store("mine", StoreConfig::from(StoreConfig::custom("watched")));
+                cache.add_store("nowhere", StoreConfig::from(StoreConfig::custom("void")));
                 cache.default = "mine".to_owned();
+                if let Some(list) = list {
+                    cache.add_store("listed", StoreConfig::failover(list));
+                    cache.default = "listed".to_owned();
+                }
             })
             .with_services(move |app| {
                 let watched = watched.clone();
@@ -143,6 +192,7 @@ fn watching(watched: &Watched) -> Application {
                     let watched = watched.clone();
                     async move { Ok(watched) }
                 });
+                app.cache().extend("void", |_, _| async { Ok(DiscardStore) });
             }),
     )
     .create()
@@ -166,8 +216,7 @@ async fn twelve_wrong(app: &Application, email: &str) -> (usize, usize, usize) {
             off += 1;
             continue;
         }
-        let errors = answer.session_errors();
-        let said = errors.first("email").unwrap_or_default();
+        let said = answer.session("errors").map(ToString::to_string).unwrap_or_default();
         if said.contains("Too many") {
             too_many += 1;
         } else {
@@ -232,7 +281,11 @@ async fn a_store_that_keeps_no_count_switches_the_admin_off_whatever_its_setting
             assert_eq!(sign_in.status().as_u16(), 503, "{said_of}: nobody is signed in");
             assert!(sign_in.headers().get("set-cookie").is_none(), "{said_of}: no session");
             for path in ["/admin", "/admin/users", "/admin/confirm", "/admin/no-such-page"] {
-                assert_eq!(app.get(path).acting_as(&ada).await.status().as_u16(), 503, "{said_of}: {path}");
+                assert_eq!(
+                    app.get(path).acting_as(&ada).await.status().as_u16(),
+                    503,
+                    "{said_of}: {path}"
+                );
             }
             app.get("/").await.assert_ok();
 
@@ -245,24 +298,81 @@ async fn a_store_that_keeps_no_count_switches_the_admin_off_whatever_its_setting
         assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
     }
 
+    // A list whose later store keeps nothing by a driver of the application's own: the list
+    // counts in its first store today, and in that one on the day the first is down. Each
+    // store behind a list is asked, so the later one is found before it is ever counted in.
+    for (said_of, app) in [
+        (
+            "a list that ends with one",
+            with_stores(
+                "listed",
+                [
+                    ("mine", StoreConfig::from(StoreConfig::custom("void"))),
+                    ("listed", StoreConfig::failover(["memory", "mine"])),
+                ],
+            ),
+        ),
+        (
+            "a list in a list that ends with one replaced under a name of the framework's",
+            site(
+                bare()
+                    .with_config(|config, _| {
+                        let cache = config.section_mut::<Cache>();
+                        cache.add_store("inner", StoreConfig::failover(["memory", "redis"]));
+                        cache.add_store("listed", StoreConfig::failover(["memory", "inner"]));
+                        cache.default = "listed".to_owned();
+                    })
+                    .with_services(|app| {
+                        app.cache().extend("redis", |_, _| async { Ok(DiscardStore) });
+                    }),
+            )
+            .create(),
+        ),
+    ] {
+        app.boot().await?;
+        assert!(switched_off().is_empty(), "{said_of}: the settings alone don't say it");
+        assert_eq!(app.get("/admin/login").await.status().as_u16(), 503, "{said_of}");
+        assert_eq!(app.get("/admin/login").await.status().as_u16(), 503, "{said_of}");
+        app.get("/").await.assert_ok();
+        let said = switched_off();
+        assert_eq!(said.len(), 1, "{said_of}: said once: {said:?}");
+    }
+
+    // What the asking costs: four operations of the store, once (the first try is read and
+    // written, the second is read and refused, and the count is taken away). The count it tried with is
+    // taken away again.
+    let watched = Watched::default();
+    let app = watching(&watched);
+    app.get("/admin/login").await.assert_ok();
+    assert_eq!(watched.asked.load(Ordering::SeqCst), 4);
+    app.get("/admin/login").await.assert_ok();
+    assert_eq!(watched.asked.load(Ordering::SeqCst), 4);
+
     // A start asks the store nothing: a console command runs on a store that isn't there yet.
     let watched = Watched::default();
+    watched.slow.store(true, Ordering::SeqCst);
     let app = watching(&watched);
     app.boot().await?;
     assert_eq!(watched.asked.load(Ordering::SeqCst), 0, "the start asked the store");
 
-    // The first request asks it, once: a hundred that arrive together are one asking, and no
-    // request after it asks again.
-    let first = futures_util::future::join_all((0..100).map(|_| app.get("/admin/login"))).await;
+    // The first request asks it. A hundred that arrive together, before any has its answer,
+    // each ask for themselves and wait for nobody: four operations each, and that is
+    // all the asking there ever is. No request after them asks again.
+    let first = together((0..100).map(|_| app.get("/admin/login").into_future()).collect()).await;
     assert!(first.iter().all(|answer| answer.status().as_u16() == 200));
     let asking = watched.asked.load(Ordering::SeqCst);
-    assert!((1..=12).contains(&asking), "one asking of a few operations, not {asking}");
+    assert!(
+        (5..=400).contains(&asking),
+        "more than one asked, and each with four operations, not {asking}"
+    );
     app.get("/admin/login").await.assert_ok();
     app.get("/admin").await;
-    assert_eq!(watched.asked.load(Ordering::SeqCst), asking, "asked once in the application's life");
-    // What it asked with is gone again: the store holds nothing of the asking.
+    assert_eq!(
+        watched.asked.load(Ordering::SeqCst),
+        asking,
+        "asked once in the application's life"
+    );
     assert!(switched_off().is_empty());
-
     // A store that can't be asked answers nothing for that request, and the next one asks
     // again: "don't know" is kept for nobody.
     let watched = Watched::default();
@@ -271,12 +381,69 @@ async fn a_store_that_keeps_no_count_switches_the_admin_off_whatever_its_setting
     for _ in 0..3 {
         assert_eq!(app.get("/admin/login").await.status().as_u16(), 503);
     }
-    assert!(switched_off().is_empty(), "a store that is down is not a store that keeps nothing");
-    let said = logged("can't be asked");
-    assert_eq!(said.len(), 1, "said once while it lasts: {said:?}");
+    let all = logged("");
+    assert!(
+        !all.iter().any(|line| line.contains("The admin is switched off")),
+        "a store that is down is not a store that keeps nothing: {all:?}"
+    );
+    let said: Vec<_> = all.iter().filter(|line| line.contains("can't be asked")).collect();
+    assert_eq!(said.len(), 1, "said once while it lasts: {all:?}");
+    assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
     watched.down.store(false, Ordering::SeqCst);
     app.get("/admin/login").await.assert_ok();
     app.get("/").await.assert_ok();
+    // Down again, once it has answered: the admin goes on, and the store's own failure is the
+    // sign-in's to meet.
+    watched.down.store(true, Ordering::SeqCst);
+    app.get("/admin/login").await.assert_ok();
+    assert!(logged("can't be asked").is_empty());
+
+    // A store that gives no answer holds the requests that ask it, and nobody else: the site's
+    // own page is served beside them, and so is the admin once the store answers.
+    let watched = Watched::default();
+    watched.hangs.store(true, Ordering::SeqCst);
+    let app = watching(&watched);
+    let held = laravel::task::timeout(200.milliseconds(), app.get("/admin/login").into_future()).await;
+    assert!(held.is_err(), "the request waits for the store's answer");
+    app.get("/").await.assert_ok();
+    watched.hangs.store(false, Ordering::SeqCst);
+    app.get("/admin/login").await.assert_ok();
+
+    // A list whose first store is down when the first request arrives: the list counts in its
+    // second, which keeps, so the admin is served. The first is asked again when it may be
+    // back, and is held to the same question then.
+    let watched = Watched::default();
+    watched.down.store(true, Ordering::SeqCst);
+    let app = listing(&watched, Some(["mine", "memory"]));
+    app.get("/admin/login").await.assert_ok();
+    let before = watched.asked.load(Ordering::SeqCst);
+    app.get("/admin/login").await.assert_ok();
+    assert_eq!(
+        watched.asked.load(Ordering::SeqCst),
+        before,
+        "not asked again at once: the list itself leaves a store that failed alone for a while"
+    );
+    watched.down.store(false, Ordering::SeqCst);
+    app.travel(11.seconds());
+    app.get("/admin/login").await.assert_ok();
+    let asked = watched.asked.load(Ordering::SeqCst);
+    assert!(asked > before, "asked again once it may be back");
+    app.travel(11.seconds());
+    app.get("/admin/login").await.assert_ok();
+    assert_eq!(
+        watched.asked.load(Ordering::SeqCst),
+        asked,
+        "and not again once it has answered"
+    );
+    assert!(switched_off().is_empty());
+
+    // The same, with a second store that keeps nothing under a driver of the application's
+    // own: found at the first request, whatever the first store is doing.
+    let watched = Watched::default();
+    watched.down.store(true, Ordering::SeqCst);
+    let app = listing(&watched, Some(["mine", "nowhere"]));
+    assert_eq!(app.get("/admin/login").await.status().as_u16(), 503);
+    assert_eq!(switched_off().len(), 1);
 
     Ok(())
 }

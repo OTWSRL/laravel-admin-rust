@@ -155,12 +155,19 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         if !settings.has_plain_path() {
             return;
         }
-        let served = sessions_end(app.config()) && !matches!(counts(app.config()).kept, Kept::Nowhere);
-        let stack = http::stack::<U>(&self.middleware, served);
+        // One door for every stack: what the cache store answered is asked and kept once.
+        let counts = counts(app.config());
+        let off = !sessions_end(app.config()) || matches!(counts.kept, Kept::Nowhere);
+        let door = http::Door::new(
+            off,
+            counts.leaves.clone(),
+            first_lines(app.config(), &settings, &counts),
+        );
+        let stack = http::stack::<U>(&self.middleware, &door);
         // Signing out is answered in front of what the application gave the admin to ask of
         // everyone: someone its rule turns away, with a second factor not yet given or an
         // account that is suspended, must still be able to end the session it turns away.
-        let leaving = http::stack::<U>(&MiddlewareGroup::new(), served);
+        let leaving = http::stack::<U>(&MiddlewareGroup::new(), &door);
         let pages = app.admin().pages();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
@@ -284,72 +291,20 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                  to `database`, `redis` or `file`. To run on cookie sessions anyway, and accept that a copied \
                  cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true."
             );
-        } else if app.config().section::<Session>().driver == Driver::Cookie {
-            tracing::warn!(
-                "The admin runs on cookie sessions, as ADMIN_COOKIE_SESSIONS allows: a copied session cookie keeps \
-                 working after sign-out, and for what is left of the fifteen minutes it also counts as having \
-                 typed the password that the Users and Roles screens ask for."
-            );
-        }
-        // Sessions in a process's own memory end sign-out as they should, and are each copy's
-        // own, as the counts are on such a store: said the same way.
-        if app.config().section::<Session>().driver == Driver::Memory {
-            tracing::warn!(
-                "The admin's sessions are kept by each copy of the application for itself: SESSION_DRIVER is \
-                 `memory`. Where more than one copy runs, someone signed in at one copy is a guest at the next, \
-                 and a copy that starts again has signed everyone out. Set SESSION_DRIVER to a store every copy \
-                 shares, such as `database`."
-            );
-        }
-        // Which sign-in is on, said at every start with the setting as it was read. The admin's
-        // own page signs people in to the whole site on a password alone, and nothing an
-        // application gives the admin as middleware stands in front of that: an application
-        // with a sign-in of its own has to know that this is a second one.
-        match &settings.login {
-            None => tracing::info!(
-                "Admin: people sign in at the admin's own page, `{}`, with a password and nothing else, and that \
-                 opens the session of the whole site. An application that has a sign-in of its own, a second \
-                 factor, or accounts that must not sign in names its sign-in page in ADMIN_LOGIN; the admin then \
-                 has none.",
-                settings.sign_in()
-            ),
-            Some(login) => tracing::info!(
-                "Admin: people sign in at the application's own page, `{login}`, as ADMIN_LOGIN says. The admin \
-                 has no sign-in page of its own."
-            ),
         }
         // The tries at a password are counted in the application's cache store, and so are the
-        // lines the admin holds to a few a minute.
+        // lines the admin holds to a few a minute. A store the settings themselves call one that keeps nothing is said here, at every
+        // start. What a store does that the settings call a keeping one is asked of the store,
+        // by the first request ([`http::Door`]).
         let counts = counts(app.config());
-        let named = if counts.listed {
-            "a list of stores tried in turn, and one of them is"
-        } else {
-            "it is"
-        };
-        match counts.kept {
-            Kept::Nowhere => tracing::error!(
+        if matches!(counts.kept, Kept::Nowhere) {
+            tracing::error!(
                 "The admin is switched off: it answers `503` at every address it serves. It counts the tries at a \
-                 password in the application's cache store, the one CACHE_STORE names: {named} a store that keeps \
-                 nothing, or one of a kind the admin doesn't know, so any number of wrong passwords would be looked at. Set CACHE_STORE to a store that \
-                 keeps what it is given, such as `database`."
-            ),
-            Kept::EachCopy => tracing::warn!(
-                "The admin's counts are kept by each copy of the application for itself: they live in the store \
-                 CACHE_STORE names, and {named} a store in the process's own memory. Where more than one copy \
-                 runs, each gives a client its own five tries a minute at a password, and a copy that starts \
-                 again has forgotten them. Set CACHE_STORE to a store every copy shares, such as `database`."
-            ),
-            Kept::Shared => {}
-        }
-        // Said whatever the rest is: a store the admin took at the framework's word.
-        if !matches!(counts.kept, Kept::Nowhere) {
-            for (store, driver) in &counts.unjudged {
-                tracing::warn!(
-                    "The admin can't tell whether the cache store `{store}` keeps what it is given: it is kept by \
-                     a driver of the application's own, `{driver}`. The admin's counts of tries at a password live \
-                     there, and it takes the store to keep them. If it doesn't, no try is ever counted."
-                );
-            }
+                 password in the application's cache store, the one CACHE_STORE names: {} a store that keeps \
+                 nothing, or one of a kind the admin doesn't know, so any number of wrong passwords would be \
+                 looked at. Set CACHE_STORE to a store that keeps what it is given, such as `database`.",
+                counts.named()
+            );
         }
         if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
             return Err(laravel::Error::msg(problem));
@@ -370,19 +325,35 @@ enum Kept {
     Nowhere,
 }
 
-/// Where the application's default cache store keeps what the admin counts.
+/// Where the application's default cache store keeps what the admin counts, by its settings.
 struct Counts {
     /// The worst that any store behind the default one does.
     kept: Kept,
     /// Whether the default store is a list of stores tried in turn.
     listed: bool,
-    /// Stores kept by a driver of the application's own, each with its driver's name: the
-    /// settings don't say what such a store does. The framework says it keeps values.
-    unjudged: Vec<(String, String)>,
+    /// The stores behind such a list, however deep a list in a list goes: each may come to
+    /// hold the counts while the ones before it are down, so each is asked what it keeps.
+    leaves: Vec<String>,
+}
+
+impl Counts {
+    /// How a line names the store: the one CACHE_STORE names, or one of its list.
+    const fn named(&self) -> &'static str {
+        if self.listed {
+            "a list of stores tried in turn, and one of them is"
+        } else {
+            "it is"
+        }
+    }
 }
 
 /// Asks the framework's own settings which store its rate limiter counts in, the default one,
-/// and what that store does with a count.
+/// and what the settings say that store does with a count.
+///
+/// The settings say two things for sure: a store of the kind that keeps nothing keeps nothing,
+/// and a store in a process's memory is that process's own. What a store of any other kind
+/// does they can't say, because an application may put a driver of its own under any name: the
+/// store itself is asked that, when the first request arrives ([`http::Door`]).
 ///
 /// A list of stores tried in turn counts in whichever of them answers, so it is as good as the
 /// worst of them, however deep a list in a list goes: while the stores before a store that
@@ -390,35 +361,42 @@ struct Counts {
 /// for that or bring it about.
 fn counts(config: &Config) -> Counts {
     let cache = config.section::<Cache>();
-    let mut counts = Counts {
-        kept: Kept::Shared,
-        listed: matches!(cache.stores.get(&cache.default), Some(StoreConfig::Failover(_))),
-        unjudged: Vec::new(),
-    };
-    counts.kept = judged(cache, &cache.default, &mut Vec::new(), &mut counts.unjudged);
+    let listed = matches!(cache.stores.get(&cache.default), Some(StoreConfig::Failover(_)));
+    let mut leaves = Vec::new();
+    let kept = judged(cache, &cache.default, &mut Vec::new(), &mut leaves);
+    if !listed {
+        // The default store itself is asked through the limiter: nothing stands behind it.
+        leaves.clear();
+    }
 
-    counts
+    Counts { kept, listed, leaves }
 }
 
-/// What the store `name` does with a count. `above` holds the lists this one was reached
-/// through: the framework refuses a list that leads back to itself, and should that ever get
-/// here it is a store that keeps nothing.
-fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, unjudged: &mut Vec<(String, String)>) -> Kept {
+/// What the settings say the store `name` does with a count. `above` holds the lists this one
+/// was reached through: the framework refuses a list that leads back to itself, and should
+/// that ever get here it is a store that keeps nothing. `leaves` gathers the stores that are
+/// no lists.
+fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, leaves: &mut Vec<String>) -> Kept {
+    let leaf = |leaves: &mut Vec<String>| {
+        if !leaves.iter().any(|known| known == name) {
+            leaves.push(name.to_owned());
+        }
+    };
     match cache.stores.get(name) {
-        Some(StoreConfig::Database(_) | StoreConfig::Redis(_)) => Kept::Shared,
-        Some(StoreConfig::Memory) => Kept::EachCopy,
-        Some(StoreConfig::Custom(own)) => {
-            if !unjudged.iter().any(|(store, _)| store == name) {
-                unjudged.push((name.to_owned(), own.driver.clone()));
-            }
+        Some(StoreConfig::Database(_) | StoreConfig::Redis(_) | StoreConfig::Custom(_)) => {
+            leaf(leaves);
             Kept::Shared
+        }
+        Some(StoreConfig::Memory) => {
+            leaf(leaves);
+            Kept::EachCopy
         }
         Some(StoreConfig::Failover(list)) if !above.contains(&name) => {
             above.push(name);
             let worst = list
                 .stores
                 .iter()
-                .map(|member| judged(cache, member, above, unjudged))
+                .map(|member| judged(cache, member, above, leaves))
                 .max()
                 // A list of no stores has nowhere to keep anything.
                 .unwrap_or(Kept::Nowhere);
@@ -429,6 +407,68 @@ fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, unjudge
         // a kind of store a later framework adds, which this version can't read: the safe side.
         Some(StoreConfig::Discard | StoreConfig::Failover(_) | _) | None => Kept::Nowhere,
     }
+}
+
+/// What a process that serves says once, when the first request to the admin arrives: what an
+/// operator should know about the setup the admin runs on, and can still be served on.
+fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<http::Said> {
+    use http::Said::{Info, Warn};
+
+    let mut lines = Vec::new();
+    match &config.section::<Session>().driver {
+        // Only with the application's word that it accepts them: without it the admin is off.
+        Driver::Cookie => lines.push(Warn(
+            "The admin runs on cookie sessions, as ADMIN_COOKIE_SESSIONS allows: a copied session cookie keeps \
+             working after sign-out, and for what is left of the fifteen minutes it also counts as having typed \
+             the password that the Users and Roles screens ask for."
+                .to_owned(),
+        )),
+        // Sessions in a process's own memory end at sign-out as they should, and are each
+        // copy's own, as the counts are on such a store: said the same way.
+        Driver::Memory => lines.push(Warn(
+            "The admin's sessions are kept by each copy of the application for itself: SESSION_DRIVER is \
+             `memory`. Where more than one copy runs, someone signed in at one copy is a guest at the next, \
+             and a copy that starts again has signed everyone out. Set SESSION_DRIVER to a store every copy \
+             shares, such as `database`."
+                .to_owned(),
+        )),
+        Driver::Custom(driver) => lines.push(Warn(format!(
+            "The admin can't tell whether signing out ends a session here: SESSION_DRIVER is `{driver}`, a \
+             driver of the application's own. The admin takes it for one that forgets a session when it is \
+             told to. If it doesn't, a copy of a session's cookie keeps working after sign-out."
+        ))),
+        _ => {}
+    }
+    // Which sign-in is on, with the setting as it was read. The admin's own page signs people
+    // in to the whole site on a password alone, and nothing an application gives the admin as
+    // middleware stands in front of that: an application whose own sign-in asks more has to
+    // know that this is a second one. So it is a warning, and the other is not.
+    lines.push(match &settings.login {
+        None => Warn(format!(
+            "Admin: people sign in at the admin's own page, `{}`, with a password and nothing else, and that \
+             signs them in to the whole site. An application whose own sign-in asks more than a password (a \
+             second factor, a confirmed address) or turns some accounts away sets ADMIN_LOGIN to that page, \
+             such as ADMIN_LOGIN=/login; the admin then has no sign-in page of its own.",
+            settings.sign_in()
+        )),
+        Some(login) => Info(format!(
+            "Admin: people sign in at the application's own page, `{login}`, as ADMIN_LOGIN says. The admin \
+             has no sign-in page of its own."
+        )),
+    });
+    // The tries at a password are counted in the application's cache store, and so are the
+    // lines the admin holds to a few a minute.
+    if matches!(counts.kept, Kept::EachCopy) {
+        lines.push(Warn(format!(
+            "The admin's counts are kept by each copy of the application for itself: they live in the store \
+             CACHE_STORE names, and {} a store in the process's own memory. Where more than one copy runs, \
+             each gives a client its own five tries a minute at a password, and a copy that starts again has \
+             forgotten them. Set CACHE_STORE to a store every copy shares, such as `database`.",
+            counts.named()
+        )));
+    }
+
+    lines
 }
 
 /// Whether the admin may be served on the sessions the application is set up with: any that

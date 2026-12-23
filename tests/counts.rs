@@ -1,6 +1,8 @@
-//! Where the admin's counts are kept: the tries at a password, and the lines it holds to a few a
-//! minute, live in the application's cache store. One that each process keeps for itself is
-//! said at the start; one that keeps nothing switches the admin off.
+//! Where the admin's counts are kept, as the settings say it: the tries at a password, and the
+//! lines it holds to a few a minute, live in the application's cache store. One that each
+//! process keeps for itself is said by the first request to the admin; one the settings call a
+//! store that keeps nothing switches the admin off, and that is said at every start. What a
+//! store does that the settings call a keeping one is asked of the store: tests/store.rs.
 //!
 //! One test, so that nothing else in this binary writes to the log it reads.
 
@@ -43,11 +45,6 @@ fn with_stores<const N: usize>(default: &'static str, stores: [(&'static str, St
         })
 }
 
-/// The lines that say the admin can't judge a store, since the last look.
-fn not_judged() -> Vec<String> {
-    logged("The admin can't tell whether the cache store")
-}
-
 /// The lines that say each copy counts for itself, since the last look.
 fn each_for_itself() -> Vec<String> {
     logged("counts are kept by each copy of the application for itself")
@@ -67,18 +64,24 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
     // says once what that means where several copies run.
     let app = with_cache("memory").create();
     app.boot().await?;
+    assert!(
+        each_for_itself().is_empty(),
+        "a start says nothing of it: every console command starts"
+    );
+    app.get("/admin/login").await.assert_ok();
     let said = each_for_itself();
-    assert_eq!(said.len(), 1, "the start says so, once: {said:?}");
+    assert_eq!(said.len(), 1, "the first request says so, once: {said:?}");
     assert!(said[0].contains("CACHE_STORE"), "{}", said[0]);
     assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
     app.get("/admin/login").await.assert_ok();
+    app.get("/admin").await;
+    assert!(each_for_itself().is_empty(), "and no request after it");
 
     // A store every copy shares needs no word.
     let app = with_cache("database").create();
     app.boot().await?;
     assert!(each_for_itself().is_empty());
     assert!(switched_off().is_empty());
-    assert!(not_judged().is_empty());
 
     // A list of stores tried in turn is judged by its members, each of them: while the first
     // is down the next one counts. The framework's own `failover` store ends in the process's
@@ -94,12 +97,19 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
             Some(list) => with_stores(name, [(name, list), inner]).create(),
         };
         app.boot().await?;
-        let said = each_for_itself();
-        assert_eq!(said.len(), 1, "{name}: the start says so, once: {said:?}");
+        app.get("/admin/login").await.assert_ok();
+        let all = logged("");
+        let said: Vec<_> = all
+            .iter()
+            .filter(|line| line.contains("counts are kept by each copy of the application for itself"))
+            .collect();
+        assert_eq!(said.len(), 1, "{name}: the first request says so, once: {all:?}");
         assert!(said[0].contains("tried in turn"), "{}", said[0]);
         assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
-        assert!(switched_off().is_empty(), "{name}");
-        app.get("/admin/login").await.assert_ok();
+        assert!(
+            !all.iter().any(|line| line.contains("The admin is switched off")),
+            "{name}: {all:?}"
+        );
     }
 
     // A list with a store that keeps nothing anywhere in it, however deep, counts nothing once
@@ -124,9 +134,9 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
         app.get("/").await.assert_ok();
     }
 
-    // A store kept by a driver of the application's own is one the admin can't judge from the
-    // settings. The framework says such a store keeps values, so the admin runs, and says once
-    // that it took the store at its word.
+    // A store kept by a driver of the application's own is one the settings say nothing of. It
+    // is asked itself, as every store is: this one keeps, so the admin is served and nothing
+    // is said.
     for (name, list) in [
         ("mine", StoreConfig::from(StoreConfig::custom("vault"))),
         ("listed", StoreConfig::failover(["database", "mine"])),
@@ -134,11 +144,16 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
         let own = ("mine", StoreConfig::from(StoreConfig::custom("vault")));
         let app = with_stores(name, [(name, list), own]).create();
         app.boot().await?;
-        let said = not_judged();
-        assert_eq!(said.len(), 1, "{name}: the start says so, once: {said:?}");
-        assert!(said[0].contains("`mine`") && said[0].contains("`vault`"), "{}", said[0]);
-        assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
-        assert!(switched_off().is_empty() && each_for_itself().is_empty(), "{name}");
+        if name == "mine" {
+            // The list's first store is the tests' database, which has no table for a cache.
+            app.get("/admin/login").await.assert_ok();
+        }
+        let all = logged("");
+        assert!(
+            !all.iter()
+                .any(|line| line.contains("switched off") || line.contains("counts are kept by each copy")),
+            "{name}: {all:?}"
+        );
     }
 
     // A store that keeps nothing would count nothing: any number of wrong passwords would be

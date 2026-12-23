@@ -201,7 +201,9 @@ asks more there than a password (a second factor, a confirmed address) or turns 
 ones), must set `ADMIN_LOGIN` to that page, such as `ADMIN_LOGIN=/login`. The admin then has no sign-in page and
 sends guests to the application's. Left unset on such a site, the admin's page is a second way in that asks
 none of it: anyone with the password of an account that may enter the admin, every role the installer makes
-among them, is signed in to the site. The application's start says which of the two is on, in its log.
+among them, is signed in to the site. The admin's own page asks for a password and nothing else. The application
+says which of the two is on in its log, once, when the first request to the admin arrives after a start: as a
+warning while it is the admin's own page.
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`
@@ -253,6 +255,8 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing.
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
+- **A cache store that keeps no count switches the admin off, whatever its settings call it.** The first request to the admin after a start asks the store itself; a driver of the application's own that keeps nothing, under any name, answers `503` at every address of the admin from then on, and the log says why. 0.1.0 counted nothing there and said nothing.
+- **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
 - **A change with a body over 64 kB from someone who is not signed in is answered `413`.** 0.1.0 read it and sent them to sign in. It matters to someone whose session ended while they wrote a long text: the save is refused by its length.
@@ -550,10 +554,12 @@ class name or a storage key.
 
 **Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, the
 admin is switched off: it answers `503` at every address it serves, with a line that says the admin is off, and
-the start says why in the log, once: a request leaves no line there. A cookie
+every start says why in the log: a request leaves no line there. A cookie
 session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
 changes. Use `database`, `redis` or `file`. On `memory` signing out ends a session too, and each copy of the
-application keeps its sessions for itself, gone when it starts again: the start says so in the log. The application itself starts on the default, and the rest of it is
+application keeps its sessions for itself, gone when it starts again: the log says so, as a warning. A driver of
+the application's own (any other name in `SESSION_DRIVER`) is one the admin can't judge: it takes it for a store
+that forgets a session when it is told to, and the log says that it did. The application itself starts on the default, and the rest of it is
 served: the framework's console commands, `key:generate` and `migrate` among them, have to run in a new
 application before anyone has chosen a driver. `ADMIN_COOKIE_SESSIONS=true` runs the admin on cookie sessions all
 the same. A copy of the cookie made before signing out then stays signed in, and for what is left of the fifteen
@@ -672,15 +678,39 @@ doesn't take, a person's refused changes). The framework's default store, `CACHE
 own memory. One copy of the application counts as said above. Where several copies run behind a load balancer,
 each counts for itself, so a client has five tries a minute at each copy; and a copy that starts again has
 forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
-says so in the log at start, once, while the store is a process's own. On a store that keeps nothing
-(`CACHE_STORE=discard`) no try would ever be counted, so there the admin is switched off as it is on cookie
-sessions: `503` at every address it serves, and the reason in the log at start. A store that is a list of stores
-tried in turn (the framework's `failover` kind, lists inside lists included) is judged by each store in it and is
-as good as the worst of them: while the stores before a store are down, that one counts. So a list that holds
+says so in the log, as a warning, while the store is a process's own. On a store that keeps nothing no try
+would ever be counted, so there the admin is switched off as it is on cookie sessions: `503` at every address it
+serves, and the reason in the log.
+
+What a store keeps is asked of the store, not read off its name. The settings name a kind of store, and the
+framework lets an application, or a package it installs, put a driver of its own under any name, `database` and
+`redis` included. So the first request to the admin after a start asks: it counts one try under a key of the
+admin's own, through the limiter it counts with, and tries again; a store that kept the first refuses the second.
+A store that let both through keeps nothing, whatever it is called, and the admin is switched off until the
+application is started again on another. A store that can't be asked, because it is down, gives that request a
+`503`, and the next request asks again. A store that keeps is asked once in a process's life: four cache
+operations at the first request, and none after. Requests that arrive before
+the first answer each ask for themselves and wait for nobody.
+
+Two things the settings do say are taken from them when the application starts. `CACHE_STORE=discard` is the
+framework's own store that keeps nothing: the admin is off from the start, and every start says so. And a store
+that is a list of stores tried in turn (the framework's `failover` kind, lists inside lists included) is as good
+as the worst store in it: while the stores before a store are down, that one counts. So a list that holds
 `discard` anywhere switches the admin off, and one that holds `memory`, as the framework's own `failover` store
-does, gets the line about each copy. A store kept by a driver of the application's own can't be judged from the
-settings: the admin takes it to keep what it is given, as the framework says such a store does, and says at
-start that it did.
+does, gets the line about each copy. Every other store behind a list is asked by name, with a value of the admin's
+own that it has to give back, when the list itself is asked: one that keeps nothing switches the admin off though
+the list counts in another store today. One that is down at that moment is asked again when it may be back, by one
+request in ten seconds, and nothing is held against it until it answers. What the admin learnt is true of the
+stores as they were asked: a store an application swaps for another while it runs is not asked again before the
+next start.
+
+**What the log says, and when.** A setup the admin is switched off on is said at every start, as an error. What an
+operator should know about a setup it is served on is said once in the life of a process that serves, as a
+warning, when the first request to the admin arrives: that the admin's own sign-in page is on, that sessions or
+counts are each copy's own, that it runs on cookie sessions by `ADMIN_COOKIE_SESSIONS`, that it can't judge a
+session driver of the application's own. The framework starts the whole application for every console command
+and has no place that only a server passes, so a line written at start would be written by `migrate` and by a
+scheduler's every run. A site that logs warnings and errors only (`LOG_LEVEL=warn`) gets each of these lines.
 
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address

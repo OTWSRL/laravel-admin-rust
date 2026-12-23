@@ -2,7 +2,9 @@
 
 use std::marker::PhantomData;
 use std::net::IpAddr;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::auth::Auth;
 use laravel::auth::events::{AttemptingLogin, LoginFailed, LoginThrottled};
@@ -16,7 +18,7 @@ use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::StartSession;
-use laravel::time::ExactDuration;
+use laravel::time::{ExactDuration, ToSpan};
 use laravel::validation::{InvalidInput, ValidRequest};
 use laravel::view::Html;
 
@@ -97,17 +99,12 @@ fn look(settings: &AdminConfig) -> String {
 /// or send it elsewhere: a second factor, an address list, a check for suspended accounts. The
 /// route that signs out is given a stack with none of it.
 ///
-/// `served` is whether the application is set up with what the admin can't be served without:
-/// sessions that signing out can end (or the application's word that it accepts ones that
-/// can't), and a cache store that keeps the counts of tries at a password. When it isn't,
-/// [`SwitchedOff`] stands in front of everything but the headers, and nothing behind it is
-/// reached.
-pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, served: bool) -> MiddlewareGroup {
-    let mut stack = MiddlewareGroup::new().with(Headers);
-    if !served {
-        stack = stack.with(SwitchedOff);
-    }
-    stack = stack.with(OneSpelling);
+/// `door` stands in front of everything but the headers: see [`Door`].
+pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door) -> MiddlewareGroup {
+    let stack = MiddlewareGroup::new()
+        .with(Headers)
+        .with(door.clone())
+        .with(OneSpelling);
     let mut stack = stack
         .with(EncryptCookies::default())
         .with(StartSession)
@@ -124,22 +121,272 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, served: bool) -> Midd
         .with(History)
 }
 
-/// Answers `503` at every address the admin serves, on sessions that signing out can't end and
-/// on a cache store that keeps no count.
-/// It is the first thing a request meets after the headers: no cookie is read, no session is
-/// started and nobody is signed in or looked up. The application's start says why, in the log,
-/// once. A request says nothing: the answer is made here and is no error for the framework to
-/// report, so nobody fills the log by asking.
-pub(crate) struct SwitchedOff;
+/// The first thing a request to the admin meets after the headers. No cookie is read, no session
+/// is started and nobody is signed in or looked up before it.
+///
+/// It answers `503` at every address the admin serves where the application is set up with
+/// something the admin can't be served on: sessions that signing out can't end, or a cache store
+/// that keeps no count, so that any number of wrong passwords would be looked at. A request says
+/// nothing of that: the answer is made here and is no error for the framework to report, so
+/// nobody fills the log by asking.
+///
+/// What the settings say is read when the application starts ([`Door::new`]'s `off`). What the
+/// cache store does with a count the settings can't say: they name a kind of store, and the
+/// framework lets an application put a driver of its own under any name, the built-in ones
+/// included. So the store itself is asked, by the first request, and what it answered is kept
+/// for the life of the process: see [`Door::handle`](Middleware::handle).
+///
+/// It is also where a process that serves says, once, what an operator should know about the
+/// setup the admin runs on. The framework boots every provider for every console command and
+/// has no place only a server passes, so lines written at the start are written by `migrate`
+/// and by a scheduler's every run: said that often, they are read by nobody.
+#[derive(Clone)]
+pub(crate) struct Door(Arc<Behind>);
+
+struct Behind {
+    /// Whether the settings alone switch the admin off.
+    off: bool,
+    /// What the first request under the admin's path says in the log.
+    lines: Vec<Said>,
+    said: Once,
+    /// What the cache store answered: [`UNASKED`], [`KEPT`] or [`NOTHING`].
+    counts: AtomicU8,
+    /// Whether the log has been told that the store can't be asked, since it last could.
+    down_said: AtomicBool,
+    /// The stores behind a list of stores tried in turn, by name: each of them may come to
+    /// hold the counts, so each is asked.
+    leaves: Vec<String>,
+    /// The ones among them that couldn't be asked yet.
+    waiting: Mutex<Vec<String>>,
+    some_wait: AtomicBool,
+    /// When a store that is waited for is asked again, in seconds since 1970.
+    look_again: AtomicU64,
+}
+
+/// A line for the log, at the level it is written at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Said {
+    Warn(String),
+    Info(String),
+}
+
+const UNASKED: u8 = 0;
+const KEPT: u8 = 1;
+const NOTHING: u8 = 2;
+
+/// How long a store that couldn't be asked is left alone, in seconds. It is the time the
+/// framework's own list of stores leaves a store that failed.
+const LOOK_AGAIN: u64 = 10;
 
 /// What a browser is shown while the admin is switched off.
 const SWITCHED_OFF: &str = "The admin is switched off on this site. The application's log says why.";
 
-impl Middleware for SwitchedOff {
-    async fn handle(&self, _: Request, _: Next) -> laravel::Result<Response> {
-        Ok(SWITCHED_OFF
-            .into_response()
-            .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE))
+fn switched_off() -> Response {
+    SWITCHED_OFF
+        .into_response()
+        .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// The time in seconds, by the application's own clock.
+fn now() -> u64 {
+    u64::try_from(laravel::now().timestamp().as_second()).unwrap_or(0)
+}
+
+/// A key nothing else counts or keeps under. Every count the admin keeps for a person begins
+/// with another word before its first colon (`admin-login:`, `admin-refused:`), so nothing a
+/// person types makes one of theirs this one; and each asking has a key of its own, so two that
+/// ask at the same moment, in this process or in another copy, don't read each other's try.
+fn own_key() -> String {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+
+    format!(
+        "admin-asks-its-store:{}:{nanos}:{}",
+        std::process::id(),
+        ASKED.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Asks the application's default cache store whether it keeps a count, through the limiter
+/// the admin counts with: one try under a key of the admin's own against a limit of one, then a
+/// second, which a store that kept the first refuses. `None` is an answer that can't be read:
+/// the first try refused.
+async fn counted() -> laravel::Result<Option<bool>> {
+    let key = own_key();
+    let once = Limit::per_minute(1);
+    let first = rate_limit::attempt(&key, once).await?.is_ok();
+    let second = rate_limit::attempt(&key, once).await?.is_ok();
+    rate_limit::clear(&key).await?;
+
+    Ok(match (first, second) {
+        (true, false) => Some(true),
+        (true, true) => Some(false),
+        (false, _) => None,
+    })
+}
+
+/// Asks the cache store `name` whether it keeps what it is given: a value under a key of the
+/// admin's own, read back and taken away again. The limiter only counts in the default store,
+/// so a store behind a list is asked this way.
+async fn keeps(name: &str) -> laravel::Result<bool> {
+    let store = laravel::cache::store(name)?;
+    let key = own_key();
+    let kept = store.add(&key, 1, 60.seconds()).await? && store.get::<i64>(&key).await? == Some(1);
+    store.forget(&key).await?;
+
+    Ok(kept)
+}
+
+impl Door {
+    /// `off` is what the settings say: whether the admin can't be served on them. `leaves` are
+    /// the stores behind the default cache store when that is a list of stores tried in turn.
+    /// `lines` are said by the first request.
+    pub(crate) fn new(off: bool, leaves: Vec<String>, lines: Vec<Said>) -> Self {
+        Self(Arc::new(Behind {
+            off,
+            lines,
+            said: Once::new(),
+            counts: AtomicU8::new(UNASKED),
+            down_said: AtomicBool::new(false),
+            leaves,
+            waiting: Mutex::default(),
+            some_wait: AtomicBool::new(false),
+            look_again: AtomicU64::new(0),
+        }))
+    }
+}
+
+impl Behind {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The store `name` keeps nothing: the admin is switched off for the rest of the process's
+    /// life, and the log says so once.
+    fn keeps_nothing(&self, name: &str) -> Response {
+        if self.counts.swap(NOTHING, Ordering::SeqCst) != NOTHING {
+            tracing::error!(
+                "The admin is switched off: it answers `503` at every address it serves. It counts the tries at a \
+                 password in the application's cache store, the one CACHE_STORE names, and asked the store \
+                 `{name}` to keep a count: the store kept nothing, whatever its settings call it, so any number \
+                 of wrong passwords would be looked at. Set CACHE_STORE to a store that keeps what it is given, \
+                 such as `database`, and start the application again."
+            );
+        }
+
+        switched_off()
+    }
+
+    /// The store couldn't be asked: this request is answered `503`, the next one asks again,
+    /// and the log says so once for as long as it lasts.
+    fn cannot_ask(&self) -> Response {
+        if !self.down_said.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                "The admin answers `503` for now: the application's cache store, the one CACHE_STORE names, \
+                 can't be asked whether it keeps a count, and the admin counts the tries at a password there. \
+                 The next request asks again."
+            );
+        }
+
+        switched_off()
+    }
+
+    /// Asks the store, and every store behind it when it is a list. `Err` is the answer to
+    /// give in place of the page.
+    async fn ask(&self) -> Result<(), Response> {
+        match counted().await {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => return Err(self.keeps_nothing(laravel::cache::manager().default_store_name())),
+            Ok(None) | Err(_) => return Err(self.cannot_ask()),
+        }
+        let mut waiting = Vec::new();
+        for leaf in &self.leaves {
+            match keeps(leaf).await {
+                Ok(true) => {}
+                Ok(false) => return Err(self.keeps_nothing(leaf)),
+                // A store of the list that is down now is one the list passes over now. It is
+                // asked again before long, and until it answers nothing is held against it.
+                Err(_) => waiting.push(leaf.clone()),
+            }
+        }
+        self.look_again.store(now() + LOOK_AGAIN, Ordering::SeqCst);
+        self.some_wait.store(!waiting.is_empty(), Ordering::SeqCst);
+        *self.waiting() = waiting;
+        self.down_said.store(false, Ordering::SeqCst);
+        // Another request may have found a store that keeps nothing meanwhile: that stands.
+        let _ = self
+            .counts
+            .compare_exchange(UNASKED, KEPT, Ordering::SeqCst, Ordering::SeqCst);
+
+        Ok(())
+    }
+
+    /// Asks the stores of a list that couldn't be asked before, when it is time to: one
+    /// request in [`LOOK_AGAIN`] seconds does, and the others pass.
+    async fn ask_the_waiting(&self) -> Result<(), Response> {
+        let due = self.look_again.load(Ordering::SeqCst);
+        let now = now();
+        if now < due
+            || self
+                .look_again
+                .compare_exchange(due, now + LOOK_AGAIN, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return Ok(());
+        }
+        let waiting = self.waiting().clone();
+        for leaf in waiting {
+            match keeps(&leaf).await {
+                Ok(true) => self.waiting().retain(|name| *name != leaf),
+                Ok(false) => return Err(self.keeps_nothing(&leaf)),
+                Err(_) => {}
+            }
+        }
+        if self.waiting().is_empty() {
+            self.some_wait.store(false, Ordering::SeqCst);
+        }
+
+        Ok(())
+    }
+}
+
+impl Middleware for Door {
+    /// Lets a request through when the admin can be served.
+    ///
+    /// The first request asks the cache store whether it keeps a count. A store that does is
+    /// remembered as one for the life of the process, and nothing is asked again: asking on
+    /// every request would be cache operations on every page. A store that keeps nothing
+    /// switches the admin off for the life of the process. A store that can't be asked gives
+    /// this request a `503` and is asked again by the next: nothing is remembered of "don't
+    /// know". Requests that arrive before the first answer each ask for themselves, under keys
+    /// of their own, and wait for nobody: no lock is held across the store's answer, so a slow
+    /// store slows the requests that ask it and no others.
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let door = &self.0;
+        if door.off {
+            return Ok(switched_off());
+        }
+        door.said.call_once(|| {
+            for line in &door.lines {
+                match line {
+                    Said::Warn(line) => tracing::warn!("{line}"),
+                    Said::Info(line) => tracing::info!("{line}"),
+                }
+            }
+        });
+        let asked = match door.counts.load(Ordering::SeqCst) {
+            NOTHING => return Ok(switched_off()),
+            KEPT if door.some_wait.load(Ordering::SeqCst) => door.ask_the_waiting().await,
+            KEPT => Ok(()),
+            _ => door.ask().await,
+        };
+        if let Err(answer) = asked {
+            return Ok(answer);
+        }
+
+        Ok(next.run(request).await)
     }
 }
 

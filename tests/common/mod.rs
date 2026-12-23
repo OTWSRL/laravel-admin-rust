@@ -370,6 +370,8 @@ pub async fn admin_version(app: &Application) -> String {
 
 /// Every line the admin logged, as `field=value` pairs.
 static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The ones among them written as a warning or as an error.
+static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Keeps the admin's log lines, for the whole test binary: a change is recorded by a task of its
 /// own, on whichever thread runs it.
@@ -412,6 +414,9 @@ impl tracing::Subscriber for Kept {
         }
         let mut line = String::new();
         event.record(&mut Line(&mut line));
+        if *event.metadata().level() <= tracing::Level::WARN {
+            WARNED.lock().unwrap().push(line.clone());
+        }
         LINES.lock().unwrap().push(line);
     }
 
@@ -432,7 +437,19 @@ pub fn logged_elsewhere() -> usize {
 
 /// The lines logged since the last call that say `what`.
 pub fn logged(what: &str) -> Vec<String> {
+    WARNED.lock().unwrap().clear();
     let mut lines = LINES.lock().unwrap();
+    let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
+    lines.clear();
+
+    said
+}
+
+/// The same, of the lines written as a warning or as an error: what a site that logs warnings
+/// and up gets to read.
+pub fn warned(what: &str) -> Vec<String> {
+    LINES.lock().unwrap().clear();
+    let mut lines = WARNED.lock().unwrap();
     let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
     lines.clear();
 
