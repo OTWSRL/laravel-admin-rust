@@ -271,6 +271,11 @@ interface Sending {
 /**
  * How long to wait before sending a file again that found no place: a copy takes only so many uploads at once, and
  * answers 429 to one more. Five more tries over half a minute, then the person is told.
+ *
+ * The copy answers such an upload at once, while the file is still being sent, and closes the connection. A
+ * browser may then report a lost connection and no answer at all, and a proxy in front may answer 502 for the
+ * copy that hung up on it. Both are tried again the same way: a file that had not been sent whole was not kept.
+ * A connection lost after the whole file was sent is not: the file may have been taken, and the answer lost.
  */
 const AGAIN_AFTER = [1000, 2000, 4000, 8000, 16000];
 
@@ -279,7 +284,8 @@ const EARLY = 3000;
 
 /**
  * Sends one file. Resolves with the row of the record it became, or rejects with what to tell the person. A file
- * that finds no place among the uploads on their way is sent again after a wait, a few times.
+ * that finds no place among the uploads on their way, or whose connection is lost, is sent again after a wait, a
+ * few times.
  */
 function send(url: string, file: File, sending: Sending): { done: Promise<Row>; stop(): void } {
     let request: XMLHttpRequest | null = null;
@@ -296,8 +302,15 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             sent.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
             const proof = token();
             if (proof) sent.setRequestHeader('X-XSRF-TOKEN', proof);
+            // Whether the whole file has been sent. An engine says so by the upload's end, or, where the
+            // connection is lost before it says that (Firefox), by how far the upload had come.
+            let whole = false;
             sent.upload.addEventListener('progress', (event) => {
                 if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
+                whole = event.loaded >= event.total;
+            });
+            sent.upload.addEventListener('load', () => {
+                whole = true;
             });
             // Whether this try has had its answer, and the status of an answer that came early.
             let over = false;
@@ -314,13 +327,19 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 } catch {
                     // Not the upload's own answer: said below by its status.
                 }
+                // No status is a connection that was lost while the file was being sent.
+                const again = status === 429 || status === 502 || !status;
                 if (status === 201 && answer.row && typeof answer.row.id === 'string') {
                     resolve(answer.row);
-                } else if (status === 429 && tries < AGAIN_AFTER.length) {
+                } else if (again && tries < AGAIN_AFTER.length) {
                     sending.progress(0);
                     waiting = setTimeout(() => attempt(tries + 1), AGAIN_AFTER[tries]);
                 } else if (status === 429) {
                     reject(new Error('Too many uploads are on their way. Try this file again in a moment.'));
+                } else if (again) {
+                    reject(new Error('The connection was lost, or the site had no place for this upload. Try again.'));
+                } else if (status < 0) {
+                    reject(new Error('The connection was lost after this file was sent. Look whether it is there before you send it again.'));
                 } else if (typeof answer.error === 'string' && answer.error) {
                     reject(new Error(answer.error));
                 } else if (status === 413) {
@@ -346,11 +365,7 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                     sent.abort();
                 }, EARLY);
             });
-            sent.addEventListener('error', () => {
-                if (early) answered(early, '');
-                else if (!over) reject(new Error('The connection was lost. Try again.'));
-                over = true;
-            });
+            sent.addEventListener('error', () => answered(early || (whole ? -1 : 0), ''));
             sent.addEventListener('abort', () => {
                 if (!over) reject(new Error('Stopped.'));
             });

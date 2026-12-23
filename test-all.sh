@@ -10,6 +10,9 @@
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB. The three servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
+#
+# The browser tests run in Chromium, and e2e/places.spec.ts in Firefox and WebKit as well. All
+# three have to be installed: the script says how when one is not, and never runs without one.
 set -eu
 # A shell that sets this would send `cd` to another folder of the same name.
 unset CDPATH
@@ -126,6 +129,11 @@ if [ -n "$quick" ]; then
     exit 0
 fi
 
+step "Browsers: Chromium, Firefox and WebKit"
+# Asked before the long part: what a browser does with an answer that comes while it sends a file
+# differs by engine, so a run with one of them left out has not run those tests.
+node e2e/engines.mjs
+
 step "Databases: PostgreSQL, MySQL and MariaDB"
 if ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the tests need it for PostgreSQL, MySQL and MariaDB. Start Docker and run this again." >&2
@@ -191,8 +199,9 @@ other_brand
 
 packed_crate
 
-step "Browser tests on SQLite"
-npx playwright test
+step "Browser tests on SQLite, with e2e/places.spec.ts in Chromium, Firefox and WebKit"
+# The engines are asked for once: what they do with an upload does not depend on the database.
+E2E_ENGINES=all npx playwright test
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 while IFS='|' read -r name url sql <&3; do
     step "Browser tests on $name"

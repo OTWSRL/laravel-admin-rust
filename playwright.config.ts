@@ -4,10 +4,11 @@ import { defineConfig } from '@playwright/test';
 export const PASSWORD = 'e2e-only-password-1';
 
 /**
- * The tests run in Chromium. One of them is about what each browser engine does with an answer that comes while it
- * is still sending a file (e2e/places.spec.ts): with E2E_ENGINES=all it also runs in Firefox and in WebKit, where
- * those are installed. E2E_FIREFOX names a Firefox to start when the installed build isn't the one this version
- * of Playwright looks for.
+ * The tests run in Chromium. One file of them is about what each browser engine does with an answer that comes
+ * while it is still sending a file (e2e/places.spec.ts): with E2E_ENGINES=all it also runs in Firefox and in
+ * WebKit, and fails where one of those is not installed. ./test-all.sh runs it that way, and says first how to
+ * install an engine that is missing. E2E_FIREFOX names a Firefox to start when the installed build isn't the
+ * one this version of Playwright looks for.
  */
 const others =
     process.env.E2E_ENGINES === 'all'

@@ -5,13 +5,18 @@ import { PASSWORD } from '../playwright.config';
 /**
  * What a person sees when their upload finds no place among the uploads on their way, against the application
  * itself: the places are really taken, by uploads this test sends and holds back, and every answer the page gets
- * is the application's own. A browser that is still sending a file reads no answer, so the application answers
- * such an upload once its body has gone by; whether a browser then shows the answer is what is asked here, in
- * each engine (see playwright.config.ts for running Firefox and WebKit).
+ * is the application's own. The application answers such an upload at once, while the browser is still sending
+ * the file, and closes the connection. One engine hands that answer to the page, one reports a lost connection
+ * and nothing else, one never ends the request. Whichever it is, the page sends the file again, and what is
+ * asked here is that it does, in each engine (see playwright.config.ts for running Firefox and WebKit).
+ *
+ * The page sends a file again only when nothing of it can have been kept. So the second half of this file cuts
+ * connections itself, through a small proxy of its own in front of the application: one cut while the file is
+ * being sent is tried again, one cut after the whole file was sent is not, and neither is a proxy's 503 or 504.
  */
 
-async function signIn(page: Page, email = 'admin@example.test') {
-    await page.goto('/admin');
+async function signIn(page: Page, email = 'admin@example.test', origin = '') {
+    await page.goto(`${origin}/admin`);
     await page.getByLabel('Email Address').fill(email);
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Log In' }).click();
@@ -134,6 +139,12 @@ async function takeEveryPlace(baseURL: string): Promise<Held[]> {
     return held;
 }
 
+/**
+ * Whether an upload of the page's was told to come back, or lost its connection: what it is sent again after.
+ * Where these tests are run through a proxy, the proxy now and then answers 502 for the copy that hung up on it.
+ */
+const turnedAway = (answer: string) => answer === '429' || answer === '502' || answer.startsWith('failed');
+
 /** Every answer and every failure of the page's own uploads, in order. */
 function uploadsOf(page: Page): string[] {
     const seen: string[] = [];
@@ -162,6 +173,16 @@ async function drop(page: Page, name: string, bytes: number) {
     );
 }
 
+/** Counts the uploads the page starts. */
+function triesOf(page: Page): () => number {
+    let tries = 0;
+    page.on('request', (asked) => {
+        if (asked.method() === 'POST' && asked.url().endsWith('/admin/scans/upload')) tries += 1;
+    });
+
+    return () => tries;
+}
+
 test('a file of three megabytes that finds no place is sent again by the page, and taken once a place is free', async ({ page, baseURL }) => {
     test.setTimeout(120_000);
     await signIn(page);
@@ -175,8 +196,10 @@ test('a file of three megabytes that finds no place is sent again by the page, a
         await drop(page, `waits-${run}.bin`, 3_000_000);
         const line = page.locator('.admin-uploads li');
         await expect(line).toHaveCount(1);
-        // The application's own answer reaches the page, and the page goes on: the line keeps its bar.
-        await expect.poll(() => seen[0], { timeout: 30_000 }).toBe('429');
+        // The application turns the upload away while it is still being sent. Its answer reaches the page, or
+        // only a lost connection does, and either way the page goes on: the line keeps its bar.
+        await expect.poll(() => seen.length, { timeout: 30_000 }).toBeGreaterThan(0);
+        expect(turnedAway(seen[0]!)).toBe(true);
         await expect(line.locator('progress')).toHaveCount(1);
         // The others' uploads end, and the next try is taken.
         for (const one of held) one.finish();
@@ -184,28 +207,35 @@ test('a file of three megabytes that finds no place is sent again by the page, a
         await expect(line).toContainText('Uploaded', { timeout: 40_000 });
         await expect(line.locator('progress')).toHaveCount(0);
         expect(seen.at(-1)).toBe('201');
-        // Every answer on the way was the application's "come back", and none was a lost connection.
-        expect(seen.slice(0, -1).every((answer) => answer === '429')).toBe(true);
+        // Everything on the way was the application turning the upload away.
+        expect(seen.slice(0, -1).filter((answer) => !turnedAway(answer))).toEqual([]);
     } finally {
         for (const one of held) one.close();
     }
 });
 
-test('a file that keeps finding no place is given up after six tries, each answered by the application, and the line says so', async ({ page, baseURL }) => {
+test('a file that keeps finding no place is given up after six tries, and the line says so', async ({ page, baseURL }) => {
     test.setTimeout(150_000);
     await signIn(page);
     await page.goto('/admin/scans/new');
     await expect(page.getByText('Drop files to upload')).toBeVisible();
     const seen = uploadsOf(page);
+    const tries = triesOf(page);
 
     const held = await takeEveryPlace(baseURL!);
     try {
         await drop(page, `never-${run}.bin`, 3_000_000);
         const line = page.locator('.admin-uploads li');
-        // The page waits 1, 2, 4, 8 and 16 seconds between its tries: half a minute and what six uploads take.
-        await expect(line).toContainText('Too many uploads are on their way. Try this file again in a moment.', { timeout: 90_000 });
+        // The page waits 1, 2, 4, 8 and 16 seconds between its tries: half a minute and what six tries take.
+        // What it says in the end is what it knows: the application's own answer where the browser handed it
+        // on, and otherwise that the connection was lost or there was no place.
+        await expect(line).toContainText(
+            /Too many uploads are on their way\. Try this file again in a moment\.|The connection was lost, or the site had no place for this upload\. Try again\./,
+            { timeout: 100_000 },
+        );
         await expect(line.locator('progress')).toHaveCount(0);
-        expect(seen).toEqual(['429', '429', '429', '429', '429', '429']);
+        expect(tries()).toBe(6);
+        expect(seen.filter((answer) => !turnedAway(answer))).toEqual([]);
         // The places were held all the while: none of the four was answered.
         const still = await Promise.race([Promise.all(held.map((one) => one.answered)), new Promise((resolve) => setTimeout(() => resolve('held'), 500))]);
         expect(still).toBe('held');
@@ -238,7 +268,7 @@ test('a file larger than the screen takes is said at once, with nothing of it se
 });
 
 test('someone who was signed out meanwhile drops a file of three megabytes, and the line ends with what happened', async ({ page }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(150_000);
     await signIn(page);
     await page.goto('/admin/scans/new');
     await expect(page.getByText('Drop files to upload')).toBeVisible();
@@ -254,15 +284,192 @@ test('someone who was signed out meanwhile drops a file of three megabytes, and 
 
     // The application reads no upload for a guest: it answers while the file is still being sent, and closes.
     // An engine hands that answer on, reports a lost connection, or never ends the request. Whichever it is, the
-    // line ends, and says what the page knows: that the person is signed out, or that the connection was lost.
+    // line ends, and says what the page knows: that the person is signed out, or, where only a lost connection
+    // reached it, that after the tries it gives an upload whose connection is lost while it is sent.
     await drop(page, `signed-out-${run}.bin`, 3_000_000);
     const line = page.locator('.admin-uploads li');
     await expect(line).toHaveCount(1);
-    await expect(line.locator('progress')).toHaveCount(0, { timeout: 20_000 });
-    await expect(line).toContainText(/You are signed out\. Sign in again, and upload the file again\.|The connection was lost\. Try again\./);
-    expect(seen.every((answer) => answer === '401' || answer.startsWith('failed'))).toBe(true);
+    await expect(line.locator('progress')).toHaveCount(0, { timeout: 100_000 });
+    await expect(line).toContainText(
+        /You are signed out\. Sign in again, and upload the file again\.|The connection was lost, or the site had no place for this upload\. Try again\./,
+    );
+    expect(seen.filter((answer) => answer !== '401' && answer !== '502' && !answer.startsWith('failed'))).toEqual([]);
     // A file behind it is not left waiting on it: it is sent, and answered the same.
     await drop(page, `behind-it-${run}.bin`, 1000);
     await expect(page.locator('.admin-uploads li').nth(1).locator('progress')).toHaveCount(0, { timeout: 20_000 });
     await expect(page.locator('.admin-uploads li').nth(1)).toContainText('You are signed out.');
+});
+
+/** What the test's own proxy does with an upload: hands it on, cuts its connection, or answers it itself. */
+type Turn = 'on' | 'cut while sending' | 'cut after sent' | 502 | 503 | 504;
+
+interface Front {
+    /** Where the proxy listens. */
+    origin: string;
+    /**
+     * How many uploads reached the proxy, and how many of them it handed on to the application. The page talks
+     * to the proxy alone, so the second is the count of uploads the application received.
+     */
+    uploads(): number;
+    handedOn(): number;
+    close(): Promise<void>;
+}
+
+/**
+ * A proxy in front of the application, for one test: every request is handed on as it arrives, and the uploads
+ * to the scans are dealt with by `turns`, one after the other, and handed on once those are used up. Each
+ * connection carries one request, so that none passes unseen.
+ */
+async function front(baseURL: string, turns: Turn[]): Promise<Front> {
+    const application = new URL(baseURL);
+    let uploads = 0;
+    let handedOn = 0;
+    const server = net.createServer((client) => {
+        let head = Buffer.alloc(0);
+        let decided = false;
+        client.on('error', () => undefined);
+        const decide = (data: Buffer) => {
+            head = Buffer.concat([head, data]);
+            const end = head.indexOf('\r\n\r\n');
+            if (end < 0) return;
+            decided = true;
+            client.off('data', decide);
+            const lines = head.subarray(0, end).toString('latin1').split('\r\n');
+            const upload = lines[0] === 'POST /admin/scans/upload HTTP/1.1';
+            const turn: Turn = upload ? (turns.shift() ?? 'on') : 'on';
+            if (upload) uploads += 1;
+            const length = Number(lines.find((line) => /^content-length:/i.test(line))?.split(':')[1] ?? 0);
+            let arrived = head.length - (end + 4);
+            if (turn === 'cut while sending') {
+                // Some of the file has arrived, and the rest is on its way.
+                client.on('data', (more: Buffer) => {
+                    arrived += more.length;
+                    if (arrived > 200_000) client.destroy();
+                });
+                return;
+            }
+            if (typeof turn === 'number') {
+                // As a proxy does that has lost the copy behind it: the body is read, and the answer is its own.
+                const answer = () => {
+                    const page = `<html><body><h1>${turn}</h1></body></html>`;
+                    client.end(`HTTP/1.1 ${turn} From The Proxy\r\nContent-Type: text/html\r\nContent-Length: ${page.length}\r\nConnection: close\r\n\r\n${page}`);
+                };
+                if (arrived >= length) return answer();
+                client.on('data', (more: Buffer) => {
+                    arrived += more.length;
+                    if (arrived >= length) answer();
+                });
+                return;
+            }
+            if (upload) handedOn += 1;
+            const kept = lines.filter((line) => !/^connection:/i.test(line));
+            const copy = net.connect(Number(application.port), application.hostname);
+            copy.on('error', () => client.destroy());
+            copy.write(`${kept.join('\r\n')}\r\nConnection: close\r\n\r\n`);
+            copy.write(head.subarray(end + 4));
+            client.pipe(copy);
+            if (turn === 'cut after sent') {
+                // The application has the whole upload and has answered it. Of the answer only its first bytes
+                // go on, not yet a status, and then the connection is reset. (With no byte of an answer at all,
+                // Firefox sends the request again by itself, and no page has a say in that.)
+                copy.once('data', (answered: Buffer) => {
+                    client.write(answered.subarray(0, 9));
+                    setTimeout(() => client.resetAndDestroy(), 500);
+                });
+            } else {
+                copy.pipe(client);
+            }
+        };
+        client.on('data', decide);
+        client.on('close', () => {
+            if (!decided) head = Buffer.alloc(0);
+        });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as net.AddressInfo;
+
+    return {
+        origin: `http://127.0.0.1:${port}`,
+        uploads: () => uploads,
+        handedOn: () => handedOn,
+        close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+}
+
+/** The upload screen of the scans, reached through the test's own proxy. */
+async function throughFront(page: Page, proxy: Front) {
+    await signIn(page, 'admin@example.test', proxy.origin);
+    await page.goto(`${proxy.origin}/admin/scans/new`);
+    await expect(page.getByText('Drop files to upload')).toBeVisible();
+}
+
+test('a connection cut while the file is being sent is tried again by the page, and the file is taken once', async ({ page, baseURL }) => {
+    test.setTimeout(90_000);
+    const proxy = await front(baseURL!, ['cut while sending', 'cut while sending']);
+    try {
+        await throughFront(page, proxy);
+        const name = `cut-while-sending-${run}-${test.info().project.name}.bin`;
+        await drop(page, name, 3_000_000);
+        const line = page.locator('.admin-uploads li');
+        await expect(line).toContainText('Uploaded', { timeout: 60_000 });
+        // Two tries lost their connection with nothing of them handed on, and the third was taken.
+        expect(proxy.uploads()).toBe(3);
+        expect(proxy.handedOn()).toBe(1);
+    } finally {
+        await proxy.close();
+    }
+});
+
+test('a connection cut after the whole file was sent is not tried again: the file may have been taken, and the line says so', async ({ page, baseURL }) => {
+    test.setTimeout(90_000);
+    const proxy = await front(baseURL!, ['cut after sent']);
+    try {
+        await throughFront(page, proxy);
+        const name = `cut-after-sent-${run}-${test.info().project.name}.bin`;
+        await drop(page, name, 3_000_000);
+        const line = page.locator('.admin-uploads li');
+        await expect(line).toContainText('The connection was lost after this file was sent. Look whether it is there before you send it again.', {
+            timeout: 60_000,
+        });
+        await expect(line.locator('progress')).toHaveCount(0);
+        // The application received the file, once, and the page did not send it a second time.
+        await page.waitForTimeout(3000);
+        expect(proxy.uploads()).toBe(1);
+        expect(proxy.handedOn()).toBe(1);
+    } finally {
+        await proxy.close();
+    }
+});
+
+test('a proxy\'s 502 is tried again, and its 503 and 504 are not', async ({ page, baseURL }) => {
+    test.setTimeout(120_000);
+    // 502 is a proxy's word for a copy that hung up on it, as a copy does on an upload it turns away.
+    const proxy = await front(baseURL!, [502, 502]);
+    try {
+        await throughFront(page, proxy);
+        const name = `after-502-${run}-${test.info().project.name}.bin`;
+        await drop(page, name, 3_000_000);
+        await expect(page.locator('.admin-uploads li')).toContainText('Uploaded', { timeout: 60_000 });
+        expect(proxy.uploads()).toBe(3);
+        expect(proxy.handedOn()).toBe(1);
+    } finally {
+        await proxy.close();
+    }
+    // 503 is also the application's own answer to an upload whose handler ran out of time, and 504 a proxy's
+    // for a copy that is still at work: what was sent may have been taken, so the page sends nothing again.
+    for (const status of [503, 504] as const) {
+        const other = await front(baseURL!, [status]);
+        try {
+            await page.goto(`${other.origin}/admin/scans/new`);
+            await expect(page.getByText('Drop files to upload')).toBeVisible();
+            await drop(page, `after-${status}-${run}.bin`, 3_000_000);
+            const line = page.locator('.admin-uploads li');
+            await expect(line).toContainText('The file could not be uploaded. Try again.', { timeout: 30_000 });
+            await page.waitForTimeout(3000);
+            expect(other.uploads()).toBe(1);
+            expect(other.handedOn()).toBe(0);
+        } finally {
+            await other.close();
+        }
+    }
 });
