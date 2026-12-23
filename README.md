@@ -746,6 +746,19 @@ application's own pages are served beside them; when the lock is gone the asking
 store that gives no answer holds that one asking and its connection for as long, and the admin answers `503`
 meanwhile.
 
+What the asking sees is a store that keeps nothing at the moment it is asked. Two things it can't see. One is
+whether every copy shares the store: said above. The other is a store that keeps a count when it is asked and
+drops it later, which a Redis at its memory limit does when its `maxmemory-policy` is one that evicts. Every count
+is a key with a time to live, and each try at another address makes a new one, so on such a store whoever sends
+enough tries at other addresses pushes the count of the account they are after out of it, and has five tries at
+that account again. Run on Redis 7 with `volatile-lru` and room for about 150 counts: with 400 tries at other
+addresses after every seven at one account, 15 of 28 tries at that account were looked at in 23 seconds, where the
+limit gives 6; with 60 between, the count held and 5 were. This version does not close that: the counts are the
+framework's limiter's, which keeps them in the cache store and nowhere else. So keep them where a key stays until
+its time is up: the `database` store; a Redis set to `noeviction`, where a write to a full store is answered with
+an error, and a sign-in try is then answered `500` and not looked at; or a Redis with far more room than the
+counts of a minute take, used for nothing that fills it.
+
 Two things the settings do say are taken from them when the application starts. `CACHE_STORE=discard` is the
 framework's own store that keeps nothing: the admin is off from the start, and every start says so. And a store
 that is a list of stores tried in turn (the framework's `failover` kind, lists inside lists included) is as good
