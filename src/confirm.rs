@@ -92,12 +92,40 @@ pub(crate) fn carried_to<U: AdminUser>(request: &Request, written: &U) -> larave
 
 /// Where to send the person instead, when `resource` asks for a password typed lately and this
 /// session has none. `back` is the admin page to return to afterwards.
-pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) -> laravel::Result<Option<Redirect>> {
+///
+/// Someone the screen would refuse whatever they typed is refused here, before they are asked:
+/// on a screen that only a manager uses, a person who holds its capabilities and doesn't manage
+/// gets their `403` now, and types no password for it. It is asked only where a password
+/// would be asked for, of what the request already carries.
+pub(crate) async fn needed(
+    resource: &dyn AnyResource,
+    request: &Request,
+    back: &str,
+) -> laravel::Result<Option<Redirect>> {
     if !resource.confirms_password() {
         return Ok(None);
     }
+    if !asks(request) {
+        return Ok(None);
+    }
+    // Before anything is kept for the way back.
+    if resource.managers_only() {
+        let manages = match Access::of(request) {
+            Some(access) => access.manages().await?,
+            None => false,
+        };
+        if !manages {
+            laravel::abort!(403);
+        }
+    }
 
     required(request, back)
+}
+
+/// Whether this request would be sent to type a password: the confirmation is on, and the
+/// session holds no password typed lately by this request's account.
+fn asks(request: &Request) -> bool {
+    settings().confirm_password && typed_lately(request).is_none()
 }
 
 /// Where to send the person instead, when they haven't typed their password lately. It is for a
@@ -107,6 +135,12 @@ pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) 
 ///
 /// `back` is the admin page to return to once the password is typed: the page itself, or for a
 /// change, the page its form is on. The change is not made again for the person.
+///
+/// It is for a route of the admin's and for no other. A typed password counts for the account
+/// the admin's door let this request in as, with the password that account had then; a route
+/// outside the admin (one in the application's `web` group, say) has passed no such door, so
+/// there nothing counts and the answer is to ask, every time: the closed side. 0.1.0 read the
+/// session alone, and passed there.
 ///
 /// ```ignore
 /// async fn rotate_keys(request: Request) -> laravel::Result<Response> {
@@ -122,13 +156,12 @@ pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) 
 ///
 /// Fails on a route without a session, which no admin route is.
 pub fn required(request: &Request, back: &str) -> laravel::Result<Option<Redirect>> {
-    let settings = settings();
-    if !settings.confirm_password || typed_lately(request).is_some() {
+    if !asks(request) {
         return Ok(None);
     }
     request.session()?.put(BACK, back);
 
-    Ok(Some(Redirect::to(settings.url("confirm"))))
+    Ok(Some(Redirect::to(settings().url("confirm"))))
 }
 
 /// `GET {admin}/confirm`: the page that asks for the password.

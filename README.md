@@ -275,6 +275,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A new record takes the field's limit.
 - **`&#133;` and the other numbered references from 128 to 159, and the ogham space mark (U+1680), are text.** A formatted text made only of those was stored as no text; a browser draws each of them, so it is stored and fills a required field.
 - **A user's id is read in its own spelling.** `/admin/users/07/edit` and a bulk action's `07` or `+7` named user 7 to 0.1.0's looser reading; they name nobody now. A value with white space round it is still that value: the framework takes the white space off before the admin reads it.
+- **`confirm::required` is for a route of the admin's.** On a page added with `routes` it works as it did. Called on a route outside the admin, where 0.1.0 read the session alone and let a password typed lately count, it now sends the person to the confirmation every time.
 
 ## Roles and capabilities
 
@@ -857,6 +858,10 @@ if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/repo
     return Ok(confirm.into_response());   // back to /admin/reports once the password is typed
 }
 ```
+
+That call is for a page added with `routes`, behind the admin's door, and for no other: on a route of the
+application's own outside the admin (in its `web` group, say) it asks for the password every time, because what a
+typed password is held against is the account the admin's door let the request in as.
 
 ## Adding a list of records
 

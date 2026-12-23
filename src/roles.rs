@@ -152,6 +152,11 @@ impl<U: AdminUser> Resource for Roles<U> {
         true
     }
 
+    /// Only a manager uses this screen's forms and actions, and is asked for a password for them.
+    fn managers_only(&self) -> bool {
+        true
+    }
+
     /// The role's name, then a tick box for each registered capability. A box is disabled when
     /// the person doesn't hold that capability: it isn't theirs to give or to take.
     async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {

@@ -526,6 +526,136 @@ async fn a_session_opened_somewhere_else_has_typed_nothing_here(app: Application
     Ok(())
 }
 
+/// Someone a screen would refuse anyway is refused before they are asked for a password, at
+/// every door that asks for one: holding a screen's capabilities is not managing users and
+/// roles, and the Users and Roles screens take their forms and changes from managers only. A
+/// password typed for a `403` is a password typed for nothing.
+#[laravel::test(app = create)]
+async fn someone_a_screen_would_refuse_is_not_asked_for_a_password_first(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let bob = account("Bob", false).await?;
+    role_with(
+        "clerk",
+        &[
+            "access_admin",
+            "list_users",
+            "create_users",
+            "edit_users",
+            "delete_users",
+            "promote_users",
+            "manage_roles",
+        ],
+    )
+    .await?;
+    let clerk = account_as("Cleo", "clerk").await?;
+    let role = role_id("clerk").await?;
+    let user_form = || user_form("Mallory", EDITOR);
+    let role_form = || vec![("values[name]", "extra".to_owned())];
+    let ticked = |id: i64| vec![("action", "delete".to_owned()), ("ids[]", id.to_string())];
+
+    // Signed in by the application's own page: neither has typed a password in the admin.
+    for (who, refused) in [(&clerk, true), (&ada, false)] {
+        let edit_user = format!("/admin/users/{}/edit", bob.id);
+        let edit_role = format!("/admin/roles/{role}/edit");
+        let answers = [
+            ("the add form", app.get("/admin/users/new").acting_as(who).await),
+            (
+                "an add",
+                app.post("/admin/users").acting_as(who).form(user_form()).await,
+            ),
+            ("the edit form", app.get(&edit_user).acting_as(who).await),
+            ("a save", app.put(&edit_user).acting_as(who).form(user_form()).await),
+            (
+                "a bulk action",
+                app.post("/admin/users/bulk").acting_as(who).form(ticked(bob.id)).await,
+            ),
+            ("the role form", app.get("/admin/roles/new").acting_as(who).await),
+            (
+                "a role added",
+                app.post("/admin/roles").acting_as(who).form(role_form()).await,
+            ),
+            ("a role's form", app.get(&edit_role).acting_as(who).await),
+            (
+                "a role saved",
+                app.put(&edit_role).acting_as(who).form(role_form()).await,
+            ),
+            (
+                "roles ticked",
+                app.post("/admin/roles/bulk").acting_as(who).form(ticked(role)).await,
+            ),
+        ];
+        for (door, answer) in answers {
+            if refused {
+                assert_eq!(answer.status(), 403, "{door}: refused, and not asked first");
+            } else {
+                // The control: a manager is asked.
+                assert_eq!(
+                    answer.header("location"),
+                    Some(CONFIRM),
+                    "{door}: a manager is asked for the password"
+                );
+            }
+        }
+    }
+    assert_eq!(Account::query().filter(Account::name.eq("Mallory")).count().await?, 0);
+
+    Ok(())
+}
+
+/// A page that asks for the password as the README shows it: once inside the admin, once in
+/// the application's own `web` group.
+async fn guarded(request: Request) -> laravel::Result<laravel::prelude::Response> {
+    use laravel::prelude::IntoResponse;
+
+    if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/guarded")? {
+        return Ok(confirm.into_response());
+    }
+
+    Ok("done".into_response())
+}
+
+fn with_guarded_pages() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.get("/guarded", guarded);
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/account/guarded", guarded);
+            });
+        })
+        .create()
+}
+
+/// `confirm::required` is for a route of the admin's, one that passed the admin's door: there
+/// a password typed lately counts. On any other route it asks every time, the closed side:
+/// what it holds a typed password against is the account the admin's door let in, and a route
+/// outside the admin has none.
+#[laravel::test(app = with_guarded_pages)]
+async fn the_password_asked_again_is_for_the_admins_own_routes(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    // Signing in was typing it: the admin's page is served.
+    app.get("/admin/guarded")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok()
+        .assert_see("done");
+    // The same session a moment later, on a page of the application's own outside the admin.
+    for _ in 0..2 {
+        app.get("/account/guarded")
+            .with_cookies_from(&session)
+            .await
+            .assert_redirect_to(CONFIRM);
+        confirm(&app, &session, PASSWORD).await.assert_redirect();
+    }
+
+    Ok(())
+}
+
 fn without_the_confirmation() -> Application {
     bare().with_env("ADMIN_CONFIRM_PASSWORD", "false").create()
 }

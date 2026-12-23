@@ -581,7 +581,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     if !resource.creatable() {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
     let fields = fields_of(&*resource, &request, None).await?;
@@ -618,7 +618,7 @@ pub async fn create(Params(slug): Params<String>, mut request: Request) -> larav
         laravel::abort!(404);
     }
     let form = settings().url(&format!("{slug}/new"));
-    if let Some(confirm) = confirm::needed(&*resource, &request, &form)? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, &form).await? {
         return Ok(confirm);
     }
     let Ok(sent) = request.parse::<Save>() else {
@@ -667,7 +667,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
     let Some(found) = resource.find(&request, &id).await? else {
@@ -716,7 +716,7 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, &edit_address(&slug, &id))? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, &edit_address(&slug, &id)).await? {
         return Ok(confirm);
     }
     // Whether the record is there, and this person's to edit, comes before anything is said

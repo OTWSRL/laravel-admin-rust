@@ -1073,6 +1073,14 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether the screen's forms and changes are for someone who manages users and roles and
+    /// for nobody else, whatever capabilities a person holds: the admin's own Users and Roles
+    /// screens. Such a person is refused before they are asked for a password.
+    #[doc(hidden)]
+    fn managers_only(&self) -> bool {
+        false
+    }
+
     /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
     /// who is looking.
     fn list(&self, request: &Request, query: &ListQuery) -> impl Future<Output = laravel::Result<Listing>> + Send;
@@ -1180,6 +1188,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn editable(&self) -> bool;
     fn confirms_password(&self) -> bool;
     fn asks_its_own_connection(&self) -> bool;
+    fn managers_only(&self) -> bool;
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
@@ -1258,6 +1267,10 @@ impl<R: Resource> AnyResource for R {
 
     fn asks_its_own_connection(&self) -> bool {
         Resource::asks_its_own_connection(self)
+    }
+
+    fn managers_only(&self) -> bool {
+        Resource::managers_only(self)
     }
 
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {

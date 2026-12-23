@@ -379,6 +379,11 @@ impl<U: AdminUser> Resource for Users<U> {
         true
     }
 
+    /// Only a manager uses this screen's forms and actions, and is asked for a password for them.
+    fn managers_only(&self) -> bool {
+        true
+    }
+
     /// One view for each role.
     async fn views(&self, request: &Request) -> laravel::Result<Vec<View>> {
         let Some(access) = Access::of(request) else {

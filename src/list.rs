@@ -312,7 +312,7 @@ pub async fn bulk(
     };
     let notice = match (refused, ids) {
         (None, Some(ids)) => {
-            if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug))? {
+            if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug)).await? {
                 return Ok(confirm);
             }
             resource.bulk(&request, &action, &ids).await?
