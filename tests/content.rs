@@ -12,7 +12,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{
     Access, Action, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, RegistersAdmin, Resource,
-    Row, Values,
+    Row, Values, kept_as_stored,
 };
 use serde_json::{Value, json};
 use spatie_permission::PermissionRegistrar;
@@ -28,6 +28,9 @@ struct Notes {
     /// A role that loses `unfiltered_html` while a save of a note waits for its rows, when one
     /// is named: the save then reads the person again, as a resource over a database does.
     taken_meanwhile: Arc<Mutex<Option<String>>>,
+    /// What the admin said of each save's body: whether it was handed on as the record held it,
+    /// for someone whose own HTML is filtered.
+    kept: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Notes {
@@ -144,6 +147,7 @@ impl Resource for Notes {
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
         };
+        self.kept.lock().unwrap().push(kept_as_stored(request, "body"));
         let mut notes = self.notes.lock().unwrap();
         notes.push((access.user_id().to_owned(), values.clone()));
 
@@ -159,6 +163,7 @@ impl Resource for Notes {
         let Some(index) = self.theirs(request, id)? else {
             return Ok(None);
         };
+        self.kept.lock().unwrap().push(kept_as_stored(request, "body"));
         let taken = self.taken_meanwhile.lock().unwrap().clone();
         if let Some(role) = taken {
             // What the README tells a resource that reads the person again inside its change.
@@ -745,6 +750,70 @@ async fn a_resource_can_ask_again_who_writes_any_html() -> laravel::Result<()> {
     app.scope(async || {
         let ada = account("Ada", true).await?;
         assert!(!Access::for_user(&ada).await?.writes_any_html().await?);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The admin tells a resource which formatted text it handed on unfiltered because it was sent
+/// back as the record held it, by someone whose own HTML is filtered. A resource that reads the
+/// record again inside its change holds that text against the row it holds there.
+#[laravel::test]
+async fn a_resource_is_told_which_text_was_kept_as_it_is_stored() -> laravel::Result<()> {
+    const WRITTEN: &str = "<p>a</p><script>steal()</script>";
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Amy", "author").await?;
+        let last = || notes.kept.lock().unwrap().last().copied();
+        let body = |index: usize| notes.notes.lock().unwrap()[index].1["body"].clone();
+
+        // Amy's own note. Her HTML is filtered: what she adds was written by the filter.
+        let amys = enter(&app, "Amy").await;
+        add(&app, &amys, "Amy's", WRITTEN, "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(body(0), "<p>a</p>steal()");
+        assert_eq!(last(), Some(false), "an add has no record to be kept from");
+        // Someone trusted with any HTML put a script into it since.
+        notes.notes.lock().unwrap()[0]
+            .1
+            .insert("body".to_owned(), WRITTEN.to_owned());
+
+        // Sent back as it is stored, it is handed on untouched, and the resource is told so.
+        let save = async |title: &str, text: &str| {
+            app.put("/admin/notes/0/edit")
+                .with_cookies_from(&amys)
+                .form(note_form(title, text, ""))
+                .await
+                .assert_redirect_to("/admin/notes/0/edit");
+        };
+        save("Amy's, renamed", WRITTEN).await;
+        assert_eq!(body(0), WRITTEN);
+        assert_eq!(last(), Some(true));
+        // Changed by her, it goes through the filter, and nothing was kept.
+        save("Amy's", "<p>b</p><script>steal()</script>").await;
+        assert_eq!(body(0), "<p>b</p>steal()");
+        assert_eq!(last(), Some(false));
+        // A text the filter wrote, sent back as it is: kept as stored, which changes nothing.
+        save("Amy's", "<p>b</p>steal()").await;
+        assert_eq!(last(), Some(true));
+
+        // Ada writes any HTML: her script, sent back as it is stored, rests on her own right
+        // and not on the record's.
+        let adas = enter(&app, "Ada").await;
+        add(&app, &adas, "Ada's", WRITTEN, "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(body(1), WRITTEN);
+        app.put("/admin/notes/1/edit")
+            .with_cookies_from(&adas)
+            .form(note_form("Ada's, renamed", WRITTEN, ""))
+            .await
+            .assert_redirect_to("/admin/notes/1/edit");
+        assert_eq!(body(1), WRITTEN);
+        assert_eq!(last(), Some(false));
 
         Ok(())
     })

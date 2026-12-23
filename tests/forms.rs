@@ -562,8 +562,18 @@ async fn a_disabled_field_is_shown_and_what_the_browser_sends_for_it_is_dropped(
             .assert_redirect_to("/admin/things/7/edit");
         let (_, values) = things.saved.lock().unwrap().last().unwrap().clone();
         assert_eq!(values["name"], "Renamed");
-        assert_eq!(values["locked"], "");
-        assert_eq!(values["frozen"], "");
+        // A disabled field is handed on under no key: not what the browser sent, and not an
+        // empty value either, which a resource that writes back what it is handed would store
+        // over what it holds.
+        assert!(!values.contains_key("locked"), "{values:?}");
+        assert!(!values.contains_key("frozen"), "{values:?}");
+        let mut record = Values::from([
+            ("name".to_owned(), "Thing 7".to_owned()),
+            ("locked".to_owned(), "as stored".to_owned()),
+        ]);
+        record.extend(values);
+        assert_eq!(record["name"], "Renamed");
+        assert_eq!(record["locked"], "as stored", "what the record held stays");
 
         Ok(())
     })

@@ -422,8 +422,8 @@ async fn a_lookups_value_is_a_plain_line_that_the_resource_says_is_a_choice() ->
         added.assert_redirect_to("/admin/tasks");
         assert_eq!(saved(&tasks), 1);
         assert_eq!(tasks.0.lock().unwrap().saved[0]["owner"], "250");
-        // A disabled lookup is shown and never read.
-        assert_eq!(tasks.0.lock().unwrap().saved[0]["reviewer"], "");
+        // A disabled lookup is shown and never read: the resource is handed nothing under its key.
+        assert!(!tasks.0.lock().unwrap().saved[0].contains_key("reviewer"));
 
         // The resource was asked about the one lookup that is read, and about nothing else.
         let asked = |tasks: &Tasks| tasks.0.lock().unwrap().asked.clone();

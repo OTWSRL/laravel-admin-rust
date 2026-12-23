@@ -383,8 +383,8 @@ pub struct Field {
     pub max: usize,
     /// A line of help shown under the field.
     pub help: Option<String>,
-    /// Shown but not changeable. The admin never reads a disabled field from the form: its
-    /// value reaches the resource empty.
+    /// Shown but not changeable. The admin never reads a disabled field from the form, and
+    /// hands the resource nothing under its key.
     pub disabled: bool,
     /// The value the add screen starts with. It reaches the page as the field's value on that
     /// screen and in no other way: a field is sent without it, so an edit screen carries
@@ -615,7 +615,8 @@ impl Field {
 
 /// The values of a record's fields, by field key. A resource receives only the fields it gave
 /// for this request, each already checked against the field's kind, and a value for every one
-/// of them. A disabled field's value is always empty.
+/// of them that is read. A disabled field is not read and has no key here: a resource writes
+/// what it is handed and leaves the rest of its record as it is.
 pub type Values = BTreeMap<String, String>;
 
 /// What is wrong with the values that were sent, by field key, in words for the person filling
@@ -644,6 +645,38 @@ pub(crate) struct Seen(pub(crate) String);
 #[must_use]
 pub fn seen(request: &Request) -> Option<&str> {
     request.extension::<Seen>().map(|seen| seen.0.as_str())
+}
+
+/// The formatted texts of this save that were handed on as the record holds them, for someone
+/// whose own HTML is filtered.
+#[derive(Debug, Clone)]
+pub(crate) struct KeptAsStored(pub(crate) Vec<String>);
+
+/// Whether the formatted text `key` of this save was handed to the resource unfiltered because
+/// it was sent back exactly as the record held it, by someone who may not write any HTML.
+///
+/// Such a text is not judged again: someone else was trusted to write it, and a save of
+/// something else on the form must not take its scripts out. So it rests on what the record held
+/// when the request arrived. A resource that reads the record again inside its change, once it
+/// holds its rows, compares the text with the row it holds there and refuses the change when
+/// they differ: between the admin's look and the resource's lock someone may have cleaned the
+/// record, and this save would put back what they took out.
+///
+/// ```ignore
+/// // Inside the transaction, with the row held:
+/// if kept_as_stored(request, "body") && held.body != values["body"] {
+///     return Ok(Some(Err(Invalid::stale())));
+/// }
+/// ```
+///
+/// It is `false` for a text the filter wrote, for a text from someone who writes any HTML
+/// ([`Access::writes_any_html`](crate::Access::writes_any_html), which such a resource asks again
+/// too), for any other kind of field, and on an add.
+#[must_use]
+pub fn kept_as_stored(request: &Request, key: &str) -> bool {
+    request
+        .extension::<KeptAsStored>()
+        .is_some_and(|kept| kept.0.iter().any(|kept| kept == key))
 }
 
 /// The most choices a [lookup](Field::lookup) sends with a form.

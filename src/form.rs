@@ -20,7 +20,8 @@ use crate::html::{bare, blank, filter_html};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Values, fingerprint, is_key, shown,
+    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, fingerprint, is_key,
+    shown,
 };
 
 /// What a form sends: its fields' values, by field key.
@@ -236,18 +237,35 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, Str
 /// `unfiltered` is whether the person saving may write any HTML into a formatted text.
 pub(crate) fn clean(
     fields: &[Field],
-    mut sent: BTreeMap<String, Option<String>>,
+    sent: BTreeMap<String, Option<String>>,
     adding: bool,
     stored: Option<&Values>,
     unfiltered: bool,
 ) -> Result<Values, Invalid> {
+    clean_noting(fields, sent, adding, stored, unfiltered).map(|(values, _)| values)
+}
+
+/// [`clean`], and beside the values the keys of the formatted texts that were handed on as the
+/// record holds them for someone whose own HTML is filtered: what [`kept_as_stored`] answers
+/// from.
+///
+/// [`kept_as_stored`]: crate::resource::kept_as_stored
+fn clean_noting(
+    fields: &[Field],
+    mut sent: BTreeMap<String, Option<String>>,
+    adding: bool,
+    stored: Option<&Values>,
+    unfiltered: bool,
+) -> Result<(Values, Vec<String>), Invalid> {
     let mut values = Values::new();
+    let mut kept = Vec::new();
     let mut invalid = Invalid::default();
     for field in fields {
         let typed = sent.remove(&field.key).flatten().unwrap_or_default();
-        // A disabled field is shown, never read: whatever the browser sent for it is dropped.
+        // A disabled field is shown, never read: whatever the browser sent for it is dropped,
+        // and the resource is handed nothing under its key. Handed an empty value, a resource
+        // that writes back what it is given would empty what it stored.
         if field.disabled {
-            values.insert(field.key.clone(), String::new());
             continue;
         }
         // Sent back as the record holds it, a formatted text is passed on untouched, like any
@@ -261,6 +279,11 @@ pub(crate) fn clean(
             && held.trim() == typed.trim()
         {
             values.insert(field.key.clone(), held.clone());
+            // Someone who writes any HTML could have typed it: only for someone who couldn't
+            // does this text rest on what the record held when the request arrived.
+            if !unfiltered {
+                kept.push(field.key.clone());
+            }
             continue;
         }
         let value = match field.kind {
@@ -302,7 +325,11 @@ pub(crate) fn clean(
         values.insert(field.key.clone(), value);
     }
 
-    if invalid.0.is_empty() { Ok(values) } else { Err(invalid) }
+    if invalid.0.is_empty() {
+        Ok((values, kept))
+    } else {
+        Err(invalid)
+    }
 }
 
 /// A lookup's value that its resource doesn't say is this person's to choose, as the form's
@@ -325,7 +352,7 @@ async fn not_a_choice(
         if !matches!(field.kind, FieldKind::Lookup(_)) {
             continue;
         }
-        // A disabled field's value arrives empty, whatever was sent: there is nothing to ask.
+        // A disabled field is handed on under no key, whatever was sent: there is nothing to ask.
         let Some(value) = values.get(&field.key).filter(|value| !value.is_empty()) else {
             continue;
         };
@@ -617,14 +644,14 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         return changed_since(&request, &noun, form);
     }
     let unfiltered = unfiltered(&request, &fields).await?;
-    let values = match clean(
+    let (values, kept) = match clean_noting(
         &fields,
         sent.values.unwrap_or_default(),
         false,
         Some(&found),
         unfiltered,
     ) {
-        Ok(values) => values,
+        Ok(cleaned) => cleaned,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
     if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
@@ -633,6 +660,9 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     // Handed on, for a resource that looks again once it holds its own lock.
     if let Some(seen) = seen {
         request.extensions_mut().insert(Seen(seen));
+    }
+    if !kept.is_empty() {
+        request.extensions_mut().insert(KeptAsStored(kept));
     }
     match contained(resource.update(&request, &id, &values).await)? {
         Ok(Some(Ok(()))) => {}
@@ -1200,8 +1230,9 @@ mod tests {
         ];
         let values = clean(&fields, sent([("name", "Mallory"), ("on", "1")]), false, None, false).unwrap();
 
-        assert_eq!(values["name"], "");
-        assert_eq!(values["on"], "");
+        // Under no key at all: a resource that writes back what it is handed has nothing to
+        // write over what it stored.
+        assert!(values.is_empty(), "{values:?}");
     }
 
     #[test]

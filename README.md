@@ -255,6 +255,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
+- **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 
 ## Roles and capabilities
@@ -907,7 +908,7 @@ async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Resul
 
 Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checkbox`, `date_time` and `rich_text`. `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
-marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
+marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
 of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
 too: it starts with a letter or digit, and its host ends in a name), text holds none of the characters that
@@ -1061,6 +1062,19 @@ Who may save what follows WordPress:
   let now = Access::for_user(&user).await?;
   if was && !now.writes_any_html().await? {
       laravel::abort!(403);
+  }
+  ```
+- **A text sent back as the record holds it is handed on untouched**, whoever saves, so that a save of
+  something else on the form doesn't take the scripts out of a text someone else was trusted to write. For
+  someone whose own HTML is filtered, such a text rests on what the record held when the request arrived, and
+  `kept_as_stored(request, "body")` says so. A resource that reads the record again inside its change compares
+  that text with the row it holds there and answers `Invalid::stale()` when they differ: someone may have cleaned
+  the record while the change waited, and this save would put back what they took out.
+
+  ```rust
+  // Inside the transaction, with the row held:
+  if kept_as_stored(request, "body") && held.body != values["body"] {
+      return Ok(Some(Err(Invalid::stale())));
   }
   ```
 - An application installed before this capability existed gets it at its next `admin:install`. Until then nobody
