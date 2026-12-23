@@ -6,7 +6,6 @@ use std::marker::PhantomData;
 use laravel::db::{self, Builder};
 use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
-use serde_json::Value;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
 use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
@@ -47,12 +46,11 @@ const COLUMNS: [(UserColumn, &str, &str); 2] = [
     (UserColumn::Email, "email", "Email"),
 ];
 
-/// The key that the text `id` stands for, when it is one: a number for a numeric key, or the
-/// text itself for a key such as a UUID.
+/// The key that the text `id` is the spelling of, when it is one. A user's key is an integer, and
+/// only the digits it is written with stand for it: `07`, `+7` and ` 7` are nobody's key, where a
+/// looser reading would make each of them user `7`'s.
 pub(crate) fn key<U: AdminUser>(id: &str) -> Option<U::Key> {
-    serde_json::from_str(id)
-        .ok()
-        .or_else(|| serde_json::from_value(Value::String(id.to_owned())).ok())
+    <U::Key as crate::user::IntegerKey>::spelled(id)
 }
 
 /// A user with the roles they have and the capabilities given to them directly.

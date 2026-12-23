@@ -111,8 +111,10 @@ The Users screen relies on three things in the application:
 - Laravel's session guard, which signs each session with the user's password hash: a new password ends that user's
   sessions.
 
-The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key: Spatie's
-own tables keep a user's key as a number.
+The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key (`i16`,
+`i32`, `i64`, `u16`, `u32` or `u64`): Spatie's own tables keep a user's key as a number. A model whose key is text,
+a UUID or a ULID is refused when the application is compiled ("the admin needs a user model whose key is an
+integer"): a text key that reads as another user's number, `07` for `7`, would hold that user's roles.
 
 Register the provider in `src/app.rs`. It brings Spatie's provider along; an application that already adds
 `spatie_permission::service_provider::<User, Role>()` keeps doing so, and it runs once.

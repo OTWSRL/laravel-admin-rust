@@ -39,10 +39,119 @@ pub struct UserChanges {
     pub password: Option<Password>,
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A whole number that is a user's key: `i16`, `i32`, `i64`, `u16`, `u32` or `u64`, the integer
+/// keys the framework's models have. Nothing else can be one.
+///
+/// Spatie's tables keep a user's key as a number, and a key is written as text on its way
+/// there: in the session, in an address, in the page's data. A key that is text of the
+/// application's own making has spellings that read as someone else's number, `07` and `+7` for
+/// the user `7`, and would hold that user's roles. So the admin takes no such user type: an
+/// application whose users have a text key, a UUID or a ULID does not compile with it.
+#[diagnostic::on_unimplemented(
+    message = "the admin needs a user model whose key is an integer, and `{Self}` isn't one",
+    note = "Spatie's tables keep a user's key as a number: a text key that reads as another user's number would hold that user's roles"
+)]
+pub trait IntegerKey: sealed::Sealed + ToString + std::str::FromStr + Send + Sync + 'static {
+    /// The key that `text` is the spelling of: the digits the number is written with, and
+    /// nothing else. `7` is one; `07`, `+7`, ` 7` and `7.0` are nobody's key.
+    #[must_use]
+    fn spelled(text: &str) -> Option<Self> {
+        let key: Self = text.parse().ok()?;
+
+        (key.to_string() == text).then_some(key)
+    }
+}
+
+macro_rules! integer_keys {
+    ($($key:ty),*) => { $(
+        impl sealed::Sealed for $key {}
+        impl IntegerKey for $key {}
+    )* };
+}
+
+integer_keys!(i16, i32, i64, u16, u32, u64);
+
 /// The application's user model, as the admin sees it.
 ///
 /// What a user may do is not asked here: it comes from the roles and permissions Spatie holds
-/// for them. Spatie's own tables keep a user's key as a number, so the key must be an integer.
+/// for them. Spatie's own tables keep a user's key as a number, so the key must be an integer
+/// ([`IntegerKey`]): a model with any other key is refused when the application is compiled.
+/// This model, with a number for its key, is one the admin takes:
+///
+/// ```
+/// use laravel::auth::{Authenticatable, RememberToken};
+/// use laravel::hash::PasswordHash;
+/// use laravel::model::model;
+///
+/// #[model]
+/// #[derive(Authenticatable)]
+/// pub struct User {
+///     pub id: i64,
+///     pub name: String,
+///     pub email: String,
+///     #[serde(skip)]
+///     pub password: PasswordHash,
+///     #[serde(skip)]
+///     pub remember_token: Option<RememberToken>,
+/// }
+/// // … and `impl AdminUser for User`, as below.
+/// # use laravel::db::Builder;
+/// # use laravel::model::{create, update};
+/// # use otwdesign_admin::{AdminUser, NewUser, UserChanges};
+/// # impl AdminUser for User {
+/// #     fn admin_name(&self) -> String { self.name.clone() }
+/// #     fn admin_email(&self) -> String { self.email.clone() }
+/// #     fn admin_users() -> Builder<Self> { Self::query() }
+/// #     async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+/// #         create!(User { name: new.name, email: new.email, password: new.password }).await
+/// #     }
+/// #     async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+/// #         update!(self { name: changes.name, email: changes.email }).await
+/// #     }
+/// #     async fn admin_delete(self) -> laravel::Result<()> { self.delete().await }
+/// # }
+/// ```
+///
+/// The same model with text for its key, which gives each new user a key of its own making, is
+/// not:
+///
+/// ```compile_fail
+/// use laravel::auth::{Authenticatable, RememberToken};
+/// use laravel::hash::PasswordHash;
+/// use laravel::model::model;
+///
+/// #[model]
+/// #[derive(Authenticatable)]
+/// pub struct User {
+///     pub id: String,
+///     pub name: String,
+///     pub email: String,
+///     #[serde(skip)]
+///     pub password: PasswordHash,
+///     #[serde(skip)]
+///     pub remember_token: Option<RememberToken>,
+/// }
+/// // … and `impl AdminUser for User`, as below.
+/// # use laravel::db::Builder;
+/// # use laravel::model::{create, update};
+/// # use otwdesign_admin::{AdminUser, NewUser, UserChanges};
+/// # impl AdminUser for User {
+/// #     fn admin_name(&self) -> String { self.name.clone() }
+/// #     fn admin_email(&self) -> String { self.email.clone() }
+/// #     fn admin_users() -> Builder<Self> { Self::query() }
+/// #     async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+/// #         create!(User { id: new.email.clone(), name: new.name, email: new.email, password: new.password }).await
+/// #     }
+/// #     async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+/// #         update!(self { name: changes.name, email: changes.email }).await
+/// #     }
+/// #     async fn admin_delete(self) -> laravel::Result<()> { self.delete().await }
+/// # }
+/// ```
 ///
 /// ```ignore
 /// impl AdminUser for User {
@@ -75,7 +184,7 @@ pub struct UserChanges {
 ///     }
 /// }
 /// ```
-pub trait AdminUser: Authenticatable<Id: ToString> + Model + Send + Sync + 'static {
+pub trait AdminUser: Authenticatable<Id: IntegerKey> + Model<Key: IntegerKey> + Send + Sync + 'static {
     /// The name the admin shows for this user.
     fn admin_name(&self) -> String;
 
@@ -191,4 +300,43 @@ macro_rules! admin_user {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IntegerKey;
+
+    #[test]
+    fn a_key_has_one_spelling() {
+        assert_eq!(i64::spelled("7"), Some(7));
+        assert_eq!(i64::spelled("0"), Some(0));
+        assert_eq!(i64::spelled("-7"), Some(-7));
+        assert_eq!(u32::spelled("4294967295"), Some(u32::MAX));
+        assert_eq!(i64::spelled("9223372036854775807"), Some(i64::MAX));
+        for other in [
+            "07",
+            "+7",
+            " 7",
+            "7 ",
+            "7\n",
+            "\t7",
+            "7.0",
+            "7e0",
+            "0x7",
+            "-0",
+            "00",
+            "",
+            "-",
+            "+",
+            "abc",
+            "７",
+            "9223372036854775808",
+            "1_0",
+        ] {
+            assert_eq!(i64::spelled(other), None, "{other:?}");
+        }
+        assert_eq!(u16::spelled("-1"), None);
+        assert_eq!(u16::spelled("65536"), None);
+        assert_eq!(i16::spelled("32768"), None);
+    }
 }

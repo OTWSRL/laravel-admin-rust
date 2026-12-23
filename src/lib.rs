@@ -51,7 +51,7 @@ pub use resource::{
     Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS,
     MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Sort, Values, View, fingerprint, searched, seen, shown,
 };
-pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
+pub use user::{AdminUser, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
 #[doc(hidden)]

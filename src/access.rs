@@ -135,13 +135,27 @@ async fn exact_names(subject: &Subject, held: &BTreeSet<String>) -> laravel::Res
     Ok(if respelled { BTreeSet::new() } else { registered })
 }
 
+/// The key Spatie keeps a user under, when `id` is that key's own spelling.
+///
+/// Spatie reads the key out of text, and its reading takes `07` and `+7` for `7`. Only the
+/// digits a number is written with are someone's key: any other text holds nothing, whoever's
+/// number it reads as. [`AdminUser`]'s key is an integer, so a user's own id always is its own
+/// spelling; this is for a subject that came some other way.
+fn key_spelled(id: &str) -> Option<<Role as RoleModel>::ModelKey> {
+    let key = <Role as RoleModel>::ModelKey::parse(id).ok()?;
+
+    (key.to_string() == id).then_some(key)
+}
+
 /// The name of every permission `subject` holds, directly or through a role, in one query.
 ///
 /// Spatie's `get_all_permissions` gives the same names in six. This reads the same rows of
 /// Spatie's tables, named by Spatie's own models, and a test holds the two answers together.
 /// It is used only where [`grants_decide`] says names are the whole answer.
 pub(crate) async fn held(subject: &Subject) -> laravel::Result<BTreeSet<String>> {
-    let key = <Role as RoleModel>::ModelKey::parse(&subject.id)?;
+    let Some(key) = key_spelled(&subject.id) else {
+        return Ok(BTreeSet::new());
+    };
     let theirs = |table: &'static str| {
         db::table(table).filter(col("model_type").eq(subject.model_type.clone()) & col(Role::MODEL_MORPH_KEY).eq(key))
     };
@@ -597,6 +611,15 @@ mod tests {
     use spatie_permission::PermissionConfig;
 
     use super::*;
+
+    #[test]
+    fn only_a_keys_own_spelling_holds_what_the_key_holds() {
+        assert_eq!(key_spelled("7"), Some(7));
+        // Spatie's own reading takes the first two of these for user 7.
+        for other in ["07", "+7", " 7", "7 ", "7.0", "", "abc", "７"] {
+            assert_eq!(key_spelled(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn a_registrar_without_a_callback_is_answered_from_grants() {
