@@ -156,6 +156,16 @@ async fn a_change_sent_to_another_spelling_is_not_made() -> laravel::Result<()> 
         ] {
             assert_eq!(answer.status().as_u16(), 404);
         }
+        // Two answers are the framework's own, made before anything of the admin's runs, and it
+        // takes the address with a slash for the address: a method the address isn't served
+        // by, and `OPTIONS`. They are what they are without the slash, and change nothing.
+        for path in ["/admin/users", "/admin/users/"] {
+            let refused = app.delete(path).with_cookies_from(&adas).await;
+            assert_eq!(refused.status().as_u16(), 405, "DELETE {path}");
+            let asked = app.request(laravel::http::Method::OPTIONS, path).await;
+            assert_eq!(asked.status().as_u16(), 200, "OPTIONS {path}");
+            assert!(asked.headers().get("allow").is_some(), "OPTIONS {path}");
+        }
         assert_eq!(Account::query().count().await?, before, "nobody was added or deleted");
         assert_eq!(named("Ada").await?.name, "Ada");
         // Still signed in: the sign-out sent to another spelling ended nothing.

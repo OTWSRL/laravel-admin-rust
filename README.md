@@ -261,7 +261,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
 - **A change with a body over 64 kB from someone who is not signed in is answered `413`.** 0.1.0 read it and sent them to sign in. It matters to someone whose session ended while they wrote a long text: the save is refused by its length.
 - **Signing out is answered in front of the middleware an application gives the admin.** In 0.1.0 `POST {admin}/logout` passed through it like every other admin route, so someone it refused could not sign out there.
-- **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and anything else sent there, a form among them, is answered `404`.
+- **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and a form or any other change the admin serves at the address is answered `404` when it is sent there. Two answers stay the framework's own at such an address, as they are at the address without the slash, because it makes them before anything of the admin's runs: `405` for a method the address isn't served by (`DELETE /admin/users/`), and `200` with the list of methods for `OPTIONS`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 
@@ -566,7 +566,8 @@ the same. A copy of the cookie made before signing out then stays signed in, and
 minutes it also counts as having typed the password that the Users and Roles screens ask for: until those run
 out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the
 session it is done from;
-a user's other sessions end when their password changes. The framework starts a session for every visitor, so a
+a user's other sessions end when their password changes, and when the framework makes their stored hash again
+(see "Sign-in"). The framework starts a session for every visitor, so a
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 
 **The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
@@ -579,7 +580,10 @@ providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSeco
 
 It runs on every admin route but one, the sign-in page included, once the session has started, and it guards the
 admin's pages and nothing else. The one is signing out (`POST {admin}/logout`), which is answered in front of it:
-whoever the rule turns away can still end the session it turns away. It is not a rule about who may sign in. The admin's own sign-in page opens the
+whoever the rule turns away can still end the session it turns away. Signing out runs with none of what the
+application gave the admin, a middleware that sets something up included: one that chooses a tenant's database,
+or signs a request in by a guard of its own, has not run when the session is ended, and the framework's sign-out
+works on the session's own user and the default connection. It is not a rule about who may sign in. The admin's own sign-in page opens the
 session of the whole site once the password is right: a middleware that then refuses the account every admin
 page does so in a session that is already open, and the application's own pages take that session. So an
 application that has a sign-in of its own, a second factor, or accounts that must not sign in sets
@@ -617,7 +621,10 @@ than the site has now, as soon as the password is right, whoever the account is.
 the hasher is changed, the first right password typed for an account that may not enter takes one hash longer
 to refuse than a wrong one, and rewrites that account's stored hash: within its five tries, someone timing the
 answers can tell that first right password from a wrong one. The framework gives a package no way to check a
-password without that. A sign-in that is refused, and a password asked for again that is, come back to their own page with what
+password without that. And a hash made again is a changed password to the framework's sessions: after the
+hashing settings change, a person's next sign-in, anywhere on the site, ends the sessions they had open in other
+browsers, once (seen: signed in at one browser at cost 4, the site started again at cost 5, signed in at a second:
+the first was a guest at its next request). A sign-in that is refused, and a password asked for again that is, come back to their own page with what
 was wrong, wherever the request says it came from and whatever page the session saw last; so does a form the admin can't read, at every address it
 serves, on the page that form belongs to. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
 with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
@@ -738,7 +745,8 @@ and by which methods. For the admin's own addresses that is what this crate's so
 one name under the path is answered as a list's address is, whether or not there is such a list. A page an
 application added with `routes`, by a method the admin doesn't use on that shape, shows in those lists too. The
 admin adds no routes of its own for `OPTIONS` or the other methods: they would take those addresses from an
-application that serves pages of its own there.
+application that serves pages of its own there. The framework takes an address with a slash after it for the
+address, so it gives these two answers there too, where the admin itself serves nothing (see "Sign-in").
 One more answer is the framework's own, and it does carry the admin's headers: a body that doesn't parse as what
 its content type says, such as `{"action":` sent as JSON, is answered `400` before any handler of the admin's is
 given the request. Signed in, that is every such body. For a guest it is every request the forgery check has to
