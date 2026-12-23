@@ -1004,7 +1004,10 @@ Who may save what follows WordPress:
   it: `li` right inside its own `ul` or `ol`, `dt` and `dd` right inside its own `dl`, `tr` right inside its own
   `table`, `thead`, `tbody` or `tfoot`, `th` and `td` right inside its own `tr`, and `caption`, `thead`, `tbody`
   and `tfoot` right inside its own `table`. Anywhere else the tag is left out and its text stays: what was sent to
-  add items to a page's list, or cells and rows to its table, by writing them bare, adds none. Right inside a
+  add items to a page's list, or cells and rows to its table, by writing them bare, adds none. For someone who
+  typed items with no list round them it means their texts are stored run together, with nothing put between
+  them: `<li>one</li><li>two</li>` is stored as `onetwo` (0.1.0 kept the two items). Put the list round them,
+  `<ul><li>one</li><li>two</li></ul>`, as the editor's list button does. Right inside a
   table, a section or a row nothing but such a part is kept, a second `table` included; inside a cell or a caption
   anything is again.
 - **What a browser would end by itself, the filter ends first.** A browser ends an item where the next item
