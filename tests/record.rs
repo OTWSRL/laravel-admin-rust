@@ -51,23 +51,36 @@ async fn cut_after<F: Future>(waits: usize, request: F) -> Option<F::Output> {
     .await
 }
 
-/// Gives a change that is on its way the time to end, and says whether its line was logged.
+/// Waits for a change that is on its way to end, and says whether it was made and how often its
+/// line was logged. A change that a cut request began goes on as a task of its own, its line
+/// with it; the admin says how many such changes are on their way, so nothing here guesses how
+/// long one takes on a busy machine.
 async fn line_after(what: &str, changed: impl AsyncFn() -> laravel::Result<bool>) -> laravel::Result<(bool, usize)> {
-    let mut lines = 0;
-    for _ in 0..60 {
+    let admin = laravel::resolve::<otwdesign_admin::Admin>().await?;
+    for _ in 0..12_000 {
         laravel::task::sleep(5.milliseconds()).await;
-        lines += logged(what).len();
-        if lines > 0 {
+        if admin.changes_on_their_way() == 0 {
             break;
         }
     }
+    assert_eq!(
+        admin.changes_on_their_way(),
+        0,
+        "a change was still on its way after a minute"
+    );
 
-    Ok((changed().await?, lines))
+    Ok((changed().await?, logged(what).len()))
 }
 
 /// A client that leaves: the save is cut after one wait, after two, and so on until one is let
 /// through. Wherever it was cut, the change was made and logged, or not made at all. Returns how
 /// many saves were made and how many were cut.
+///
+/// How many waits a save needs is not the same twice on a busy machine, so that walk can step
+/// from a cut that came before the change began straight to a save that was answered, and never
+/// cut one in between, which is the cut that matters. So once a save was answered, a few more
+/// are cut around the wait at which it was, until one that was cut was made all the same. Each
+/// save has a name of its own, the tag and a number below [`SPARE`].
 async fn cut_everywhere(
     what: &str,
     tag: &str,
@@ -75,9 +88,10 @@ async fn cut_everywhere(
     holds: impl AsyncFn(String) -> laravel::Result<bool>,
 ) -> laravel::Result<(usize, usize)> {
     let (mut made, mut left) = (0, 0);
-    for waits in 0..400 {
+    let mut number = 0;
+    let mut cut = async |waits: usize, number: usize| -> laravel::Result<(bool, bool)> {
         // A name no other save here gives, so that it says this save was made.
-        let name = format!("{tag}-{waits}");
+        let name = format!("{tag}-{number}");
         let answered = cut_after(waits, send(name.clone()).into_future()).await.is_some();
         let (changed, lines) = line_after(what, async || holds(name.clone()).await).await?;
         assert_eq!(
@@ -85,14 +99,37 @@ async fn cut_everywhere(
             lines,
             "cut after {waits} waits: changed {changed}, logged {lines} times ({what})"
         );
+        if answered {
+            assert!(changed, "a save that was answered was made");
+        }
+
+        Ok((answered, changed))
+    };
+    let mut answered_after = None;
+    for waits in 0..SPARE - 10 {
+        let (answered, changed) = cut(waits, number).await?;
+        number += 1;
         made += usize::from(changed);
         left += usize::from(!answered);
         if answered {
-            assert!(changed, "a save that was answered was made");
-            return Ok((made, left));
+            answered_after = Some(waits);
+            break;
         }
     }
-    panic!("the save was never answered ({what})");
+    let Some(answered_after) = answered_after else {
+        panic!("the save was never answered ({what})");
+    };
+    let mut around = [1, 2, 0, 3].into_iter().cycle();
+    while made < 2 && number < SPARE {
+        let waits = answered_after.saturating_sub(around.next().unwrap_or(1));
+        let (answered, changed) = cut(waits, number).await?;
+        number += 1;
+        // Only a save that was cut and made all the same is what was looked for.
+        made += usize::from(changed && !answered);
+        left += usize::from(!answered);
+    }
+
+    Ok((made, left))
 }
 
 /// How many users and roles are made to be deleted, one for each cut of a deletion.

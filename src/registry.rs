@@ -123,6 +123,18 @@ impl Admin {
         &self.rooms
     }
 
+    /// How many changes to users, roles and people's own profiles are on their way now. A
+    /// change goes on after its client has left, so a test that cuts a request waits for this
+    /// to be nothing before it looks at what was changed and logged.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn changes_on_their_way(&self) -> usize {
+        let rooms = Rooms::default();
+        let free = self.rooms.managers.available_permits() + self.rooms.own.available_permits();
+
+        (rooms.managers.available_permits() + rooms.own.available_permits()).saturating_sub(free)
+    }
+
     /// Adds an item to the menu. `path` is inside the admin, such as `users`.
     pub fn menu(&mut self, label: impl Into<String>, path: impl Into<String>) -> &mut MenuItem {
         self.menu.push(MenuItem {
