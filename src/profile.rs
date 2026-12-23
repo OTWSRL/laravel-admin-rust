@@ -181,7 +181,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     }
 
     let actor = me.auth_id().to_string();
-    let saved = to_the_end(Room::Own, async move {
+    let saved = to_the_end(Room::Own(actor.clone()), async move {
         let saved = db::transaction(async |_| {
             // The account as it is now, among the users the admin edits, and held: a manager's
             // change to the same account, on the Users screen, comes before this or after it, each

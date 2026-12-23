@@ -237,7 +237,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         };
         let name = values.get("name").cloned().unwrap_or_default();
         let values = values.clone();
-        let created = to_the_end(Room::Managers, async move {
+        let created = to_the_end(Room::Managers(access.clone()), async move {
             let values = &values;
             let created = db::transaction(async |_| {
                 lock_management().await?;
@@ -293,7 +293,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         let fields = Resource::fields(self, request, Some(id)).await?;
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // The role, the other roles and the person asking are read behind the lock.
-        let saved = to_the_end(Room::Managers, async move {
+        let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
             let saved = db::transaction(async |_| {
                 lock_management().await?;
@@ -393,7 +393,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         };
         let ids = ids.to_vec();
         // Whether a role is still in use is asked behind the lock that giving a role takes too.
-        let (gone, kept) = to_the_end(Room::Managers, async move {
+        let (gone, kept) = to_the_end(Room::Managers(access.clone()), async move {
             let (actor, gone, kept) = db::transaction(async |_| {
                 lock_management().await?;
                 let (actor, now) = manager_now::<U>(&access).await?;

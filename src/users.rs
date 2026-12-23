@@ -494,7 +494,7 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         // Everything that decides is read here, behind the lock, and nowhere before it.
-        let outcome = to_the_end(Room::Managers, async move {
+        let outcome = to_the_end(Room::Managers(access.clone()), async move {
             let outcome = db::transaction(async |_| {
                 lock_management().await?;
                 let (actor, now) = manager_now::<U>(&access).await?;
@@ -584,7 +584,7 @@ impl<U: AdminUser> Resource for Users<U> {
             email,
             password,
         };
-        let created = to_the_end(Room::Managers, async move {
+        let created = to_the_end(Room::Managers(access.clone()), async move {
             let role = role.as_deref();
             let created = db::transaction(async |_| {
                 lock_management().await?;
@@ -637,7 +637,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
-        let saved = to_the_end(Room::Managers, async move {
+        let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
             let saved = db::transaction(async |_| {
                 lock_management().await?;

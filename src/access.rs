@@ -1,6 +1,6 @@
 //! What the signed-in user may do, asked of Spatie once for each request.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,6 +10,7 @@ use laravel::db::{self, col};
 use laravel::http::{Middleware, Next};
 use laravel::model::Model;
 use laravel::prelude::*;
+use laravel::time::ToSpan;
 use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
@@ -17,6 +18,7 @@ use spatie_permission::{
 use crate::capability::ADMINISTRATOR;
 use crate::roles::{self, Known};
 use crate::user::AdminUser;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -301,10 +303,12 @@ impl Access {
 ///
 /// A change holds a database connection for as long as it runs, and it runs for as long as the
 /// database makes it wait for a lock. So only a few are let run at once: three changes to
-/// users and roles, two saves of people's own profiles. One that finds no room is
-/// answered `503` at once and has changed nothing. However long a lock is held, by the admin
-/// or by something outside it, the changes waiting for it never hold more than these few of
-/// the application's connections, and the rest of the application goes on being served.
+/// users and roles, two saves of people's own profiles. However long a lock is held, by the
+/// admin or by something outside it, the changes waiting for it never hold more than these few
+/// of the application's connections, and the rest of the application goes on being served.
+///
+/// Who may take one of those places is asked before it is taken, each kind in its own way: see
+/// [`Room`].
 pub(crate) async fn to_the_end<T, F>(room: Room, change: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
@@ -312,17 +316,46 @@ where
 {
     let admin = laravel::resolve::<crate::registry::Admin>().await?;
     let rooms = admin.rooms();
-    let room = match room {
-        Room::Managers => rooms.managers.clone(),
-        Room::Own => rooms.own.clone(),
+    let held = match room {
+        Room::Managers(access) => {
+            // Asked of what the request already carries, before anything is taken. Taken first,
+            // a place would be held by everyone the look behind the lock then refuses, for as
+            // long as they wait for that lock: someone who may reach a screen and doesn't
+            // manage could keep every place, and every manager out.
+            if !access.manages().await? {
+                laravel::abort!(403);
+            }
+            let Ok(place) = Arc::clone(&rooms.managers).try_acquire_owned() else {
+                laravel::abort!(503);
+            };
+
+            Held {
+                _place: place,
+                _turn: None,
+            }
+        }
+        Room::Own(person) => {
+            let waited = laravel::task::timeout(OWN_WAIT.seconds(), async {
+                let turn = rooms.turns.take(&person).await;
+                let place = Arc::clone(&rooms.own).acquire_owned().await;
+
+                (turn, place)
+            })
+            .await;
+            let Ok((Some(turn), Ok(place))) = waited else {
+                laravel::abort!(503);
+            };
+
+            Held {
+                _place: place,
+                _turn: Some(turn),
+            }
+        }
     };
-    let Ok(place) = room.try_acquire_owned() else {
-        laravel::abort!(503);
-    };
-    // The place goes with the task, and is given back when the change has ended, not when the
-    // request that asked for it has.
+    // What is held goes with the task, and is given back when the change has ended, not when
+    // the request that asked for it has.
     let change = async move {
-        let _place = place;
+        let _held = held;
         change.await
     };
     match laravel::task::spawn(change).await {
@@ -333,13 +366,100 @@ where
     }
 }
 
-/// Which of the two kinds of change is asking for a place.
-#[derive(Debug, Clone, Copy)]
+/// How long a save of someone's own profile waits for its turn and for a place, in seconds,
+/// before it is answered `503`. It holds no database connection while it waits.
+const OWN_WAIT: i64 = 5;
+
+/// What a change holds while it is on its way.
+struct Held {
+    _place: OwnedSemaphorePermit,
+    _turn: Option<Turn>,
+}
+
+/// Which of the two kinds of change is asking for a place, and for whom.
+#[derive(Debug, Clone)]
 pub(crate) enum Room {
-    /// A change to users or roles.
-    Managers,
-    /// A person's save of their own profile.
-    Own,
+    /// A change to users or roles, for the person this request was let in as. Only someone who
+    /// manages takes a place, and one that finds none is answered `503` at once: these changes
+    /// go one after another behind one lock, so more of them waiting is a longer queue for a
+    /// lock and nothing else.
+    Managers(Access),
+    /// A person's save of their own profile, named by their id. Anyone who may enter the admin
+    /// sends these, so nobody gets more than their share: one person's saves go one after
+    /// another, and only the one whose turn it is stands in line for a place. A save waits for
+    /// both in the order it arrived, for a few seconds at most. So however many connections one
+    /// account sends on, it is one in the line, and everyone else's save comes after one of
+    /// theirs and not after all of them.
+    Own(String),
+}
+
+/// Whose saves of their own profile are on their way or waiting: a line for each such person,
+/// kept only while someone stands in it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Turns(Arc<Mutex<HashMap<String, Arc<Semaphore>>>>);
+
+impl Turns {
+    /// Waits for `person`'s turn, behind the saves of theirs that arrived before. `None` is
+    /// never the answer while the admin runs: a line is closed by nobody.
+    async fn take(&self, person: &str) -> Option<Turn> {
+        let line = {
+            let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                lines
+                    .entry(person.to_owned())
+                    .or_insert_with(|| Arc::new(Semaphore::new(1))),
+            )
+        };
+        // Made before the wait, so that a client who leaves while waiting leaves the line too.
+        let standing = Standing {
+            turns: self.clone(),
+            person: person.to_owned(),
+            line: Arc::clone(&line),
+        };
+        let first = line.acquire_owned().await.ok()?;
+
+        Some(Turn {
+            _first: first,
+            _standing: standing,
+        })
+    }
+
+    /// How many people have a line now.
+    #[cfg(test)]
+    fn lines(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+}
+
+/// A person's turn. Its fields are given back in this order: the turn first, to whoever of
+/// theirs is next, and then the place in the line.
+struct Turn {
+    _first: OwnedSemaphorePermit,
+    _standing: Standing,
+}
+
+/// A place in a person's line, waiting or at its head.
+struct Standing {
+    turns: Turns,
+    person: String,
+    line: Arc<Semaphore>,
+}
+
+impl Drop for Standing {
+    /// Takes the line away when this was the last one standing in it, so that the lines kept
+    /// are those of the saves on their way and no more.
+    fn drop(&mut self) {
+        let mut lines = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The table holds the line once and this holds it once. Anyone else standing in it, or
+        // waiting to, holds it too, and joined under the lock held here.
+        if Arc::strong_count(&self.line) <= 2
+            && lines
+                .get(&self.person)
+                .is_some_and(|kept| Arc::ptr_eq(kept, &self.line))
+        {
+            lines.remove(&self.person);
+        }
+    }
 }
 
 /// A number that is the same while a user's stored password is the same, and changes when it
@@ -481,5 +601,92 @@ mod tests {
         .unwrap()
         .before(|_| async { Ok(None) });
         assert!(!grants_decide(&named));
+    }
+
+    /// Whether `person` gets a turn within a moment.
+    async fn in_a_moment(turns: &Turns, person: &str) -> Option<Turn> {
+        laravel::task::timeout(50.milliseconds(), turns.take(person))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[laravel::test]
+    async fn one_persons_saves_take_turns_and_nobody_waits_for_someone_elses() {
+        let turns = Turns::default();
+        let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
+        assert!(
+            in_a_moment(&turns, "7").await.is_none(),
+            "the same person's next save waits"
+        );
+        // Someone else's save is not behind it.
+        let other = in_a_moment(&turns, "8")
+            .await
+            .expect("another person's line is their own");
+        assert_eq!(turns.lines(), 2);
+        drop(first);
+        let next = in_a_moment(&turns, "7").await.expect("the turn was given back");
+        drop((next, other));
+        assert_eq!(turns.lines(), 0, "no line is kept for nobody");
+    }
+
+    #[laravel::test]
+    async fn a_save_that_leaves_while_it_waits_leaves_the_line() {
+        let turns = Turns::default();
+        let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
+        for _ in 0..3 {
+            // Each waits, is given up on, and is gone: the wait is dropped where it stands, as a
+            // handler is when its client leaves.
+            assert!(in_a_moment(&turns, "7").await.is_none());
+        }
+        assert_eq!(turns.lines(), 1, "the one whose turn it is still stands there");
+        drop(first);
+        assert_eq!(turns.lines(), 0);
+        // And the line it left is not one the next save is stuck behind.
+        assert!(in_a_moment(&turns, "7").await.is_some());
+    }
+
+    #[laravel::test]
+    async fn a_save_that_panics_gives_its_turn_back() {
+        let turns = Turns::default();
+        let turn = in_a_moment(&turns, "7").await.expect("nobody was before it");
+        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _turn = turn;
+            panic!("a change that fell over");
+        }));
+        assert!(fell.is_err());
+        assert_eq!(turns.lines(), 0);
+        assert!(in_a_moment(&turns, "7").await.is_some());
+    }
+
+    #[laravel::test]
+    async fn the_turns_go_in_the_order_the_saves_arrived() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let turns = Turns::default();
+        let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
+        let mut waiting: Vec<Pin<Box<dyn Future<Output = Option<Turn>>>>> = Vec::new();
+        for _ in 0..5 {
+            let turns = turns.clone();
+            waiting.push(Box::pin(async move { turns.take("7").await }));
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        for save in &mut waiting {
+            assert!(save.as_mut().poll(&mut context).is_pending(), "each joins the line");
+        }
+        drop(first);
+        for next in 0..5 {
+            // The later ones are asked first, and none of them is let in ahead of an earlier one.
+            for later in (next + 1..5).rev() {
+                assert!(waiting[later].as_mut().poll(&mut context).is_pending());
+            }
+            let Poll::Ready(turn) = waiting[next].as_mut().poll(&mut context) else {
+                panic!("save {next} was next and did not get its turn");
+            };
+            assert!(turn.is_some());
+        }
+        drop(waiting);
+        assert_eq!(turns.lines(), 0);
     }
 }

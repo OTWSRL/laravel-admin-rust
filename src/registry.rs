@@ -78,6 +78,8 @@ pub(crate) struct Rooms {
     /// People's saves of their own profile. Each holds only its own row, and is done in
     /// milliseconds unless something else holds that row.
     pub(crate) own: Arc<Semaphore>,
+    /// Whose turn it is among one person's saves of their own profile.
+    pub(crate) turns: crate::access::Turns,
 }
 
 impl Default for Rooms {
@@ -85,6 +87,7 @@ impl Default for Rooms {
         Self {
             managers: Arc::new(Semaphore::new(3)),
             own: Arc::new(Semaphore::new(2)),
+            turns: crate::access::Turns::default(),
         }
     }
 }

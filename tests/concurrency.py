@@ -10,6 +10,7 @@ It runs against the browser tests' application (e2e/serve.sh) and exits 1 if any
 wrong. `./test-all.sh` runs it on PostgreSQL, MySQL and MariaDB. With `ADMIN_E2E_LOG` naming the
 file the application's log is written to, the last scenario also looks for the line a change leaves.
 """
+import collections
 import http.cookiejar
 import json
 import os
@@ -537,6 +538,111 @@ for _ in range(rounds):
     wrong += held != "0" or waited < 0.5
 check("A capability is taken from a role while a save of an older form of that role waits for the lock: "
       "it is not given back", wrong, rounds)
+sql("delete from cache")
+
+DEV, HANA = 4, 8
+EMAILS = {2: "reader@example.test", DEV: "dev@example.test", 5: "eli@example.test", 6: "fay@example.test",
+          GUS: "gus@example.test", HANA: "hana@example.test"}
+
+
+def flood(sessions, request, connections=24):
+    """Sends `request` over and over on `connections` connections, shared out among `sessions`, until the
+    returned `stop` is called. `stop` gives back how often each answer came."""
+    stopping, answers = threading.Event(), collections.Counter()
+
+    def over_and_over(session):
+        while not stopping.is_set():
+            answers[call(session, *request)] += 1
+
+    senders = [threading.Thread(target=over_and_over, args=(sessions[number % len(sessions)],))
+               for number in range(connections)]
+    for sender in senders:
+        sender.start()
+
+    def stop():
+        stopping.set()
+        for sender in senders:
+            sender.join()
+        return answers
+
+    return stop
+
+
+# Someone who may delete users and holds one capability less than the Administrator role does not manage.
+sql("delete from roles where name = 'almost'")
+sql("insert into roles (name, guard_name) values ('almost', 'web')")
+sql("insert into role_has_permissions (permission_id, role_id) select p.id, r.id from permissions p, roles r "
+    "where r.name = 'almost' and p.guard_name = 'web' and p.name <> 'list_packages' "
+    "and p.id in (select permission_id from role_has_permissions h join roles a on a.id = h.role_id "
+    "where a.name = 'administrator')")
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    put_back(GUS), put_back(ADA)
+    set_role(ADA, "administrator"), set_role(GUS, "almost"), set_role(HANA, None)
+    sql("delete from cache")
+    ada, gus = login(PEOPLE[ADA][1]), login(PEOPLE[GUS][1])
+    # Gus's deletes are refused, as many as he sends. While he sends them on twenty-four connections, a manager
+    # saves a user thirty times: a place for a change is taken only by someone who manages, so every one of the
+    # manager's saves finds one.
+    for door in ("/admin/users/bulk", "/admin/roles/bulk"):
+        target = HANA if door == "/admin/users/bulk" else one("select id from roles where name = 'almost'")
+        stop = flood([gus], ("POST", door, {"action": "delete", "ids[]": [str(target)]}))
+        time.sleep(0.3)
+        saves = collections.Counter(
+            call(ada, "PUT", f"/admin/users/{HANA}/edit", {
+                "values[name]": "Hana Hill", "values[email]": EMAILS[HANA], "values[password]": "",
+                "values[role]": "_none"})
+            for _ in range(30))
+        refused = stop()
+        wrong += set(saves) - {302, 303} != set() or set(refused) != {403} or not there(HANA)
+        wrong += one("select count(*) from roles where name = 'almost'") != "1"
+check("Someone who does not manage floods the bulk action of Users and of Roles: every one is refused, "
+      "and a manager's thirty saves beside them are all made", wrong, rounds)
+set_role(GUS, None)
+sql("delete from roles where name = 'almost'")
+sql("delete from cache")
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for round_ in range(rounds):
+    sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+    set_role(CARA, "editor")
+    for user in EMAILS:
+        set_role(user, "subscriber")
+    sql("delete from cache")
+    cara, theirs = login(PEOPLE[CARA][1]), [login(email) for email in EMAILS.values()]
+    name = {"values[name]": "Flooding", "values[password]": ""}
+    # One subscriber, then six, save their own profiles without end on twenty-four connections. An editor
+    # saves hers thirty times beside them: each person has one save on its way at a time and the others of
+    # theirs wait behind it, so hers is never refused.
+    for crowd in (theirs[:1], theirs):
+        stop = flood(crowd, ("PUT", "/admin/profile", name))
+        time.sleep(0.3)
+        saves = collections.Counter(
+            call(cara, "PUT", "/admin/profile", {"values[name]": f"Cara {round_}", "values[password]": ""})
+            for _ in range(30))
+        stop()
+        wrong += set(saves) - {302, 303} != set()
+        wrong += one(f"select name from accounts where id = {CARA}") != f"Cara {round_}"
+    # A second session of her own account does the same, as whoever holds a copy of her session could: her
+    # own saves wait their turn behind its saves, and are made.
+    stop = flood([login(PEOPLE[CARA][1])], ("PUT", "/admin/profile", name))
+    time.sleep(0.3)
+    saves = collections.Counter(
+        call(cara, "PUT", "/admin/profile", {"values[name]": f"Cara herself {round_}", "values[password]": ""})
+        for _ in range(30))
+    stop()
+    wrong += set(saves) - {302, 303} != set()
+check("People flood the save of their own profile, one account and then six, and a second session of one's own "
+      "account does: an editor's thirty saves beside each are all made", wrong, rounds)
+sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
+sql("update accounts set name = 'Bob Reader' where id = 2")
+sql("update accounts set name = 'Dev Das' where id = 4")
+sql("update accounts set name = 'Eli Evans' where id = 5")
+sql("update accounts set name = 'Fay Fox' where id = 6")
+sql(f"update accounts set name = '{PEOPLE[GUS][0]}' where id = {GUS}")
+sql("update accounts set name = 'Hana Hill' where id = 8")
+for user in EMAILS:
+    set_role(user, "subscriber" if user == DEV else None)
 sql("delete from cache")
 
 put_back(ADA), put_back(CARA), put_back(GUS)
