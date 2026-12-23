@@ -515,6 +515,11 @@ impl Field {
     /// `TEXT`, or a connection whose character set can't hold a character, cuts a text under
     /// any limit, a text the filter wrote is saved only on a connection that refuses what
     /// doesn't fit: see [`stores_text_whole`].
+    ///
+    /// **A resource that stores this field's value in a transaction calls
+    /// [`stores_text_whole`] on that transaction before it writes**, and answers yes in
+    /// [`Resource::asks_its_own_connection`]. Left out, the admin asks on another connection of
+    /// the pool, which is right only when every connection of the pool opens the same way.
     pub fn rich_text(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::RichText, 16_000)
     }

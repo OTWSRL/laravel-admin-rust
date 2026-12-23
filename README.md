@@ -1119,6 +1119,13 @@ Two things are the resource's to do, because the admin can't do them:
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
 
+> **If your package stores a formatted text, read this first.** On MySQL and MariaDB a text the admin filtered is
+> safe only where the database stores it whole. A resource that writes in a transaction must ask the connection
+> that writes, inside that transaction, with `stores_text_whole(tx)`, and say so in `asks_its_own_connection`
+> (the code is a few lines below, under "Who asks"). A resource that leaves this out is asked for by the admin on
+> another connection of the pool, which is right only when every connection of the pool opens the same way. Posts
+> and Pages asks on its own transaction.
+
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
 headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
 value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
