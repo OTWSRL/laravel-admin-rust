@@ -36,11 +36,13 @@ impl Statements {
     }
 }
 
-/// Whether a transaction was begun: a change's first step, in front of the lock it then waits for.
+/// Whether a change was begun: its transaction opened, or a row asked for to be held, which is
+/// the first thing a change does behind it. SQLite says the first and holds no rows; the
+/// database servers say the second.
 fn began(statements: &[String]) -> bool {
     statements
         .iter()
-        .any(|sql| sql.starts_with("begin") || sql.starts_with("start transaction"))
+        .any(|sql| sql.starts_with("begin") || sql.starts_with("start transaction") || sql.contains(" for update"))
 }
 
 /// Everything the Administrator role holds but one capability: every screen's own capability
