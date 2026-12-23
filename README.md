@@ -1072,6 +1072,12 @@ Two things are the resource's to do, because the admin can't do them:
   can't store what was never offered. Answer from what `fields` would offer that person, by the value as it is
   spelled: `07` is not `7`. On an edit form a value sent back exactly as `find` gave it is not asked about,
   because nothing would change: a record may hold a choice its editor wouldn't be offered today, and keeps it.
+  The answer is for the moment the admin asks, which is before the resource's own change and outside it: the
+  admin holds none of the resource's rows. A choice can stop being one between the question and the write (an
+  owner removed, a page this person may no longer see): run with an add that took three seconds and a choice
+  taken away one second in, the add stored it. A resource whose choices can be taken away looks again inside its
+  change, behind the rows it holds, as it does for `writes_any_html` and `kept_as_stored` below, and answers with
+  the same field's error.
 
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.

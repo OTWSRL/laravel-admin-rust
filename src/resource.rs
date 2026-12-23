@@ -1112,6 +1112,12 @@ pub trait Resource: Send + Sync + 'static {
     /// It is not asked for a value an edit form sends back exactly as [`find`](Self::find)
     /// gave it: nothing would change, and a record may hold a choice its editor wouldn't be
     /// offered today.
+    ///
+    /// The answer is for the moment the admin asks: before the resource's change, and outside
+    /// any transaction of the resource's, whose rows the admin doesn't hold. A choice can stop
+    /// being one before the change is written. A resource whose choices can be taken away looks
+    /// again inside its change, behind the rows it holds, and answers [`Invalid::field`] for the
+    /// same field when the choice is gone.
     fn allows_choice(
         &self,
         request: &Request,
