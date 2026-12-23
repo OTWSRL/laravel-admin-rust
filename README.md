@@ -636,7 +636,10 @@ deleted for Spatie to hear of; delete users as models.
 
 **What is compiled in.** `packages!` reads the whole `Cargo.lock` into the application's binary, where the
 Packages screen's list is made from it. Whoever can read the binary can read the lock file: the names, versions
-and sources of everything the application is built from, private registries and repositories included.
+and sources of everything the application is built from, private registries and repositories included. A credential
+written into a registry's or a repository's address in `Cargo.toml` (`https://user:token@…`) is in the lock file
+as it was written, and so in the binary too: keep credentials in Cargo's own credential store, where no lock
+file sees them.
 
 ## Adding to the menu
 
