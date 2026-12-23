@@ -259,6 +259,47 @@ async fn a_client_gets_five_tries_a_minute_on_each_address_it_types(app: Applica
     Ok(())
 }
 
+/// What "five a minute" is with the framework's limiter, as the README says it: five tries at
+/// once, and then one more every twelve seconds, which is five in a minute and never six at
+/// once. A try that is refused spends nothing.
+#[laravel::test(app = create)]
+async fn five_a_minute_is_five_at_once_and_then_one_every_twelve_seconds(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let looked_at = async |app: &Application| {
+        let wrong = try_from(app, "203.0.113.60", &ada.email, "a guess").await;
+        refusal(&wrong).contains(LOOKED_AT)
+    };
+
+    for attempt in 0..5 {
+        assert!(looked_at(&app).await, "try {attempt}");
+    }
+    assert!(!looked_at(&app).await, "a sixth at once");
+    // Eleven seconds on there is none yet, and asking spent nothing.
+    app.travel(11.seconds());
+    assert!(!looked_at(&app).await, "after eleven seconds");
+    app.travel(2.seconds());
+    assert!(looked_at(&app).await, "after thirteen seconds: one more");
+    assert!(!looked_at(&app).await, "and one only");
+    // So in the minute after its first five a client has five more, one at a time.
+    let mut more = 0;
+    for _ in 0..5 {
+        app.travel(12.seconds());
+        if looked_at(&app).await {
+            more += 1;
+        }
+        assert!(!looked_at(&app).await, "one at a time");
+    }
+    assert_eq!(more, 5);
+    // Left alone for a minute, it has its five at once again.
+    app.travel(61.seconds());
+    for attempt in 0..5 {
+        assert!(looked_at(&app).await, "try {attempt} after a minute's rest");
+    }
+    assert!(!looked_at(&app).await);
+
+    Ok(())
+}
+
 /// A right password clears the count, so a person who mistypes now and then is never held up.
 #[laravel::test(app = behind_a_proxy)]
 async fn a_right_password_starts_the_count_again(app: Application) -> laravel::Result<()> {
@@ -1139,6 +1180,10 @@ async fn the_admins_own_forms_keep_a_small_limit_whatever_the_application_raises
             posted.headers().get("set-cookie").is_none(),
             "no session was started for it"
         );
+        // This refusal is the framework's, made by the length the body states, in front of
+        // the admin's middleware: it carries none of the admin's headers, as the README says.
+        assert!(posted.header("content-security-policy").is_none());
+        assert_ne!(posted.header("cache-control"), Some("no-store, private"));
     }
     // Nor is a stranger's long body read at any other address under the admin's path, where the
     // limit is the one the application raised: it is refused before the forgery check looks
@@ -1153,6 +1198,8 @@ async fn the_admins_own_forms_keep_a_small_limit_whatever_the_application_raises
         let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
         let refused = app.request(asked, path).form([("values[name]", long)]).await;
         assert_eq!(refused.status().as_u16(), 413, "{method} {path}");
+        // This one is the admin's own, and carries its headers.
+        assert_kept_to_itself(&refused, path);
     }
     app.post("/admin/users")
         .form([("values[name]", "short")])

@@ -607,7 +607,10 @@ answer. A sign-in that is refused, and a password asked for again that is, come 
 was wrong, wherever the request says it came from and whatever page the session saw last; so does a form the admin can't read, at every address it
 serves, on the page that form belongs to. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
 with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
-them: five a minute for each address typed from each client, right passwords that are refused included. A client is
+them: five a minute for each address typed from each client, right passwords that are refused included. With the
+framework's limiter that is five tries at once and then one more every twelve seconds: never six at once, five
+more in each minute that the client keeps trying, and all five at once again after a minute left alone. A try
+that is refused spends nothing. A client is
 one address, on IPv6 as on IPv4. There is no limit for a range of addresses, none for one client across the
 addresses it types, and none for one account across all clients: each would be a count shared by people who have
 nothing to do with each other, neighbours on a network or everyone who knows an address, and would let any of them
@@ -623,7 +626,8 @@ every way to the form; more than a password, asked in the
 middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
 that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
-path, for ten refusals a minute from one person and not for more. A request that the forgery check or the
+path, for ten refusals a minute from one person; what is refused after the tenth leaves one line more, which
+says that more of that person's changes were refused than are written down. A request that the forgery check or the
 application's own middleware turned away leaves none: both come before the admin has read who is signed in. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
 client that hangs up while its save is on its way stops neither. Changes to users and roles go one after another,
@@ -674,7 +678,9 @@ start that it did.
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
 lets a visitor choose the address they are counted under. The proxy itself must write the visitor's address at the
 end of the forwarded list, as proxies do: one that passes on a list a visitor sent, unchanged, lets that visitor
-choose too. Until a proxy is named, every visitor arrives from the
+choose too. An entry of that list that isn't an address, such as `unknown` or an address with a zone
+(`fe80::1%en0`), is passed over by the framework's reader, which takes the entry before it: a proxy that writes
+such an entry for a visitor lets that visitor choose as well, so have the proxy write addresses only. Until a proxy is named, every visitor arrives from the
 proxy's own address and is one client: five wrong passwords for an address by anyone keep its owner out for that
 minute. The admin says so in the log the first time a sign-in comes from a loopback, private or carrier address.
 The scheme comes from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for
@@ -682,9 +688,12 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else. The framework answers three things itself, in front of the admin's middleware, with a bare
+files and nothing else. The framework answers four things itself, in front of the admin's middleware, with a bare
 status and none of these headers: a change sent to a page that isn't there; a method an address isn't served by (a
-`405`, on the admin's addresses as on a page an application added with `routes`); and `OPTIONS`, which it answers
+`405`, on the admin's addresses as on a page an application added with `routes`); a body, or a form with files,
+whose stated length is over the limit of the route it is sent to (a `413`: the admin's own forms of a few fields
+take 64 kB, sign-in included; a guest's long body that the admin itself refuses, at an address with a larger
+limit, does carry the headers); and `OPTIONS`, which it answers
 `200` with the list of methods an address is served by, or `404` for an address of a shape nothing serves. The
 `405` and the `OPTIONS` answer tell anyone, a guest included, which shapes of address exist under the admin's path
 and by which methods. For the admin's own addresses that is what this crate's source says of every site, and any

@@ -373,7 +373,8 @@ const MAX_SAID_PATH: usize = 200;
 ///
 /// It stands where every such answer passes on its way out, so no handler has to remember it.
 /// It costs nothing for a change that is let through: the count of lines, which keeps one
-/// person to ten a minute, is asked only once a change was refused.
+/// person to ten a minute, is asked only once a change was refused. What is refused after the
+/// tenth leaves one line more, which says that more were refused than are written.
 pub(crate) struct Refusals;
 
 impl Middleware for Refusals {
@@ -399,8 +400,18 @@ impl Middleware for Refusals {
                 Ok(Ok(_)) => {
                     tracing::warn!(user = %user, method = %method, path = ?path, "Admin: a change was refused");
                 }
-                // Over ten this minute: this person's refusals are already on record.
-                Ok(Err(_)) => {}
+                // Over ten this minute: this person's refusals are on record, and one line says
+                // that there were more than are written, so that the doors tried after the tenth
+                // are not passed over without a word.
+                Ok(Err(_)) => {
+                    let more = rate_limit::attempt(&format!("admin-refused:{user}:more"), Limit::per_minute(1)).await;
+                    if matches!(more, Ok(Ok(_))) {
+                        tracing::warn!(
+                            user = %user,
+                            "Admin: more of this person's changes were refused than are written down this minute"
+                        );
+                    }
+                }
                 // The count can't be kept. The line is what matters, so it is written.
                 Err(error) => {
                     tracing::warn!(user = %user, method = %method, path = ?path, %error, "Admin: a change was refused, and the count of such lines can't be kept");

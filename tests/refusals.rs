@@ -104,9 +104,21 @@ async fn a_refused_change_leaves_a_line_that_names_who_tried(app: Application) -
     for _ in 0..25 {
         delete_user(&app, &umas, ada.id).await.assert_forbidden();
     }
-    let lines = refused();
+    let all = logged("refused");
+    let lines: Vec<&String> = all
+        .iter()
+        .filter(|line| line.contains("a change was refused"))
+        .collect();
     // One of Uma's ten was written above.
     assert_eq!(lines.len(), 9, "{lines:?}");
+    // What came after the tenth is not lost without a word: one line says that more of hers
+    // were refused than are written down, once, however many more there were.
+    let more: Vec<&String> = all
+        .iter()
+        .filter(|line| line.contains("more of this person's changes were refused"))
+        .collect();
+    assert_eq!(more.len(), 1, "{all:?}");
+    assert!(more[0].contains(&format!("user={}", uma.id)), "{}", more[0]);
     app.put("/admin/profile")
         .acting_as(&nia)
         .form([("values[name]", "Nia N")])
