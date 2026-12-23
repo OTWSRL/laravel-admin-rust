@@ -22,6 +22,7 @@ use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::RegistersAdmin;
+use percent_encoding::percent_decode_str;
 
 /// What a form's text needs, and the most the admin takes of a form with a file in it.
 const FORM: u64 = 64 * 1024;
@@ -390,6 +391,25 @@ impl Drop for Shut {
     }
 }
 
+/// A session's token, as a form sends it and as it stands in the cookie a page's script reads
+/// and sends back in a header.
+fn tokens(session: &TestResponse) -> (String, String) {
+    let token = session
+        .cookie("XSRF-TOKEN")
+        .expect("a signed-in answer carries the token's cookie");
+    let as_set = session
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|cookie| cookie.to_str().ok()?.strip_prefix("XSRF-TOKEN="))
+        .filter_map(|cookie| cookie.split(';').next())
+        .map(|value| percent_decode_str(value).decode_utf8_lossy().into_owned())
+        .next()
+        .expect("the token's cookie, as it was set");
+
+    (token, as_set)
+}
+
 /// The README's page asks its capability in front of the form, and that is in front of the
 /// form only where the check that a change comes from this site needs nothing of the form's
 /// body: the browser's own word (`Sec-Fetch-Site: same-origin`, which a page of this site
@@ -405,15 +425,34 @@ async fn a_form_whose_token_has_to_be_looked_for_is_read_before_the_page_is_aske
     account("Ada", true).await?;
     account_as("Sue", "subscriber").await?;
     let (ada, sue) = (enter(&app, "Ada").await, enter(&app, "Sue").await);
-    let token = sue
-        .cookie("XSRF-TOKEN")
-        .expect("a signed-in answer carries the token's cookie");
+    let (token, as_set) = tokens(&sue);
     let form = |session: &TestResponse| {
         app.post("/admin/reports/sales")
             .with_cookies_from(session)
             .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"))
     };
     let elsewhere = "cross-site";
+
+    // The control, with the folder open: each of the three ways is taken from a request that
+    // doesn't say it comes from this site, and the page is reached. So where Sue is refused
+    // below, it is the page's own question that refused her.
+    let (hers, hers_as_set) = tokens(&ada);
+    for sent in [
+        form(&ada)
+            .header("sec-fetch-site", elsewhere)
+            .header("x-csrf-token", &hers),
+        form(&ada)
+            .header("sec-fetch-site", elsewhere)
+            .header("x-xsrf-token", &hers_as_set),
+        form(&ada)
+            .header("sec-fetch-site", elsewhere)
+            .form([("_token", hers.as_str())]),
+    ] {
+        let answer = sent.await;
+        answer.assert_ok();
+        assert_eq!(answer.text(), "Imported.");
+    }
+    at_the_page();
 
     {
         let Some(_shut) = Shut::the_folder() else {
@@ -428,6 +467,17 @@ async fn a_form_whose_token_has_to_be_looked_for_is_read_before_the_page_is_aske
         form(&sue)
             .header("sec-fetch-site", elsewhere)
             .header("x-csrf-token", &token)
+            .await
+            .assert_forbidden();
+        form(&sue)
+            .header("sec-fetch-site", elsewhere)
+            .header("x-xsrf-token", &as_set)
+            .await
+            .assert_forbidden();
+        // And a plain form whose `_token` field stands in front of its file.
+        form(&sue)
+            .header("sec-fetch-site", elsewhere)
+            .form([("_token", token.as_str())])
             .await
             .assert_forbidden();
         // With neither, the form is read to look for its token, before the page's question.
