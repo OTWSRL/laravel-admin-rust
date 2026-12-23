@@ -662,8 +662,12 @@ impl<U: AdminUser> Resource for Users<U> {
                 // Nobody's own form has that field, or the tick box below: `fields` leaves both out
                 // for one's own account, and a value for a field the form doesn't have never
                 // arrives here. So nobody changes their own role or takes away their own grants.
+                //
+                // The form shows the first of the roles a user holds. Left as it was shown, it
+                // asks for nothing, and a user an application gave several roles keeps them all;
+                // another role chosen is the one role the user is left with.
                 let current = person.roles.first().map(String::as_str);
-                let role = asked_role(values).filter(|asked| *asked != current || person.roles.len() > 1);
+                let role = asked_role(values).filter(|asked| *asked != current);
                 if let Some(Some(asked)) = role
                     && !now.roles().await?.iter().any(|known| known.name() == asked)
                 {

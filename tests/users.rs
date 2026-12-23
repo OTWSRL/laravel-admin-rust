@@ -824,6 +824,56 @@ async fn a_new_user_holds_the_role_chosen_and_nothing_left_under_their_key(app: 
     Ok(())
 }
 
+/// Roles are Spatie's, and an application may give a user more than one: the form shows the
+/// first. A save that leaves the role as the form showed it changes no role; a save that chooses
+/// another leaves the user with that one.
+#[laravel::test(app = create)]
+async fn a_save_that_leaves_the_role_alone_takes_no_role_away(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let eve = by_name("Eve").await?;
+    eve.assign_role(EDITOR).await?;
+    eve.assign_role(SUBSCRIBER).await?;
+    let mut held = eve.get_role_names().await?;
+    held.sort();
+    assert_eq!(held, [EDITOR, SUBSCRIBER]);
+
+    let path = format!("/admin/users/{}/edit", eve.id);
+    let shown = visit(&app, &session, &path).await["props"]["values"]["role"]
+        .as_str()
+        .expect("a role")
+        .to_owned();
+    assert!([EDITOR, SUBSCRIBER].contains(&shown.as_str()), "{shown}");
+    app.put(&path)
+        .with_cookies_from(&session)
+        .form(with(
+            user_form("Eve Again", "eve@example.test", ""),
+            "values[role]",
+            &shown,
+        ))
+        .await
+        .assert_redirect_to(&path);
+    let eve = by_name("Eve Again").await?;
+    let mut held = eve.get_role_names().await?;
+    held.sort();
+    assert_eq!(held, [EDITOR, SUBSCRIBER], "nothing was asked of the role");
+
+    // Another role chosen is the one role the user is left with.
+    let other = if shown == EDITOR { SUBSCRIBER } else { EDITOR };
+    app.put(&path)
+        .with_cookies_from(&session)
+        .form(with(
+            user_form("Eve Again", "eve@example.test", ""),
+            "values[role]",
+            other,
+        ))
+        .await
+        .assert_redirect_to(&path);
+    assert_eq!(eve.get_role_names().await?, [other]);
+
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Application) -> laravel::Result<()> {
     people().await?;
