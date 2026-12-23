@@ -790,7 +790,8 @@ and from nowhere else. A package whose files are served from a bucket or a conte
 site, while the application starts:
 
 ```rust
-admin.pictures_from("https://cdn.example.com")?;    // a scheme, a host in lowercase, at most a port
+// A scheme, a host in lowercase, at most a port. The answer says what is wrong with any other.
+admin.pictures_from("https://cdn.example.com").map_err(laravel::Error::msg)?;
 ```
 
 It is named in the policy for pictures and for nothing else. Anything that isn't the plain address of a site is
