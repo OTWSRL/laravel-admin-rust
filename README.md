@@ -970,6 +970,24 @@ something other than letters, digits, `.`, `_`, `~` and `-` between single slash
 was answered. A refused site doesn't have to stop the application: `pictures_from` only says no, and what the
 caller does with that is the caller's. Pictures from a site that isn't named don't show in the admin's pages.
 
+**A site that becomes known while the application runs**, such as the bucket an administrator saves on a settings
+screen, is named with `pictures_also_from`, by the same rules:
+
+```rust
+laravel::resolve::<Admin>().await?.pictures_also_from("https://storage.example.com/my-bucket").map_err(laravel::Error::msg)?;
+```
+
+Every answer from then on names it, the one that named it included. A page that a browser has already loaded keeps
+the policy it was loaded with, since a policy can't be changed for a page that is there. So when a visit of the
+admin's own page is what names a source, the admin answers that visit with a full load of the page it leads to
+(Inertia's `409` with `X-Inertia-Location`), and that browser has the source. Any other page that is open shows
+pictures from the new source once it is loaded again. Named twice, a source is named once, and naming one costs a
+look at a list. At most sixteen are named this way in one process: what is named stays named until the application
+starts again, the policy is a header of every answer, and whoever may save a source somewhere must not be able to
+make that header longer than what stands in front of the application takes. Each copy of an application learns a
+source when it is told: a package that keeps such sources in the database names them when the application starts
+(`pictures_from`) and again where it reads them.
+
 ### Add and edit screens
 
 A resource with fields gets WordPress-style form screens: `{admin}/posts/new` and `{admin}/posts/{id}/edit`.

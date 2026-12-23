@@ -1224,3 +1224,154 @@ async fn an_application_whose_library_names_no_resource_does_not_start() {
         "{refused}"
     );
 }
+
+/// A page of the application's own that names a picture source while it answers, as a settings
+/// screen does when an administrator saves a bucket: a read answers with a text, a change sends
+/// the person on to the list of files.
+async fn names_a_source(request: Request) -> laravel::Result<laravel::http::Response> {
+    let admin = laravel::resolve::<Admin>().await?;
+    admin
+        .pictures_also_from("https://late.example.com/files")
+        .map_err(laravel::Error::msg)?;
+
+    Ok(if request.method() == laravel::http::Method::GET {
+        "named".into_response()
+    } else {
+        laravel::http::Redirect::to("/admin/files").into_response()
+    })
+}
+
+fn naming_later() -> Application {
+    host(Files::default(), true)
+        .with_services(|app| {
+            let admin = app.admin();
+            admin.pictures_from("https://cdn.example.com").unwrap();
+            admin.routes(|route| {
+                route.get("/names-a-source", names_a_source);
+                route.post("/names-a-source", names_a_source);
+                route.get("/names-nothing", async || "nothing");
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = naming_later)]
+async fn a_source_named_while_the_application_runs_is_in_every_answer_from_the_one_that_named_it(
+    app: Application,
+) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let adas = enter(&app, "Ada").await;
+    let version = admin_version(&app).await;
+    let policy = |answer: &TestResponse| answer.header("content-security-policy").unwrap_or_default().to_owned();
+    let first = policy_of(&app).await;
+    assert!(
+        first.contains("img-src 'self' data: https://cdn.example.com;"),
+        "{first}"
+    );
+    let as_a_visit = |path: &str| {
+        app.get(path)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .with_cookies_from(&adas)
+    };
+
+    // A visit that names nothing is answered as it always was.
+    let plain = as_a_visit("/admin/names-nothing").await;
+    assert_eq!(plain.status().as_u16(), 200);
+    assert_eq!(policy(&plain), first);
+
+    // The visit that names a source carries the source, and is turned into a fresh load of the
+    // page it asked for: the page in the browser was loaded with a policy that lacks it.
+    let naming = as_a_visit("/admin/names-a-source?x=1").await;
+    assert_eq!(naming.status().as_u16(), 409);
+    assert_eq!(naming.header("x-inertia-location"), Some("/admin/names-a-source?x=1"));
+    let with = "img-src 'self' data: https://cdn.example.com https://late.example.com/files/;";
+    assert!(policy(&naming).contains(with), "{}", policy(&naming));
+    // Everything else in the policy is as it was.
+    assert_eq!(policy(&naming).replace(" https://late.example.com/files/", ""), first);
+
+    // Named again, by the same visit or another, nothing is loaded afresh a second time.
+    let again = as_a_visit("/admin/names-a-source?x=1").await;
+    assert_eq!(again.status().as_u16(), 200);
+    assert!(again.header("x-inertia-location").is_none());
+    assert!(policy(&again).contains(with));
+    assert!(policy_of(&app).await.contains(with));
+    assert!(policy(&as_a_visit("/admin/names-nothing").await).contains(with));
+
+    // What can't be named is refused as it is at the start, and changes nothing.
+    let admin = laravel::resolve::<Admin>().await?;
+    for other in [
+        "javascript:alert(1)",
+        "https://[::1]/x",
+        "https://late.example.com/a b",
+        "https://x.example/;script-src *",
+    ] {
+        assert!(admin.pictures_also_from(other).is_err(), "{other}");
+    }
+    assert!(policy_of(&app).await.contains(with));
+    // A source named at the start needs no naming again, and is no new one.
+    admin.pictures_also_from("https://cdn.example.com").unwrap();
+    assert_eq!(policy_of(&app).await.matches("https://cdn.example.com").count(), 1);
+    // No more than sixteen are named this way: the policy is a header of every answer.
+    let mut refused = None;
+    for number in 0..20 {
+        if let Err(why) = admin.pictures_also_from(&format!("https://bucket-{number}.example.com")) {
+            refused.get_or_insert((number, why));
+        }
+    }
+    let (number, why) = refused.expect("a seventeenth source is refused");
+    assert_eq!(number, 15, "{why}");
+    assert!(why.contains("16 sources were named already"), "{why}");
+    assert!(policy_of(&app).await.len() < 1200);
+
+    Ok(())
+}
+
+fn naming_later_by_a_change() -> Application {
+    naming_later()
+}
+
+#[laravel::test(app = naming_later_by_a_change)]
+async fn a_change_that_names_a_source_sends_the_browser_on_with_a_fresh_load(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let adas = enter(&app, "Ada").await;
+    let version = admin_version(&app).await;
+
+    // Sent by the admin's own page: where it would have been redirected, it is told to load
+    // that page afresh.
+    let changed = app
+        .post("/admin/names-a-source")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .with_cookies_from(&adas)
+        .await;
+    assert_eq!(changed.status().as_u16(), 409, "{}", changed.text());
+    assert_eq!(changed.header("x-inertia-location"), Some("/admin/files"));
+    assert!(changed.header("location").is_none());
+    assert!(
+        changed
+            .header("content-security-policy")
+            .unwrap_or_default()
+            .contains("https://late.example.com/files/")
+    );
+
+    Ok(())
+}
+
+fn naming_later_by_a_plain_form() -> Application {
+    naming_later()
+}
+
+#[laravel::test(app = naming_later_by_a_plain_form)]
+async fn a_form_sent_without_the_admins_page_is_redirected_as_ever(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let adas = enter(&app, "Ada").await;
+
+    // A browser that follows the redirect loads a whole page, with the policy of that moment.
+    let changed = app.post("/admin/names-a-source").with_cookies_from(&adas).await;
+    changed.assert_redirect();
+    assert_eq!(changed.header("location"), Some("/admin/files"));
+    assert!(changed.header("x-inertia-location").is_none());
+
+    Ok(())
+}

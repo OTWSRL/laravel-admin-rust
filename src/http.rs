@@ -126,10 +126,20 @@ pub(crate) struct Headers;
 impl Middleware for Headers {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let origin = request.origin();
-        // What a browser may load and do on an admin page: see `registry::policy`. It is the
-        // application's own, since a package may have named a site its pictures come from.
-        let policy = laravel::resolve::<Admin>().await?.policy().clone();
+        let admin = laravel::resolve::<Admin>().await?;
+        // Whether a picture source is named while this request is answered: see below.
+        let learned = admin.pictures_learned();
+        let visit = request.header("x-inertia").is_some();
+        let asked = (request.method() == laravel::http::Method::GET).then(|| match request.uri().query() {
+            Some(query) => format!("{}?{query}", request.path()),
+            None => request.path().to_owned(),
+        });
         let mut response = next.run(request).await;
+        // What a browser may load and do on an admin page: see `registry::policy`. It is the
+        // application's own, since a package may have named a site its pictures come from,
+        // and it is read once the request was answered: this answer may be what named one.
+        let policy = admin.policy();
+        let successful = response.status().is_success();
         let headers = response.headers_mut();
         for (name, value) in [
             // A page, or the data of one, names users and what they may do. No cache, shared or
@@ -161,6 +171,26 @@ impl Middleware for Headers {
             .and_then(|path| HeaderValue::from_str(if path.is_empty() { "/" } else { path }).ok());
         if let Some(onward) = onward {
             headers.insert(header::LOCATION, onward);
+        }
+        // A picture source was named while this request was answered, by a visit of the
+        // admin's own page. The page in the browser was loaded with a policy that doesn't name
+        // it, and a policy can't be changed for a page that is already there. So the browser
+        // is told to load the page this answer leads to afresh: the one it was redirected to,
+        // or the one it asked for.
+        if visit && admin.pictures_learned() != learned {
+            let afresh = match headers.get(header::LOCATION) {
+                // Only to a page of this site: a redirect elsewhere is left as it is.
+                Some(onward) => Some(onward.clone()).filter(|onward| onward.to_str().is_ok_and(plain_path)),
+                None if successful => asked
+                    .filter(|path| plain_path(path))
+                    .and_then(|path| HeaderValue::from_str(&path).ok()),
+                None => None,
+            };
+            if let Some(afresh) = afresh {
+                headers.remove(header::LOCATION);
+                headers.insert(INERTIA_LOCATION, afresh);
+                *response.status_mut() = laravel::http::StatusCode::CONFLICT;
+            }
         }
 
         Ok(response)
