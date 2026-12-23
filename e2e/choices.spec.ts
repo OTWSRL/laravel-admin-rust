@@ -119,3 +119,15 @@ test('a choice the record holds that is no option any more is what the box shows
     await expect(page.getByText('Choose one of the options for Kind.')).toHaveCount(0);
     await expect(page.locator('#field-kind')).toHaveValue('fax');
 });
+
+test('a record opens under its id as it is spelled, and under no other spelling of that number', async ({ page }) => {
+    await signIn(page);
+    for (const resource of ['tasks', 'notes']) {
+        expect((await page.request.get(`/admin/${resource}/0/edit`)).status()).toBe(200);
+        // Each of these is 0 to a plain reading of a number: one record under four addresses, where a rule
+        // that goes by an id's text would see four records.
+        for (const other of ['00', '000', '+0', '%2B0']) {
+            expect((await page.request.get(`/admin/${resource}/${other}/edit`)).status(), `${resource} ${other}`).toBe(404);
+        }
+    }
+});
