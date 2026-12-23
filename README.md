@@ -143,12 +143,30 @@ asks before it goes on: `migrate --force` answers for a deploy that nobody watch
 
 ```sh
 cargo run -- migrate
-cargo run -- admin:install                               # the roles and capabilities, written to Spatie's tables
-cargo run -- permission:assign-role administrator 1      # Spatie's own command: role, then the user's id
+cargo run -- admin:install        # the roles and capabilities, written to Spatie's tables
+cargo run -- admin:first-admin    # the first administrator: asks for a name, an address and a password
 ```
 
 `admin:install` can run any number of times, and after a first install it says the third line itself. Run it again
 after adding a package that brings capabilities.
+
+`admin:first-admin` makes the one user a new site needs before anyone can sign in, and gives them the
+Administrator role. On a terminal it asks for their name, their email address and a password, which is typed
+twice and not shown. Where there is no terminal, a container's one-off run say, it reads `ADMIN_FIRST_NAME`,
+`ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD` from the environment, and with one of them missing it makes nobody
+and says which. The password is the person's own: the command makes none up, takes none on its command line,
+and prints and logs none; the line it leaves in the log names the new user by id. Take
+`ADMIN_FIRST_PASSWORD` out of the deploy's settings once the run is done: the command doesn't need it again, and
+a setting that stays is read by everything that can read the application's environment. The name, the address
+and the password are held to the rules the Users screen holds a new user to.
+
+It is a way in for a site that has none, and no second one. Once anyone the admin shows holds the Administrator
+role it changes nothing and says so, whatever it is given, and of several runs at the same moment one makes the
+administrator. It changes no user who is already there: where the address is taken it stops. To make an
+administrator of a user the application already has, Spatie's own command gives the role:
+`cargo run -- permission:assign-role administrator <the user's id>`. When the only administrator's password is
+lost, nothing here gives it back: set a new hash on their row in the database by hand, or give another user the
+role with Spatie's command.
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`

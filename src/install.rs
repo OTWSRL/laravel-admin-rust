@@ -241,11 +241,11 @@ async fn run(
         "The admin's roles and capabilities are installed: {} roles and {} capabilities were added.",
         installed.roles, installed.capabilities
     ));
-    // A first install leaves nobody who may enter. Spatie's own command names who may.
+    // A first install leaves nobody who may enter.
     if installed.roles > 0 {
         console.info(
-            "Next, make yourself an administrator with Spatie's command: `permission:assign-role administrator \
-             <your user's id>`.",
+            "Next, make the first administrator: `admin:first-admin`. For a user who is already there, Spatie's \
+             own command gives the role: `permission:assign-role administrator <the user's id>`.",
         );
     }
 

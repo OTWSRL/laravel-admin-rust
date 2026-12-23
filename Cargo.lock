@@ -25,6 +25,7 @@ dependencies = [
  "otwdesign-laravel-admin",
  "serde",
  "spatie-laravel-permission",
+ "tempfile",
 ]
 
 [[package]]

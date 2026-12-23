@@ -197,7 +197,7 @@ pub(crate) const NOBODY_LEFT: &str =
 /// Takes away every role and direct grant kept under the user's key, in every guard. A new user
 /// starts with nothing: rows left behind by a user who was deleted without Spatie's knowledge
 /// are not inherited, whichever guard they were given in.
-async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()> {
+pub(crate) async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()> {
     let registrar = registrar().await?;
     let mut guards: BTreeSet<String> = <Role as GrantModel>::query()
         .distinct()
@@ -271,7 +271,7 @@ pub(crate) fn password(values: &Values) -> Result<Option<Password>, Invalid> {
 /// The address to store for a new user, or for one whose address is being changed: plain ASCII,
 /// in lowercase. Sign-in looks an address up in lowercase when the typed spelling isn't stored,
 /// and takes plain addresses only.
-fn email(values: &Values) -> Result<String, Invalid> {
+pub(crate) fn email(values: &Values) -> Result<String, Invalid> {
     let typed = values.get("email").map(String::as_str).unwrap_or_default();
     if !crate::form::looks_like_email(typed) {
         return Err(Invalid::field(

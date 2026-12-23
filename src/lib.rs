@@ -16,6 +16,7 @@ mod brand;
 pub mod capability;
 mod config;
 pub mod confirm;
+mod first_admin;
 mod form;
 mod html;
 pub mod http;
@@ -142,6 +143,8 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         admin.resource(roles::Roles::<U>::new()).icon("groups").order(71);
         admin.resource(packages::Screen).icon("plugins").order(65);
         app.discover(env!("CARGO_CRATE_NAME"));
+        // The one command that has to know the application's user type.
+        app.commands().add::<first_admin::FirstAdmin<U>>();
         app.views().namespace("admin", laravel::embed!("resources/views"));
         app.routing().assets("admin", laravel::embed!("dist"));
         // A path that isn't plain would be read as a route pattern. `boot` reports it, so no
