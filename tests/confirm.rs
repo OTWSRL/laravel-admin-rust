@@ -427,6 +427,75 @@ async fn only_an_admin_page_is_returned_to_after_the_password(app: Application) 
     Ok(())
 }
 
+/// A password the confirmation refuses comes back to the confirmation's own page with its words,
+/// wherever the request says it came from and whatever page the session saw last. Sent "back",
+/// as the framework sends a refused form, it could land on the sign-in page, which sends a
+/// signed-in person on to the dashboard: the try counted and nothing said.
+#[laravel::test(app = create)]
+async fn a_refused_password_is_answered_on_the_forms_own_page(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    // The last page this session saw is the sign-in page.
+    let page = app.get("/admin/login").await;
+    let session = app
+        .post("/admin/login")
+        .with_cookies_from(&page)
+        .form([("email", "ada@example.test"), ("password", PASSWORD)])
+        .await;
+    session.assert_redirect_to("/admin");
+
+    let froms = [
+        None,
+        Some("https://elsewhere.example/a/page"),
+        Some("/"),
+        Some("/admin/login"),
+        Some("/admin/users"),
+    ];
+    for from in froms {
+        let mut request = app
+            .post(CONFIRM)
+            .with_cookies_from(&session)
+            .form([("password", "wrong")]);
+        if let Some(from) = from {
+            request = request.header("referer", from);
+        }
+        let answer = request.await;
+        answer.assert_redirect_to(CONFIRM);
+        assert_eq!(said(&app, &answer).await["password"], WRONG, "from {from:?}");
+        // The next try starts from a count of its own: the right password clears it.
+        confirm(&app, &session, PASSWORD).await.assert_redirect_to("/admin");
+    }
+    // Over the tries, the refusal's words come back to the same page.
+    for _ in 0..5 {
+        app.post(CONFIRM)
+            .with_cookies_from(&session)
+            .form([("password", "wrong")])
+            .await
+            .assert_redirect_to(CONFIRM);
+    }
+    let answer = app
+        .post(CONFIRM)
+        .with_cookies_from(&session)
+        .form([("password", PASSWORD)])
+        .await;
+    answer.assert_redirect_to(CONFIRM);
+    assert_eq!(said(&app, &answer).await["password"], TOO_MANY);
+
+    // The sign-in form's refusals come back to the sign-in page the same way.
+    account("Bo", true).await?;
+    for from in froms {
+        let mut request = app
+            .post("/admin/login")
+            .with_cookies_from(&page)
+            .form([("email", "bo@example.test"), ("password", "wrong")]);
+        if let Some(from) = from {
+            request = request.header("referer", from);
+        }
+        request.await.assert_redirect_to("/admin/login");
+    }
+
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn a_session_opened_somewhere_else_has_typed_nothing_here(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;

@@ -220,5 +220,5 @@ pub async fn confirm<U: AdminUser>(
         .pull::<String>(BACK)
         .filter(|path| inside_admin(path, &settings));
 
-    Ok(Redirect::to(back.unwrap_or_else(|| settings.root())).into_response())
+    Ok(crate::http::made(back.unwrap_or_else(|| settings.root())))
 }

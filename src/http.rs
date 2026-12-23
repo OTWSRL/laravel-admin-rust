@@ -243,33 +243,41 @@ impl Middleware for Headers {
     }
 }
 
-/// Keeps what the sign-in form, and the form that asks for the password again, are answered
-/// with inside the admin: on the page the form belongs to.
+/// Marks the answer one of the admin's two password forms gives when it has done what it was
+/// asked: signed someone in, or taken their password again. [`OnItsOwnPage`] lets that answer
+/// lead where the form sends it, and no other.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Made;
+
+/// `to` as the answer of a form that did what it was asked.
+pub(crate) fn made(to: String) -> Response {
+    let mut response = Redirect::to(to).into_response();
+    response.extensions_mut().insert(Made);
+
+    response
+}
+
+/// Answers the sign-in form, and the form that asks for the password again, on the page the
+/// form belongs to, whenever the form did not do what it was asked.
 ///
 /// A form the framework refuses, and a password the admin does, are sent "back": to the page
 /// the request names as where it came from when that is on this site, else to the last page
 /// the session saw, else to the site's home page. For a form posted from its own page that is
-/// its own page. For one that names no page, or another page of the site, it would be somewhere
-/// outside the admin, with the refusal's words kept for whatever is shown there. So an answer
-/// from one of these two forms that leads anywhere but into the admin leads to the form's own
-/// page instead, where the words are shown.
+/// its own page. For one that names no page, or another one, it is somewhere else, inside the
+/// admin or outside it, with the refusal's words kept for whatever is shown there: a wrong
+/// password at the confirmation could land on the dashboard and say nothing. So every answer
+/// of these two forms but the one that says the form was taken ([`Made`]) leads to the form's
+/// own page, by its name, where the words are shown.
 pub(crate) struct OnItsOwnPage(pub(crate) &'static str);
 
 impl Middleware for OnItsOwnPage {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let origin = request.origin();
         let mut response = next.run(request).await;
-        if response.status().is_redirection() {
-            let settings = settings();
-            let inside = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|location| location.to_str().ok())
-                .map(|location| location.strip_prefix(&origin).unwrap_or(location))
-                .is_some_and(|path| inside_admin(path, &settings));
-            if !inside && let Ok(page) = HeaderValue::from_str(&settings.url(self.0)) {
-                response.headers_mut().insert(header::LOCATION, page);
-            }
+        if response.status().is_redirection()
+            && response.extensions().get::<Made>().is_none()
+            && let Ok(page) = HeaderValue::from_str(&settings().url(self.0))
+        {
+            response.headers_mut().insert(header::LOCATION, page);
         }
 
         Ok(response)
@@ -765,7 +773,7 @@ pub async fn login<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
     form: ValidRequest<Login>,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
     let (form, request) = form.into_parts();
     let address = request.ip();
     let client = client(address);
@@ -839,7 +847,7 @@ pub async fn login<U: AdminUser>(
         .pull::<String>(INTENDED)
         .filter(|path| inside_admin(path, &settings));
 
-    Ok(Redirect::to(intended.unwrap_or_else(|| settings.root())))
+    Ok(made(intended.unwrap_or_else(|| settings.root())))
 }
 
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.
