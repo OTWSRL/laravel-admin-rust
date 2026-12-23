@@ -363,7 +363,7 @@ test('a list is not loaded afresh while someone stands in one of its boxes, nor 
     expect(documents).toHaveLength(1);
 });
 
-test('a file chosen for a form does not load the page afresh, and a text with code that is no picture does not either', async ({ page }) => {
+test('a file chosen for a form does not load the page afresh, and neither does a refusal of something that is no picture', async ({ page }) => {
     await signIn(page);
     const name = `far-cover-${run}.png`;
     await add(page, name);
@@ -388,15 +388,29 @@ test('a file chosen for a form does not load the page afresh, and a text with co
     expect(documents).toEqual([]);
     await expect(cover.getByRole('button', { name: 'Replace' })).toBeVisible();
 
-    // The note the site starts with holds handlers and a script, which the page's policy refuses to run when
-    // the Visual tab reads the text, and no picture from another site. That is no reason to load a page afresh.
+    // A text that holds a frame and a film from the other site, and no picture. The page's policy refuses both,
+    // in the editor's own document, when the Visual tab is asked for. Neither is a picture, and no fresh load
+    // would show them: the form stays.
+    const address = `${ELSEWHERE}/kept/0`;
+    const title = await note(
+        page,
+        `Framed ${run}`,
+        `<p>Framed and filmed</p>\n<iframe src="${address}"></iframe>\n<video src="${address}" preload="auto" autoplay muted></video>`,
+    );
+    await page.goto('/admin');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    documents.length = 0;
+    const said: string[] = [];
+    page.on('console', (message) => said.push(message.text()));
     await menu(page, 'Notes').click();
-    await page.getByRole('link', { name: 'Edit From before' }).click();
+    await page.getByRole('link', { name: `Edit ${title}` }).click();
     await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Text' })).toHaveAttribute('aria-selected', 'true');
     await page.getByRole('tab', { name: 'Visual' }).click();
     await expect(page.locator('.admin-editor-note')).toBeVisible();
-    await expect(visualOf(page)).toContainText('Old text');
+    await expect(visualOf(page)).toContainText('Framed and filmed');
+    // The set-up this counts on: the browser did refuse something of the text that is no picture.
+    await expect.poll(() => said.filter((line) => /frame-src|media-src|default-src/.test(line)).length).toBeGreaterThan(0);
     await page.waitForTimeout(1500);
     expect(documents).toEqual([]);
 });
