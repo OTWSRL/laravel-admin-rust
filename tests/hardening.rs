@@ -984,7 +984,7 @@ fn with_a_rule_of_its_own() -> Application {
 }
 
 /// The admin's routes sit outside the `web` group, so the application hands the admin what it
-/// wants asked there, and it is asked on every admin route.
+/// wants asked there, and it is asked on every admin route but the one that signs out.
 #[laravel::test(app = with_a_rule_of_its_own)]
 async fn the_applications_own_middleware_runs_on_every_admin_route(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
@@ -1014,8 +1014,13 @@ async fn the_applications_own_middleware_runs_on_every_admin_route(app: Applicat
         app.post("/admin/users/bulk").acting_as(&ada).await.status().as_u16(),
         451
     );
-    assert_eq!(app.post("/admin/logout").acting_as(&ada).await.status().as_u16(), 451);
     assert_eq!(Account::query().count().await?, 1, "nothing was added");
+    // Signing out is the one thing the rule is not asked about: whoever it turns away can still
+    // end the session it turns away.
+    let out = app.post("/admin/logout").acting_as(&ada).await;
+    assert_ne!(out.status().as_u16(), 451);
+    out.assert_guest();
+    assert_kept_to_itself(&out, "signing out");
     // The admin's answers still carry its headers, and the site's own pages are not the admin's.
     assert_eq!(
         app.get("/admin/login").await.header("cache-control"),
@@ -1449,6 +1454,23 @@ async fn a_rule_given_as_middleware_guards_the_admins_pages_and_not_its_sign_in(
     }
     // The site's own page is not: the session is open.
     let own = app.get("/account").with_cookies_from(&signed_in).await;
+    assert_eq!(own.text(), "Sub");
+    // The account the rule turns away can end that session through the admin: signing out is
+    // answered in front of the rule.
+    let out = app.post("/admin/logout").with_cookies_from(&signed_in).await;
+    assert_ne!(out.status().as_u16(), 451);
+    let own = app.get("/account").with_cookies_from(&out).await;
+    assert_eq!(own.text(), "nobody");
+    // Without a session's own token it ends nothing: the forgery check still stands in front.
+    let again = app.post("/admin/login").form(login_form(&sub.email, PASSWORD)).await;
+    let forged = app
+        .post("/admin/logout")
+        .with_cookies_from(&again)
+        .header("origin", "https://elsewhere.example")
+        .header("sec-fetch-site", "cross-site")
+        .await;
+    assert_eq!(forged.status().as_u16(), 403);
+    let own = app.get("/account").with_cookies_from(&again).await;
     assert_eq!(own.text(), "Sub");
 
     Ok(())

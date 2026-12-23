@@ -82,7 +82,9 @@ pub fn service_provider<U: AdminUser>() -> AdminServiceProvider<U> {
 }
 
 impl<U> AdminServiceProvider<U> {
-    /// Runs the application's own middleware on every admin route, the sign-in page included.
+    /// Runs the application's own middleware on every admin route but the one that signs out,
+    /// the sign-in page included. Signing out is answered in front of it, so that someone it
+    /// turns away can still end their session.
     ///
     /// The admin's routes sit outside the `web` group, so nothing added to `web` runs for them.
     /// Whatever the application asks of its own pages and wants asked of the admin goes here: a
@@ -155,6 +157,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         }
         let served = sessions_end(app.config()) && !matches!(counts(app.config()).kept, Kept::Nowhere);
         let stack = http::stack::<U>(&self.middleware, served);
+        // Signing out is answered in front of what the application gave the admin to ask of
+        // everyone: someone its rule turns away, with a second factor not yet given or an
+        // account that is suspended, must still be able to end the session it turns away.
+        let leaving = http::stack::<U>(&MiddlewareGroup::new(), served);
         let pages = app.admin().pages();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
@@ -168,6 +174,13 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             let form = http::FORM_WITH_FILES;
             route
                 .prefix(&root)
+                .middleware(leaving.clone())
+                .middleware(form)
+                .group(|route| {
+                    route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
+                });
+            route
+                .prefix(&root)
                 .middleware(stack.clone())
                 .middleware(form)
                 .group(|route| {
@@ -178,7 +191,6 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .middleware(http::SMALL_FORM)
                             .middleware(http::OnItsOwnPage("login"));
                     }
-                    route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
                     // An address asked for by a method it isn't served by is the framework's to
                     // answer, with its bare `405`. Routes of the admin's own for every other method
                     // would take those addresses from an application that serves a page of its own

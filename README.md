@@ -255,6 +255,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
+- **Signing out is answered in front of the middleware an application gives the admin.** In 0.1.0 `POST {admin}/logout` passed through it like every other admin route, so someone it refused could not sign out there.
 - **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and anything else sent there, a form among them, is answered `404`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
@@ -568,8 +569,9 @@ or a second factor that is asked again inside the admin:
 providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSecondFactor));
 ```
 
-It runs on every admin route, the sign-in page included, once the session has started, and it guards the
-admin's pages and nothing else. It is not a rule about who may sign in. The admin's own sign-in page opens the
+It runs on every admin route but one, the sign-in page included, once the session has started, and it guards the
+admin's pages and nothing else. The one is signing out (`POST {admin}/logout`), which is answered in front of it:
+whoever the rule turns away can still end the session it turns away. It is not a rule about who may sign in. The admin's own sign-in page opens the
 session of the whole site once the password is right: a middleware that then refuses the account every admin
 page does so in a session that is already open, and the application's own pages take that session. So an
 application that has a sign-in of its own, a second factor, or accounts that must not sign in sets

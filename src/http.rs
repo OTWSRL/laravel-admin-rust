@@ -85,7 +85,7 @@ fn look(settings: &AdminConfig) -> String {
     head
 }
 
-/// The middleware every admin route runs: the `web` group's own, then the admin's Inertia.
+/// The middleware an admin route runs: the `web` group's own, then the admin's Inertia.
 ///
 /// The admin's routes sit outside the `web` group. An application that runs its own Inertia
 /// middleware there would otherwise judge the admin's visits by its own asset version and answer
@@ -94,7 +94,8 @@ fn look(settings: &AdminConfig) -> String {
 /// `extra` is the application's own middleware for the admin, from
 /// [`AdminServiceProvider::middleware`](crate::AdminServiceProvider::middleware). It runs once
 /// the session is there and before the admin reads who is signed in, so it can refuse a request
-/// or send it elsewhere: a second factor, an address list, a check for suspended accounts.
+/// or send it elsewhere: a second factor, an address list, a check for suspended accounts. The
+/// route that signs out is given a stack with none of it.
 ///
 /// `served` is whether the application is set up with what the admin can't be served without:
 /// sessions that signing out can end (or the application's word that it accepts ones that
