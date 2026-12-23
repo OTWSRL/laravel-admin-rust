@@ -2783,22 +2783,36 @@ async fn an_upload_that_finds_no_place_is_answered_at_once_with_its_body_unread(
     Ok(())
 }
 
-/// Each of `flights` was answered before its body's end was asked for, with nothing of it read
-/// beyond its first piece, and the application has let go of every one of them: none is left
-/// waiting. Returns the answers.
-async fn none_is_waited_for(mut flights: Vec<Flight>, what: &str) -> Vec<Answered> {
-    let waited = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
-    assert_eq!(
-        waited.iter().filter(|waited| **waited).count(),
-        0,
-        "{what}: uploads of {} whose end the copy waits for",
-        flights.len()
-    );
+/// Sends every one of `uploads` with its body's end held back and never let go, and asserts:
+/// each was answered before its end was asked for, with nothing of it read beyond its first
+/// piece, and the application has let go of every one of them: none is left waiting. Returns
+/// the answers.
+///
+/// They are started twenty at a time, and those already started stay as they are while the next
+/// twenty go: an upload that the application waits for is still waited for at the end, however
+/// many came after it. (Each asks the database who is sending, and a test has one connection
+/// to it, which is waited for five seconds: three hundred at one moment on a busy machine ran
+/// out of that time, which says nothing of uploads.)
+async fn none_is_waited_for(app: &Application, uploads: Vec<Wire>, what: &str) -> Vec<Answered> {
+    let sent = uploads.len();
+    let mut uploads = uploads.into_iter().peekable();
+    let mut flights = Vec::with_capacity(sent);
+    let mut waited = 0;
+    while uploads.peek().is_some() {
+        let mut wave: Vec<Flight> = uploads
+            .by_ref()
+            .take(20)
+            .map(|upload| Flight::launch(app, upload, true))
+            .collect();
+        let held = futures_util::future::join_all(wave.iter_mut().map(Flight::until_held)).await;
+        waited += held.iter().filter(|held| **held).count();
+        flights.append(&mut wave);
+    }
+    assert_eq!(waited, 0, "{what}: uploads of {sent} whose end the copy waits for");
     assert_eq!(
         flights.iter().filter(|flight| flight.open()).count(),
         0,
-        "{what}: uploads of {} the copy still holds",
-        flights.len()
+        "{what}: uploads of {sent} the copy still holds"
     );
     let answers = futures_util::future::join_all(flights.into_iter().map(Flight::finish)).await;
     for answered in &answers {
@@ -2838,10 +2852,10 @@ async fn someone_who_holds_their_places_has_every_further_upload_answered_at_onc
     // The count sees an upload that is waited for: the two that have places are open.
     assert_eq!(holders.iter().filter(|holder| holder.open()).count(), 2);
 
-    let flood: Vec<Flight> = (0..300)
-        .map(|number| Flight::launch(&app, film_of(&format!("flood-{number}.bin"), 10_000_000, &dees), true))
+    let flood: Vec<Wire> = (0..300)
+        .map(|number| film_of(&format!("flood-{number}.bin"), 10_000_000, &dees))
         .collect();
-    for answered in none_is_waited_for(flood, "someone who holds their two places").await {
+    for answered in none_is_waited_for(&app, flood, "someone who holds their two places").await {
         assert_told_to_come_back(&answered, "one of three hundred further uploads");
     }
     assert_eq!(
@@ -2883,8 +2897,8 @@ async fn someone_who_holds_their_places_at_a_page_made_for_files_has_every_furth
     );
     let held = on_disk();
 
-    let flood: Vec<Flight> = (0..300).map(|_| Flight::launch(&app, report(), true)).collect();
-    for answered in none_is_waited_for(flood, "someone who holds their two places at a page").await {
+    let flood: Vec<Wire> = (0..300).map(|_| report()).collect();
+    for answered in none_is_waited_for(&app, flood, "someone who holds their two places at a page").await {
         assert_told_to_come_back(&answered, "one of three hundred further forms");
     }
     assert_eq!(
@@ -2921,13 +2935,13 @@ async fn an_upload_that_needs_the_password_first_is_answered_at_once_with_its_bo
     started(&app).await;
     app.travel(16.minutes());
 
-    let aged: Vec<Flight> = (0..300)
+    let aged: Vec<Wire> = (0..300)
         .map(|number| {
             let sent = form_with(&[], &format!("aged-{number}.bin"), 10_000_000);
-            Flight::launch(&app, as_the_page(Wire::post("/admin/deeds/upload", sent), &noras), true)
+            as_the_page(Wire::post("/admin/deeds/upload", sent), &noras)
         })
         .collect();
-    for answered in none_is_waited_for(aged, "someone who typed the password too long ago").await {
+    for answered in none_is_waited_for(&app, aged, "someone who typed the password too long ago").await {
         assert_eq!(answered.status, 403, "{}", answered.body);
         assert!(
             answered.body.contains("Type your password again first"),
