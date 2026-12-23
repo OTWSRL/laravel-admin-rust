@@ -758,7 +758,7 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   without the capability and an address that names no resource with uploads are refused with none of the body
   asked for. Which resource an upload is for is the router's answer, not something read out of the address.
 - **A form with a file in it proves where it comes from, in a header**, at whatever address under the admin's
-  path it is sent to and by whatever method that changes something: `Sec-Fetch-Site: same-origin`, which a browser
+  path it is sent to and by whatever method, a `GET` too: `Sec-Fetch-Site: same-origin`, which a browser
   sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the token's cookie in
   `X-XSRF-TOKEN`, which the admin's own page sends. A header that is there and isn't the session's token proves
   nothing. The admin judges this from the headers, in front of everything else, and answers `403` to a form that

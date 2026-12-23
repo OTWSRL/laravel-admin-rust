@@ -1245,12 +1245,10 @@ async fn a_token_among_the_fields_opens_nothing_without_the_header(app: Applicat
     Ok(())
 }
 
-/// A request that reads, and a form without files, are as they were: the rule is for the kind
-/// of body that is written to the temporary folder.
+/// A form without files is as it was: the rule is for the kind of body that is written to the
+/// temporary folder.
 #[laravel::test(app = create)]
-async fn a_form_without_files_and_a_request_that_reads_are_not_held_to_the_rule(
-    app: Application,
-) -> laravel::Result<()> {
+async fn a_form_without_files_is_not_held_to_the_rule(app: Application) -> laravel::Result<()> {
     let _one = alone().await;
     people().await?;
     let dees = enter(&app, "Dee").await;
@@ -1272,16 +1270,79 @@ async fn a_form_without_files_and_a_request_that_reads_are_not_held_to_the_rule(
         .form([("action", "delete"), ("_token", csrf_of(&dees).as_str())])
         .await;
     assert_ne!(with_field.header("x-csrf-error"), Some("token-mismatch"));
-    // A page asked for with a form's kind of body named, and nothing else, is a page.
-    let read = send(
+
+    Ok(())
+}
+
+/// A request that only reads is held to the rule as well when it says it carries a form with
+/// files: the framework reads the body of any request whose handler takes the request, a `GET`
+/// too, and the sign-in page is such a handler that anyone reaches. No page of the admin's, and
+/// no browser's visit, sends such a body with a `GET`.
+#[laravel::test(app = create)]
+async fn a_request_that_reads_and_carries_a_form_with_files_is_held_to_the_rule_too(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+
+    for method in ["GET", "HEAD"] {
+        for path in [
+            "/admin/login",
+            "/admin",
+            "/admin/films",
+            "/admin/films/new",
+            "/admin/nowhere/at/all",
+        ] {
+            for with_cookie in [false, true] {
+                let mut wire = Wire {
+                    method,
+                    ..Wire::post(path, nine_megabytes())
+                }
+                .undeclared()
+                .header("x-http-method-override", "POST");
+                if with_cookie {
+                    wire = wire.cookies(&guest);
+                }
+                let refused = send(&app, wire).await;
+                assert_eq!(
+                    (refused.status, refused.pulled, refused.kept),
+                    (403, 0, None),
+                    "{method} {path}, a guest's cookie: {with_cookie}"
+                );
+            }
+        }
+    }
+    // With the browser's word, or the session's token, the page is a page, and reads what a
+    // form's text needs and no more.
+    let page = send(
         &app,
         Wire {
             method: "GET",
             ..Wire::post("/admin/login", form(10))
-        },
+        }
+        .header("sec-fetch-site", "same-origin"),
     )
     .await;
-    assert_eq!(read.status, 200, "{}", read.body);
+    assert_eq!(page.status, 200, "{}", page.body);
+    let long = send(
+        &app,
+        Wire {
+            method: "GET",
+            ..Wire::post("/admin/login", nine_megabytes())
+        }
+        .undeclared()
+        .cookies(&guest)
+        .header("x-csrf-token", csrf_of(&guest)),
+    )
+    .await;
+    assert_eq!(long.status, 413, "{}", long.body);
+    assert!(long.pulled <= 64 * 1024 + 2 * PIECE, "{} pulled", long.pulled);
+    // A visit without any body is a visit.
+    app.get("/admin/login")
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_ok();
 
     Ok(())
 }

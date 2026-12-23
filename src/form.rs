@@ -844,7 +844,8 @@ fn is_token(sent: &str, sessions: &str) -> bool {
 const XSRF_COOKIE: &str = "XSRF-TOKEN";
 
 /// Lets a form with a file in it through only when a header of the request proves that it
-/// comes from one of this site's own pages, at every address under the admin's path.
+/// comes from one of this site's own pages, at every address under the admin's path and
+/// whatever the request's method.
 ///
 /// The framework writes such a form's files to this machine's temporary folder as it reads
 /// them, and its own check for where a request comes from reads the whole form, to look for a
@@ -858,11 +859,9 @@ pub(crate) struct FormsWithFilesProveOrigin;
 
 impl Middleware for FormsWithFilesProveOrigin {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let reads = matches!(
-            *request.method(),
-            laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
-        );
-        if !reads && says_multipart(request.headers()) && !proves_origin(&request)? {
+        // Whatever the method: the framework reads the body of any request whose handler takes
+        // the request, one that only reads included, and no visit of a browser's carries a form.
+        if says_multipart(request.headers()) && !proves_origin(&request)? {
             return Ok(refused(403, UNPROVEN));
         }
 
