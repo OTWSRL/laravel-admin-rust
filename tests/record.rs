@@ -89,7 +89,7 @@ async fn cut_everywhere(
 ) -> laravel::Result<(usize, usize)> {
     let (mut made, mut left) = (0, 0);
     let mut number = 0;
-    let mut cut = async |waits: usize, number: usize| -> laravel::Result<(bool, bool)> {
+    let cut = async |waits: usize, number: usize| -> laravel::Result<(bool, bool)> {
         // A name no other save here gives, so that it says this save was made.
         let name = format!("{tag}-{number}");
         let answered = cut_after(waits, send(name.clone()).into_future()).await.is_some();
