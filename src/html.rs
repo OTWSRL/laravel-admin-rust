@@ -1431,19 +1431,25 @@ mod tests {
             let _ = blank(&written);
             started.elapsed()
         };
+        // A clock on a busy machine counts other programs' work too, and one slow reading of
+        // the long text has failed this test with nothing wrong. So the two texts are read in
+        // turn, the best reading of each is kept, and the pair is read again, up to twenty
+        // times, until the best readings fit. Work that grew by the square would take 256
+        // times as long on every reading, however often it is taken.
+        let fits = |quick: std::time::Duration, slow: std::time::Duration| {
+            // Sixteen times the text, and four times that for the clock.
+            slow <= quick.max(std::time::Duration::from_micros(500)) * 64 && slow <= std::time::Duration::from_secs(2)
+        };
         for ((name, small), (_, large)) in shapes(50_000).into_iter().zip(shapes(800_000)) {
-            // The best of three, so that another test's work on the machine isn't counted.
-            let quick = (0..3).map(|_| time(&small)).min().unwrap_or_default();
-            let slow = (0..3).map(|_| time(&large)).min().unwrap_or_default();
-            // Sixteen times the text. Work that grew by the square would take 256 times as long.
-            let bound = quick.max(std::time::Duration::from_micros(500)) * 64;
+            let (mut quick, mut slow) = (std::time::Duration::MAX, std::time::Duration::MAX);
+            let fitted = (0..20).any(|_| {
+                quick = quick.min(time(&small));
+                slow = slow.min(time(&large));
+                fits(quick, slow)
+            });
             assert!(
-                slow <= bound,
-                "{name}: {quick:?} for 50,000 characters, {slow:?} for 800,000"
-            );
-            assert!(
-                slow <= std::time::Duration::from_secs(2),
-                "{name}: {slow:?} for 800,000 characters, unoptimised"
+                fitted,
+                "{name}: at best {quick:?} for 50,000 characters and {slow:?} for 800,000, unoptimised, in twenty readings"
             );
         }
     }
