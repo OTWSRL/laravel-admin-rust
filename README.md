@@ -871,9 +871,10 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 - **What a person sees when no place is free.** An answer given this early comes while the browser is still
   sending the file, and browsers differ in what they do with it. So the admin's page deals with it: it notes a
   refusal's status as it arrives, ends a request that has not ended three seconds later, and sends a file again
-  by itself, five more times over half a minute, when it was told that there is no place (`429`), when its
-  connection was lost while the file was still being sent, or when a proxy answered `502`, which is a proxy's
-  word for a copy that hung up on it. Run with every place taken and a file of 3 MB, straight at the
+  by itself, five more times over half a minute, when nothing of it can have been kept: when it was told that
+  there is no place (`429`), which is the copy's own word that it took nothing, and when its connection was
+  lost, or a proxy answered `502`, while the file was still being sent. `502` is a proxy's word for a copy that
+  hung up on it, as a copy does on an upload it turns away. Run with every place taken and a file of 3 MB, straight at the
   application: Chromium hands the `429` to the page; Firefox reports a connection that was reset and no
   answer; Safari's engine hands the `429` on and at times never ends the request. In all three the line keeps
   its bar, the file is taken once a place is free, and after the sixth try the line says "Too many uploads are
@@ -882,12 +883,21 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   1.28 with the lines of "A proxy in front", each of the three gets an answer whole: the copy's `429`, and now
   and then the proxy's own `502` in its place, which the page takes the same way; the last line is the first
   sentence after a `429` and the second after a `502`.
-  The page does not send a file again when its connection was lost after the whole file had been sent, or when
-  the answer is `503` or `504`. Such a file may have been taken: the answer to a file that was stored can be
-  lost on the way, a proxy answers `504` for a copy that is still at work, and `503` is also the admin's own
-  answer when an upload's handler runs out of its five minutes, somewhere in its work. The line then says "The
-  connection was lost after this file was sent. Look whether it is there before you send it again.", or that
-  the file could not be uploaded. Someone who was signed out, or whose role was taken away, while a file was on
+  The page does not send a file again once the whole file had been sent and what came back was a lost
+  connection or a proxy's `502`, nor when the answer is `503` or `504`. Such a file may have been taken: the
+  answer to a file that was stored can be lost on the way, `502` is also what a proxy says for a copy that took
+  a file and was gone before its answer, a proxy answers `504` for a copy that is still at work, and `503` is
+  also the admin's own answer when an upload's handler runs out of its five minutes, somewhere in its work. The
+  line then says "The connection was lost after this file was sent. Look whether it is there before you send it
+  again.", or that the file could not be uploaded. Run through a front that let the application take the file
+  and then answered `502` in its place, once and every time, with files of 1 kB, 200 kB and 3 MB: in Chromium,
+  Firefox and Safari's engine the file reached the application once, and the line said to look.
+  What the page has no say in is a browser that sends a request again by itself. Firefox does, for an upload
+  whose connection is reset before any byte of an answer has arrived: through a front that let the application
+  take the file and then reset the connection, Firefox's upload reached the application twice and was taken
+  twice (1 kB, 60 kB and 3 MB), and the line said "Uploaded"; Chromium and Safari's engine sent it once, and
+  the line said to look. A resource that must not take a file twice says so itself, as it would for a person
+  who drops the same file twice. Someone who was signed out, or whose role was taken away, while a file was on
   its way is told so where the browser hands the answer on ("You are signed out", "Sorry, you are not
   allowed"); in Firefox the page knows only of a lost connection, tries again as above, and then says that.
 - **What a copy's temporary folder has to hold** is the number of places times the largest file a resource takes,
@@ -1015,62 +1025,105 @@ impl Resource for Files {
 }
 ```
 
-The admin asks when it is about to answer with a whole document, since a browser takes a policy with a document:
-for the resource's own pages (its list as a grid or as a table, its upload screen, its add and edit screens), and
-it asks the library (`Admin::library`) for any resource's add and edit screens whose form has an attachment field
-or formatted text, since such a form shows the library's files to whoever is given it, with or without the "Add
-Media" button. It does not ask for a visit inside the open page, for the chooser's rows, for a page the person may
-not see or for any other page: the dashboard, another resource's list and the sign-in page name what
-`pictures_from` named and nothing more. The sources are written into that answer's policy for pictures, after the
-application's own, and nothing of them is kept, in the process or anywhere else: every copy of an application
-names what the resource says at that moment, and what it no longer says is no longer named. Asking costs what the
-method does. A library that reads its places from the database reads them once for such a document, and a page of
-a resource that names nothing reads nothing more than it did. The header has one author: a policy that a page of
-the application's own under the admin, or the middleware the application gave the admin, writes under the same
-name is replaced by the admin's.
+The resource is asked for its own pages (its list as a grid or as a table, its upload screen, its add and edit
+screens), once the admin has checked the page's capability. The library (`Admin::library`) is asked as well for
+any other resource's add and edit screens whose form has an attachment field or formatted text, for a person who
+may see the library's list. Someone who may open such a form and may not see the library is told nothing of where
+the library's files are served from, as the library's own pages tell them nothing: the library is not asked for
+them, and a picture of the library in a text they open is not shown. Nobody is asked for the chooser's rows, for a
+page the person may not see or for any other page: the dashboard, another resource's list and the sign-in page
+name what `pictures_from` named and nothing more.
 
-Each address is judged as `pictures_from` judges one (below). One that can't be named is left out, and the log
-says so in a line that names the resource and how many, and nothing of an address, which may carry a user and a
-password. When the method fails, the page is answered without its sources and the failure is logged. Each of
-these lines is written once a minute for a resource, however often its pages are loaded.
+A browser takes a policy with a document, so what is said goes into the policy of the page's own document, for
+pictures, in a fixed order: the application's own sources, then the library's, then those of the page's own
+resource. Nothing of it is kept, in the process or anywhere else: every copy of an application names what the
+resource says at that moment, and what it no longer says is no longer named. Asking costs what the method does. A
+library that reads its places from the database reads them once for each coming to such a page, and a page for
+which nobody is asked reads nothing more than it did. The header has one author: a policy that a page of the
+application's own under the admin, or the middleware the application gave the admin, writes under the same name
+is replaced by the admin's.
+
+Each address is judged as `pictures_from` judges one (below). One that can't be named is left out, and so is one
+that no longer fits (below). Whoever may load the page may load it as often as they like, and the addresses are
+the resource's to choose: so nothing is written for either at a level a log keeps, and nothing is counted
+anywhere to hold a line back. A log at `debug` is told the resource's name, how many, and why, and nothing of an
+address, which may carry a user and a password. What can't be named or does not fit is said where it is decided:
+`pictures_from` refuses it while the application starts, and `pictures_fit` says it before a package saves. When
+the method fails, the page is answered without its sources, and the failure is an error line of that request.
 
 **One answer names 1,024 bytes of picture sources at the most**: the application's own and a page's together, each
 counted with the space in front of it. The policy is a header, and a proxy in front of the application reads an
 answer's headers into one buffer: in nginx one memory page unless it is told otherwise, which is 4,096 bytes on
-most machines. On the example site
-an answer of the admin's is 1,368 bytes of headers without a source and 2,392 with every byte of that room used,
-which nginx 1.29.8 with its default buffers handed on; the rest is for what an application adds to its answers.
-It is room for twelve sources of 84 bytes. What does not fit is left out: the sources are taken in the order of
-their spelling, the application's own first, and each is named when it still fits. So the same ones are named on
-every load, and the log says how many were left out. `Admin::pictures_fit` says beforehand whether addresses fit,
-so that whatever saves one can refuse it:
+most machines. What an answer of the admin's takes of that depends on where the application keeps its sessions.
+Measured on the example site, as nginx 1.29.8 with its default buffers was handed it:
+
+| sessions kept | no source named | every byte of the room used | left of 4,096 |
+|---|---|---|---|
+| in the database | 1,370 bytes | 2,394 | 1,702 |
+| in the cookie itself (`SESSION_DRIVER=cookie`) | 1,914 | 2,938 | 1,158 |
+
+What is left is for what an application adds to its answers. A session kept in the cookie grows with what is put
+into it, so its row is the least: the framework notes the address of the last document there, and with the room
+full a document whose address was 1,024 bytes long was 4,760 bytes of headers, for which nginx answered `502`.
+
+It is room for twelve sources of 84 bytes. The application's own are held to it when they are named: a site that
+does not fit beside those already named is refused by `pictures_from`, which says how much is taken and how much
+the site needs, so whoever names it knows at start. What a page names beyond the room is left out: the library's
+sources in the order of their spelling, each named when it still fits, and then the page's own resource's the
+same way. So the same ones are named on every load. `Admin::pictures_fit` says beforehand whether addresses fit
+beside the application's own, so that whatever saves one can refuse it:
 
 ```rust
 let admin = laravel::resolve::<Admin>().await?;
-// Every address the pages would name together, the ones saved before included.
+// Every address the resource would name together, the ones saved before included.
 if let Err(unfit) = admin.pictures_fit(addresses.iter().map(String::as_str)) {
     // Not saved: `unfit` says whether one of them can't be named, and which, or that they are too long together.
 }
 ```
 
-**A page come to from inside the admin.** A browser keeps the policy of the document it loaded. Someone who loads
-the dashboard and goes on to the library from its menu is still in the dashboard's document, whose policy names
-none of the library's sources, and their browser refuses the library's pictures. The server keeps nothing about
-which document a visit comes from. The browser says what it refused, and the script that draws the pictures
-(`dist/media.js`, and `dist/editor.js` for the pictures of a formatted text) then loads the page afresh, so that
-the document is the page's own. It does so once: a document that was loaded at the page's own address is not
-loaded afresh for a picture it refuses, and such a picture, from a site that no policy names, stays unshown. So
-the first time someone comes to a page with such pictures in a document that was loaded elsewhere, they see the
-page load twice, and a message that was waiting for the page ("Note added.") is shown by the first load only. A
-document that was loaded on the library's own list names the library's sources, so going on from there and
-coming back loads nothing afresh.
+For the library's addresses `Ok` means that every page which names the library's sources names all of them,
+another resource's form included: they come right after the application's own. For another resource's addresses it
+means that the resource's own pages name all of them where the library's files are not shown too, which is its
+list, and its forms for someone who may not see the library. On a form that shows the library's files they come
+after the library's and are named as far as they still fit: what the library names is asked of it for each
+answer, and `pictures_fit` can't know it.
 
-The script does not do this under someone's hands. A page is not loaded afresh while the person stands in one of
-its boxes, nor, where the form has formatted text, once they have typed or chosen something in it. And a picture
-that comes while someone works never loads the page afresh: the chooser's tiles, a file just uploaded, a picture
-just put into a text. Those stay unshown until the page is loaded again, and the chooser says so. What the script
-can't tell is something typed into a form before the editor's own file had arrived, by someone who has left the
-box since: a page loaded afresh then comes back as it was saved.
+**A page come to from inside the admin.** A browser keeps the policy of the document it loaded, and a click
+inside the admin is a visit inside that document: someone who loads the dashboard and goes on to the library
+from its menu would still be in the dashboard's document, whose policy names none of the library's sources. So
+the admin answers a visit to a page that names a picture source with the framework's own answer for "load this
+address as a document": `409`, with the page's own address, path and query, in `X-Inertia-Location`. The resource
+is asked before anything of the page is done, the page's script follows the answer before it draws anything, and
+the document that arrives names the source. Nothing is kept for this, in the application or in the browser, and
+no script watches for a picture that was refused. No page is drawn and then loaded again, so nothing typed, ticked
+or said in a page is lost to a load: a picture that no policy names, such as one somebody wrote into a text from
+another site, is refused where it stands and loads nothing.
+
+What it costs is a document where there was a visit, each time someone comes to such a page from inside the
+admin: from another page, by the list's own search, paging, view links and drop-downs, and by the redirect that
+follows a save. A page that names no source is a visit as it always was, so a site whose files are all served by
+the application itself, or from sites named with `pictures_from`, sees no difference. Timed on the example site,
+from the click on the library in the menu to its first picture drawn, ten times each, in Chromium, Firefox and
+Safari's engine, with browser and application on one machine (the median, in milliseconds): 44, 43 and 48 for a
+library that names no source, drawn by a visit; 58, 67 and 74 for one that names a source, loaded as a document;
+and 60, 77 and 85 with the script this replaces, which drew the list, had its pictures refused and loaded the
+page afresh. Over a network the difference to a visit is one more request, and a document's own loading with the
+admin's scripts in the browser's cache.
+
+What waits for a page waits for its document: the word of a save ("Note updated."), and the word of a save that
+was refused because someone else had changed the record, are on the document that follows. The back button then
+leads through documents, each loaded from the application again, and a browser puts a form in such a document
+back as the person left it: a list's search box and drop-downs may show what was typed or chosen before leaving,
+while the list is what its address says.
+
+Two visits are drawn inside the open page all the same. One that follows a save refused for what was typed (a
+required box left empty): the form is drawn again where it stands, with what was typed and what was wrong, since
+both live in the open page alone and a document would bring back the form as it was saved. And one whose address,
+path and query, is longer than 512 bytes, which is not named in a header beside the answer's others: up to that
+length the document that follows fitted nginx's default buffer on the example site even with sessions kept in the
+cookie and the room for sources full (3,848 bytes). Such a page's pictures from a named source are not shown until
+it is loaded as a document. A change is never answered so: a save answers with its redirect, and the visit that
+follows the redirect is what this is about.
 
 Not covered: a page of the application's own (`Admin::routes`) that shows the library's pictures is no resource's
 page, and nobody is asked for it. It shows pictures from the sites named with `pictures_from`, and from no other.
@@ -1092,8 +1145,8 @@ lowercase, a host in another script in its ASCII form (`xn--…`), a scheme's ow
 named is refused, and the answer says why: an address that isn't `http` or `https`; one with a user, a `?` or a
 `#`; a host that a policy can't name, which is an IPv6 address or a name with an underscore; a path with
 something other than letters, digits, `.`, `_`, `~` and `-` between single slashes; an address with a space, a
-`\`, a `%` or a `.`/`..` step in it, which is not read as it is typed. So is a site named after the first page
-was answered. A refused site doesn't have to stop the application: `pictures_from` only says no, and what the
+`\`, a `%` or a `.`/`..` step in it, which is not read as it is typed. So is a site that does not fit beside
+those already named, and a site named after the first page was answered. A refused site doesn't have to stop the application: `pictures_from` only says no, and what the
 caller does with that is the caller's. Pictures from a site that isn't named don't show in the admin's pages.
 
 ### Add and edit screens
@@ -1284,8 +1337,8 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
 same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Two files of them
 are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file and
-`e2e/pictures.spec.ts` with a picture its page's policy refuses, and the whole script runs those two in Firefox
-and WebKit as well (by hand: `E2E_ENGINES=all npx playwright test e2e/places.spec.ts e2e/pictures.spec.ts`). It
+`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, and the whole script runs
+those two in Firefox and WebKit as well (by hand: `E2E_ENGINES=all npx playwright test e2e/places.spec.ts e2e/pictures.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 
