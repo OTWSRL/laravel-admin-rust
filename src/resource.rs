@@ -345,9 +345,9 @@ impl Attachment {
 /// What a resource's upload screen takes: see [`Resource::uploads`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uploads {
-    /// The largest file taken, in bytes. The admin reads no more of a request than this and
-    /// room for the form around the file, and reads nothing at all from someone who may not
-    /// add to the resource.
+    /// The largest file taken, in bytes. No more of an upload's request is read than this and
+    /// 64 kB for the form around the file, whatever another resource takes, and none of it is
+    /// written to the temporary folder for someone who may not add to the resource.
     pub max_bytes: u64,
     /// The endings of the names the file chooser offers, without their dots: `jpg`, `pdf`. It
     /// is a help to the person choosing and no check: [`Resource::upload`] judges each file.

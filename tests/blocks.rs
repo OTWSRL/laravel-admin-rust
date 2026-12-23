@@ -506,12 +506,13 @@ async fn a_file_larger_than_the_resource_takes_is_refused_and_never_handed_on(ap
         "{}",
         over.text()
     );
-    // Far more than the route reads at all: the framework's own refusal, before any handler of
-    // the admin's is called, so not in the admin's words.
+    // Far more than is read for this resource at all: refused at the door by the length it
+    // declares, before any of it is read, so its name is not known to be said.
     let huge = upload(&app, &kays, "large-huge.txt", &vec![b'a'; 400_000]).await;
     huge.assert_status(413);
-    assert!(
-        !huge.text().contains("is larger than the largest file"),
+    assert_eq!(
+        huge.json()["error"],
+        "This upload is larger than the largest file taken here.",
         "{}",
         huge.text()
     );

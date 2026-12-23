@@ -40,6 +40,7 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "spatie-laravel-permission",
             "form_urlencoded",
             "futures-util",
+            "http-body-util",
             "laravel-rust-http",
             "percent-encoding",
             "serde",

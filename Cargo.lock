@@ -2644,6 +2644,7 @@ version = "0.2.0"
 dependencies = [
  "form_urlencoded",
  "futures-util",
+ "http-body-util",
  "laravel-rust",
  "laravel-rust-http",
  "percent-encoding",

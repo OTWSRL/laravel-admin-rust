@@ -162,6 +162,10 @@ async fn import(mut request: Request) -> laravel::Result<&'static str> {
     Ok("Imported.")
 }
 
+async fn own_page() -> &'static str {
+    "The application's own."
+}
+
 fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
     base()
         .with_auth(|auth, _| {
@@ -193,6 +197,8 @@ fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
                 route
                     .post("/reports/import", import)
                     .middleware(LimitUploads::megabytes(5));
+                // A page of the application's own at an address shaped like an upload's.
+                route.post("/reports/upload", own_page);
             });
         })
 }
@@ -1054,6 +1060,261 @@ async fn a_form_without_files_and_a_request_that_reads_are_not_held_to_the_rule(
     )
     .await;
     assert_eq!(read.status, 200, "{}", read.body);
+
+    Ok(())
+}
+
+/// The session's token in the header the admin's page sends it in, with the session's cookies:
+/// what an honest upload carries when a browser adds no word of its own.
+fn as_the_page(wire: Wire, session: &TestResponse) -> Wire {
+    wire.cookies(session).header("x-xsrf-token", xsrf_of(session))
+}
+
+/// Each resource's uploads are read up to that resource's own limit, whatever another takes.
+/// Someone who may add only where 50 kB is taken can't have a copy read, and write to its
+/// temporary folder, what the resource that takes 50 MB would.
+#[laravel::test(app = create)]
+async fn an_upload_is_read_no_further_than_its_own_resource_takes(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let coles = enter(&app, "Cole").await;
+    // The small resource's limit, the form around it, and the pieces on the way when the
+    // reader stops.
+    let most = STAMP as usize + 64 * 1024 + 2 * PIECE;
+
+    for declared in [false, true] {
+        let mut wire = as_the_page(Wire::post("/admin/stamps/upload", form(30_000_000)), &coles);
+        if !declared {
+            wire = wire.undeclared();
+        }
+        let over = send(&app, wire).await;
+        assert_eq!(over.status, 413, "length declared: {declared}: {}", over.body);
+        assert!(
+            over.pulled <= most,
+            "length declared: {declared}: {} bytes of a 30 MB upload were pulled where {STAMP} are taken",
+            over.pulled
+        );
+        assert_eq!(
+            over.kept, None,
+            "length declared: {declared}: the upload's end was asked for"
+        );
+        assert_eq!(on_disk(), (0, 0), "length declared: {declared}");
+        // A length that says so itself is believed: nothing of such an upload is read at all.
+        if declared {
+            over.assert_unread("an upload that declares more than its resource takes");
+            assert!(
+                over.body
+                    .contains("This upload is larger than the largest file taken here")
+            );
+        }
+    }
+    assert_eq!(handed().names(), Vec::<String>::new(), "nothing was handed on");
+
+    // What the small resource does take, to the byte, and one byte more: that one is read,
+    // since the route reads room for the form, and the admin measures the file itself.
+    let whole = send(
+        &app,
+        as_the_page(
+            Wire::post("/admin/stamps/upload", form_with(&[], "whole.bin", STAMP as usize)),
+            &coles,
+        ),
+    )
+    .await;
+    assert_eq!(whole.status, 201, "{}", whole.body);
+    let one_more = send(
+        &app,
+        as_the_page(
+            Wire::post("/admin/stamps/upload", form_with(&[], "more.bin", STAMP as usize + 1)),
+            &coles,
+        ),
+    )
+    .await;
+    assert_eq!(one_more.status, 413, "{}", one_more.body);
+    assert!(
+        one_more
+            .body
+            .contains("more.bin is larger than the largest file taken here")
+    );
+    // Where they may not add, nothing is read for them however much that resource takes.
+    let not_theirs = send(
+        &app,
+        as_the_page(Wire::post("/admin/films/upload", form(30_000_000)), &coles),
+    )
+    .await;
+    not_theirs.assert_unread("someone who may not add to the large resource");
+    assert_eq!(not_theirs.status, 403, "{}", not_theirs.body);
+    // And the large resource still takes what it takes, from someone who may add to it.
+    let dees = enter(&app, "Dee").await;
+    let film = send(
+        &app,
+        as_the_page(
+            Wire::post("/admin/films/upload", form_with(&[], "film.bin", 30_000_000)),
+            &dees,
+        ),
+    )
+    .await;
+    assert_eq!(film.status, 201, "{}", film.body);
+    assert_eq!(handed().names(), ["stamps/whole.bin", "films/film.bin"]);
+
+    Ok(())
+}
+
+/// An address shaped like an upload's that is no resource's upload route answers as a screen
+/// does that isn't there or isn't this person's, alike for both, with nothing read: who may
+/// not see what is installed can't tell a resource that takes uploads from no resource.
+#[laravel::test(app = create)]
+async fn an_address_shaped_like_an_uploads_takes_nothing_and_tells_nothing(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("author", &["access_admin", "write_papers", "list_packages"]).await?;
+    account_as("Amy", "author").await?;
+    let (sues, coles, amys) = (
+        enter(&app, "Sue").await,
+        enter(&app, "Cole").await,
+        enter(&app, "Amy").await,
+    );
+    let answers = async |session: &TestResponse, path: &str| {
+        let answered = send(&app, as_the_page(Wire::post(path, nine_megabytes()), session)).await;
+        answered.assert_unread(path);
+        answered.status
+    };
+
+    // Someone who may only enter: a resource that takes uploads, one that takes none, and no
+    // resource at all are one answer.
+    for path in [
+        "/admin/films/upload",
+        "/admin/stamps/upload",
+        "/admin/papers/upload",
+        "/admin/nothing/upload",
+    ] {
+        assert_eq!(answers(&sues, path).await, 403, "{path} for someone who may only enter");
+    }
+    // Someone who may add stamps and may not see what is installed.
+    for path in ["/admin/films/upload", "/admin/papers/upload", "/admin/nothing/upload"] {
+        assert_eq!(answers(&coles, path).await, 403, "{path} for someone who adds stamps");
+    }
+    // Someone who may see what is installed is told that a screen isn't there, and that one
+    // that is there takes no uploads; one they may not add to refuses them like any other.
+    assert_eq!(answers(&amys, "/admin/nothing/upload").await, 404);
+    assert_eq!(answers(&amys, "/admin/papers/upload").await, 404);
+    assert_eq!(answers(&amys, "/admin/films/upload").await, 403);
+    // A guest is sent to sign in from each alike.
+    for path in ["/admin/films/upload", "/admin/papers/upload", "/admin/nothing/upload"] {
+        let guest = send(
+            &app,
+            Wire::post(path, nine_megabytes())
+                .header("sec-fetch-site", "same-origin")
+                .header("accept", "application/json"),
+        )
+        .await;
+        guest.assert_unread(path);
+        assert_eq!(guest.status, 401, "{path} for a guest");
+    }
+    // A length that is declared tells a stranger nothing either: the framework answers one
+    // over a route's limit before anything of the admin's runs, and that answer is the same
+    // at a resource that takes much, one that takes little, one that takes nothing and none.
+    for declares in [70_000, 200_000, 9_000_000, 60_000_000] {
+        for dressed in [false, true] {
+            let mut statuses = Vec::new();
+            for path in [
+                "/admin/films/upload",
+                "/admin/stamps/upload",
+                "/admin/papers/upload",
+                "/admin/nothing/upload",
+            ] {
+                let mut wire = Wire::post(path, form(declares));
+                if dressed {
+                    wire = wire.cookies(&sues).header("x-xsrf-token", xsrf_of(&sues));
+                }
+                let answered = send(&app, wire).await;
+                answered.assert_unread(&format!("{path} declaring {declares}"));
+                statuses.push(answered.status);
+            }
+            assert!(
+                statuses.iter().all(|status| *status == statuses[0]),
+                "declaring {declares} bytes, signed in as someone who may only enter: {dressed}: {statuses:?}"
+            );
+        }
+    }
+    // The other spellings of an upload's address are the router's to read, and it reads them
+    // as that resource's own route: the same limit and the same person asked.
+    for path in [
+        "/admin/stamps/upload/",
+        "/admin/stamps/upload//",
+        "/admin/stamps/upload/?x=1",
+    ] {
+        let over = send(
+            &app,
+            as_the_page(Wire::post(path, form(30_000_000)).undeclared(), &coles),
+        )
+        .await;
+        assert_eq!(over.status, 413, "{path}: {}", over.body);
+        assert!(
+            over.pulled <= STAMP as usize + 64 * 1024 + 2 * PIECE,
+            "{path}: {} pulled",
+            over.pulled
+        );
+        assert_eq!(answers(&sues, path).await, 403, "{path} for someone who may only enter");
+    }
+    // Spellings the router doesn't read as that route take nothing.
+    for path in [
+        "/admin/stamps/UPLOAD",
+        "/admin/stamps/%75pload",
+        "/admin/stamps//upload",
+        "/admin//stamps/upload",
+        "/admin/stamps/upload;x",
+        "/admin/stamps/./upload",
+        "/admin/stamps/x/../upload",
+        "/admin/stamps%2Fupload",
+    ] {
+        let odd = send(
+            &app,
+            as_the_page(Wire::post(path, form(30_000_000)).undeclared(), &coles),
+        )
+        .await;
+        assert!(
+            odd.pulled <= 64 * 1024 + 2 * PIECE && odd.kept.is_none(),
+            "{path}: answered {} after {} bytes",
+            odd.status,
+            odd.pulled
+        );
+        assert_ne!(odd.status, 201, "{path}");
+    }
+    assert_eq!(handed().names(), Vec::<String>::new());
+
+    Ok(())
+}
+
+/// A page of the application's own at `{admin}/{segment}/upload` is its own: no rule of the
+/// admin's goes by the shape of an address.
+#[laravel::test(app = create)]
+async fn an_applications_own_page_at_an_address_shaped_like_an_uploads_is_its_own(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    let token = csrf_of(&dees);
+
+    // A plain form with its token as a field, from a browser that says nothing of where it
+    // comes from: the page answers, as at any other address of the application's own.
+    let plain = app
+        .post("/admin/reports/upload")
+        .with_cookies_from(&dees)
+        .header("sec-fetch-site", "none")
+        .form([("_token", token.as_str())])
+        .await;
+    plain.assert_ok();
+    assert_eq!(plain.text(), "The application's own.");
+    // Its neighbour without a token is the framework's refusal, not the admin's words for an upload.
+    let forged = app
+        .post("/admin/reports/upload")
+        .with_cookies_from(&dees)
+        .header("sec-fetch-site", "cross-site")
+        .form([("note", "x")])
+        .await;
+    forged.assert_status(403);
+    assert_eq!(forged.header("x-csrf-error"), Some("token-mismatch"));
 
     Ok(())
 }

@@ -738,7 +738,8 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 
 - **A body is read only for someone who may add to the resource.** The framework reads a request's body, files
   included, before a handler is called, so the admin settles who is asking in front of the handler: a guest, a person
-  without the capability and an address that names no resource with uploads are refused with nothing read.
+  without the capability and an address that names no resource with uploads are refused with none of the body
+  asked for. Which resource an upload is for is the router's answer, not something read out of the address.
 - **A form with a file in it proves where it comes from, in a header**, at whatever address under the admin's
   path it is sent to and by whatever method that changes something: `Sec-Fetch-Site: same-origin`, which a browser
   sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the token's cookie in
@@ -757,13 +758,18 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   served over plain HTTP under a name that isn't `localhost`, where browsers send no `Sec-Fetch-Site`: under the
   admin's path it is answered `403`. Send it from a script with one of the token headers, or serve the site over
   HTTPS. A form without files is not held to this.
-- **No more is read than the largest file any resource takes**, and 64 kB for the form around it. The file itself
-  is then measured against its own resource's `max_bytes`.
-- **No other address of the admin takes a form with a file in it**, beyond 64 kB: the answer is `413`. The
-  framework writes such a form's files to the copy's temporary folder as they arrive, before anyone has been asked
-  who they are, and takes 16 MB unless a route says otherwise. Up to 0.1 the admin's routes didn't, so a stranger
-  could have a copy store files by sending them to the sign-in address. The admin's own forms are sent as JSON and
-  are not touched by this.
+- **No more of an upload is read than its own resource takes**, and 64 kB for the form around it, whatever another
+  resource takes. An upload that declares a greater length is answered `413` before any of it is read, and one
+  that declares none is read that far and no further. The file itself is then measured against `max_bytes`. The
+  limit on the route itself, by which the framework answers a declared length before the admin has run, is the
+  largest any resource takes, the same at every address of that shape: it tells nobody which resources take uploads.
+- **No other address of the admin's own takes more than 64 kB of a form with a file in it**: the answer is `413`.
+  The framework writes such a form's files to the copy's temporary folder as it reads them, and takes 16 MB unless
+  a route says otherwise. Up to 0.1 the admin's routes didn't, so a stranger could have a copy store files by
+  sending them to the sign-in address. The sign-in address still takes a form from anyone who proves where it
+  comes from, as a visitor with a session of their own can: 64 kB of such a form is what a visitor can have a copy
+  read there. A page an application adds takes what its route says (see "Adding to the menu"). The admin's own
+  forms are sent as JSON and are not touched by this.
 - An upload's handler may take five minutes, where a page's has thirty seconds. The framework's own limit on how
   long a request's body may take to arrive comes first (`SERVER_BODY_TIMEOUT`, sixty seconds unless set): raise it
   where large files come over slow lines.

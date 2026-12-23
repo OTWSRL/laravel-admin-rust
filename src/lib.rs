@@ -186,9 +186,14 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         route.post("/{resource}", form::create);
                         route.post("/{resource}/bulk", list::bulk);
                         route.get("/{resource}/pick", list::pick);
-                        // An upload's body is read up to the largest file a resource takes, with
-                        // room for the form around it, and only for someone who may add there. It
-                        // may take longer to arrive than a page takes to answer.
+                        // One address shape for every resource's uploads, and one limit on it,
+                        // the largest any resource takes: the framework answers a length that is
+                        // declared over a route's limit before any middleware, to anyone, and a
+                        // limit for each resource would tell a stranger which resources take
+                        // uploads and how large. What is read is another matter: `MayUpload`
+                        // lets a body be read only for someone who may add to the resource, and
+                        // then only up to what that resource takes. An upload may take longer
+                        // to arrive than a page takes to answer.
                         route
                             .post("/{resource}/upload", form::upload)
                             .middleware(LimitUploads::bytes(largest.room()))

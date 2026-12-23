@@ -7,10 +7,12 @@
 
 use std::collections::BTreeMap;
 
+use http_body_util::Limited;
 use laravel::http::{HeaderMap, Middleware, Next, UploadedFile, header};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 use laravel::validation::{InvalidInput, Validate};
+use laravel_http::axum::body::Body;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
 
@@ -22,7 +24,7 @@ use crate::confirm;
 use crate::html::{blank, filter_html};
 use crate::http::{NOTICE, local, settings};
 use crate::list::{blocks, resource};
-use crate::registry::Admin;
+use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Uploads, Values,
     fingerprint, is_key, shown,
@@ -700,38 +702,58 @@ fn refused(status: u16, message: impl Into<String>) -> Response {
     )
 }
 
-/// The resource an upload's address names: the part between the admin's root and `/upload`.
-fn uploads_to(path: &str) -> Option<&str> {
-    let root = settings().root();
-    let slug = path
-        .strip_prefix(root.as_str())?
-        .strip_prefix('/')?
-        .strip_suffix("/upload")?;
+/// What an upload is told when it is longer than its resource takes, before any of it is read.
+const TOO_LARGE: &str = "This upload is larger than the largest file taken here.";
 
-    (!slug.is_empty() && !slug.contains('/')).then_some(slug)
-}
-
-/// Lets an upload's body be read only for someone who may add to the resource it is sent to.
+/// Lets an upload's body be read only for someone who may add to the resource it is sent to,
+/// and then only as far as that resource takes.
 ///
 /// The framework reads a request's body, files included, before the route's handler is
-/// called, and an upload's body is the largest a site takes. So who is asking is settled
-/// here, in front of the handler: a person without the capability, and an address that names
-/// no resource that takes uploads, are refused with nothing of the body read.
+/// called, and an upload's body is the largest a site takes. So who is asking is settled here,
+/// in front of the handler: a person without the capability, and an address that names no
+/// resource that takes uploads, are refused with nothing of the body asked for.
+///
+/// One route serves every resource's uploads, and its limit is the largest any of them takes.
+/// So the body is also held, here, to what this resource takes: a length declared over it is
+/// refused at once, and a body is ended once more of it was asked for than that, so that the
+/// reader stops there whatever another resource takes.
+///
+/// Which resource an upload is for is the router's answer, the route's own parameter. Nothing
+/// here reads it out of the address, and without it there is no upload.
 pub(crate) struct MayUpload;
 
 impl Middleware for MayUpload {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let Some(slug) = uploads_to(request.path()).map(str::to_owned) else {
+        let Some(slug) = request.route("resource").map(str::to_owned) else {
             laravel::abort!(404);
         };
         let resource = resource(&request, &slug).await?;
         authorize(&request, resource.capability(Action::Create)).await?;
-        if resource.uploads().is_none() {
+        let Some(uploads) = resource.uploads() else {
             laravel::abort!(404);
+        };
+        let room = Largest::room_for(uploads.max_bytes);
+        // A length that is declared is believed when it is already too long. One that isn't
+        // declared, or can't be read, is counted as the body is read.
+        let declared = request
+            .header(header::CONTENT_LENGTH)
+            .and_then(|length| length.parse::<u64>().ok());
+        if declared.is_some_and(|length| usize::try_from(length).map_or(true, |length| length > room)) {
+            return Ok(refused(413, TOO_LARGE));
         }
 
-        Ok(next.run(request).await)
+        Ok(next.run(no_further_than(request, room)).await)
     }
+}
+
+/// The request, with a body that ends in an error once more than `room` bytes of it were asked
+/// for. The error is the one the framework's reader knows a body over its limit by, and
+/// answers `413` for.
+fn no_further_than(request: Request, room: usize) -> Request {
+    let (parts, body) = request.into_http().into_parts();
+    let body = Body::new(Limited::new(body, room));
+
+    Request::from_http(laravel_http::axum::http::Request::from_parts(parts, body))
 }
 
 /// What a form with a file in it is told when it doesn't prove where it comes from.

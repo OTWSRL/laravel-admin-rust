@@ -73,9 +73,11 @@ pub struct Admin {
     largest: Largest,
 }
 
-/// The largest file any registered resource takes, in bytes: what the upload route reads up
-/// to. It is shared with the route, which is registered before the packages that add
-/// resources and built after them.
+/// The largest file any registered resource takes, in bytes: the limit the upload route names,
+/// which is what the framework answers a declared length by before anything of the admin's
+/// runs. What is read of an upload is held to its own resource's size by
+/// [`MayUpload`](crate::form::MayUpload). It is shared with the route, which is registered
+/// before the packages that add resources and built after them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Largest(Arc<AtomicU64>);
 
@@ -89,8 +91,12 @@ impl Largest {
 
     /// How many bytes of an upload's request are read: the largest file and the form around it.
     pub(crate) fn room(&self) -> usize {
-        let largest = self.0.load(Ordering::Relaxed);
+        Self::room_for(self.0.load(Ordering::Relaxed))
+    }
 
+    /// How many bytes of an upload's request are read for a resource whose largest file is
+    /// `largest` bytes: the file and the form around it.
+    pub(crate) fn room_for(largest: u64) -> usize {
         usize::try_from(largest.saturating_add(Self::AROUND)).unwrap_or(usize::MAX)
     }
 }
