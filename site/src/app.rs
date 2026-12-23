@@ -3,6 +3,7 @@ use laravel::{Application, model};
 use otwdesign_admin::RegistersAdmin;
 
 use crate::admin::Accounts;
+use crate::files::{self, Files};
 use crate::models::Account;
 use crate::notes::Notes;
 
@@ -22,12 +23,16 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().capability("delete_accounts", "Delete accounts");
             app.admin().resource(Accounts).icon("users");
             app.admin().resource(Notes).icon("posts").order(80);
+            // A library of files kept in memory, which the editor of a note chooses from.
+            app.admin().resource(Files).icon("media").order(81);
+            app.admin().library("files");
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/", async || "The site's own home page.");
+                route.get("/kept/{index}", files::kept);
                 // The site's own logo, which the browser tests give the admin as its logo and icon.
                 route.get("/brand/logo.svg", async || {
                     laravel::http::Response::new(LOGO).with_header("content-type", "image/svg+xml")

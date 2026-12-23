@@ -6,7 +6,8 @@ beside any frontend or none.
 
 It is early: a sign-in page, the admin frame with its menu, a dashboard, a Users screen (list, add, edit, delete),
 a Roles screen, a Packages screen, and list, add and edit screens for any records the application or a package
-registers. Laravel Rust
+registers, with the building blocks a library of files is made of: a list shown as a grid, an upload screen, a
+form's attachment field and the editor's "Add Media". Laravel Rust
 is itself in beta (0.4), so expect changes.
 
 Roles and permissions are [Spatie's](https://github.com/spatie/laravel-permission-rust)
@@ -20,7 +21,7 @@ Add the crate, and Spatie's permission crate beside it:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = "0.1"
+otwdesign-laravel-admin = "0.2"
 spatie-laravel-permission = "0.1.7"
 ```
 
@@ -150,8 +151,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 388 kB and its stylesheet 54 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 120 kB and 10 kB.
+The admin's script is 391 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 120 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -499,7 +500,7 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else. The framework answers three things itself, with a bare status and none of these headers: a
+files and nothing else, but for pictures from a site a package named (`pictures_from`, under "Files"). The framework answers three things itself, with a bare status and none of these headers: a
 change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
 a page an application added with `routes`), and so tells a guest that an address exists under some other method.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
@@ -681,6 +682,107 @@ Register it where the menu is filled:
 app.admin().resource(Posts).icon("posts").order(20);
 ```
 
+### Files: a grid, uploads, an attachment field and "Add Media"
+
+Four building blocks for a resource whose records are files. The media library is a package made of them; any
+other package can take uploads the same way. What a browser runs for them is one file of its own, `media.js`
+(18 kB; 6 kB compressed), which a page fetches only when it shows one of the four. No other page carries it.
+
+**A row that stands for a file** says so, and the list can then be shown as a grid of tiles, as WordPress's media
+library is:
+
+```rust
+use otwdesign_admin::Attachment;
+
+fn grid(&self) -> bool { true }      // a plain visit shows the grid; `?mode=list` shows the table
+
+// In `list`:
+Row::new(id).cell("title", title).attachment(
+    Attachment::new(address, "photo.jpg", "image/jpeg")
+        .title("On the beach")
+        .alt("Two chairs by the sea")
+        .picture(1600, 1200)                                       // a browser draws it
+        .size("thumbnail", "Thumbnail", small_address, 150, 150)   // smallest first
+        .size("medium", "Medium", medium_address, 300, 225),
+)
+```
+
+`query.grid` tells `list` that the rows are for tiles or for the chooser, which show the file and the first cell
+alone, so a resource can leave out what only the table's other columns need. Nothing of an attachment is drawn as
+HTML, and its addresses become a picture's `src` or a link's `href` only when they are `http`, `https` or a path on
+this site.
+
+**Uploads.** A resource that says what it takes gets an upload screen at `{admin}/{slug}/new`, a box to drop
+files on, in place of a form, and each file is handed to `upload`:
+
+```rust
+fn uploads(&self) -> Option<Uploads> {
+    Some(Uploads::new(10 * 1024 * 1024).accept(["jpg", "png", "pdf"]))
+}
+
+async fn upload(&self, request: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
+    // Judge the file: its name and the type a browser claims are whatever was sent.
+    // Answer with the row of the record it became, or with `Invalid::form("…")`.
+}
+```
+
+The capability asked is the one for `Action::Create`. Files are sent one at a time to
+`POST {admin}/{slug}/upload`, which answers as JSON. What the admin does before `upload` is called:
+
+- **A body is read only for someone who may add to the resource.** The framework reads a request's body, files
+  included, before a handler is called, so the admin settles who is asking in front of the handler: a guest, a person
+  without the capability and an address that names no resource with uploads are refused with nothing read.
+- **An upload says where it comes from in a header**: `Sec-Fetch-Site: same-origin`, which a browser sends by
+  itself over HTTPS and on `localhost`, or the session's token in `X-XSRF-TOKEN` or `X-CSRF-TOKEN`, which the
+  admin's own page sends. A token among the form's fields is not looked for on this one address: to find it, the
+  framework would read the whole body of whoever sent it, a stranger included.
+- **No more is read than the largest file any resource takes**, and 64 kB for the form around it. The file itself
+  is then measured against its own resource's `max_bytes`.
+- An upload may take five minutes to arrive, where a page has thirty seconds. The framework's own limit on how
+  slowly a body may come (`SERVER_BODY_TIMEOUT`) still applies.
+
+The accept list is a help to the person choosing and no check, and neither is the size the page looks at before it
+sends a file: `upload` judges each file. A site in front of the application (a proxy, a load balancer) has a
+limit of its own on a request's size, to be raised to the same.
+
+**An action for one record.** `BulkAction::new("delete", "Delete permanently").confirm("…").on_row()` is also
+offered under each row of the table and beside the button that saves on the record's own screen. It runs through
+`bulk` with that one id, behind the same checks.
+
+**An attachment field** is a file of the admin's library, by its record's id:
+
+```rust
+Field::attachment("cover", "Cover").shows(file)     // `file`: the Attachment the value names now
+Field::attachment("file", "File").disabled().shows(file)   // a preview and nothing else
+```
+
+Its value is the id or empty. The admin checks that it could be an id; whether it names a record, and one this
+person may use, is the resource's to judge.
+
+**The library and "Add Media".** One resource is the admin's library, named where the menu is filled:
+
+```rust
+app.admin().library("media");     // the slug of a resource with a grid
+```
+
+Whoever may see that resource's list then gets an "Add Media" button above every formatted text, and a way to
+choose in every attachment field. The button opens the library in a dialog, with a tab to upload for whoever may
+add to it, and puts the chosen file into the text: a picture with its text, in the size and on the side chosen, as
+`<img class="alignleft size-medium wp-image-12" …>`, and any other file as a link. The dialog reads the library
+from `GET {admin}/{slug}/pick`, which is the list under another address: the same capability, the same search and
+filters, the same rows, as JSON. Someone who may not see the library has no button, and that address refuses them.
+
+**Pictures from another site.** The admin's content security policy lets pictures load from the application itself
+and from nowhere else. A package whose files are served from a bucket or a content delivery network names that
+site, while the application starts:
+
+```rust
+admin.pictures_from("https://cdn.example.com")?;    // a scheme, a host in lowercase, at most a port
+```
+
+It is named in the policy for pictures and for nothing else. Anything that isn't the plain address of a site is
+refused, since it is written into a header, and so is a site named after the first page was answered.
+
 ### Add and edit screens
 
 A resource with fields gets WordPress-style form screens: `{admin}/posts/new` and `{admin}/posts/{id}/edit`.
@@ -709,7 +811,8 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`, `date_time` and `rich_text`. `values` holds one entry for each of the
+Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`, `date_time`, `rich_text` and
+`attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
@@ -749,7 +852,11 @@ Who may save what follows WordPress:
   `mark`, `abbr`, `cite`, `q`, `kbd`, `var`), `a` with `href`, `title` and `target="_blank"`, and `img` with `src`,
   `alt`, `title`, `width` and `height`. A link leads to the web, to mail, to a telephone or to a place on the same
   site, and gets `rel="noopener noreferrer"`; a picture comes from the web or from the same site. The one style
-  kept is which side a block's text is aligned to. Everything else is left out, and the text inside a tag that is
+  kept is which side a block's text is aligned to. A picture, and nothing else, keeps three of its classes, as
+  WordPress writes them: how it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its
+  sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is
+  (`wp-image-` and a number). Each is written by the filter when it was typed to the letter, one of each at most;
+  a class is a hook for a page's styles and scripts, so no other name is ever written. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
 - `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's
@@ -845,7 +952,8 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
 - The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
-  formatted text, built on its own so that no other page carries it) and the brand's pictures. All of it is
+  formatted text) and `media.js` (the building blocks for files), each of the two built on its own so that no
+  other page carries it, and the brand's pictures. All of it is
   committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
   with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.

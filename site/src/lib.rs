@@ -4,6 +4,7 @@
 mod admin;
 mod app;
 mod console;
+mod files;
 pub mod models;
 mod notes;
 
