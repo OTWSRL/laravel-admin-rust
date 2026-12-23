@@ -665,6 +665,15 @@ one name under the path is answered as a list's address is, whether or not there
 application added with `routes`, by a method the admin doesn't use on that shape, shows in those lists too. The
 admin adds no routes of its own for `OPTIONS` or the other methods: they would take those addresses from an
 application that serves pages of its own there.
+One more answer is the framework's own, and it does carry the admin's headers: a body that doesn't parse as what
+its content type says, such as `{"action":` sent as JSON, is answered `400` before any handler of the admin's is
+given the request. Signed in, that is every such body. For a guest it is every request the forgery check has to
+read to look for its token, which is before the admin has asked who is asking; a guest's request that says it
+comes from the site's own page is sent to sign in instead. So the `400` tells anyone that an address under the
+admin's path reads a body before it asks for a session, and nothing else: nothing of the body is used.
+A `POST` that names another method, in a form's `_method` field or in an `X-HTTP-Method-Override` header, is
+served as that method, as the framework serves every route; a JSON body's `_method` names none. What it is served
+as passes everything a change by that method passes, the forgery check included.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
@@ -1110,8 +1119,9 @@ What the admin checks before a resource is asked anything:
   200 ids, each at most 191 bytes with no control character. The ids come from the browser: the resource decides
   which of them may be acted on, and does what `action` says and nothing else. Who may run the action is asked
   before anything is said about the request: an action the resource doesn't have and one the visitor may not run
-  are answered alike, `403`, whatever rows are ticked. A request that isn't the bulk controls' form is answered
-  on the list as a selection that can't be used.
+  are answered alike, `403`, whatever rows are ticked. A request the framework can read that isn't the bulk
+  controls' form (an action that is a list, ids that are one text) is answered on the list as a selection that
+  can't be used. A body the framework itself can't read is its own `400`: see "Headers".
 - An id in an address is at most 191 bytes, has no control character, and isn't `.` or `..`.
 - A row is sent to the page with the cells of the list's columns and no others. A cell no column shows is left
   out, so what a resource puts in a row for its own use doesn't reach a browser; a column is shown to everyone who

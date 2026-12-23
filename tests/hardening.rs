@@ -1469,3 +1469,137 @@ async fn with_the_applications_own_sign_in_named_a_password_sent_to_the_admin_op
 
     Ok(())
 }
+
+/// A body that doesn't parse as what its content type says is the framework's to answer, with
+/// its own `400`, before any handler of the admin's is given the request. For someone signed in
+/// that is every such body, the admin's own page's included. For a guest it is every request the
+/// forgery check has to read to look for its token, which is before the admin has asked who is
+/// asking: a guest whose request says it comes from the site's own page is sent to sign in
+/// instead. The answer carries the admin's headers. Nothing of the body is used, and nothing is
+/// changed.
+#[laravel::test(app = create)]
+async fn a_body_that_is_not_what_its_content_type_says_is_the_frameworks_to_answer(
+    app: Application,
+) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let edit = format!("/admin/users/{}/edit", ada.id);
+    let users = Account::query().count().await?;
+    for (method, path) in [
+        ("POST", "/admin/users/bulk"),
+        ("POST", "/admin/users"),
+        ("PUT", edit.as_str()),
+        ("POST", "/admin/nothing/bulk"),
+        ("POST", "/admin/login"),
+        ("POST", "/admin/confirm"),
+        ("PUT", "/admin/profile"),
+    ] {
+        let send = |signed_in: bool, site: Option<&'static str>| {
+            let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+            let mut request = app
+                .request(asked, path)
+                .header("content-type", "application/json")
+                .body("{\"action\":");
+            if signed_in {
+                request = request.with_cookies_from(&session);
+            }
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+
+            request
+        };
+        for site in [None, Some("cross-site"), Some("same-origin")] {
+            let answer = send(true, site).await;
+            assert_eq!(answer.status().as_u16(), 400, "{method} {path}, signed in, {site:?}");
+            assert_kept_to_itself(&answer, path);
+        }
+        let stranger = send(false, Some("cross-site")).await;
+        assert_eq!(
+            stranger.status().as_u16(),
+            400,
+            "{method} {path}, a guest from elsewhere"
+        );
+        assert_kept_to_itself(&stranger, path);
+        // The sign-in form is a guest's own: its body is read whoever sends it.
+        let own_page = send(false, Some("same-origin")).await;
+        if path == "/admin/login" {
+            assert_eq!(own_page.status().as_u16(), 400);
+        } else {
+            own_page.assert_redirect_to("/admin/login");
+        }
+    }
+    assert_eq!(Account::query().count().await?, users);
+
+    Ok(())
+}
+
+/// A `POST` that names another method is served as that method, as the framework does for every
+/// route: in a form's `_method` field or in an `X-HTTP-Method-Override` header. A JSON body's
+/// `_method` names none. Whatever it is served as passes everything a change passes.
+#[laravel::test(app = create)]
+async fn a_post_that_names_another_method_is_served_as_it(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    account("Bo", false).await?;
+    let adas = enter(&app, "Ada").await;
+    let bos = enter(&app, "Bo").await;
+    let edit = format!("/admin/users/{}/edit", ada.id);
+    let named = |name: &'static str| {
+        [
+            ("values[name]", name),
+            ("values[email]", "ada@example.test"),
+            ("values[role]", "administrator"),
+        ]
+    };
+    let name = async || Ok::<_, laravel::Error>(Account::query().find(ada.id).await?.expect("Ada").name);
+
+    // Without a method named, the address takes no POST.
+    let plain = app.post(&edit).with_cookies_from(&adas).form(named("Plain")).await;
+    assert_eq!(plain.status().as_u16(), 405);
+    assert_eq!(name().await?, "Ada");
+
+    let by_header = app
+        .post(&edit)
+        .with_cookies_from(&adas)
+        .header("x-http-method-override", "PUT")
+        .form(named("By header"))
+        .await;
+    by_header.assert_redirect_to(&edit);
+    assert_eq!(name().await?, "By header");
+
+    let mut with_field = named("By field").to_vec();
+    with_field.push(("_method", "PUT"));
+    app.post(&edit)
+        .with_cookies_from(&adas)
+        .form(with_field)
+        .await
+        .assert_redirect_to(&edit);
+    assert_eq!(name().await?, "By field");
+
+    let in_json = app
+        .post(&edit)
+        .with_cookies_from(&adas)
+        .json(serde_json::json!({ "_method": "PUT", "values": { "name": "In JSON" } }))
+        .await;
+    assert_eq!(in_json.status().as_u16(), 405);
+    assert_eq!(name().await?, "By field");
+
+    // Someone who may not enter the admin is turned away under either spelling, as for a PUT.
+    for refused in [
+        app.post(&edit)
+            .with_cookies_from(&bos)
+            .header("x-http-method-override", "PUT")
+            .form(named("Bo's"))
+            .await,
+        app.post(&edit)
+            .with_cookies_from(&bos)
+            .form([("_method", "PUT"), ("values[name]", "Bo's")])
+            .await,
+    ] {
+        assert!(matches!(refused.status().as_u16(), 302 | 403), "{}", refused.status());
+        assert_ne!(refused.header("location"), Some(edit.as_str()));
+    }
+    assert_eq!(name().await?, "By field");
+
+    Ok(())
+}
