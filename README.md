@@ -739,10 +739,24 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 - **A body is read only for someone who may add to the resource.** The framework reads a request's body, files
   included, before a handler is called, so the admin settles who is asking in front of the handler: a guest, a person
   without the capability and an address that names no resource with uploads are refused with nothing read.
-- **An upload says where it comes from in a header**: `Sec-Fetch-Site: same-origin`, which a browser sends by
-  itself over HTTPS and on `localhost`, or the session's token in `X-XSRF-TOKEN` or `X-CSRF-TOKEN`, which the
-  admin's own page sends. A token among the form's fields is not looked for on this one address: to find it, the
-  framework would read the whole body of whoever sent it, a stranger included.
+- **A form with a file in it proves where it comes from, in a header**, at whatever address under the admin's
+  path it is sent to and by whatever method that changes something: `Sec-Fetch-Site: same-origin`, which a browser
+  sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the token's cookie in
+  `X-XSRF-TOKEN`, which the admin's own page sends. A header that is there and isn't the session's token proves
+  nothing. The admin judges this from the headers, in front of everything else, and answers `403` to a form that
+  proves nothing, with none of it written to the temporary folder. The rule goes by the body's kind (a
+  `Content-Type` that says `multipart`, in any spelling) and not by the address, because the framework's own check
+  for where a request comes from reads a whole form to look for a token among its fields when no header carries
+  one it can read, a stranger's included.
+- **What is still looked at.** Before it has chosen a route, and so before anything of the admin's runs, the
+  framework looks at the fields in front of a form's first file for the method a form may name (`_method`), in
+  memory and no further than 64 kB. Once a header has proved where the form comes from, the framework looks there
+  again for a `_token` field, and a wrong token in that field refuses the request. A right one in a field opens
+  nothing without the header.
+- **Who this refuses.** A plain HTML form with `enctype="multipart/form-data"` and its token in a field, on a site
+  served over plain HTTP under a name that isn't `localhost`, where browsers send no `Sec-Fetch-Site`: under the
+  admin's path it is answered `403`. Send it from a script with one of the token headers, or serve the site over
+  HTTPS. A form without files is not held to this.
 - **No more is read than the largest file any resource takes**, and 64 kB for the form around it. The file itself
   is then measured against its own resource's `max_bytes`.
 - **No other address of the admin takes a form with a file in it**, beyond 64 kB: the answer is `413`. The

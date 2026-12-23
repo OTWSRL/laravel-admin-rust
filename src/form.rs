@@ -7,11 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use laravel::http::{Middleware, Next, UploadedFile};
+use laravel::http::{HeaderMap, Middleware, Next, UploadedFile, header};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 use laravel::validation::{InvalidInput, Validate};
 use serde::Serialize;
+use subtle::ConstantTimeEq;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -733,33 +734,87 @@ impl Middleware for MayUpload {
     }
 }
 
-/// Refuses an upload that says neither that it comes from one of this site's own pages nor
-/// carries the session's token in a header, before anything of its body is read.
-///
-/// The framework's own check looks for the token in a form's fields when no header carries
-/// it, and to do that it reads the whole body: the files of a stranger's upload would be
-/// written to this machine's temporary folder, up to the route's limit, before the request is
-/// refused. The admin's own pages send the token in a header, and so must whatever else
-/// uploads here.
-pub(crate) struct UploadsSayWhoSent;
+/// What a form with a file in it is told when it doesn't prove where it comes from.
+const UNPROVEN: &str = "This form has a file in it and doesn't prove that it comes from this site. Reload the page and \
+                        try again.";
 
-impl Middleware for UploadsSayWhoSent {
+/// Whether the request says, in any `Content-Type` header it carries, that its body is a form
+/// with files in it.
+///
+/// The framework takes a body for such a form when the first of those headers, up to its `;`,
+/// is `multipart/form-data` in any capitals. This takes it for one on less: the word
+/// `multipart` anywhere in any of them, read as bytes, so that nothing the framework would
+/// read as a form with files is read here as something else.
+fn says_multipart(headers: &HeaderMap) -> bool {
+    const WORD: &[u8] = b"multipart";
+
+    headers.get_all(header::CONTENT_TYPE).iter().any(|kind| {
+        kind.as_bytes()
+            .windows(WORD.len())
+            .any(|part| part.eq_ignore_ascii_case(WORD))
+    })
+}
+
+/// Whether a header of the request proves that it comes from one of this site's own pages: a
+/// browser's own word for it, or the session's token.
+///
+/// It is the framework's own check for a request that changes something, made of the
+/// framework's own parts and asked of the headers alone. The browser's word is `Sec-Fetch-Site:
+/// same-origin`, said once. The token is the one in `X-CSRF-TOKEN` when that header is filled,
+/// and otherwise the one the admin's page sends in `X-XSRF-TOKEN`, which is the token's cookie
+/// and is read as that cookie is. Either is compared with the session's own token, and a
+/// session without a token proves nothing.
+fn proves_origin(request: &Request) -> laravel::Result<bool> {
+    let mut said = request.headers().get_all("sec-fetch-site").iter();
+    if let (Some(site), None) = (said.next(), said.next())
+        && site.as_bytes() == b"same-origin"
+    {
+        return Ok(true);
+    }
+    let Ok(session) = request.session() else {
+        return Ok(false);
+    };
+    let sent = match request.header("x-csrf-token").filter(|token| !token.is_empty()) {
+        Some(token) => Some(token.to_owned()),
+        None => match request.header("x-xsrf-token") {
+            Some(encrypted) => laravel_http::cookie::decrypt_value(XSRF_COOKIE, encrypted, request.encrypter()?),
+            None => None,
+        },
+    };
+
+    Ok(sent.is_some_and(|sent| is_token(&sent, &session.token())))
+}
+
+/// Whether `sent` is the session's token. They are compared whole, without telling where they
+/// first differ, and a session that has no token has none to match.
+fn is_token(sent: &str, sessions: &str) -> bool {
+    !sessions.is_empty() && bool::from(sent.as_bytes().ct_eq(sessions.as_bytes()))
+}
+
+/// The cookie the framework keeps the session's token in for a page's script to send back.
+const XSRF_COOKIE: &str = "XSRF-TOKEN";
+
+/// Lets a form with a file in it through only when a header of the request proves that it
+/// comes from one of this site's own pages, at every address under the admin's path.
+///
+/// The framework writes such a form's files to this machine's temporary folder as it reads
+/// them, and its own check for where a request comes from reads the whole form, to look for a
+/// token among its fields, whenever no header carries a token it can read. That check runs in
+/// front of everything that knows who is asking, so a stranger's files would be written, up to
+/// the route's limit, before the stranger is refused. So the question is settled here, in
+/// front of that check, from the headers alone, and the rule goes by what the reader reads, the
+/// body's kind, and not by the address: a request this lets through is one the framework's
+/// check lets through without reading the form to its end.
+pub(crate) struct FormsWithFilesProveOrigin;
+
+impl Middleware for FormsWithFilesProveOrigin {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let reads = matches!(
             *request.method(),
             laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
         );
-        if !reads && uploads_to(request.path()).is_some() {
-            let said = request.header("sec-fetch-site") == Some("same-origin")
-                || ["x-csrf-token", "x-xsrf-token"]
-                    .iter()
-                    .any(|name| request.header(*name).is_some_and(|token| !token.is_empty()));
-            if !said {
-                return Ok(refused(
-                    403,
-                    "This upload doesn't say where it comes from. Reload the page and try again.",
-                ));
-            }
+        if !reads && says_multipart(request.headers()) && !proves_origin(&request)? {
+            return Ok(refused(403, UNPROVEN));
         }
 
         Ok(next.run(request).await)
@@ -850,6 +905,61 @@ mod tests {
         match clean(&fields(), sent, adding, None, false) {
             Ok(_) => Vec::new(),
             Err(invalid) => invalid.0.into_keys().collect(),
+        }
+    }
+
+    #[test]
+    fn a_form_with_files_names_itself_in_any_content_type_header_and_any_capitals() {
+        let named = |kinds: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for kind in kinds {
+                headers.append(
+                    header::CONTENT_TYPE,
+                    laravel::http::HeaderValue::from_bytes(kind).unwrap(),
+                );
+            }
+            says_multipart(&headers)
+        };
+
+        for form in [
+            &[b"multipart/form-data; boundary=x".as_slice()][..],
+            &[b"Multipart/Form-Data"],
+            &[b"MULTIPART/MIXED; boundary=x"],
+            &[b" \tmultipart/form-data"],
+            &[b"text/plain", b"multipart/form-data; boundary=x"],
+            &[b"multipart/form-data; boundary=x", b"text/plain"],
+            &[b"text/plain, multipart/form-data; boundary=x"],
+            &[b"application/json; x=multipart"],
+            &[b"multipart/form-data; boundary=\xff"],
+            &[b"\xffmultipart"],
+        ] {
+            assert!(named(form), "{form:?}");
+        }
+        for other in [
+            &[][..],
+            &[b"".as_slice()],
+            &[b"application/json"],
+            &[b"application/x-www-form-urlencoded"],
+            &[b"multi part/form-data"],
+            &[b"multipar"],
+            &[b"text/plain", b"application/json"],
+        ] {
+            assert!(!named(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_is_the_sessions_whole_and_a_session_without_one_matches_nothing() {
+        assert!(is_token("abc", "abc"));
+        for (sent, sessions) in [
+            ("", ""),
+            ("abc", ""),
+            ("", "abc"),
+            ("ab", "abc"),
+            ("abcd", "abc"),
+            ("abd", "abc"),
+        ] {
+            assert!(!is_token(sent, sessions), "{sent:?} against {sessions:?}");
         }
     }
 

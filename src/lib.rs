@@ -153,12 +153,12 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
         app.routing().routes(move |route| {
-            // The framework writes a form's files to the temporary folder as they arrive,
-            // before any middleware has run, and takes 16 MB of them unless told otherwise.
-            // No form of the admin's has a file in it, so nothing under the admin's path takes
-            // more of such a form than its text needs: a stranger can't have a copy store
-            // files. The address for uploads names its own limit below, and so does a page of
-            // the application's own that takes a file; the limit closest to a route wins.
+            // The framework writes a form's files to the temporary folder as it reads them,
+            // and takes 16 MB of them unless told otherwise. No form of the admin's has a file
+            // in it, so nothing under the admin's path takes more of such a form than its text
+            // needs. The address for uploads names its own limit below, and so does a page of
+            // the application's own that takes a file; the limit closest to a route wins. Who
+            // gets a form with a file read at all is `form::FormsWithFilesProveOrigin`'s to say.
             let form = LimitUploads::bytes(registry::Largest::FORM);
             route
                 .prefix(&root)

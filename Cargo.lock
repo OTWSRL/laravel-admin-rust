@@ -2643,14 +2643,19 @@ name = "otwdesign-laravel-admin"
 version = "0.2.0"
 dependencies = [
  "form_urlencoded",
+ "futures-util",
  "laravel-rust",
+ "laravel-rust-http",
  "percent-encoding",
  "serde",
  "serde_json",
  "spatie-laravel-permission",
+ "subtle",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
+ "url",
 ]
 
 [[package]]

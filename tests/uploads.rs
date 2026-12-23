@@ -1,0 +1,1059 @@
+//! What a request with a file in it makes a copy read, keep and hand on: a form with a file is
+//! read only for a request that proves where it comes from, each resource's uploads up to that
+//! resource's own limit, and only for someone who may add there, asked again once the body has
+//! arrived.
+//!
+//! The requests here are made by hand and sent to the application without a socket, with a body
+//! that arrives piece by piece. A test counts what was pulled from the body and looks into the
+//! temporary folder while the body's end is still held back: a status alone says nothing of what
+//! was read before it.
+
+mod common;
+
+use std::cell::RefCell;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use common::*;
+use futures_util::StreamExt;
+use laravel::http::middleware::LimitUploads;
+use laravel::http::{HeaderMap, UploadedFile};
+use laravel::prelude::Request;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use laravel_http::axum::body::{Body, Bytes};
+use laravel_http::axum::extract::ConnectInfo;
+use laravel_http::axum::http;
+use otwdesign_admin::{Action, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Uploads};
+use tower::ServiceExt;
+
+/// The largest film taken, and the largest stamp: two resources whose limits lie far apart.
+const FILM: u64 = 50_000_000;
+const STAMP: u64 = 50_000;
+
+/// How much of a body the framework's own check may look at, in memory, for a token among the
+/// fields in front of the first file: 64 kB, and the piece that crossed it.
+const PEEKED: usize = 2 * PIECE;
+
+/// The size of the pieces a body arrives in.
+const PIECE: usize = 64 * 1024;
+
+/// The temporary folder of this test binary, and of nothing else: the framework writes a form's
+/// files there as they arrive.
+fn temporary() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("admin-uploads");
+        std::fs::create_dir_all(&folder).expect("the tests' temporary folder");
+        // What a run that was stopped left behind.
+        for (path, _) in files_in(&folder) {
+            let _ = std::fs::remove_file(path);
+        }
+        match tempfile::env::override_temp_dir(&folder) {
+            Ok(()) => folder,
+            Err(already) => already,
+        }
+    })
+}
+
+/// The files the framework has written for forms on their way, with their sizes.
+fn files_in(folder: &Path) -> Vec<(PathBuf, u64)> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("laravel-upload-"))
+        .map(|entry| {
+            let size = entry.metadata().map_or(0, |metadata| metadata.len());
+            (entry.path(), size)
+        })
+        .collect()
+}
+
+/// How many files lie in the temporary folder, and their bytes together.
+fn on_disk() -> (usize, u64) {
+    let files = files_in(temporary());
+
+    (files.len(), files.iter().map(|(_, size)| size).sum())
+}
+
+/// The tests of this file run one at a time: each looks into the one temporary folder.
+async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = ONE.lock().await;
+    assert_eq!(on_disk(), (0, 0), "the temporary folder is empty between tests");
+
+    guard
+}
+
+/// What the test's resources were handed, for the application of the running test.
+#[derive(Clone, Default)]
+struct Handed(Arc<Mutex<Vec<String>>>);
+
+impl Handed {
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+thread_local! {
+    /// A test runs on one thread, and makes its application there.
+    static HANDED: RefCell<Option<Handed>> = const { RefCell::new(None) };
+}
+
+fn handed() -> Handed {
+    HANDED.with(|handed| handed.borrow().clone().expect("the test's application was made"))
+}
+
+/// A resource that takes uploads up to `largest` bytes from whoever holds `capability`.
+#[derive(Clone)]
+struct Shelf {
+    slug: &'static str,
+    capability: &'static str,
+    largest: Option<u64>,
+    handed: Handed,
+}
+
+impl Resource for Shelf {
+    fn slug(&self) -> &str {
+        self.slug
+    }
+
+    fn label(&self) -> &str {
+        self.slug
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        self.capability
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    fn uploads(&self) -> Option<Uploads> {
+        self.largest.map(Uploads::new)
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn upload(&self, _: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
+        let name = format!("{}/{}", self.slug, file.client_name());
+        let mut handed = self.handed.0.lock().unwrap_or_else(PoisonError::into_inner);
+        handed.push(name.clone());
+
+        Ok(Ok(Row::new(handed.len()).cell("name", name)))
+    }
+}
+
+/// The page of the application's own that takes a file, as the README writes it.
+async fn import(mut request: Request) -> laravel::Result<&'static str> {
+    otwdesign_admin::authorize(&request, "import_reports").await?;
+    // Whoever gets this far has their form read.
+    request.load_input().await?;
+
+    Ok("Imported.")
+}
+
+fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .with_services(move |app| {
+            let admin = app.admin();
+            for (name, label) in [
+                ("add_films", "Add films"),
+                ("add_stamps", "Add stamps"),
+                ("write_papers", "Write papers"),
+                ("import_reports", "Import reports"),
+            ] {
+                admin.capability(name, label);
+            }
+            let shelf = |slug, capability, largest| Shelf {
+                slug,
+                capability,
+                largest,
+                handed: handed.clone(),
+            };
+            admin.resource(shelf("films", "add_films", Some(FILM)));
+            admin.resource(shelf("stamps", "add_stamps", Some(STAMP)));
+            admin.resource(shelf("papers", "write_papers", None));
+            admin.routes(|route| {
+                route
+                    .post("/reports/import", import)
+                    .middleware(LimitUploads::megabytes(5));
+            });
+        })
+}
+
+fn create() -> Application {
+    temporary();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+
+    host(handed).create()
+}
+
+async fn people() -> laravel::Result<()> {
+    role_with("director", &["access_admin", "add_films", "add_stamps"]).await?;
+    role_with("collector", &["access_admin", "add_stamps"]).await?;
+    account_as("Dee", "director").await?;
+    account_as("Cole", "collector").await?;
+    account_as("Sue", "subscriber").await?;
+
+    Ok(())
+}
+
+/// A form with one file of `file` bytes in it, in the pieces it arrives in.
+struct Form {
+    pieces: Vec<Bytes>,
+    length: usize,
+}
+
+const BOUNDARY: &str = "the-tests-own-boundary";
+
+fn form_with(fields: &[(&str, &str)], name: &str, file: usize) -> Form {
+    let mut head = String::new();
+    for (key, value) in fields {
+        head.push_str(&format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
+        ));
+    }
+    head.push_str(&format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: \
+         application/octet-stream\r\n\r\n"
+    ));
+    let filler = Bytes::from(vec![b'a'; PIECE]);
+    let mut pieces = vec![Bytes::from(head)];
+    let mut left = file;
+    while left > 0 {
+        let take = left.min(PIECE);
+        pieces.push(filler.slice(..take));
+        left -= take;
+    }
+    pieces.push(Bytes::from(format!("\r\n--{BOUNDARY}--\r\n")));
+    let length = pieces.iter().map(Bytes::len).sum();
+
+    Form { pieces, length }
+}
+
+fn form(file: usize) -> Form {
+    form_with(&[], "a.bin", file)
+}
+
+/// A form with no file in it at all: one field of `text` bytes, which a reader keeps in memory.
+fn all_text(text: usize) -> Form {
+    let head = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n");
+    let filler = Bytes::from(vec![b'a'; PIECE]);
+    let mut pieces = vec![Bytes::from(head)];
+    let mut left = text;
+    while left > 0 {
+        let take = left.min(PIECE);
+        pieces.push(filler.slice(..take));
+        left -= take;
+    }
+    pieces.push(Bytes::from(format!("\r\n--{BOUNDARY}--\r\n")));
+    let length = pieces.iter().map(Bytes::len).sum();
+
+    Form { pieces, length }
+}
+
+/// A request made by hand: nothing is added to it that it doesn't name.
+struct Wire {
+    method: &'static str,
+    path: String,
+    headers: Vec<(String, Vec<u8>)>,
+    form: Form,
+    /// Whether the body's length is declared, as a browser declares it.
+    declared: bool,
+}
+
+impl Wire {
+    fn post(path: &str, form: Form) -> Self {
+        Self {
+            method: "POST",
+            path: path.to_owned(),
+            headers: vec![(
+                "content-type".to_owned(),
+                format!("multipart/form-data; boundary={BOUNDARY}").into_bytes(),
+            )],
+            form,
+            declared: true,
+        }
+    }
+
+    fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+        self.headers.push((name.to_owned(), value.as_ref().to_vec()));
+        self
+    }
+
+    /// Takes the headers of this name away, the content type the request was made with included.
+    fn without(mut self, name: &str) -> Self {
+        self.headers.retain(|(known, _)| known != name);
+        self
+    }
+
+    fn undeclared(mut self) -> Self {
+        self.declared = false;
+        self
+    }
+
+    /// The cookies a browser holds after `response`, sent as it would send them.
+    fn cookies(self, response: &TestResponse) -> Self {
+        let cookies = cookies_of(response);
+
+        self.header("cookie", cookies)
+    }
+}
+
+/// What a browser keeps of `response`'s cookies: each as it was set, encrypted.
+fn cookies_of(response: &TestResponse) -> String {
+    let set: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .map(str::to_owned)
+        .collect();
+    assert!(!set.is_empty(), "the response set no cookie");
+
+    set.join("; ")
+}
+
+/// The token the admin's page sends in `X-XSRF-TOKEN`: the cookie of that name, decoded as a
+/// script decodes it.
+fn xsrf_of(response: &TestResponse) -> String {
+    let cookies = cookies_of(response);
+    let raw = cookies
+        .split("; ")
+        .find_map(|pair| pair.strip_prefix("XSRF-TOKEN="))
+        .expect("the response set the token's cookie");
+
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .expect("the token's cookie is text")
+        .into_owned()
+}
+
+/// The session's own token, as a page's markup may carry it for `X-CSRF-TOKEN`.
+fn csrf_of(response: &TestResponse) -> String {
+    response
+        .session("_token")
+        .and_then(|token| token.as_str())
+        .expect("the session has a token")
+        .to_owned()
+}
+
+/// What a request made by hand was answered, and what it made the copy read.
+struct Answered {
+    status: u16,
+    headers: HeaderMap,
+    body: String,
+    /// The bytes pulled from the request's body.
+    pulled: usize,
+    /// The size of the body's first piece: the form's opening lines, up to where its file begins.
+    first: usize,
+    /// The files in the temporary folder, and their bytes, when the body's last piece was asked
+    /// for. `None` when it never was.
+    kept: Option<(usize, u64)>,
+}
+
+impl Answered {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    /// Nothing of the body was pulled but its first piece, and nothing of it was kept anywhere.
+    ///
+    /// The first piece is the framework's own to take, before it has chosen a route and so
+    /// before anything of the admin's runs: it looks at the fields in front of a form's first
+    /// file, in memory, for the method a form may name. A test below shows that this look and
+    /// nothing else takes it.
+    #[track_caller]
+    fn assert_unread(&self, what: &str) {
+        assert!(
+            self.pulled <= self.first && self.kept.is_none(),
+            "{what}: answered {} after pulling {} bytes of the body, whose first piece is {}; in the temporary \
+             folder when the last piece was asked for: {:?}",
+            self.status,
+            self.pulled,
+            self.first,
+            self.kept
+        );
+    }
+}
+
+async fn send(app: &Application, wire: Wire) -> Answered {
+    app.boot().await.expect("the application starts");
+    let origin = app.config().app.url.trim_end_matches('/').to_owned();
+    let host = origin.split("://").nth(1).unwrap_or("localhost").to_owned();
+    let mut request = http::Request::builder()
+        .method(wire.method)
+        .uri(format!("{origin}{}", wire.path))
+        .header("host", host);
+    for (name, value) in &wire.headers {
+        request = request.header(name.as_str(), value.as_slice());
+    }
+    if wire.declared {
+        request = request.header("content-length", wire.form.length);
+    }
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let kept = Arc::new(Mutex::new(None));
+    let last = wire.form.pieces.len() - 1;
+    let first = wire.form.pieces[0].len();
+    let (counted, looked) = (Arc::clone(&pulled), Arc::clone(&kept));
+    let pieces = futures_util::stream::iter(wire.form.pieces.into_iter().enumerate()).map(move |(index, piece)| {
+        if index == last {
+            // Everything but the end has been taken: what was written of it is there now.
+            *looked.lock().unwrap_or_else(PoisonError::into_inner) = Some(on_disk());
+        }
+        counted.fetch_add(piece.len(), Ordering::SeqCst);
+
+        Ok::<_, Infallible>(piece)
+    });
+    let mut request = request
+        .body(Body::from_stream(pieces))
+        .expect("the request is well formed");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+    let response = app
+        .clone()
+        .into_router()
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    let (parts, body) = response.into_parts();
+    let body = laravel_http::axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("the answer can be read");
+
+    Answered {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        pulled: pulled.load(Ordering::SeqCst),
+        first,
+        kept: *kept.lock().unwrap_or_else(PoisonError::into_inner),
+    }
+}
+
+/// A 9 MB form: more than any address but the films' may take, and less than the films' limit.
+fn nine_megabytes() -> Form {
+    form(9_000_000)
+}
+
+/// The helper itself counts: a form sent the honest way is pulled whole and its file is in the
+/// temporary folder while its end is on the way. Without this, "nothing was pulled" could be a
+/// body nobody ever counts.
+#[laravel::test(app = create)]
+async fn the_tests_own_count_sees_a_form_that_is_read(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+
+    let sent = form(3_000_000);
+    let length = sent.length;
+    let taken = send(
+        &app,
+        Wire::post("/admin/films/upload", sent)
+            .cookies(&dees)
+            .header("sec-fetch-site", "same-origin"),
+    )
+    .await;
+    assert_eq!(taken.status, 201, "{}", taken.body);
+    assert_eq!(taken.pulled, length);
+    let (files, bytes) = taken.kept.expect("the last piece was asked for");
+    assert_eq!(files, 1, "one file was being written");
+    assert!(bytes > 2_000_000, "{bytes} bytes of it were there");
+    assert_eq!(handed().names(), ["films/a.bin"]);
+    assert_eq!(on_disk(), (0, 0), "the file is gone with its request");
+
+    Ok(())
+}
+
+/// A header that is there is not a header that is right. A stranger's form with a token header
+/// of any content, to any address under the admin, is refused with nothing of it read: the
+/// framework's own check, handed such a header, would read the whole form to look for a token
+/// among its fields.
+#[laravel::test(app = create)]
+async fn a_strangers_form_with_a_made_up_token_is_refused_with_nothing_read(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    // A guest who has been given a session, as anyone is who asks for the sign-in page.
+    let guest = app.get("/admin/login").await;
+    guest.assert_ok();
+
+    for path in [
+        // A resource that takes uploads, one that takes none, and no resource at all.
+        "/admin/films/upload",
+        "/admin/papers/upload",
+        "/admin/nothing/upload",
+        // Spellings the router serves as the address for uploads.
+        "/admin/films/upload/",
+        "/admin/films/upload//",
+        "/admin/films/upload/?x=1",
+        "/admin/films/upload?x=1",
+    ] {
+        for token in ["x-xsrf-token", "x-csrf-token"] {
+            for with_cookie in [false, true] {
+                let mut wire = Wire::post(path, nine_megabytes()).header(token, "x");
+                if with_cookie {
+                    wire = wire.cookies(&guest);
+                }
+                let refused = send(&app, wire).await;
+                let what = format!("{path} with {token}: x, a guest's cookie: {with_cookie}");
+                refused.assert_unread(&what);
+                assert_eq!(refused.status, 403, "{what}: {}", refused.body);
+            }
+        }
+        // And with no header at all.
+        let bare = send(&app, Wire::post(path, nine_megabytes())).await;
+        bare.assert_unread(&format!("{path} with no header"));
+        assert_eq!(bare.status, 403, "{path}: {}", bare.body);
+    }
+    // A form of that kind with no file in it, all text: the framework's look before routing
+    // stops at 64 kB and the piece that crossed it, and nothing looks further.
+    for path in ["/admin/films/upload", "/admin/login"] {
+        for token in ["x-xsrf-token", "x-csrf-token"] {
+            let refused = send(
+                &app,
+                Wire::post(path, all_text(9_000_000))
+                    .undeclared()
+                    .cookies(&guest)
+                    .header(token, "x"),
+            )
+            .await;
+            assert_eq!(refused.status, 403, "{path}: {}", refused.body);
+            assert!(
+                refused.pulled <= PEEKED + refused.first && refused.kept.is_none(),
+                "{path}: {} bytes of a form that is all text were pulled",
+                refused.pulled
+            );
+        }
+    }
+    assert_eq!(handed().names(), Vec::<String>::new());
+
+    Ok(())
+}
+
+/// What `assert_unread` allows is the framework's own look for a form's method, taken before a
+/// route is chosen: a request that names its method in a header is not looked at that way, and
+/// then nothing at all is pulled from a refused form.
+#[laravel::test(app = create)]
+async fn nothing_but_the_frameworks_look_before_routing_takes_the_first_piece(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+
+    for path in [
+        "/admin/films/upload",
+        "/admin/films/upload/",
+        "/admin/nothing/upload",
+        "/admin/login",
+        "/admin/reports/import",
+    ] {
+        for token in [None, Some("x-xsrf-token"), Some("x-csrf-token")] {
+            let mut wire = Wire::post(path, form(4_900_000))
+                .undeclared()
+                .cookies(&guest)
+                .header("x-http-method-override", "POST");
+            if let Some(token) = token {
+                wire = wire.header(token, "x");
+            }
+            let refused = send(&app, wire).await;
+            assert_eq!(
+                (refused.status, refused.pulled, refused.kept),
+                (403, 0, None),
+                "{path} with {token:?}: {}",
+                refused.body
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// The same at the addresses that take a form from anyone or from an application's own page:
+/// the sign-in, where a form's length is not declared so that the framework's own limit can't
+/// answer first, and the page the README teaches.
+#[laravel::test(app = create)]
+async fn a_strangers_form_is_not_read_at_the_sign_in_or_at_an_applications_own_page(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+
+    for token in [None, Some("x-xsrf-token"), Some("x-csrf-token")] {
+        for with_cookie in [false, true] {
+            let dress = |mut wire: Wire| {
+                if let Some(token) = token {
+                    wire = wire.header(token, "x");
+                }
+                if with_cookie {
+                    wire = wire.cookies(&guest);
+                }
+                wire
+            };
+            let what = format!("{token:?}, a guest's cookie: {with_cookie}");
+
+            // The page as the README writes it takes 5 MB: a form just under that.
+            let page = send(&app, dress(Wire::post("/admin/reports/import", form(4_900_000)))).await;
+            page.assert_unread(&format!("/admin/reports/import with {what}"));
+            assert_eq!(page.status, 403, "{what}: {}", page.body);
+
+            for path in [
+                "/admin/login",
+                "/admin/logout",
+                "/admin/confirm",
+                "/admin/papers",
+                "/admin/films/bulk",
+            ] {
+                let refused = send(&app, dress(Wire::post(path, nine_megabytes()).undeclared())).await;
+                refused.assert_unread(&format!("{path} with {what}"));
+                assert_eq!(refused.status, 403, "{path} with {what}: {}", refused.body);
+            }
+            // A change sent to an address nothing serves is the framework's to answer, before
+            // any route's middleware: it reads nothing either.
+            let nowhere = send(
+                &app,
+                dress(Wire::post("/admin/nowhere/at/all", nine_megabytes()).undeclared()),
+            )
+            .await;
+            nowhere.assert_unread(&format!("an address nothing serves with {what}"));
+            assert_eq!(nowhere.status, 404, "{what}");
+        }
+    }
+
+    Ok(())
+}
+
+/// The rule is for every request that changes something, whatever its method is and however
+/// the method was named: `PUT` and the others outright, in the header a script may name them
+/// in, and in the field a form names them in.
+#[laravel::test(app = create)]
+async fn a_form_with_a_file_is_held_to_the_rule_under_every_method_that_changes(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+
+    for (method, path) in [
+        ("PUT", "/admin/profile"),
+        ("PUT", "/admin/papers/1/edit"),
+        ("PUT", "/admin/films/upload"),
+        ("PATCH", "/admin/films/upload"),
+        ("DELETE", "/admin/films/upload"),
+    ] {
+        for token in [None, Some("x-xsrf-token")] {
+            let dress = |mut wire: Wire| {
+                wire = wire.undeclared().cookies(&guest);
+                if let Some(token) = token {
+                    wire = wire.header(token, "x");
+                }
+                wire
+            };
+            let what = format!("{method} {path} with {token:?}");
+            // The method outright.
+            let outright = send(
+                &app,
+                dress(Wire {
+                    method,
+                    ..Wire::post(path, nine_megabytes())
+                }),
+            )
+            .await;
+            outright.assert_unread(&what);
+            // An address this method isn't served at is the framework's to answer.
+            let served = path != "/admin/films/upload";
+            assert_eq!(outright.status, if served { 403 } else { 405 }, "{what}");
+            // Named in a header, and named in a field in front of the file.
+            let by_header = send(
+                &app,
+                dress(Wire::post(path, nine_megabytes()).header("x-http-method-override", method)),
+            )
+            .await;
+            assert_eq!(
+                (by_header.status, by_header.pulled, by_header.kept),
+                (if served { 403 } else { 405 }, 0, None),
+                "{what}, named in a header"
+            );
+            let by_field = send(
+                &app,
+                dress(Wire::post(path, form_with(&[("_method", method)], "a.bin", 9_000_000))),
+            )
+            .await;
+            by_field.assert_unread(&format!("{what}, named in a field"));
+            assert_eq!(
+                by_field.status,
+                if served { 403 } else { 405 },
+                "{what}, named in a field"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// What says that a body is a form with files is read as widely as anything behind could read
+/// it: a second copy of the header, other capitals, another kind of multipart, no length.
+#[laravel::test(app = create)]
+async fn a_form_with_files_is_known_by_any_spelling_of_its_kind(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let form_data = format!("multipart/form-data; boundary={BOUNDARY}");
+    // Each with whether the framework itself takes the body for a form with files. Where it
+    // doesn't, a body that declares 9 MB is over the framework's limit for any other body, and
+    // the framework says so before any route's middleware runs.
+    let kinds: Vec<(&str, bool, Vec<String>)> = vec![
+        (
+            "other capitals",
+            true,
+            vec![format!("Multipart/Form-Data; boundary={BOUNDARY}")],
+        ),
+        (
+            "all capitals",
+            true,
+            vec![format!("MULTIPART/FORM-DATA; BOUNDARY={BOUNDARY}")],
+        ),
+        (
+            "spaces before",
+            true,
+            vec![format!("  multipart/form-data ; boundary={BOUNDARY}")],
+        ),
+        (
+            "another multipart",
+            false,
+            vec![format!("multipart/mixed; boundary={BOUNDARY}")],
+        ),
+        ("no boundary", true, vec!["multipart/form-data".to_owned()]),
+        (
+            "a second copy, the form first",
+            true,
+            vec![form_data.clone(), "text/plain".to_owned()],
+        ),
+        (
+            "a second copy, the form last",
+            false,
+            vec!["text/plain".to_owned(), form_data.clone()],
+        ),
+        ("a list in one header", false, vec![format!("text/plain, {form_data}")]),
+    ];
+    for (what, a_form, kinds) in &kinds {
+        for declared in [true, false] {
+            let mut wire = Wire::post("/admin/films/upload", nine_megabytes())
+                .without("content-type")
+                .header("x-xsrf-token", "x");
+            for kind in kinds {
+                wire = wire.header("content-type", kind);
+            }
+            if !declared {
+                wire = wire.undeclared();
+            }
+            let refused = send(&app, wire).await;
+            refused.assert_unread(&format!("{what}, length declared: {declared}"));
+            let expected = if declared && !a_form { 413 } else { 403 };
+            assert_eq!(refused.status, expected, "{what}, length declared: {declared}");
+        }
+    }
+    // A kind that is not text at all still names itself. The framework reads it as no form,
+    // so the length is left undeclared for the admin to be the one that answers.
+    let odd = send(
+        &app,
+        Wire::post("/admin/films/upload", nine_megabytes())
+            .undeclared()
+            .without("content-type")
+            .header("content-type", b"multipart/form-data; boundary=\xff".as_slice())
+            .header("x-xsrf-token", "x"),
+    )
+    .await;
+    odd.assert_unread("a kind with a byte that is no text");
+    assert_eq!(odd.status, 403, "{}", odd.body);
+
+    Ok(())
+}
+
+/// The honest ways in still work, each by the header alone: a browser's own word that the page
+/// is this site's, the token the admin's page sends, and the session's token itself.
+#[laravel::test(app = create)]
+async fn an_upload_that_proves_where_it_comes_from_is_taken(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+
+    let page = send(
+        &app,
+        Wire::post("/admin/films/upload", form_with(&[], "by-page.bin", 300_000))
+            .cookies(&dees)
+            .header("x-xsrf-token", xsrf_of(&dees)),
+    )
+    .await;
+    assert_eq!(page.status, 201, "the page's own header: {}", page.body);
+    let token = send(
+        &app,
+        Wire::post("/admin/films/upload", form_with(&[], "by-token.bin", 300_000))
+            .cookies(&dees)
+            .header("x-csrf-token", csrf_of(&dees)),
+    )
+    .await;
+    assert_eq!(token.status, 201, "the session's token: {}", token.body);
+    let browser = send(
+        &app,
+        Wire::post("/admin/films/upload", form_with(&[], "by-browser.bin", 300_000))
+            .cookies(&dees)
+            .header("sec-fetch-site", "same-origin"),
+    )
+    .await;
+    assert_eq!(browser.status, 201, "the browser's word: {}", browser.body);
+    assert_eq!(
+        handed().names(),
+        ["films/by-page.bin", "films/by-token.bin", "films/by-browser.bin"]
+    );
+
+    // The right token of another session, a token cut short, the page's token in the other
+    // header, the session's in the page's: none is this session's proof.
+    let other = enter(&app, "Cole").await;
+    let (xsrf, csrf) = (xsrf_of(&dees), csrf_of(&dees));
+    for (what, name, value) in [
+        ("another session's page token", "x-xsrf-token", xsrf_of(&other)),
+        ("another session's token", "x-csrf-token", csrf_of(&other)),
+        ("a token cut short", "x-csrf-token", csrf[..csrf.len() - 1].to_owned()),
+        ("a token with one more", "x-csrf-token", format!("{csrf}a")),
+        ("the page's token as the session's", "x-csrf-token", xsrf.clone()),
+        ("the session's token as the page's", "x-xsrf-token", csrf.clone()),
+        ("an empty token", "x-csrf-token", String::new()),
+    ] {
+        let refused = send(
+            &app,
+            Wire::post("/admin/films/upload", nine_megabytes())
+                .cookies(&dees)
+                .header(name, value),
+        )
+        .await;
+        refused.assert_unread(what);
+        assert_eq!(refused.status, 403, "{what}: {}", refused.body);
+    }
+    // A wrong token in the header the framework reads first is not mended by a right one in
+    // the header it reads second: the framework would refuse it, and so nothing is read for it.
+    let both = send(
+        &app,
+        Wire::post("/admin/films/upload", nine_megabytes())
+            .cookies(&dees)
+            .header("x-csrf-token", "x")
+            .header("x-xsrf-token", &xsrf),
+    )
+    .await;
+    both.assert_unread("a wrong first header and a right second");
+    assert_eq!(both.status, 403, "{}", both.body);
+    // The admin's own refusal: the request never reaches the framework's check.
+    assert!(
+        both.body.contains("doesn't prove that it comes from this site"),
+        "{}",
+        both.body
+    );
+    assert_eq!(both.header("x-csrf-error"), None);
+    // The browser's word is one word, said once.
+    for said in [
+        vec!["cross-site"],
+        vec!["same-site"],
+        vec!["none"],
+        vec![""],
+        vec!["Same-Origin"],
+        vec!["same-origin "],
+        vec!["same-origin, cross-site"],
+        vec!["same-origin", "cross-site"],
+        vec!["cross-site", "same-origin"],
+        vec!["same-origin", "same-origin"],
+    ] {
+        let mut wire = Wire::post("/admin/films/upload", nine_megabytes()).cookies(&dees);
+        for word in &said {
+            wire = wire.header("sec-fetch-site", word);
+        }
+        let refused = send(&app, wire).await;
+        refused.assert_unread(&format!("Sec-Fetch-Site {said:?}"));
+        assert_eq!(refused.status, 403, "{said:?}: {}", refused.body);
+    }
+    assert_eq!(handed().names().len(), 3);
+
+    Ok(())
+}
+
+/// Whatever the admin's check lets through, the framework's check behind it lets through
+/// without reading the form to its end: a guest who proves where the request comes from, each
+/// way there is, gets as far as the sign-in's refusal with the form unread.
+#[laravel::test(app = create)]
+async fn a_form_the_admin_lets_through_is_not_read_by_the_check_behind_it(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+    let json = |wire: Wire| wire.header("accept", "application/json");
+
+    let browser = send(
+        &app,
+        json(Wire::post("/admin/films/upload", nine_megabytes()).header("sec-fetch-site", "same-origin")),
+    )
+    .await;
+    browser.assert_unread("a guest, by the browser's word");
+    assert_eq!(browser.status, 401, "{}", browser.body);
+
+    for (what, name, value) in [
+        ("the session's token", "x-csrf-token", csrf_of(&guest)),
+        ("the page's token", "x-xsrf-token", xsrf_of(&guest)),
+    ] {
+        let let_through = send(
+            &app,
+            json(Wire::post("/admin/films/upload", nine_megabytes()))
+                .cookies(&guest)
+                .header(name, value),
+        )
+        .await;
+        // The sign-in's refusal, and not the framework's for a token that doesn't match.
+        assert_eq!(let_through.status, 401, "{what}: {}", let_through.body);
+        assert_eq!(let_through.header("x-csrf-error"), None, "{what}");
+        // The framework looks, in memory, at the fields in front of the first file. No more.
+        assert!(
+            let_through.pulled <= PEEKED,
+            "{what}: {} bytes were pulled",
+            let_through.pulled
+        );
+        assert_eq!(let_through.kept, None, "{what}: the form's end was asked for");
+        assert_eq!(on_disk(), (0, 0), "{what}");
+
+        // The sign-in address takes a form from anyone who proves where it comes from, and reads
+        // it: no further than the 64 kB every address but an upload's takes of a form with files.
+        let sign_in = send(
+            &app,
+            Wire::post("/admin/login", nine_megabytes())
+                .undeclared()
+                .cookies(&guest)
+                .header(
+                    name,
+                    if name == "x-csrf-token" {
+                        csrf_of(&guest)
+                    } else {
+                        xsrf_of(&guest)
+                    },
+                ),
+        )
+        .await;
+        assert_eq!(sign_in.status, 413, "{what}: {}", sign_in.body);
+        assert!(
+            sign_in.pulled <= 64 * 1024 + 2 * PIECE,
+            "{what}: the sign-in pulled {} bytes",
+            sign_in.pulled
+        );
+        assert_eq!(sign_in.kept, None, "{what}");
+        assert_eq!(on_disk(), (0, 0), "{what}: nothing is left of it");
+    }
+
+    Ok(())
+}
+
+/// A token among the form's fields, in front of the file, is still read by the framework, in
+/// memory, and a wrong one there refuses the request whatever the header says. A right one
+/// there opens nothing by itself: the header is what lets a form with a file be read.
+#[laravel::test(app = create)]
+async fn a_token_among_the_fields_opens_nothing_without_the_header(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    let csrf = csrf_of(&dees);
+
+    let field_alone = send(
+        &app,
+        Wire::post(
+            "/admin/films/upload",
+            form_with(&[("_token", &csrf)], "field.bin", 9_000_000),
+        )
+        .cookies(&dees),
+    )
+    .await;
+    field_alone.assert_unread("the right token as a field and no header");
+    assert_eq!(field_alone.status, 403, "{}", field_alone.body);
+
+    let filler = send(
+        &app,
+        Wire::post(
+            "/admin/films/upload",
+            form_with(&[("_token", &csrf)], "field.bin", 9_000_000),
+        )
+        .cookies(&dees)
+        .header("x-xsrf-token", "x"),
+    )
+    .await;
+    filler.assert_unread("the right token as a field and a made-up header");
+    assert_eq!(filler.status, 403, "{}", filler.body);
+
+    let wrong_field = send(
+        &app,
+        Wire::post(
+            "/admin/films/upload",
+            form_with(&[("_token", "x")], "field.bin", 9_000_000),
+        )
+        .cookies(&dees)
+        .header("x-csrf-token", &csrf),
+    )
+    .await;
+    assert_eq!(wrong_field.status, 403, "{}", wrong_field.body);
+    assert_eq!(wrong_field.header("x-csrf-error"), Some("token-mismatch"));
+    assert!(wrong_field.pulled <= PEEKED, "{} bytes were pulled", wrong_field.pulled);
+    assert_eq!(wrong_field.kept, None);
+    assert_eq!(handed().names(), Vec::<String>::new());
+
+    Ok(())
+}
+
+/// A request that reads, and a form without files, are as they were: the rule is for the kind
+/// of body that is written to the temporary folder.
+#[laravel::test(app = create)]
+async fn a_form_without_files_and_a_request_that_reads_are_not_held_to_the_rule(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+
+    // A form sent the plain way, from another site: the framework's own refusal, as before.
+    let plain = app
+        .post("/admin/films/bulk")
+        .with_cookies_from(&dees)
+        .header("sec-fetch-site", "cross-site")
+        .form([("action", "delete")])
+        .await;
+    plain.assert_status(403);
+    assert_eq!(plain.header("x-csrf-error"), Some("token-mismatch"));
+    // The same with its token as a field goes through to the handler, as before.
+    let with_field = app
+        .post("/admin/films/bulk")
+        .with_cookies_from(&dees)
+        .header("sec-fetch-site", "cross-site")
+        .form([("action", "delete"), ("_token", csrf_of(&dees).as_str())])
+        .await;
+    assert_ne!(with_field.header("x-csrf-error"), Some("token-mismatch"));
+    // A page asked for with a form's kind of body named, and nothing else, is a page.
+    let read = send(
+        &app,
+        Wire {
+            method: "GET",
+            ..Wire::post("/admin/login", form(10))
+        },
+    )
+    .await;
+    assert_eq!(read.status, 200, "{}", read.body);
+
+    Ok(())
+}

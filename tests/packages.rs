@@ -39,12 +39,17 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "laravel-rust",
             "spatie-laravel-permission",
             "form_urlencoded",
+            "futures-util",
+            "laravel-rust-http",
             "percent-encoding",
             "serde",
             "serde_json",
+            "subtle",
             "tempfile",
             "tokio",
-            "tracing"
+            "tower",
+            "tracing",
+            "url"
         ],
         "the framework, the Laravel packages, then the other crates"
     );

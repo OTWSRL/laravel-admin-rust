@@ -100,8 +100,9 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
         .with(Headers)
         .with(EncryptCookies::default())
         .with(StartSession)
-        // In front of the check below, which would read a whole upload to look for its token.
-        .with(crate::form::UploadsSayWhoSent)
+        // In front of the check below, which would read a whole form with files in it to look
+        // for its token.
+        .with(crate::form::FormsWithFilesProveOrigin)
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
 

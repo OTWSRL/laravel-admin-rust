@@ -593,10 +593,23 @@ async fn an_uploads_body_is_read_only_for_someone_who_may_add(app: Application) 
 }
 
 #[laravel::test(app = create)]
-async fn an_upload_says_where_it_comes_from_before_anything_of_it_is_read(app: Application) -> laravel::Result<()> {
+async fn a_form_with_a_file_proves_where_it_comes_from_before_anything_of_it_is_read(
+    app: Application,
+) -> laravel::Result<()> {
     people().await?;
     let kays = enter(&app, "Kay").await;
     upload(&app, &kays, "sent-first.txt", b"x").await.assert_status(201);
+    let unproven = |refused: &TestResponse, what: &str| {
+        refused.assert_status(403);
+        assert!(
+            refused.json()["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("This form has a file in it and doesn't prove that it comes from this site"),
+            "{what}: {}",
+            refused.text()
+        );
+    };
 
     // From another site, with no token: the framework's own check would read the whole body to
     // look for a token among its fields. The admin refuses first, in its own words, and the
@@ -606,47 +619,55 @@ async fn an_upload_says_where_it_comes_from_before_anything_of_it_is_read(app: A
             .with_cookies_from(&kays)
             .header("sec-fetch-site", site)
             .await;
-        refused.assert_status(403);
-        assert!(
-            refused.json()["error"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("This upload doesn't say where it comes from"),
-            "{site}: {}",
-            refused.text()
-        );
+        unproven(&refused, site);
         // The same from a stranger with no session at all.
         let stranger = unreadable(&app, "/admin/files/upload")
             .header("sec-fetch-site", site)
             .await;
-        stranger.assert_status(403);
-        assert!(stranger.text().contains("doesn't say where it comes from"), "{site}");
+        unproven(&stranger, site);
     }
-    // An empty token header says nothing.
+    // A token header that is empty, and one that is filled with something that is no token of
+    // this session, prove nothing: the header has to be right, not there.
+    for (name, value) in [
+        ("x-xsrf-token", ""),
+        ("x-csrf-token", ""),
+        ("x-xsrf-token", "not-the-token"),
+        ("x-csrf-token", "not-the-token"),
+    ] {
+        let refused = unreadable(&app, "/admin/files/upload")
+            .with_cookies_from(&kays)
+            .header("sec-fetch-site", "cross-site")
+            .header(name, value)
+            .await;
+        unproven(&refused, name);
+    }
+    // The session's own token in a header is proof, and the body is then read: by the reader,
+    // which finds it unreadable.
+    let token = kays
+        .session("_token")
+        .and_then(|token| token.as_str())
+        .expect("the session has a token");
     unreadable(&app, "/admin/files/upload")
         .with_cookies_from(&kays)
         .header("sec-fetch-site", "cross-site")
-        .header("x-xsrf-token", "")
+        .header("x-csrf-token", token)
         .await
-        .assert_status(403);
+        .assert_status(400);
 
-    // With a token in a header the framework judges the token, from the header alone: a wrong
-    // one is its own refusal, still with nothing of the body read.
-    let wrong = unreadable(&app, "/admin/files/upload")
-        .with_cookies_from(&kays)
-        .header("sec-fetch-site", "cross-site")
-        .header("x-csrf-token", "not-the-token")
-        .await;
-    wrong.assert_status(403);
-    assert!(!wrong.text().contains("doesn't say where it comes from"));
-
-    // No other address of the admin is held to this: a form elsewhere may carry its token as
-    // a field, as it could before.
-    let elsewhere = unreadable(&app, "/admin/files/bulk")
-        .with_cookies_from(&kays)
-        .header("sec-fetch-site", "cross-site")
-        .await;
-    assert!(!elsewhere.text().contains("doesn't say where it comes from"));
+    // Every address under the admin is held to this, since the rule is for a kind of body and
+    // not for an address.
+    for path in [
+        "/admin/files/bulk",
+        "/admin/login",
+        "/admin/papers",
+        "/admin/nothing/upload",
+    ] {
+        let elsewhere = unreadable(&app, path)
+            .with_cookies_from(&kays)
+            .header("sec-fetch-site", "cross-site")
+            .await;
+        unproven(&elsewhere, path);
+    }
 
     assert_eq!(kept_as("sent-"), ["sent-first.txt"]);
 
@@ -663,15 +684,15 @@ async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Applicati
     // More than a form's text needs, and less than the upload address takes.
     let file = || Sent::from_data(vec![b'a'; 70_000], "large-elsewhere.txt");
 
-    // From a stranger whose request says nothing of where it comes from: the check for that
-    // reads a form to look for a token among its fields, and gets no further than the limit.
+    // From a stranger whose request doesn't prove where it comes from: refused before the
+    // limit is ever met, since nothing of such a form is read (tests/uploads.rs counts it).
     for path in ["/admin/login", "/admin/logout", "/admin/files/bulk", "/admin/nowhere"] {
         let refused = app
             .post(path)
             .header("sec-fetch-site", "cross-site")
             .attach("file", file())
             .await;
-        assert_eq!(refused.status(), 413, "{path}: {}", refused.text());
+        assert_eq!(refused.status(), 403, "{path}: {}", refused.text());
     }
     // From a stranger who claims to come from the site itself: the sign-in address, which
     // everyone may send to, reads the form and stops at the limit. Behind the sign-in the

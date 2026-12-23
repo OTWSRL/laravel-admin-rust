@@ -38,16 +38,25 @@ name = "otwdesign_admin"
 [dependencies]
 form_urlencoded = "1"
 laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["database", "inertia"] }
+# The part of the framework that holds its request-forgery check, named here for one function:
+# `cookie::decrypt_value`, which reads the token a page sends in `X-XSRF-TOKEN` exactly as that
+# check reads it. The framework does not hand it on under its own name.
+laravel_http = { package = "laravel-rust-http", version = "0.4", default-features = false }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Held to the exact release the admin was tested with. `access::grants_decide` reads how this
 # release reports its hooks, and a later one may report them differently.
 spatie-laravel-permission = "=0.1.7"
+# Compares a token with the session's own without saying where they first differ, as the
+# framework's own check does, with the same crate.
+subtle = "2"
 # The framework's own runtime, named here for one thing: counting the changes that are on
 # their way, so that only a few can be waiting at once.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
+# Reads the address of a site that pictures come from, as a browser reads it.
+url = "2"
 
 [dev-dependencies]
 # Every driver, so that the same tests run on each database: `ADMIN_TEST_DATABASE_URL` picks one.
@@ -58,8 +67,13 @@ laravel = { package = "laravel-rust", version = "0.4", default-features = false,
     "database-postgres",
     "database-mysql",
 ] }
+# A request whose body arrives piece by piece, sent to the application without a socket, so a
+# test can count what was pulled from it and hold its end back.
+futures-util = "0.3"
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["sync", "time", "test-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
