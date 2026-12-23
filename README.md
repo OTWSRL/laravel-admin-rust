@@ -953,10 +953,16 @@ read), `.help(..)`, and the form's fingerprint all treat it the same way.
 
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
 headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
-value is HTML, up to 200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT`
-column). Give the column room for `max` characters at four bytes each: a server that cuts a long value short where
-others refuse it, as MySQL and MariaDB do outside strict mode, would cut a filtered text inside a tag, and what
-follows it on a page would be read as part of that tag.
+value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
+that many fit a MySQL `TEXT` column (65,535 bytes), the column a migration's `table.text(..)` makes, whatever the
+characters. Raise it with `.max(..)` only for a column that holds that many characters at four bytes each, such as
+a `MEDIUMTEXT`. The admin doesn't know the column and can't look. This is about more than a lost ending. A
+filtered text is safe whole. MySQL and MariaDB, outside strict mode, cut a value that doesn't fit its column
+where other servers refuse it. A formatted text cut inside a tag leaves that tag open on the page, and the same
+author's next text, printed after it, can finish the tag with a handler of their own: a script on the page, for
+whoever opens it, from someone whose HTML is filtered. It was run on MySQL 8.4 and MariaDB 11.4 with a `TEXT`
+column and a text of 65,863 characters, in three browser engines. In strict mode, which is both servers' default,
+the same save is an error and nothing is stored.
 
 Who may save what follows WordPress:
 

@@ -495,11 +495,19 @@ impl Field {
         Self::new(key, label, FieldKind::DateTime, 16)
     }
 
-    /// Formatted text, stored as HTML that the admin has cleaned. Up to 200,000 characters of
-    /// HTML unless [`max`](Self::max) says otherwise, which needs a column that holds as much:
-    /// on MySQL a `MEDIUMTEXT`, since a `TEXT` holds 65,535 bytes.
+    /// Formatted text, stored as HTML that the admin has cleaned. Up to 16,000 characters of
+    /// HTML unless [`max`](Self::max) says otherwise, as a [`textarea`](Self::textarea) takes
+    /// and for the same reason: that many fit a MySQL `TEXT` column, which holds 65,535 bytes,
+    /// whatever the characters.
+    ///
+    /// It matters more here than for plain text. A filtered text is safe whole. MySQL and
+    /// MariaDB, outside strict mode, cut a value that doesn't fit its column where other
+    /// servers refuse it, and a formatted text cut inside one of its tags leaves that tag
+    /// open on the page: the same author's next text, printed after it, can finish the tag
+    /// with a handler of their own, which is a script on the page. So raise the limit only
+    /// for a column that holds it: see [`max`](Self::max).
     pub fn rich_text(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Self::new(key, label, FieldKind::RichText, 200_000)
+        Self::new(key, label, FieldKind::RichText, 16_000)
     }
 
     /// Requires the field to be filled in.
@@ -510,6 +518,13 @@ impl Field {
     }
 
     /// Sets the longest value the admin accepts, in characters.
+    ///
+    /// The column the value is stored in has to hold that many characters at four bytes each,
+    /// which is what a character can take in UTF-8: a `TEXT` on MySQL and MariaDB holds 65,535
+    /// bytes, so 16,000 characters; a `MEDIUMTEXT` sixteen million bytes. The admin doesn't
+    /// know the column and can't look. For a [formatted text](Self::rich_text) a limit past
+    /// what the column holds is not only a lost ending: on a server that cuts, it ends in
+    /// someone's script on the page.
     #[must_use]
     pub const fn max(mut self, characters: usize) -> Self {
         self.max = characters;

@@ -98,7 +98,8 @@ impl Resource for Notes {
     async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
         Ok(vec![
             Field::text("title", "Title").required(),
-            Field::rich_text("body", "Body"),
+            // Kept in memory here, so a long text meets no column: see `Field::max`.
+            Field::rich_text("body", "Body").max(200_000),
             Field::date_time("at", "Publish on"),
         ])
     }

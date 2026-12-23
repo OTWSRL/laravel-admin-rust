@@ -148,7 +148,9 @@ impl Resource for Notes {
         Ok(vec![
             // Laid out as WordPress lays out a post: the title on top, the editor, Publish at the side.
             Field::text("title", "Title").required().title(),
-            Field::rich_text("body", "Body"),
+            // The notes are kept in memory, where nothing cuts a long text: a table's column
+            // would have to hold this many characters at four bytes each.
+            Field::rich_text("body", "Body").max(200_000),
             Field::select("status", "Status", STATUSES)
                 .required()
                 .initial("draft")

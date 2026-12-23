@@ -948,6 +948,24 @@ mod tests {
     }
 
     #[test]
+    fn a_formatted_text_takes_what_fits_a_text_column_unless_the_field_says_more() {
+        // 16,000 characters at four bytes each fit the 65,535 bytes of a MySQL `TEXT`, the
+        // column a migration's `table.text(..)` makes. A longer text is for a field that says
+        // so, whose author has then looked at the column.
+        let field = [Field::rich_text("body", "Body")];
+        assert_eq!(field[0].max, 16_000);
+        let most = format!("<p>{}</p>", "\u{1f600}".repeat(16_000 - 7));
+        let saved = clean(&field, sent([("body", most.as_str())]), true, None, false).unwrap();
+        assert_eq!(saved["body"], most);
+        assert!(saved["body"].len() <= 65_535, "{} bytes", saved["body"].len());
+        let more = format!("<p>{}</p>", "a".repeat(16_000 - 6));
+        assert!(clean(&field, sent([("body", more.as_str())]), true, None, false).is_err());
+
+        let raised = [Field::rich_text("body", "Body").max(200_000)];
+        assert!(clean(&raised, sent([("body", more.as_str())]), true, None, false).is_ok());
+    }
+
+    #[test]
     fn nothing_stored_is_still_nothing_typed() {
         // A required field that a record holds empty is still required: sent back empty, it is
         // "as stored" and no less missing.
