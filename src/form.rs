@@ -29,6 +29,7 @@ use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Uploads, Values,
     fingerprint, is_key, shown,
 };
+use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
 #[laravel::input]
@@ -845,9 +846,23 @@ impl Middleware for FormsWithFilesProveOrigin {
 
 /// `POST {admin}/{resource}/upload`: takes one file, and answers as JSON with the row of the
 /// record it became or with what was wrong. [`MayUpload`] has already let the person in.
-pub async fn upload(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
+///
+/// By the time this runs the body has arrived, and that took as long as its sender made it
+/// take. So who is asking is asked again here, of the person as they are now, before the
+/// resource is handed anything.
+pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
-    authorize(&request, resource.capability(Action::Create)).await?;
+    let Some(arrived) = Access::of(&request) else {
+        laravel::abort!(403);
+    };
+    if !arrived
+        .now::<U>()
+        .await?
+        .can(resource.capability(Action::Create))
+        .await?
+    {
+        laravel::abort!(403);
+    }
     let Some(uploads) = resource.uploads() else {
         laravel::abort!(404);
     };

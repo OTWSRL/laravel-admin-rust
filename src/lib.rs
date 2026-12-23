@@ -195,7 +195,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         // then only up to what that resource takes. An upload may take longer
                         // to arrive than a page takes to answer.
                         route
-                            .post("/{resource}/upload", form::upload)
+                            .post("/{resource}/upload", form::upload::<U>)
                             .middleware(LimitUploads::bytes(largest.room()))
                             .middleware(Timeout::after(5.minutes()))
                             .middleware(form::MayUpload);

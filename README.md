@@ -776,6 +776,16 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   that declares none is read that far and no further. The file itself is then measured against `max_bytes`. The
   limit on the route itself, by which the framework answers a declared length before the admin has run, is the
   largest any resource takes, the same at every address of that shape: it tells nobody which resources take uploads.
+- **Who is sending is asked again once the body has arrived**, of the person as they are then. A body takes as
+  long as its sender makes it take, so the admin reads the user, their grants and their session again
+  (`Access::now`) and hands the file to `upload` only for someone who may still enter the admin and still holds
+  the capability: a role or a capability taken away meanwhile, a new password, a deleted account and an ended
+  session each end the upload with `403`. An ended session is noticed with `SESSION_DRIVER=database` and `file`.
+  With `redis`, `memory` or a driver of your own the framework gives the admin no way to ask, and an upload that
+  was on its way when its session was ended is still taken. Your own `upload`, like an `update` or a `bulk` that
+  waits for a lock or works inside a transaction, asks once more there with the same call, right before it
+  writes: `Access::of(request)` is the person as the request arrived, and the admin's second look was for the
+  moment it was made.
 - **No other address of the admin's own takes more than 64 kB of a form with a file in it**: the answer is `413`.
   The framework writes such a form's files to the copy's temporary folder as it reads them, and takes 16 MB unless
   a route says otherwise. Up to 0.1 the admin's routes didn't, so a stranger could have a copy store files by

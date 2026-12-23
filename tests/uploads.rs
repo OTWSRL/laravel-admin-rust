@@ -12,8 +12,10 @@ mod common;
 
 use std::cell::RefCell;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -28,6 +30,7 @@ use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use laravel_http::axum::http;
 use otwdesign_admin::{Action, Column, Holds, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Uploads};
+use spatie_permission::{HasRoles, PermissionRegistrar};
 use tower::ServiceExt;
 
 /// The largest film taken, and the largest stamp: two resources whose limits lie far apart.
@@ -210,6 +213,33 @@ fn create() -> Application {
     HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
 
     host(handed).create()
+}
+
+/// The same application on sessions kept in the database, where ending one can be seen.
+fn create_on_database_sessions() -> Application {
+    temporary();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+
+    host(handed).with_env("SESSION_DRIVER", "database").create()
+}
+
+/// Where the application on file sessions keeps them.
+fn session_files() -> PathBuf {
+    temporary().join("sessions")
+}
+
+/// And on sessions kept in files.
+fn create_on_file_sessions() -> Application {
+    temporary();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+    let _ = std::fs::remove_dir_all(session_files());
+
+    host(handed)
+        .with_env("SESSION_DRIVER", "file")
+        .with_config(|config, _| config.session.files = session_files())
+        .create()
 }
 
 async fn people() -> laravel::Result<()> {
@@ -402,59 +432,144 @@ impl Answered {
     }
 }
 
-async fn send(app: &Application, wire: Wire) -> Answered {
-    app.boot().await.expect("the application starts");
-    let origin = app.config().app.url.trim_end_matches('/').to_owned();
-    let host = origin.split("://").nth(1).unwrap_or("localhost").to_owned();
-    let mut request = http::Request::builder()
-        .method(wire.method)
-        .uri(format!("{origin}{}", wire.path))
-        .header("host", host);
-    for (name, value) in &wire.headers {
-        request = request.header(name.as_str(), value.as_slice());
-    }
-    if wire.declared {
-        request = request.header("content-length", wire.form.length);
-    }
-    let pulled = Arc::new(AtomicUsize::new(0));
-    let kept = Arc::new(Mutex::new(None));
-    let last = wire.form.pieces.len() - 1;
-    let first = wire.form.pieces[0].len();
-    let (counted, looked) = (Arc::clone(&pulled), Arc::clone(&kept));
-    let pieces = futures_util::stream::iter(wire.form.pieces.into_iter().enumerate()).map(move |(index, piece)| {
-        if index == last {
+/// A request on its way. Its body's last piece can be held back, as a sender holds it back who
+/// wants the copy to wait: the request is then answered only once the test lets the piece go.
+struct Flight {
+    answer: Pin<Box<dyn Future<Output = (http::response::Parts, Bytes)>>>,
+    /// Told when the body's last piece is asked for.
+    asked: tokio::sync::oneshot::Receiver<()>,
+    /// Lets the last piece go.
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+    answered: Option<(http::response::Parts, Bytes)>,
+    pulled: Arc<AtomicUsize>,
+    kept: Arc<Mutex<Option<(usize, u64)>>>,
+    first: usize,
+}
+
+impl Flight {
+    /// Starts the request. The application has started by then: see [`started`].
+    fn launch(app: &Application, wire: Wire, hold: bool) -> Self {
+        let origin = app.config().app.url.trim_end_matches('/').to_owned();
+        let host = origin.split("://").nth(1).unwrap_or("localhost").to_owned();
+        let mut request = http::Request::builder()
+            .method(wire.method)
+            .uri(format!("{origin}{}", wire.path))
+            .header("host", host);
+        for (name, value) in &wire.headers {
+            request = request.header(name.as_str(), value.as_slice());
+        }
+        if wire.declared {
+            request = request.header("content-length", wire.form.length);
+        }
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let kept = Arc::new(Mutex::new(None));
+        let first = wire.form.pieces[0].len();
+        let mut pieces = wire.form.pieces;
+        let last = pieces.pop().expect("a form has an end");
+        let (tell, asked) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let counted = Arc::clone(&pulled);
+        let before = futures_util::stream::iter(pieces).map(move |piece| {
+            counted.fetch_add(piece.len(), Ordering::SeqCst);
+
+            Ok::<_, Infallible>(piece)
+        });
+        let (counted, looked) = (Arc::clone(&pulled), Arc::clone(&kept));
+        let end = futures_util::stream::once(async move {
+            let _ = tell.send(());
+            if hold {
+                // Let go by the test, or by the test giving the request up.
+                let _ = held.await;
+            }
             // Everything but the end has been taken: what was written of it is there now.
             *looked.lock().unwrap_or_else(PoisonError::into_inner) = Some(on_disk());
+            counted.fetch_add(last.len(), Ordering::SeqCst);
+
+            Ok::<_, Infallible>(last)
+        });
+        let mut request = request
+            .body(Body::from_stream(before.chain(end)))
+            .expect("the request is well formed");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+        let router = app.clone().into_router();
+        let answer = Box::pin(async move {
+            let response = router.oneshot(request).await.unwrap_or_else(|never| match never {});
+            let (parts, body) = response.into_parts();
+            let body = laravel_http::axum::body::to_bytes(body, usize::MAX)
+                .await
+                .expect("the answer can be read");
+
+            (parts, body)
+        });
+
+        Self {
+            answer,
+            asked,
+            release: Some(release),
+            answered: None,
+            pulled,
+            kept,
+            first,
         }
-        counted.fetch_add(piece.len(), Ordering::SeqCst);
-
-        Ok::<_, Infallible>(piece)
-    });
-    let mut request = request
-        .body(Body::from_stream(pieces))
-        .expect("the request is well formed");
-    request
-        .extensions_mut()
-        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
-    let response = app
-        .clone()
-        .into_router()
-        .oneshot(request)
-        .await
-        .unwrap_or_else(|never| match never {});
-    let (parts, body) = response.into_parts();
-    let body = laravel_http::axum::body::to_bytes(body, usize::MAX)
-        .await
-        .expect("the answer can be read");
-
-    Answered {
-        status: parts.status.as_u16(),
-        headers: parts.headers,
-        body: String::from_utf8_lossy(&body).into_owned(),
-        pulled: pulled.load(Ordering::SeqCst),
-        first,
-        kept: *kept.lock().unwrap_or_else(PoisonError::into_inner),
     }
+
+    /// Carries the request on until its body's last piece is asked for. `false` when it was
+    /// answered before that.
+    async fn until_held(&mut self) -> bool {
+        match futures_util::future::select(&mut self.asked, &mut self.answer).await {
+            futures_util::future::Either::Left(_) => true,
+            futures_util::future::Either::Right((answered, _)) => {
+                self.answered = Some(answered);
+                false
+            }
+        }
+    }
+
+    /// Lets the last piece go and waits for the answer.
+    async fn finish(mut self) -> Answered {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+        let (parts, body) = match self.answered.take() {
+            Some(answered) => answered,
+            None => self.answer.await,
+        };
+
+        Answered {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+            pulled: self.pulled.load(Ordering::SeqCst),
+            first: self.first,
+            kept: *self.kept.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+}
+
+/// The application, started: a request made by hand doesn't start it.
+async fn started(app: &Application) -> &Application {
+    app.boot().await.expect("the application starts");
+
+    app
+}
+
+async fn send(app: &Application, wire: Wire) -> Answered {
+    Flight::launch(started(app).await, wire, false).finish().await
+}
+
+/// Sends the request, holds its body's last piece back while `meanwhile` runs, lets it go, and
+/// returns the answer: what a sender does who makes a copy wait in the middle of an upload.
+async fn send_while(app: &Application, wire: Wire, meanwhile: impl AsyncFnOnce() -> laravel::Result<()>) -> Answered {
+    let mut flight = Flight::launch(started(app).await, wire, true);
+    assert!(
+        flight.until_held().await,
+        "the request was answered before its body's end was asked for"
+    );
+    meanwhile().await.expect("what happens meanwhile");
+
+    flight.finish().await
 }
 
 /// A 9 MB form: more than any address but the films' may take, and less than the films' limit.
@@ -1372,6 +1487,171 @@ async fn the_readmes_page_that_takes_a_file_reads_it_only_for_whoever_holds_its_
     assert_eq!(over.status, 413, "{}", over.body);
     assert!(over.pulled <= 5 * 1024 * 1024 + 2 * PIECE, "{} pulled", over.pulled);
     assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// What can happen to a person while their upload's body is on its way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    SomeoneElseLosesTheirRole,
+    RoleTakenAway,
+    CapabilityTakenFromTheirRole,
+    EntryTakenFromTheirRole,
+    PasswordChanged,
+    AccountDeleted,
+    SessionsEnded,
+}
+
+/// Uploads a film as a new person with a role of their own, holds the upload's end back while
+/// `meanwhile` happens to them, and returns the answer with whether the file was handed on.
+async fn upload_while(app: &Application, number: usize, meanwhile: Meanwhile) -> laravel::Result<(Answered, bool)> {
+    let (name, role) = (format!("Uma{number}"), format!("uploader{number}"));
+    role_with(&role, &["access_admin", "add_films"]).await?;
+    account_as(&name, &role).await?;
+    let session = enter(app, &name).await;
+    let file = format!("held-{number}.bin");
+    let sent = form_with(&[], &file, 300_000);
+    let length = sent.length;
+    let wire = as_the_page(Wire::post("/admin/films/upload", sent), &session);
+
+    let answered = send_while(app, wire, async || {
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        match meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::SomeoneElseLosesTheirRole => named("Dee").await?.remove_role("director").await?,
+            Meanwhile::RoleTakenAway => named(&name).await?.remove_role(role.as_str()).await?,
+            Meanwhile::CapabilityTakenFromTheirRole => {
+                let role = registrar.find_role(role.as_str(), "web", None).await?;
+                registrar.role(&role).await?.revoke_permission_to("add_films").await?;
+            }
+            Meanwhile::EntryTakenFromTheirRole => {
+                let role = registrar.find_role(role.as_str(), "web", None).await?;
+                registrar
+                    .role(&role)
+                    .await?
+                    .revoke_permission_to("access_admin")
+                    .await?;
+            }
+            Meanwhile::PasswordChanged => {
+                let changed = laravel::db::table("accounts")
+                    .filter(laravel::db::col("name").eq(name.clone()))
+                    .update(laravel::db::values! { password: "another-password-altogether" })
+                    .await?;
+                assert_eq!(changed, 1);
+            }
+            Meanwhile::AccountDeleted => named(&name).await?.delete().await?,
+            Meanwhile::SessionsEnded => match laravel::config().session.driver {
+                laravel::config::session::Driver::Database => {
+                    let ended = laravel::db::table("sessions").delete().await?;
+                    assert!(ended >= 1, "the session was a row");
+                }
+                laravel::config::session::Driver::File => {
+                    let files: Vec<_> = std::fs::read_dir(session_files())?.filter_map(Result::ok).collect();
+                    assert!(!files.is_empty(), "the session was a file");
+                    for file in files {
+                        std::fs::remove_file(file.path())?;
+                    }
+                }
+                _ => panic!("this application's sessions can't be seen ending"),
+            },
+        }
+
+        Ok(())
+    })
+    .await;
+    // The body was read whole either way: it was this person's to send when it began.
+    assert_eq!(answered.pulled, length, "{meanwhile:?}");
+    let handed_on = handed().names().contains(&format!("films/{file}"));
+
+    Ok((answered, handed_on))
+}
+
+/// Who is asking is asked again once an upload's body has arrived, of the person as they are
+/// then. A body takes as long as its sender makes it take: someone whose role, capability,
+/// entry, password, account or session is taken from them meanwhile has nothing handed on.
+#[laravel::test(app = create_on_database_sessions)]
+async fn an_upload_is_handed_on_only_for_who_its_sender_still_is_when_it_has_arrived(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+
+    // Held back the same way with nothing happening, and with something happening to someone
+    // else: the upload goes through.
+    for (number, meanwhile) in [Meanwhile::Nothing, Meanwhile::SomeoneElseLosesTheirRole]
+        .into_iter()
+        .enumerate()
+    {
+        let (answered, handed_on) = upload_while(&app, number, meanwhile).await?;
+        assert_eq!(answered.status, 201, "{meanwhile:?}: {}", answered.body);
+        assert!(handed_on, "{meanwhile:?}");
+    }
+    for (number, meanwhile) in [
+        Meanwhile::RoleTakenAway,
+        Meanwhile::CapabilityTakenFromTheirRole,
+        Meanwhile::EntryTakenFromTheirRole,
+        Meanwhile::PasswordChanged,
+        Meanwhile::AccountDeleted,
+        Meanwhile::SessionsEnded,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (answered, handed_on) = upload_while(&app, 10 + number, meanwhile).await?;
+        assert_eq!(answered.status, 403, "{meanwhile:?}: {}", answered.body);
+        assert!(!handed_on, "{meanwhile:?}: the file was handed to the resource");
+    }
+    assert_eq!(handed().names().len(), 2, "{:?}", handed().names());
+    assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// The same where sessions are files: a session that was ended is a file that is gone.
+#[laravel::test(app = create_on_file_sessions)]
+async fn a_session_kept_in_a_file_and_ended_meanwhile_hands_nothing_on(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+
+    let (through, handed_on) = upload_while(&app, 0, Meanwhile::Nothing).await?;
+    assert_eq!(through.status, 201, "{}", through.body);
+    assert!(handed_on);
+    let (refused, handed_on) = upload_while(&app, 1, Meanwhile::SessionsEnded).await?;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(!handed_on);
+    let (refused, handed_on) = upload_while(&app, 2, Meanwhile::RoleTakenAway).await?;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(!handed_on);
+
+    Ok(())
+}
+
+/// What an upload costs the database: the signed-in person and their grants as every admin
+/// request reads them, and both once more when the body has arrived. Raising the number is a
+/// decision, as in tests/queries.rs.
+#[laravel::test(app = create)]
+async fn an_upload_reads_its_sender_twice_and_nothing_else(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&ran);
+    laravel::db::listen(move |query| {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(query.sql.clone());
+    });
+
+    let taken = send(
+        &app,
+        as_the_page(Wire::post("/admin/films/upload", form(10_000)), &dees),
+    )
+    .await;
+    assert_eq!(taken.status, 201, "{}", taken.body);
+    let ran = ran.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(ran.len(), 4, "an upload ran:\n  {}", ran.join("\n  "));
 
     Ok(())
 }

@@ -955,10 +955,14 @@ pub trait Resource: Send + Sync + 'static {
     /// Takes one uploaded file and answers with the row of the record it became, or says why
     /// the file can't be taken.
     ///
-    /// The admin has checked who is asking, and has read no more than the resource's
-    /// [`Uploads::max_bytes`] and the form around it. Everything about the file is still the
-    /// resource's to judge: its name comes from the browser, and so does the type the browser
-    /// claims. Its bytes lie in a temporary file that is removed when the request ends.
+    /// The admin has asked who is sending, once before the body was read and once more after
+    /// it arrived, of the person as they then were ([`Access::now`](crate::Access::now)), and
+    /// has read no more than the resource's [`Uploads::max_bytes`] and the form around it. A
+    /// resource that keeps the file inside a transaction of its own, or after any other wait,
+    /// asks once more there, with the same call: the admin's answer was for the moment it was
+    /// given. Everything about the file is still the resource's to judge: its name comes from
+    /// the browser, and so does the type the browser claims. Its bytes lie in a temporary
+    /// file that is removed when the request ends.
     fn upload(
         &self,
         request: &Request,

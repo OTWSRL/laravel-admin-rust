@@ -48,6 +48,9 @@ struct Inner {
     asked: Mutex<BTreeMap<String, bool>>,
     /// Every role with what it holds, read the first time this request asks.
     roles: Mutex<Option<Arc<Vec<Known>>>>,
+    /// The session the request came in on. `None` for an access that was read for a user and
+    /// not for a request.
+    session: Option<String>,
 }
 
 enum Grants {
@@ -195,7 +198,79 @@ impl Access {
             grants,
             asked: Mutex::default(),
             roles: Mutex::default(),
+            session: None,
         })))
+    }
+
+    /// This access, for a request that came in on the session `session`.
+    fn on_session(mut self, session: Option<String>) -> Self {
+        // Nobody else holds it yet: it was read a moment ago.
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.session = session;
+        }
+
+        self
+    }
+
+    /// The signed-in person as they are now, read again: what they may do at this moment, or
+    /// a `403` when they are no longer who the request was let in as.
+    ///
+    /// A request carries what was true when it arrived ([`Access::of`]). Between then and the
+    /// moment a handler changes something, time passes: an upload's body takes as long as its
+    /// sender makes it take, and a change may wait for a lock. So a handler, or a resource
+    /// inside its own change, asks again right before it writes, and asks its own capability of
+    /// the answer:
+    ///
+    /// ```ignore
+    /// let Some(access) = Access::of(request) else { laravel::abort!(403) };
+    /// let now = access.now::<User>().await?;
+    /// if !now.can("add_files").await? {
+    ///     laravel::abort!(403);
+    /// }
+    /// ```
+    ///
+    /// The answer is a `403` unless all of this holds: the user is still among
+    /// [`AdminUser::admin_users`]; their stored password is the one the request was let in
+    /// with, so a session taken from its holder by a new password acts no more; the session
+    /// the request came in on is still stored, where the admin can ask (see below); and the
+    /// person may still enter the admin. The user's row is read with a lock, so inside a
+    /// transaction it stays as it was read until the transaction ends.
+    ///
+    /// Whether the session is still stored is asked for the framework's `database` and `file`
+    /// session drivers, by reading where the framework's settings say that driver keeps a
+    /// session. The framework gives no way to ask a session store itself, so with `redis`,
+    /// `memory` or a driver of the application's own, a session that was ended while the
+    /// request was on its way is not noticed here.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `403` as said above, and when the user, their grants or the session can't be
+    /// read.
+    pub async fn now<U: AdminUser>(&self) -> laravel::Result<Self> {
+        let actor = match crate::users::key::<U>(self.user_id()) {
+            Some(key) => {
+                let own = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
+                own.first().await?
+            }
+            None => None,
+        };
+        let Some(actor) = actor else {
+            laravel::abort!(403);
+        };
+        if password_mark(&actor) != self.0.password {
+            laravel::abort!(403);
+        }
+        if let Some(session) = &self.0.session
+            && !still_stored(session).await?
+        {
+            laravel::abort!(403);
+        }
+        let now = Self::for_user(&actor).await?.on_session(self.0.session.clone());
+        if !now.can(crate::capability::ACCESS_ADMIN).await? {
+            laravel::abort!(403);
+        }
+
+        Ok(now)
     }
 
     /// Every role with what it holds, read once for the request however many parts of a page
@@ -288,6 +363,41 @@ impl Access {
     /// The name the admin shows for the signed-in user.
     pub(crate) fn user_name(&self) -> &str {
         &self.0.name
+    }
+}
+
+/// Whether the session `id` is still where the framework's own store for it keeps sessions:
+/// its row in the session table for the `database` driver, its file for the `file` driver.
+/// Signing out, and a new password, take a session from there. For any other driver the answer
+/// is yes, unasked: see [`Access::now`].
+///
+/// The store itself can't be asked: the framework keeps it to itself. So this reads what the
+/// framework's settings name, the way its built-in stores do, and asks only whether the
+/// session is there, not how long it has been idle.
+async fn still_stored(id: &str) -> laravel::Result<bool> {
+    use laravel::config::session::Driver;
+
+    let config = laravel::config();
+    // A session's id is forty letters and digits. Anything else names no session, and is
+    // never made part of a file's path.
+    let plain = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    match &config.session.driver {
+        Driver::Database | Driver::File if !plain => Ok(false),
+        Driver::Database => {
+            let connection = match &config.session.connection {
+                Some(name) => db::connection(name)?,
+                None => db::default_connection()?,
+            };
+            // Asked where the store writes, since a copy for reading may not know yet.
+            connection
+                .table(config.session.table.as_str())
+                .filter(col("id").eq(id.to_owned()))
+                .use_write_connection()
+                .exists()
+                .await
+        }
+        Driver::File => Ok(config.app.base_path.join(&config.session.files).join(id).is_file()),
+        _ => Ok(true),
     }
 }
 
@@ -458,7 +568,8 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         let user: Option<U> = request.user().await?;
         if let Some(user) = user {
-            let access = Access::for_user(&user).await?;
+            let session = request.session().ok().map(Session::id);
+            let access = Access::for_user(&user).await?.on_session(session);
             request.extensions_mut().insert(access);
         }
 
