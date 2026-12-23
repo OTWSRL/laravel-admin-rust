@@ -529,9 +529,16 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else. The framework answers three things itself, with a bare status and none of these headers: a
-change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
-a page an application added with `routes`), and so tells a guest that an address exists under some other method.
+files and nothing else. The framework answers three things itself, in front of the admin's middleware, with a bare
+status and none of these headers: a change sent to a page that isn't there; a method an address isn't served by (a
+`405`, on the admin's addresses as on a page an application added with `routes`); and `OPTIONS`, which it answers
+`200` with the list of methods an address is served by, or `404` for an address of a shape nothing serves. The
+`405` and the `OPTIONS` answer tell anyone, a guest included, which shapes of address exist under the admin's path
+and by which methods. For the admin's own addresses that is what this crate's source says of every site, and any
+one name under the path is answered as a list's address is, whether or not there is such a list. A page an
+application added with `routes`, by a method the admin doesn't use on that shape, shows in those lists too. The
+admin adds no routes of its own for `OPTIONS` or the other methods: they would take those addresses from an
+application that serves pages of its own there.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load

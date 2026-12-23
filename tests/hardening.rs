@@ -323,7 +323,7 @@ async fn a_neighbours_tries_are_not_held_against_anyone_else(app: Application) -
 
 /// An application may serve pages of its own on the admin's address shapes by other methods.
 /// The admin leaves those methods alone: the application starts, and its pages answer. A method
-/// nobody serves is the framework's to answer, and stores nothing for a guest.
+/// nobody serves, and `OPTIONS`, are the framework's to answer, and store nothing for a guest.
 #[laravel::test]
 async fn the_admin_takes_no_address_by_a_method_it_does_not_serve() -> laravel::Result<()> {
     use otwdesign_admin::RegistersAdmin;
@@ -364,6 +364,28 @@ async fn the_admin_takes_no_address_by_a_method_it_does_not_serve() -> laravel::
             assert_eq!(answer.status().as_u16(), 405, "{method} {path}");
             assert!(answer.headers().get("set-cookie").is_none(), "{method} {path}");
         }
+        // `OPTIONS` is the framework's to answer too, in front of the admin's middleware: it
+        // says which methods an address is served by, the host's among them, to anyone.
+        for (path, allowed) in [
+            ("/admin/users/1/edit", "GET, HEAD, PATCH, PUT"),
+            ("/admin/login", "DELETE, GET, HEAD, POST"),
+            ("/admin/logout", "DELETE, GET, HEAD, POST"),
+            // Any name at all is answered as a list's address is.
+            ("/admin/nothing-by-this-name", "DELETE, GET, HEAD, POST"),
+        ] {
+            let answer = app.request(laravel::http::Method::OPTIONS, path).await;
+            assert_eq!(answer.status().as_u16(), 200, "OPTIONS {path}");
+            assert_eq!(answer.header("allow"), Some(allowed), "OPTIONS {path}");
+            assert!(answer.headers().get("set-cookie").is_none(), "OPTIONS {path}");
+        }
+        // An address of a shape nothing serves is a bare `404`.
+        let nowhere = app
+            .request(laravel::http::Method::OPTIONS, "/admin/no/such/page/at/all")
+            .await;
+        nowhere.assert_not_found();
+        assert!(nowhere.headers().get("set-cookie").is_none());
+        // None of these is the admin's answer, so none carries the admin's headers.
+        assert!(nowhere.headers().get("content-security-policy").is_none());
 
         Ok(())
     })
