@@ -140,6 +140,14 @@ The application needs its `APP_KEY`, as every Laravel application does: `cargo r
 starts and its health address answers, and every page of the admin is a `500`. Every copy of the application
 needs the same key.
 
+Two more of the framework's own settings stop a new application that leaves them out, and neither is the admin's
+to mend. `APP_URL` is the address the site is reached at: where the application runs as production, the
+framework answers every request made under another host name with a bare `400`, the admin's sign-in page
+included, and writes no line about it. Left unset it is `http://localhost`, so a site reached by its name or its
+address answers `400` to everything until `APP_URL` says that name. And `DB_CONNECTION` names the database
+driver the application was built with (`sqlite`, `postgres`, `mysql` or `mariadb`): the framework's default is
+`postgres`, and with another driver compiled in nothing connects until it is set.
+
 Then, once (where the application runs as production, which it does unless `APP_ENV` says otherwise, `migrate`
 asks before it goes on: `migrate --force` answers for a deploy that nobody watches):
 
@@ -154,21 +162,37 @@ after adding a package that brings capabilities.
 
 `admin:first-admin` makes the one user a new site needs before anyone can sign in, and gives them the
 Administrator role. On a terminal it asks for their name, their email address and a password, which is typed
-twice and not shown. Where there is no terminal, a container's one-off run say, it reads `ADMIN_FIRST_NAME`,
-`ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD` from the environment, and with one of them missing it makes nobody
-and says which. The password is the person's own: the command makes none up, takes none on its command line,
-and prints and logs none; the line it leaves in the log names the new user by id. Take
-`ADMIN_FIRST_PASSWORD` out of the deploy's settings once the run is done: the command doesn't need it again, and
-a setting that stays is read by everything that can read the application's environment. The name, the address
-and the password are held to the rules the Users screen holds a new user to.
+twice; the terminal draws a mark for each character typed and never the character. Where there is no terminal, a
+container's one-off run say, it reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD` from the
+environment, and with one of them missing it makes nobody and says which. The password is the person's own: the
+command makes none up, takes none on its command line, and prints and logs none; the line it leaves in the log
+names the new user by id. Take `ADMIN_FIRST_PASSWORD` out of the deploy's settings once the run is done: the
+command doesn't need it again, and a setting that stays is read by everything that can read the application's
+environment. The name, the address and the password are held to the rules the Users screen holds a new user to.
 
-It is a way in for a site that has none, and no second one. Once anyone the admin shows holds the Administrator
-role it changes nothing and says so, whatever it is given, and of several runs at the same moment one makes the
-administrator. It changes no user who is already there: where the address is taken it stops. To make an
-administrator of a user the application already has, Spatie's own command gives the role:
+A password set in the environment is taken as it is set, character for character: quotes around it are part of
+it, and so is a word such as `null`, which the framework reads as nothing in a setting and which here is a
+password of four characters, too short. A `.env` file is not the environment. The framework reads that file by
+its own rules before the command sees a value: it takes a pair of quotes off, puts another setting's value, or
+nothing, in the place of `$NAME` and `${NAME}`, ends an unquoted value at ` #`, and takes a file with a space in
+an unquoted value for invalid, so that nothing starts. A password with `$`, `#` or a quote in it comes out of a
+`.env` file as something else, unless the whole of it stands in single quotes, and the command stores what came
+out and says "created". Give the password in the environment itself, or type it.
+
+It is a way in for a site that has none, and no second one. Once any user of the application holds the
+Administrator role, whether or not the application's `admin_users()` shows them, it changes nothing and says
+so, whatever it is given, and of several runs at the same moment one makes the administrator. Both of those
+outcomes exit with 0, so that the command can stay in a deploy; what it prints tells them apart: "The
+administrator was created" or "There is already an administrator". It changes no user who is already there:
+where the address is taken, in whatever capitals the users table has it, it stops, with 1. It stops the same way
+where `admin:install` has not been run, or stopped on roles of the application's own. And what it makes has to
+be a way in: the new user is read back through the application's `admin_users()` and asked whether they manage
+users and roles, and where the answer is no (an `admin_users()` that leaves out the user `admin_create` makes,
+an Administrator role that holds nothing) the user is taken back and nothing is kept. To make an administrator
+of a user the application already has, Spatie's own command gives the role:
 `cargo run -- permission:assign-role administrator <the user's id>`. When the only administrator's password is
-lost, nothing here gives it back: set a new hash on their row in the database by hand, or give another user the
-role with Spatie's command.
+lost, or the application no longer lets the holder in, nothing here gives a way back: set a new hash on their
+row in the database by hand, or give another user the role with Spatie's command.
 
 **Where people sign in.** Unless `ADMIN_LOGIN` is set, the admin has a sign-in page of its own, at
 `{admin}/login`, and it is a sign-in to the whole site: it takes an email address and a password, asks for nothing

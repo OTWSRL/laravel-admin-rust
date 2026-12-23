@@ -3,11 +3,15 @@
 mod common;
 
 use common::*;
-use laravel::db;
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::db::{self, Builder};
+use laravel::hash::PasswordHash;
+use laravel::model::{self, create, model, update};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::capability::ADMINISTRATOR;
-use spatie_permission::HasRoles;
+use otwdesign_admin::capability::{ADMINISTRATOR, EDITOR};
+use otwdesign_admin::{AdminUser, NewUser, UserChanges};
+use spatie_permission::{HasRoles, PermissionRegistrar};
 
 /// A password nothing else in the tests uses, so that finding it anywhere means it was said.
 const MARKER: &str = "marker-7f3a-first-admin";
@@ -82,9 +86,25 @@ async fn once_there_is_an_administrator_it_changes_nothing(app: Application) -> 
     let after: String = db::table("accounts").value("password").await?.expect("a password");
     assert_eq!(before, after, "and the one who is there keeps their password");
     assert!(ada.has_role(ADMINISTRATOR).await?);
-    // On a terminal it asks nothing either: no password is typed for nothing.
-    let asked = create().command("admin:first-admin").await;
-    assert!(asked.questions().is_empty(), "{:?}", asked.questions());
+    // On a terminal it asks nothing either: no password is typed for nothing. The control is a
+    // site with nobody yet, where the same command does ask.
+    let on_a_terminal = create();
+    let asked = on_a_terminal
+        .scope(async || {
+            account("Ada", true).await?;
+            let asked = on_a_terminal.command("admin:first-admin").await;
+            let said = format!("{} {}", asked.output(), asked.error_output());
+            assert!(said.contains("already an administrator"), "{said}");
+            let nothing = asked.questions().is_empty();
+            Account::query().delete().await?;
+            db::table("model_has_roles").delete().await?;
+            let control = on_a_terminal.command("admin:first-admin").await;
+
+            Ok::<_, laravel::Error>((nothing, control.questions().len()))
+        })
+        .await?;
+    assert!(asked.0, "it asked for something with an administrator there");
+    assert!(asked.1 > 0, "and with nobody there it does ask");
 
     Ok(())
 }
@@ -309,4 +329,322 @@ async fn a_taken_address_is_found_without_the_tables_index(_: Application) -> la
         Ok::<_, laravel::Error>(())
     })
     .await
+}
+
+/// An application's own user type whose list for the admin is narrower than its users: staff
+/// only. Its new users start as not staff, as the example site's do.
+#[model(table = "accounts")]
+#[derive(Authenticatable)]
+struct Staff {
+    id: i64,
+    name: String,
+    email: String,
+    #[serde(skip)]
+    password: PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<RememberToken>,
+    staff: bool,
+}
+
+impl AdminUser for Staff {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    fn admin_users() -> Builder<Self> {
+        Self::query().filter(Self::staff.eq(true))
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        // The address `taken@example.test` stands for an application that stores an address its
+        // own way: what it writes is not what the command looked for.
+        let email = if new.name == "Clash" {
+            "taken@example.test".to_owned()
+        } else {
+            new.email
+        };
+        create!(Staff {
+            name: new.name,
+            email: email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+}
+
+fn with_staff(name: &str, email: &str) -> Application {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Staff>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Staff>());
+        })
+        .with_envs([
+            ("ADMIN_FIRST_NAME", name),
+            ("ADMIN_FIRST_EMAIL", email),
+            ("ADMIN_FIRST_PASSWORD", MARKER),
+        ])
+        .create()
+}
+
+fn with_staff_told() -> Application {
+    with_staff("Ada Admin", "ada@example.test")
+}
+
+async fn rows(table: &str) -> u64 {
+    db::table(table).count().await.unwrap()
+}
+
+/// What the command makes has to be a way in. Where the application's list for the admin leaves
+/// out the user its `admin_create` makes, the user is taken back with their role, every time: no
+/// administrator who can change nothing, and not one more on each run.
+#[laravel::test(app = with_staff_told)]
+async fn a_user_the_admin_would_not_show_is_not_made(app: Application) -> laravel::Result<()> {
+    app.command("admin:install").await.assert_successful();
+    for _ in 0..3 {
+        let ran = app.command("admin:first-admin").await;
+        ran.assert_exit_code(1);
+        let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+        assert!(
+            said.contains("Nothing was created") && said.contains("`admin_users()` doesn't show"),
+            "{said}"
+        );
+        assert!(!said.contains(MARKER), "{said}");
+        assert_eq!(accounts().await, 0, "the user was taken back");
+        assert_eq!(rows("model_has_roles").await, 0, "and so was the role");
+    }
+
+    Ok(())
+}
+
+/// Someone who holds the Administrator role is an administrator whether or not the admin shows
+/// them: the command counts them, and is no second way in beside them.
+#[laravel::test(app = with_staff_told)]
+async fn an_administrator_the_admin_does_not_show_is_one_all_the_same(app: Application) -> laravel::Result<()> {
+    app.command("admin:install").await.assert_successful();
+    let hidden = create!(Staff {
+        name: "Hal",
+        email: "hal@example.test",
+        password: PASSWORD,
+        staff: false,
+    })
+    .await?;
+    hidden.assign_role(ADMINISTRATOR).await?;
+
+    let ran = app.command("admin:first-admin").await;
+    ran.assert_successful();
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(said.contains("already an administrator"), "{said}");
+    assert_eq!(accounts().await, 1, "nobody was added");
+
+    // A role's row left by a user who is gone is nobody: deleted by a query, which tells Spatie
+    // nothing. The site then has no administrator, and the command says what stands in its way
+    // here, which is the application's list and not that row.
+    Staff::query().filter(Staff::id.eq(hidden.id)).delete().await?;
+    assert_eq!(rows("model_has_roles").await, 1, "the row was left");
+    let ran = app.command("admin:first-admin").await;
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(!said.contains("already an administrator"), "{said}");
+    assert!(said.contains("`admin_users()` doesn't show"), "{said}");
+
+    Ok(())
+}
+
+fn with_staff_who_clash() -> Application {
+    with_staff("Clash", "clash@example.test")
+}
+
+/// The users table's own unique index has the last word on an address: where the application
+/// stores another address than the one the command looked for, and that one is taken, the
+/// database's refusal is said as a taken address and nothing is kept.
+#[laravel::test(app = with_staff_who_clash)]
+async fn the_tables_own_index_refuses_an_address_the_look_did_not_find(app: Application) -> laravel::Result<()> {
+    app.command("admin:install").await.assert_successful();
+    create!(Staff {
+        name: "Someone",
+        email: "taken@example.test",
+        password: PASSWORD,
+        staff: true,
+    })
+    .await?;
+
+    let ran = app.command("admin:first-admin").await;
+    ran.assert_exit_code(1);
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(said.contains("already exists. Nothing was changed."), "{said}");
+    assert_eq!(accounts().await, 1);
+    assert_eq!(rows("model_has_roles").await, 0);
+
+    Ok(())
+}
+
+fn told_in_capitals() -> Application {
+    given("Ada Admin", "Owner@Example.Test", MARKER)
+}
+
+/// An address is one user's in whatever capitals the table has it. The command stores an
+/// address in lowercase; an application may have stored the same one as it was typed.
+#[laravel::test(app = told_in_capitals)]
+async fn an_address_stored_in_other_capitals_is_taken(app: Application) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    for (stored, others) in [("Owner@Example.Test", 0), ("OWNER@EXAMPLE.TEST", 1)] {
+        Account::query().delete().await?;
+        laravel::model::create!(Account {
+            name: "Someone",
+            email: stored,
+            password: PASSWORD,
+            staff: false,
+        })
+        .await?;
+        // Addresses that are like it and are not it stand in nobody's way. The third begins and
+        // ends as the address does, so the database hands it back with the one looked for.
+        for other in [
+            "owner@example.test.uk",
+            "co-owner@example.test",
+            "owner@example.test.owner@example.test",
+            "o_ner@example.test",
+        ]
+        .iter()
+        .take(others * 4)
+        {
+            laravel::model::create!(Account {
+                name: "Other",
+                email: *other,
+                password: PASSWORD,
+                staff: false,
+            })
+            .await?;
+        }
+        let before = accounts().await;
+
+        let ran = app.command("admin:first-admin").await;
+        ran.assert_exit_code(1);
+        let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+        assert!(
+            said.contains("already exists. Nothing was changed."),
+            "{stored}: {said}"
+        );
+        assert_eq!(accounts().await, before, "{stored}");
+        assert_eq!(rows("model_has_roles").await, 0, "{stored}");
+    }
+
+    // The control: with only the ones that are like it there, the administrator is made.
+    let doubled = Account::email.eq("owner@example.test.owner@example.test");
+    assert_eq!(Account::query().filter(doubled).count().await?, 1);
+    Account::query().filter(Account::name.eq("Someone")).delete().await?;
+    app.command("admin:first-admin").await.assert_successful();
+    assert_eq!(
+        Account::query()
+            .filter(Account::email.eq("owner@example.test"))
+            .count()
+            .await?,
+        1
+    );
+
+    Ok(())
+}
+
+/// A role named `administrator` that the installer didn't make or adopt is the application's
+/// own: where `admin:install` stopped on it, this stops too.
+#[laravel::test(app = told)]
+async fn a_role_of_the_applications_own_is_not_handed_to_anyone(app: Application) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    registrar.create_role(ADMINISTRATOR, "web", None).await?;
+    app.command("admin:install").await.assert_failed();
+
+    let ran = app.command("admin:first-admin").await;
+    ran.assert_exit_code(1);
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(
+        said.contains("isn't installed here yet") && said.contains("`admin:install`"),
+        "{said}"
+    );
+    assert_eq!(accounts().await, 0);
+    assert_eq!(rows("model_has_roles").await, 0);
+
+    Ok(())
+}
+
+/// The Administrator role is what a manager is measured by. Emptied of what it holds, it makes
+/// nobody a manager: the new user would be let into nothing, so they are taken back, and said.
+#[laravel::test(app = told)]
+async fn a_role_that_holds_nothing_makes_nobody_an_administrator(app: Application) -> laravel::Result<()> {
+    app.command("admin:install").await.assert_successful();
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let administrator = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+    for name in held_by_role(ADMINISTRATOR).await? {
+        administrator.revoke_permission_to(name.as_str()).await?;
+    }
+    assert!(held_by_role(ADMINISTRATOR).await?.is_empty());
+
+    let ran = app.command("admin:first-admin").await;
+    ran.assert_exit_code(1);
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(
+        said.contains("Nothing was created") && said.contains("would still not manage"),
+        "{said}"
+    );
+    assert!(!said.contains(MARKER), "{said}");
+    assert_eq!(accounts().await, 0);
+    assert_eq!(rows("model_has_roles").await, 0);
+
+    Ok(())
+}
+
+/// The new user starts with the role given here and nothing else: rows that a user who is gone
+/// left under the key the new one gets are not inherited.
+#[laravel::test(app = told)]
+async fn nothing_left_under_the_new_users_key_is_inherited(app: Application) -> laravel::Result<()> {
+    app.command("admin:install").await.assert_successful();
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let someone = laravel::model::create!(Account {
+        name: "Someone",
+        email: "someone@example.test",
+        password: PASSWORD,
+        staff: false,
+    })
+    .await?;
+    let model_type = registrar.for_model(&someone)?.subject().model_type.clone();
+    let next = someone.id + 1;
+    let editor = registrar.find_role(EDITOR, "web", None).await?;
+    let api = registrar.find_or_create_permission("rule_all", "api").await?;
+    db::table("model_has_roles")
+        .insert(db::values! { role_id: editor.id, model_type: model_type.clone(), model_id: next })
+        .await?;
+    db::table("model_has_permissions")
+        .insert(db::values! { permission_id: api.id, model_type: model_type.clone(), model_id: next })
+        .await?;
+
+    app.command("admin:first-admin").await.assert_successful();
+    let ada = named("Ada Admin").await?;
+    assert_eq!(ada.id, next, "the new user got the key the rows were left under");
+    assert_eq!(ada.get_role_names().await?, [ADMINISTRATOR]);
+    assert_eq!(
+        db::table("model_has_permissions")
+            .filter(db::col("model_id").eq(next))
+            .count()
+            .await?,
+        0,
+        "no grant of someone else's, in any guard"
+    );
+
+    Ok(())
 }

@@ -11,16 +11,18 @@ use laravel::config::Section;
 use laravel::console::{Command, Console, PromptError, clap};
 use laravel::db;
 use laravel::model::Model;
-use spatie_permission::{Role, Scope};
+use spatie_permission::{Role, RoleModel};
 
-use crate::access::{lock_management, registrar};
+use crate::access::{Access, lock_management, registrar};
 use crate::capability::ADMINISTRATOR;
 use crate::form::clean;
+use crate::install::marked;
 use crate::resource::Invalid;
 use crate::user::{AdminUser, NewUser};
 use crate::users::{email, forget_grants, identity_fields, name, password};
 
-/// What the command is given when nobody is there to ask.
+/// What the command is given when nobody is there to ask, where it isn't in the process's own
+/// environment: see [`given`].
 ///
 /// It has no `Debug`, and nothing reads it but the command: no line of a log and no screen can
 /// print the password it holds.
@@ -34,13 +36,52 @@ pub(crate) struct Given {
     password: Option<String>,
 }
 
+/// What `setting` was given as. `Ok(None)` when it wasn't given.
+///
+/// The process's environment is read as it is, character for character: a password is the
+/// person's own, and the framework's reading of a setting is made for settings. It takes a pair
+/// of quotes off a value and takes `null` and `empty` for nothing, so through it a password of
+/// `"quoted"` would be stored without its quotes and one of `null` would be no password, each
+/// with a run that says "created". Where the framework runs a command it has put a `.env`
+/// file's values into the process's environment too, as that file's own rules read them.
+///
+/// Only where the process's environment doesn't have the name is the framework asked: an
+/// application started some other way keeps its `.env` to itself.
+///
+/// # Errors
+///
+/// The message to show, when the value isn't text.
+fn given(setting: &str, settings: Option<String>) -> Result<Option<String>, String> {
+    match std::env::var(setting) {
+        Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
+        Err(std::env::VarError::NotPresent) => Ok(settings),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{setting} is set to something that isn't text. Nothing was created."
+        )),
+    }
+}
+
 /// The three settings, as the command names them.
 const NAMES: [&str; 3] = ["ADMIN_FIRST_NAME", "ADMIN_FIRST_EMAIL", "ADMIN_FIRST_PASSWORD"];
 
-const ALREADY: &str = "There is already an administrator. Nothing was changed: add users in the admin.";
+const ALREADY: &str = "There is already an administrator. Nothing was changed: add users in the admin. If nobody who \
+                       holds the Administrator role can sign in any more, this command is no way back in: give \
+                       the role to another user with `permission:assign-role administrator <the user's id>`, or \
+                       set a new password hash on the holder's row by hand.";
 
-const NOT_INSTALLED: &str = "The Administrator role isn't there yet. Run `migrate`, then `admin:install`, then this \
-                             again.";
+const NOT_INSTALLED: &str = "The admin isn't installed here yet: its Administrator role, or the installer's mark, \
+                             isn't there. Run `migrate`, then `admin:install`, then this again.";
+
+/// Said when the user the command made isn't one the application's `admin_users()` shows.
+const NOT_SHOWN: &str = "Nothing was created. The application made the user, and its `admin_users()` doesn't show \
+                         them: someone the admin doesn't show can't manage users and roles in it. A first \
+                         administrator has to be among the users the admin shows: see what the application's \
+                         `admin_create` and `admin_users` do.";
+
+/// Said when the user the command made holds the Administrator role and still doesn't manage.
+const NOT_A_MANAGER: &str = "Nothing was created. With the Administrator role the new user would still not manage \
+                             users and roles here: the role doesn't hold what the admin's own does, or the \
+                             application's rules turn the user away. Run `admin:install` again and look at the role.";
 
 const TAKEN: &str = "A user with that email address already exists. Nothing was changed.";
 
@@ -68,11 +109,28 @@ enum Made {
     Created(String),
     Already,
     Taken,
+    /// The user was made and then taken back: why.
+    TakenBack(&'static str),
 }
+
+/// What ends the transaction so that nothing of it is kept.
+#[derive(Debug)]
+struct TakenBack(&'static str);
+
+impl std::fmt::Display for TakenBack {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TakenBack {}
 
 impl<U: AdminUser> Command for FirstAdmin<U> {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        if !db::default_connection()?.schema().has_table(Role::META.table).await? {
+        // The roles under the admin's names are the admin's own once its installer has left its
+        // mark. Until then a role named `administrator` is the application's, holds whatever
+        // the application gave it, and is not this command's to hand to anyone.
+        if !db::default_connection()?.schema().has_table(Role::META.table).await? || !marked().await? {
             console.error(NOT_INSTALLED);
             return Ok(1);
         }
@@ -103,13 +161,9 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
                 Some(0) => {}
                 Some(_) => return Ok(Made::Already),
             }
-            // An address is one user's, however the table spells it and whether or not the
-            // admin shows that user. A user who is there is never changed from here.
-            let stored: Option<String> = db::table(U::META.table)
-                .filter(db::col(U::LOGIN_FIELD).eq(new.email.clone()))
-                .value(U::LOGIN_FIELD)
-                .await?;
-            if stored.is_some() {
+            // An address is one user's, in whatever capitals the table has it and whether or not
+            // the admin shows that user. A user who is there is never changed from here.
+            if address_is_taken::<U>(&new.email).await? {
                 return Ok(Made::Taken);
             }
             let user = U::admin_create(new).await?;
@@ -120,10 +174,32 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
                 .for_model(&user)?
                 .sync_roles(Some(ADMINISTRATOR))
                 .await?;
+            // What was made has to be a way in: a user the admin shows, who manages. An
+            // application whose `admin_users()` leaves out the user its `admin_create` makes
+            // would otherwise get an administrator who can change nothing, and one more on every
+            // run. Read here, behind the lock, and taken back with everything else when not.
+            let shown = match crate::users::key::<U>(&user.auth_id().to_string()) {
+                Some(key) => U::admin_users().filter(U::META.key.eq(key)).first().await?,
+                None => None,
+            };
+            let Some(shown) = shown else {
+                return Err(TakenBack(NOT_SHOWN).into());
+            };
+            if !Access::for_user(&shown).await?.manages().await? {
+                return Err(TakenBack(NOT_A_MANAGER).into());
+            }
 
             Ok(Made::Created(user.auth_id().to_string()))
         })
         .await;
+        // A user taken back is an outcome, and not a failure of the database's.
+        let made = match made {
+            Err(error) => match error.downcast_ref::<TakenBack>() {
+                Some(taken_back) => Ok(Made::TakenBack(taken_back.0)),
+                None => Err(error),
+            },
+            made => made,
+        };
 
         match made {
             Ok(Made::Created(user)) => {
@@ -139,6 +215,10 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
                 console.error(TAKEN);
                 Ok(1)
             }
+            Ok(Made::TakenBack(why)) => {
+                console.error(why);
+                Ok(1)
+            }
             // The users table's own unique index says the same of an address another run, or
             // the application, stored in this moment.
             Err(error) if db::is_unique_violation(&error) => {
@@ -150,8 +230,14 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
     }
 }
 
-/// How many users the admin can see hold the Administrator role. `None` when the role isn't
-/// there: the installer hasn't run.
+/// How many of the application's users hold the Administrator role, whether or not the admin
+/// shows them: a holder the admin doesn't show is still a way in. A row left in Spatie's tables
+/// by a user who is gone is nobody. `None` when the role isn't there: the installer hasn't run.
+///
+/// Spatie's own question for this, `query_role`, narrows a query of the application's users
+/// that it is handed, and the one query the admin is given is `admin_users()`, which is the
+/// narrower view this must not look through. So the same rows of Spatie's table are read here,
+/// named by Spatie's own models, for every user there is; a test holds the two counts together.
 async fn administrators<U: AdminUser>() -> laravel::Result<Option<u64>> {
     let registrar = registrar().await?;
     let guard = registrar.config().default_guard.clone();
@@ -159,34 +245,60 @@ async fn administrators<U: AdminUser>() -> laravel::Result<Option<u64>> {
         .filter(Role::name.eq(ADMINISTRATOR) & Role::guard_name.eq(guard.as_str()))
         .first()
         .await?;
-    if role.is_none() {
+    let Some(role) = role else {
         return Ok(None);
-    }
-    let scope = Scope {
-        guard: &guard,
-        team: None,
     };
-    let holders = registrar
-        .query_role(&scope, &[ADMINISTRATOR.into()], false, U::admin_users())
-        .await?
+    let holding = db::table(Role::MODEL_ROLES)
+        .filter(db::col("model_type").eq(U::META.morph) & db::col(Role::ROLE_PIVOT_KEY).eq(role.id))
+        .select([Role::MODEL_MORPH_KEY]);
+    let holders = db::table(U::META.table)
+        .filter(U::META.key.is_in(holding))
         .count()
         .await?;
 
     Ok(Some(holders))
 }
 
+/// Whether a user has `address`, in any capitals. The address asked about is plain ASCII in
+/// lowercase, as the Users screen stores one; an application may have stored the same address
+/// as someone typed it. The database is asked for the rows that match it without regard to
+/// capitals, with nothing in it read as a pattern, and each is then compared letter for letter.
+async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> {
+    let column = || db::col(U::LOGIN_FIELD);
+    let like: Vec<String> = db::table(U::META.table)
+        .filter(column().eq(address.to_owned()) | (column().starts_with(address) & column().ends_with(address)))
+        .pluck(U::LOGIN_FIELD)
+        .await?;
+
+    Ok(like.iter().any(|stored| stored.eq_ignore_ascii_case(address)))
+}
+
 /// The user to make, from the settings and the terminal, held to the rules the Users screen
 /// holds a new user to by the functions that screen calls. `None` when there is nobody to
 /// make, which has been said.
 async fn asked(console: &mut Console) -> laravel::Result<Option<NewUser>> {
-    let given = laravel::config().section::<Given>().clone();
-    let typed_password = given.password.is_none();
+    let settings = laravel::config().section::<Given>().clone();
+    let mut read = Vec::new();
+    for (setting, settings) in NAMES
+        .into_iter()
+        .zip([settings.name, settings.email, settings.password])
+    {
+        match given(setting, settings) {
+            Ok(value) => read.push(value),
+            Err(message) => {
+                console.error(message);
+                return Ok(None);
+            }
+        }
+    }
+    let [name_given, email_given, password_given] = <[Option<String>; 3]>::try_from(read).unwrap_or_default();
+    let typed_password = password_given.is_none();
     let mut answers = Vec::new();
     let mut missing = Vec::new();
     for (given, setting, question) in [
-        (given.name, NAMES[0], "The administrator's name"),
-        (given.email, NAMES[1], "Their email address"),
-        (given.password, NAMES[2], "Choose a password"),
+        (name_given, NAMES[0], "The administrator's name"),
+        (email_given, NAMES[1], "Their email address"),
+        (password_given, NAMES[2], "Choose a password"),
     ] {
         let answer = match given {
             Some(given) => Some(given),
