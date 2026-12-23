@@ -734,6 +734,38 @@ async fn a_role_of_the_applications_own_is_not_handed_to_anyone(app: Application
     Ok(())
 }
 
+/// The mark is a row like any other, and the command goes by it as the installer does: with a
+/// mark made by hand, a role named `administrator` of the application's own is the admin's to
+/// both. The command then measures it like the admin's own (it holds nothing: nobody is made),
+/// and after the install the mark lets through, the new user holds it.
+#[laravel::test(app = told)]
+async fn a_mark_made_by_hand_is_the_installers_mark_to_the_command_too(app: Application) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    registrar.create_role(ADMINISTRATOR, "web", None).await?;
+    registrar
+        .find_or_create_permission("admin_package_installed", "web")
+        .await?;
+
+    let ran = app.command("admin:first-admin").await;
+    ran.assert_exit_code(1);
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(
+        !said.contains("isn't installed here yet") && said.contains("would still not manage"),
+        "{said}"
+    );
+    assert_eq!(accounts().await, 0);
+
+    app.command("admin:install").await.assert_successful();
+    let ran = app.command("admin:first-admin").await;
+    ran.assert_successful();
+    let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+    assert!(said.contains("The administrator was created"), "{said}");
+    assert_eq!(accounts().await, 1);
+    assert_eq!(rows("model_has_roles").await, 1);
+
+    Ok(())
+}
+
 /// The Administrator role is what a manager is measured by. Emptied of what it holds, it makes
 /// nobody a manager: the new user would be let into nothing, so they are taken back, and said.
 #[laravel::test(app = told)]
