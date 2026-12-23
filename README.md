@@ -815,9 +815,11 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   request came in on is still stored, not whether it is still signed in as this person: the admin's sign-out and
   the framework's take the session away, and an application whose own sign-out keeps the session and forgets
   the user in it ends the session there as well, or is not noticed here. Your own `upload`, like an `update` or
-  a `bulk` that waits for a lock or works inside a transaction, asks once more there with the same call, right
-  before it writes: `Access::of(request)` is the person as the request arrived, and the admin's second look was for the
-  moment it was made.
+  a `bulk` that waits for a lock or works inside a transaction, asks once more there with the same call, behind
+  the rows it holds: `Access::of(request)` is the person as the request arrived, and the admin's second look was
+  for the moment it was made. The look holds nothing, by design: a lock on the person's row, kept to the end of a
+  transaction that also writes a file to a store, made everyone else's requests wait for that write. So what is
+  done after the look, a file's write of some seconds for one, is done for the person as they were at the look.
 - **A second limit stands behind the refusal.** Every route under the admin's path that was not made for files
   also names 64 kB as the most the framework reads of a form with files, where the framework takes 16 MB unless
   a route says otherwise. With the refusal in front, no such form gets as far as a reader there.

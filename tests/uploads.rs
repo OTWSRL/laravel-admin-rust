@@ -1859,6 +1859,21 @@ async fn an_upload_reads_its_sender_twice_and_nothing_else(app: Application) -> 
     assert_eq!(taken.status, 201, "{}", taken.body);
     let ran = ran.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert_eq!(ran.len(), 4, "an upload ran:\n  {}", ran.join("\n  "));
+    // The second look holds no row. A lock on the person's row, kept by a resource's own
+    // transaction for as long as it writes a file to a store, made every other request of that
+    // person wait for the write, each with a database connection of its own. (A server says
+    // `for update` where it holds a row; SQLite has no such words, so this speaks on the others.)
+    let holds: Vec<&String> = ran
+        .iter()
+        .filter(|sql| {
+            let sql = sql.to_lowercase();
+            sql.contains("for update") || sql.contains("for share") || sql.contains("lock in share mode")
+        })
+        .collect();
+    assert!(
+        holds.is_empty(),
+        "an upload's looks at its sender hold a row:\n  {holds:?}"
+    );
 
     Ok(())
 }

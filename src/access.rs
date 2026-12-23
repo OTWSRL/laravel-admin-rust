@@ -233,8 +233,15 @@ impl Access {
     /// [`AdminUser::admin_users`]; their stored password is the one the request was let in
     /// with, so a session taken from its holder by a new password acts no more; the session
     /// the request came in on is still stored, where the admin can ask (see below); and the
-    /// person may still enter the admin. The user's row is read with a lock, so inside a
-    /// transaction it stays as it was read until the transaction ends.
+    /// person may still enter the admin.
+    ///
+    /// It is a look, and it holds nothing: the user's row is read and not locked. A lock on it,
+    /// held to the end of a caller's transaction, would be held for as long as the slowest
+    /// thing that transaction does, a file's write to a store included, and every other
+    /// request of that person would wait for it with a database connection of its own. So ask
+    /// as late as you can, behind the rows you change and after anything slow, and know that
+    /// a change made to the person after this look is seen by their next request, not by this
+    /// one.
     ///
     /// Whether the session is still stored is asked for the framework's `database` and `file`
     /// session drivers, by reading where the framework's settings say that driver keeps a
@@ -255,7 +262,8 @@ impl Access {
     pub async fn now<U: AdminUser>(&self) -> laravel::Result<Self> {
         let actor = match crate::users::key::<U>(self.user_id()) {
             Some(key) => {
-                let own = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
+                // Asked where changes are written, since a copy for reading may not know yet.
+                let own = U::admin_users().filter(U::META.key.eq(key)).use_write_connection();
                 own.first().await?
             }
             None => None,
