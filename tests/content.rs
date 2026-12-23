@@ -384,7 +384,9 @@ async fn a_stored_text_is_left_alone_until_it_is_changed() -> laravel::Result<()
         );
 
         // A text built to cost a reader its time is read like any other: once.
-        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(40_000));
+        // Each paragraph ends the one before it, so the answer is twice as long as what was
+        // typed: as many of them as still fit the field.
+        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(20_000));
         let began = std::time::Instant::now();
         app.put("/admin/notes/0/edit")
             .with_cookies_from(&cons)

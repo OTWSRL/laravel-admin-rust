@@ -76,21 +76,118 @@ const HOLDING: [&str; 47] = [
 /// Elements that hold nothing, and that the filter writes.
 const ALONE: [&str; 3] = ["br", "hr", "img"];
 
-/// The elements one of which has to be open, opened by the text itself, for `name` to be
-/// written: an item stands in a list, a term or its meaning in a list of terms, and a part of a
-/// table in a table. Nothing for every other element.
+/// Elements that hold a table's parts and nothing else: right inside one of them a browser
+/// takes no other element. It moves whatever else it finds there out in front of the table,
+/// and takes a second `table` for the end of the first.
+const TABLE_INSIDES: [&str; 5] = ["table", "tbody", "tfoot", "thead", "tr"];
+
+const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// Elements whose start ends an open paragraph in a browser: a paragraph holds none of them.
+const ENDS_A_PARAGRAPH: [&str; 18] = [
+    "blockquote",
+    "div",
+    "dl",
+    "figcaption",
+    "figure",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "ol",
+    "p",
+    "pre",
+    "table",
+    "ul",
+    // A term, a meaning and an item end one too, but they are written only right inside their
+    // list, where no paragraph is the innermost thing open.
+    "li",
+];
+
+/// How many of the innermost open elements a browser ends when `name` starts, because a
+/// paragraph is open round them: the paragraph and everything opened inside it. A browser
+/// looks for one no further out than the cell or the caption it is in; in the filter's record
+/// no paragraph is open outside a table, whose own start has ended it.
 ///
-/// A browser attaches such a part to whatever list or table is open where the text is shown.
-/// Written with none of the text's own round it, an item would end the item the page printed
-/// the text in and become the next item of the page's own list, and a cell or a row would
-/// become one of the page's own table.
-fn stands_in(name: &str) -> &'static [&'static str] {
-    match name {
-        "li" => &["ol", "ul"],
-        "dd" | "dt" => &["dl"],
-        "caption" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => &["table"],
-        _ => &[],
+/// The filter ends them itself, in the end tags it writes, and then they are ended in its
+/// record too. Left to the browser, the paragraph's own end tag, written later, would find no
+/// paragraph, and every end tag after it would be read against a different set of open
+/// elements than the one the filter wrote it for.
+fn paragraph_ended_by(open: &[usize], name: &str) -> usize {
+    if !ENDS_A_PARAGRAPH.contains(&name) {
+        return 0;
     }
+    open.iter()
+        .rev()
+        .position(|place| HOLDING[*place] == "p")
+        .map_or(0, |inside| inside + 1)
+}
+
+/// Where a part of a list or of a table stands among the elements the text has open, innermost
+/// last: how many of the innermost end first, when the part has a place there. `Some(0)` for
+/// every element that is no such part.
+///
+/// A part is written only right inside an element that holds such parts, as the filter's own
+/// record of what is open has it: an item in a list, a term or its meaning in a list of terms,
+/// a row in a table or in one of its sections, a cell in a row, a section or a caption in a
+/// table. Where the innermost open element is a part that the new one would end in a browser
+/// (an item by the next item, a cell by the next cell or row, a row by the next row or
+/// section), the filter ends it first, by the end tags it writes itself, so that hand-typed
+/// lists and tables with their end tags left out keep every item.
+///
+/// A browser attaches a part to whatever list or table is open where it meets one, and ends
+/// open parts of its own accord when the next arrives. Written anywhere else, a part could be
+/// read as the page's: the next item of the list a page printed the text in, the next cell or
+/// row of its table. Written only where the filter's record and a browser's agree on what the
+/// part's parent is, it is the text's own.
+fn place_of_part(open: &[usize], name: &str) -> Option<usize> {
+    // What the new part ends, innermost first, and what must then be right above it.
+    let (ends, holders): (&[&[&str]], &[&str]) = match name {
+        "li" => (&[&["li"]], &["ol", "ul"]),
+        "dd" | "dt" => (&[&["dd", "dt"]], &["dl"]),
+        "td" | "th" => (&[&["td", "th"]], &["tr"]),
+        "tr" => (&[&["td", "th"], &["tr"]], &["table", "tbody", "tfoot", "thead"]),
+        "caption" | "tbody" | "tfoot" | "thead" => (
+            &[&["td", "th"], &["tr"], &["caption", "tbody", "tfoot", "thead"]],
+            &["table"],
+        ),
+        // A browser ends an open heading when the next heading starts right inside it. Left to
+        // the browser, the first one's end tag, written later, would end whatever heading is
+        // open by then, and every list and table opened since with it.
+        heading if HEADINGS.contains(&heading) => {
+            let in_a_heading = open
+                .last()
+                .is_some_and(|innermost| HEADINGS.contains(&HOLDING[*innermost]));
+            return Some(usize::from(in_a_heading));
+        }
+        _ => return Some(0),
+    };
+    let above = |ended: usize| open.len().checked_sub(ended + 1).map(|at| HOLDING[open[at]]);
+    let mut ended = 0;
+    for kinds in ends {
+        if above(ended).is_some_and(|innermost| kinds.contains(&innermost)) {
+            ended += 1;
+        }
+    }
+
+    above(ended)
+        .is_some_and(|holder| holders.contains(&holder))
+        .then_some(ended)
+}
+
+/// Whether `name` is a part of a table: the one kind of element written right inside a table,
+/// a section or a row.
+fn stands_in_a_table(name: &str) -> bool {
+    matches!(name, "caption" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr")
+}
+
+/// Whether the innermost open element takes a table's parts and nothing else.
+fn inside_a_table(open: &[usize]) -> bool {
+    open.last()
+        .is_some_and(|innermost| TABLE_INSIDES.contains(&HOLDING[*innermost]))
 }
 
 /// Elements that say nothing by themselves: a text made of these and of spaces is no text.
@@ -664,7 +761,10 @@ pub fn filter_html(html: &str) -> String {
                 }
                 let name = name.to_ascii_lowercase();
                 if let Some(alone) = ALONE.iter().find(|alone| **alone == name) {
-                    if !closing {
+                    if !closing && !inside_a_table(&open) {
+                        for _ in 0..paragraph_ended_by(&open, alone) {
+                            end_innermost(&mut out, &mut open, &mut opened);
+                        }
                         write_open(&mut out, alone, rest);
                     }
                     continue;
@@ -673,20 +773,34 @@ pub fn filter_html(html: &str) -> String {
                     continue;
                 };
                 if !closing {
-                    // A part of a list or of a table with none of the text's own open is left
-                    // out, and its text stays. Its end tag then closes nothing, and is left out
-                    // as every such end tag is.
-                    let holders = stands_in(HOLDING[place]);
-                    let stands = holders.is_empty()
-                        || holders
-                            .iter()
-                            .any(|holder| HOLDING.binary_search(holder).is_ok_and(|holder| opened[holder] > 0));
-                    if !stands {
+                    // A part of a list or of a table that has no place where it was typed is
+                    // left out, and so is anything but a part right inside a table, a section
+                    // or a row. Its text stays, and its end tag, when one comes, ends nothing.
+                    let name = HOLDING[place];
+                    // What a browser would end of its own accord when this one starts: an open
+                    // paragraph, and then the part or the heading it stands right inside.
+                    let paragraph = paragraph_ended_by(&open, name);
+                    let left = &open[..open.len() - paragraph];
+                    let part = place_of_part(left, name);
+                    let fits = match part {
+                        // A link inside a link is none in HTML: a browser ends the first one
+                        // where the second starts, wherever it stands.
+                        Some(0) if name == "a" && opened[place] > 0 => false,
+                        Some(0) => !inside_a_table(left) || stands_in_a_table(name),
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if !fits {
+                        left_out[place] += 1;
                         continue;
+                    }
+                    // They are ended here, in the filter's own words.
+                    for _ in 0..paragraph + part.unwrap_or_default() {
+                        end_innermost(&mut out, &mut open, &mut opened);
                     }
                     if open.len() == MAX_OPEN {
                         left_out[place] += 1;
-                    } else if write_open(&mut out, HOLDING[place], rest) {
+                    } else if write_open(&mut out, name, rest) {
                         open.push(place);
                         opened[place] += 1;
                     }
@@ -714,6 +828,16 @@ pub fn filter_html(html: &str) -> String {
     }
 
     out
+}
+
+/// Writes the end of the innermost open element, and takes it out of the record.
+fn end_innermost(out: &mut String, open: &mut Vec<usize>, opened: &mut [usize; HOLDING.len()]) {
+    if let Some(inner) = open.pop() {
+        out.push_str("</");
+        out.push_str(HOLDING[inner]);
+        out.push('>');
+        opened[inner] -= 1;
+    }
 }
 
 /// Whether `text` is spaces and nothing else, the no-break kind and its references included.
@@ -866,16 +990,125 @@ mod tests {
             "<ol><li><p>a</p><table><tbody><tr><td><ul><li>b</li></ul></td></tr></tbody></table></li></ol>",
             "<dl><dt>t</dt><dd>m</dd></dl>",
             "<table><caption>c</caption><thead><tr><th>h</th></tr></thead><tfoot><tr><td>f</td></tr></tfoot></table>",
-            "<div><ul><li><div><li>a</li></div></li></ul></div>",
         ] {
             assert_eq!(filter_html(kept), kept);
         }
-        // Left unclosed by the person, a list still holds every item typed after it.
-        assert_eq!(filter_html("<ul><li>a<li>b"), "<ul><li>a<li>b</li></li></ul>");
-        assert_eq!(
-            filter_html("<table><tr><td>a<td>b"),
-            "<table><tr><td>a<td>b</td></td></tr></table>"
-        );
+    }
+
+    /// A part is written right inside what holds such parts, and nowhere else: there the
+    /// filter's record of what is open and a browser's can't differ on whose the part is.
+    #[test]
+    fn a_part_stands_right_inside_its_holder_and_ends_the_part_before_it() {
+        for (typed, written) in [
+            // Typed by hand with the end tags left out, a list and a table keep every item:
+            // the filter ends each part where the next one starts, as a browser would.
+            ("<ul><li>a<li>b", "<ul><li>a</li><li>b</li></ul>"),
+            (
+                "<ol><li>a<li>b<ul><li>c<li>d</ul><li>e",
+                "<ol><li>a</li><li>b<ul><li>c</li><li>d</li></ul></li><li>e</li></ol>",
+            ),
+            (
+                "<dl><dt>t<dd>m<dt>u<dd>n",
+                "<dl><dt>t</dt><dd>m</dd><dt>u</dt><dd>n</dd></dl>",
+            ),
+            (
+                "<table><tr><td>a<td>b<tr><th>c",
+                "<table><tr><td>a</td><td>b</td></tr><tr><th>c</th></tr></table>",
+            ),
+            (
+                "<table><caption>c<thead><tr><th>h<tbody><tr><td>a<tfoot><tr><td>f",
+                "<table><caption>c</caption><thead><tr><th>h</th></tr></thead><tbody><tr><td>a</td></tr></tbody>\
+                 <tfoot><tr><td>f</td></tr></tfoot></table>",
+            ),
+            // Anywhere but right inside its holder a part is left out, with its end tag.
+            (
+                "<ul><li>a<div><li>b</li>c</div></li></ul>",
+                "<ul><li>a<div>bc</div></li></ul>",
+            ),
+            ("<ul><b><li>a</li></b></ul>", "<ul><b>a</b></ul>"),
+            (
+                "<table><tr><td><b><td>a</b></table>",
+                "<table><tr><td><b>a</b></td></tr></table>",
+            ),
+            ("<table><td>a</td></table>", "<table>a</table>"),
+            ("<dl><div><dt>t</dt></div></dl>", "<dl><div>t</div></dl>"),
+            // What was read by a browser as the page's own, after a table it took for ended and
+            // a meaning it had ended itself.
+            (
+                "<table><table></table><tr><td>mine",
+                "<table><tr><td>mine</td></tr></table>",
+            ),
+            ("<table><ul><table></table><li>mine", "<table>mine</table>"),
+            (
+                "<dl><dd>a<dt>b</dt></dd><dd>mine</dd></dl>",
+                "<dl><dd>a</dd><dt>b</dt><dd>mine</dd></dl>",
+            ),
+            // Right inside a table, a section or a row, nothing but a part of a table is
+            // written: a browser would move it out in front of the table.
+            (
+                "<table><div>x</div><tr><p>y</p><td>a</td><br></tr><img src=\"/i.png\"></table>",
+                "<table>x<tr>y<td>a</td></tr></table>",
+            ),
+            (
+                "<table><tbody><ul><li>a</li></ul></tbody></table>",
+                "<table><tbody>a</tbody></table>",
+            ),
+            // In a cell and in a caption anything goes again, a table of its own included.
+            (
+                "<table><caption><p>c</p></caption><tr><td><table><tr><td><ul><li>a</li></ul></td></tr></table></td></tr></table>",
+                "<table><caption><p>c</p></caption><tr><td><table><tr><td><ul><li>a</li></ul></td></tr></table></td></tr></table>",
+            ),
+        ] {
+            assert_eq!(filter_html(typed), written, "{typed}");
+            assert_eq!(filter_html(written), written, "{typed}, again");
+        }
+    }
+
+    /// A browser ends some elements of its own accord when another starts. Where it would, the
+    /// filter ends them itself first, or leaves the newcomer out, so that every end tag it
+    /// writes afterwards ends the element it was written for and never one of the page's.
+    #[test]
+    fn what_a_browser_would_end_by_itself_the_filter_ends_first() {
+        for (typed, written) in [
+            // A paragraph holds no block: it ends where one starts, with what was open in it.
+            ("<p>a<div>b</div>c</p>", "<p>a</p><div>b</div>c"),
+            ("<p>a<p>b", "<p>a</p><p>b</p>"),
+            ("<p>a<ul><li>b</li></ul>c</p>", "<p>a</p><ul><li>b</li></ul>c"),
+            ("<p><b>a<h2>b</h2></b></p>", "<p><b>a</b></p><h2>b</h2>"),
+            ("<p>a<hr>b", "<p>a</p><hr>b"),
+            (
+                "<p>a<br>b<i>c</i><span>d</span></p>",
+                "<p>a<br>b<i>c</i><span>d</span></p>",
+            ),
+            // A table ends the paragraph it starts in, so a paragraph in a cell is the only one
+            // open there.
+            (
+                "<p>a<table><tr><td><div>b</div><p>c<div>d",
+                "<p>a</p><table><tr><td><div>b</div><p>c</p><div>d</div></td></tr></table>",
+            ),
+            // A heading right inside a heading ends it.
+            ("<h2>a<h3>b</h3>c</h2>", "<h2>a</h2><h3>b</h3>c"),
+            ("<h2><p>a<h1>b", "<h2><p>a</p></h2><h1>b</h1>"),
+            ("<h2><div><h3>a</h3></div></h2>", "<h2><div><h3>a</h3></div></h2>"),
+            // A link inside a link is left out, wherever it stands.
+            (
+                "<a href=\"/a\">a<a href=\"/b\">b</a>c</a>",
+                "<a href=\"/a\" rel=\"noopener noreferrer\">abc</a>",
+            ),
+            (
+                "<a href=\"/a\"><div><em><a href=\"/b\">b</a></em></div></a>",
+                "<a href=\"/a\" rel=\"noopener noreferrer\"><div><em>b</em></div></a>",
+            ),
+            // The text that closed a page's own numbered list, a heading's end tag reaching past
+            // the list it stood in.
+            (
+                "<ul>x<h1><em><ol><h2><p><h1></h1></p></h2></ol></em></h1></ul>",
+                "<ul>x<h1><em><ol><h2><p></p></h2><h1></h1></ol></em></h1></ul>",
+            ),
+        ] {
+            assert_eq!(filter_html(typed), written, "{typed}");
+            assert_eq!(filter_html(written), written, "{typed}, again");
+        }
     }
 
     #[test]
@@ -955,10 +1188,14 @@ mod tests {
             assert_eq!(filter_html(&once), once, "{typed}");
         }
         assert_eq!(filter_html("say \"hi\""), "say \"hi\"");
-        // The most an answer outgrows what was typed: links, which are written out with their `rel`.
-        let links = format!("<b>{}</b>", "<a>".repeat(MAX_OPEN - 1)).repeat(100);
+        // The most an answer outgrows what was typed: links, which are written out with their
+        // `rel`, each in a paragraph that the next paragraph ends for it. A link inside a link is
+        // left out, so they can't be stacked.
+        let links = "<p><a>".repeat(5_000);
         let written = filter_html(&links);
-        assert!(written.len() > links.len() * 10 && written.len() < links.len() * 11);
+        assert!(written.len() > links.len() * 6 && written.len() < links.len() * 7);
+        let stacked = format!("<b>{}</b>", "<a>".repeat(MAX_OPEN - 1)).repeat(100);
+        assert!(filter_html(&stacked).len() < stacked.len());
     }
 
     #[test]
@@ -1032,7 +1269,7 @@ mod tests {
             ("x</p></b>y", "xy"),
             // An end of something that isn't open ends nothing that is.
             ("<b>x</p>y</b>", "<b>xy</b>"),
-            ("<ul><li>a<li>b</ul>c", "<ul><li>a<li>b</li></li></ul>c"),
+            ("<ul><li>a<li>b</ul>c", "<ul><li>a</li><li>b</li></ul>c"),
             ("<br></br><hr/>", "<br><hr>"),
         ] {
             assert_eq!(filter_html(typed), written, "{typed}");

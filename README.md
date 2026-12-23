@@ -923,15 +923,24 @@ Who may save what follows WordPress:
   kept is which side a block's text is aligned to. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
-- **A part of a list or of a table is kept only inside one the text itself opened**: `li` inside its own `ul` or
-  `ol`, `dt` and `dd` inside its own `dl`, and `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th` and `td` inside its
-  own `table`. Typed with none round it, the tag is left out and its text stays: what was sent to add items to a
-  page's list, or cells and rows to its table, by writing them bare, now adds none. It is a rule about what the
-  filter writes and no promise about where a text may be printed. A filtered text is a block of its own: print it
-  in a `div`, not inside a page's own list item, table cell, term, heading, paragraph or link. There a paragraph in
-  the text ends the page's element, as it would in any HTML, and a browser reads some texts in ways that still
-  reach the page's own list or table: a table opened directly inside another (`<table><table>`), which it takes
-  for the end of the first, and a term closed by the next one typed (`<dd>a<dt>b</dt></dd>`).
+- **A part of a list or of a table is kept only right inside what holds such parts**, as the filter itself wrote
+  it: `li` right inside its own `ul` or `ol`, `dt` and `dd` right inside its own `dl`, `tr` right inside its own
+  `table`, `thead`, `tbody` or `tfoot`, `th` and `td` right inside its own `tr`, and `caption`, `thead`, `tbody`
+  and `tfoot` right inside its own `table`. Anywhere else the tag is left out and its text stays: what was sent to
+  add items to a page's list, or cells and rows to its table, by writing them bare, adds none. Right inside a
+  table, a section or a row nothing but such a part is kept, a second `table` included; inside a cell or a caption
+  anything is again.
+- **What a browser would end by itself, the filter ends first.** A browser ends an item where the next item
+  starts, a cell where the next cell or row starts, a paragraph where a block starts, and a heading where the next
+  heading starts right inside it. The filter writes those ends itself, so a list or a table typed by hand with its
+  end tags left out keeps every item (`<ul><li>a<li>b` is stored as `<ul><li>a</li><li>b</li></ul>`), and
+  `<p>a<div>b</div></p>` is stored as `<p>a</p><div>b</div>`. A link inside a link, which a browser ends the same
+  way, is left out. So every end tag in a filtered text ends the element the filter wrote it for, and none ends an
+  element of the page the text is printed in. That was run in Chromium on 1,200,000 generated texts and in WebKit on 200,000, each
+  printed inside a page's own `div`, list item, numbered item, table cell and term's meaning: none changed the
+  page's block, list or table. It is a run, not a proof, and it is a promise about a filtered text printed as a block:
+  in a `div`, a list item or a cell. Printed inside a page's own paragraph, heading or link, a block in the text
+  still ends that element, as it would in any HTML.
 - **A text that says nothing is stored as no text**, and doesn't fill a required field: spaces, empty paragraphs
   and comments, which is what an editor leaves in an empty text. For someone who holds `unfiltered_html`, an empty
   element with something written on it is something, and is stored as written: `<div id="map"></div>` for a script
