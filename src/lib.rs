@@ -167,7 +167,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 .group(|route| {
                     if own_sign_in {
                         route.get("/login", http::show_login);
-                        route.post("/login", http::login::<U>).middleware(http::SMALL_FORM);
+                        route
+                            .post("/login", http::login::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage("login"));
                     }
                     route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
                     // An address asked for by a method it isn't served by is the framework's to
@@ -179,6 +182,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         route.get("/confirm", confirm::show);
                         route
                             .post("/confirm", confirm::confirm::<U>)
+                            .middleware(http::OnItsOwnPage("confirm"))
                             .middleware(http::SMALL_FORM);
                         route.get("/profile", profile::show::<U>);
                         route.put("/profile", profile::update::<U>).middleware(http::SMALL_FORM);

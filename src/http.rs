@@ -184,6 +184,39 @@ impl Middleware for Headers {
     }
 }
 
+/// Keeps what the sign-in form, and the form that asks for the password again, are answered
+/// with inside the admin: on the page the form belongs to.
+///
+/// A form the framework refuses, and a password the admin does, are sent "back": to the page
+/// the request names as where it came from when that is on this site, else to the last page
+/// the session saw, else to the site's home page. For a form posted from its own page that is
+/// its own page. For one that names no page, or another page of the site, it would be somewhere
+/// outside the admin, with the refusal's words kept for whatever is shown there. So an answer
+/// from one of these two forms that leads anywhere but into the admin leads to the form's own
+/// page instead, where the words are shown.
+pub(crate) struct OnItsOwnPage(pub(crate) &'static str);
+
+impl Middleware for OnItsOwnPage {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let origin = request.origin();
+        let mut response = next.run(request).await;
+        if response.status().is_redirection() {
+            let settings = settings();
+            let inside = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|location| location.to_str().ok())
+                .map(|location| location.strip_prefix(&origin).unwrap_or(location))
+                .is_some_and(|path| inside_admin(path, &settings));
+            if !inside && let Ok(page) = HeaderValue::from_str(&settings.url(self.0)) {
+                response.headers_mut().insert(header::LOCATION, page);
+            }
+        }
+
+        Ok(response)
+    }
+}
+
 /// The most the admin reads of a request to one of its own forms of a few fields: signing in and
 /// out, the password asked for again, and a person's own profile. A list's bulk action has a
 /// limit of its own, [`BULK_FORM`].

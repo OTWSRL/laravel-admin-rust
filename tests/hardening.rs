@@ -605,7 +605,7 @@ async fn a_redirect_never_carries_the_host_a_request_claims(app: Application) ->
         .header("host", "evil.example")
         .form(login_form(&ada.email, "a guess"))
         .await;
-    assert_eq!(failed.header("location"), Some("/"));
+    assert_eq!(failed.header("location"), Some("/admin/login"));
     let misshapen = app
         .post("/admin/accounts/bulk")
         .header("host", "evil.example")
@@ -1220,6 +1220,128 @@ async fn the_admins_own_forms_keep_a_small_limit_whatever_the_application_raises
         .await
         .assert_redirect_to("/admin/profile");
     assert_eq!(named("Ada L").await?.id, ada.id);
+
+    Ok(())
+}
+
+/// A door of the admin's and a form sent to it: the method, the path, whether the sender is
+/// signed in, and the form's fields.
+type Door<'a> = (&'a str, &'a str, bool, Vec<(&'a str, &'a str)>);
+
+/// A form the admin can't read is answered inside the admin, whatever door it was sent to and
+/// wherever the request says it came from: back at the form it belongs to, or refused. Left to
+/// the framework, such a form is sent back to the address its request names as where it came
+/// from, which is the site's home page when it names none and anywhere at all when it names one.
+#[laravel::test(app = create)]
+async fn a_form_that_cannot_be_read_never_leads_out_of_the_admin(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let id = ada.id.to_string();
+    let edit = format!("/admin/users/{id}/edit");
+    let doors: [Door<'_>; 16] = [
+        (
+            "POST",
+            "/admin/login",
+            false,
+            vec![("email[]", "ada@example.test"), ("password", PASSWORD)],
+        ),
+        (
+            "POST",
+            "/admin/login",
+            false,
+            vec![("email", "ada@example.test"), ("password[now]", PASSWORD)],
+        ),
+        (
+            "POST",
+            "/admin/login",
+            false,
+            vec![
+                ("email", "ada@example.test"),
+                ("password", PASSWORD),
+                ("remember", "perhaps"),
+            ],
+        ),
+        (
+            "POST",
+            "/admin/login",
+            false,
+            vec![
+                ("email", "ada@example.test"),
+                ("password", PASSWORD),
+                ("remember[]", "1"),
+            ],
+        ),
+        ("POST", "/admin/confirm", true, vec![("password[]", PASSWORD)]),
+        ("POST", "/admin/confirm", true, vec![("password[a][b]", PASSWORD)]),
+        (
+            "PUT",
+            "/admin/profile",
+            true,
+            vec![("name[]", "Ada"), ("email", "ada@example.test")],
+        ),
+        (
+            "PUT",
+            "/admin/profile",
+            true,
+            vec![("name", "Ada"), ("email[x]", "ada@example.test")],
+        ),
+        ("POST", "/admin/users", true, vec![("values", "text")]),
+        ("POST", "/admin/users", true, vec![("values[name][]", "Bo")]),
+        ("PUT", edit.as_str(), true, vec![("values[name][first]", "Ada")]),
+        (
+            "PUT",
+            edit.as_str(),
+            true,
+            vec![("seen[]", "x"), ("values[name]", "Ada")],
+        ),
+        ("POST", "/admin/roles", true, vec![("values[]", "text")]),
+        (
+            "POST",
+            "/admin/users/bulk",
+            true,
+            vec![("action", "delete"), ("ids", "9")],
+        ),
+        (
+            "POST",
+            "/admin/roles/bulk",
+            true,
+            vec![("action[]", "delete"), ("ids[]", "9")],
+        ),
+        ("POST", "/admin/logout", true, vec![("anything[]", "at all")]),
+    ];
+
+    for (method, path, signed_in, form) in doors {
+        for from in [None, Some("https://elsewhere.example/a/page"), Some("/")] {
+            let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+            let mut request = app.request(asked, path).form(form.clone());
+            if signed_in {
+                request = request.with_cookies_from(&session);
+            }
+            if let Some(from) = from {
+                request = request.header("referer", from);
+            }
+            let answer = request.await;
+            let location = answer
+                .headers()
+                .get("location")
+                .map(|location| location.to_str().unwrap_or_default().to_owned());
+            match location {
+                Some(location) => assert!(
+                    location == "/admin" || location.starts_with("/admin/"),
+                    "{method} {path} {form:?} from {from:?} leads to {location}"
+                ),
+                None => assert!(
+                    answer.status().is_client_error(),
+                    "{method} {path} {form:?} from {from:?}: {}",
+                    answer.status()
+                ),
+            }
+            assert_kept_to_itself(&answer, path);
+        }
+    }
+    // Ada is still signed in, and still herself.
+    let session = enter(&app, "Ada").await;
+    app.get("/admin/users").with_cookies_from(&session).await.assert_ok();
 
     Ok(())
 }

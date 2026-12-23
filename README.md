@@ -499,7 +499,9 @@ than 64 kB, where 0.1.0 took 16 MB.
 
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
-answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
+answer. A sign-in that is refused, and a password asked for again that is, come back to their own page with what
+was wrong, wherever the request says it came from; so does a form the admin can't read, at every address it
+serves, on the page that form belongs to. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
 with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
 them: five a minute for each address typed from each client, right passwords that are refused included. A client is
 one address, on IPv6 as on IPv4. There is no limit for a range of addresses, none for one client across the
