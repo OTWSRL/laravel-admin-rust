@@ -875,10 +875,13 @@ Who may save what follows WordPress:
   editor to anyone whose HTML is filtered.
 - **A part of a list or of a table is kept only inside one the text itself opened**: `li` inside its own `ul` or
   `ol`, `dt` and `dd` inside its own `dl`, and `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th` and `td` inside its
-  own `table`. Typed with none round it, the tag is left out and its text stays, so a text printed inside an item
-  of a page's list can't write the next item of that list. A filtered text is still a block of its own: print it
-  in a `div`, not inside a page's own list item, table cell, heading, paragraph or link, where a paragraph or a
-  table in the text would end that element as it would in any HTML.
+  own `table`. Typed with none round it, the tag is left out and its text stays: what was sent to add items to a
+  page's list, or cells and rows to its table, by writing them bare, now adds none. It is a rule about what the
+  filter writes and no promise about where a text may be printed. A filtered text is a block of its own: print it
+  in a `div`, not inside a page's own list item, table cell, term, heading, paragraph or link. There a paragraph in
+  the text ends the page's element, as it would in any HTML, and a browser reads some texts in ways that still
+  reach the page's own list or table: a table opened directly inside another (`<table><table>`), which it takes
+  for the end of the first, and a term closed by the next one typed (`<dd>a<dt>b</dt></dd>`).
 - **A text that says nothing is stored as no text**, and doesn't fill a required field: spaces, empty paragraphs
   and comments, which is what an editor leaves in an empty text. For someone who holds `unfiltered_html`, an empty
   element with something written on it is something, and is stored as written: `<div id="map"></div>` for a script
