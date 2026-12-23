@@ -603,7 +603,13 @@ than 64 kB, where 0.1.0 took 16 MB.
 
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
-answer. A sign-in that is refused, and a password asked for again that is, come back to their own page with what
+answer the admin makes. One thing is the framework's and comes first: its check of a password
+(`Auth::validate`) stores a new hash for an account whose stored hash was made under other hashing settings
+than the site has now, as soon as the password is right, whoever the account is. So after `BCRYPT_ROUNDS` or
+the hasher is changed, the first right password typed for an account that may not enter takes one hash longer
+to refuse than a wrong one, and rewrites that account's stored hash: within its five tries, someone timing the
+answers can tell that first right password from a wrong one. The framework gives a package no way to check a
+password without that. A sign-in that is refused, and a password asked for again that is, come back to their own page with what
 was wrong, wherever the request says it came from and whatever page the session saw last; so does a form the admin can't read, at every address it
 serves, on the page that form belongs to. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
 with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
