@@ -46,7 +46,7 @@ pub use config::AdminConfig;
 pub use html::filter_html;
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
-pub use registry::{Admin, MenuItem, RegistersAdmin};
+pub use registry::{Admin, MenuItem, RegistersAdmin, UploadPlace};
 pub use resource::{
     Action, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE,
     Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values, View, fingerprint, seen, shown,
@@ -244,6 +244,13 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             return Err(laravel::Error::msg(
                 "ADMIN_FOOTER must be one line of text, of two hundred characters at most",
             ));
+        }
+        if settings.uploads_at_once().is_none() {
+            return Err(laravel::Error::msg(format!(
+                "ADMIN_UPLOADS_AT_ONCE is `{}`, but it must be a whole number from 1 up, written in digits, such \
+                 as `4`: how many uploads may be on their way at once in one copy of the application",
+                settings.uploads_at_once
+            )));
         }
         if !settings.has_login_outside() {
             return Err(laravel::Error::msg(format!(

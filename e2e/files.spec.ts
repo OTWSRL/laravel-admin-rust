@@ -301,3 +301,60 @@ test('Add Media puts a file of the library into a text, as it is chosen and plac
 
     expect(problems).toEqual([]);
 });
+
+/** What a copy answers to an upload when every place for one on its way is taken. */
+const NO_PLACE = {
+    status: 429,
+    headers: { 'retry-after': '1' },
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'Too many uploads are on their way at the moment. Wait a moment and send this one again.' }),
+};
+
+test('an upload that finds no place is sent again by itself', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/files/new');
+    await expect(page.getByText('Drop files to upload')).toBeVisible();
+
+    // The first try is told to come back, as when two other uploads of this person's are on their way.
+    let tries = 0;
+    await page.route('**/admin/files/upload', async (route) => {
+        tries += 1;
+        if (tries === 1) await route.fulfill(NO_PLACE);
+        else await route.continue();
+    });
+    await page.locator('.admin-upload input[type=file]').setInputFiles([
+        { name: `again-${run}.png`, mimeType: 'image/png', buffer: png(40, 30) },
+    ]);
+    const line = page.locator('.admin-uploads li');
+    await expect(line.getByRole('link', { name: 'Edit' })).toBeVisible();
+    await expect(line).not.toContainText('Too many uploads');
+    expect(tries).toBe(2);
+});
+
+test('an upload that keeps finding no place is given up after six tries, and says so', async ({ page }) => {
+    // The waits between tries add up to half a minute: the page's clock is the test's to move.
+    await page.clock.install();
+    await signIn(page);
+    await page.goto('/admin/files/new');
+    await expect(page.getByText('Drop files to upload')).toBeVisible();
+
+    let tries = 0;
+    await page.route('**/admin/files/upload', async (route) => {
+        tries += 1;
+        await route.fulfill(NO_PLACE);
+    });
+    await page.locator('.admin-upload input[type=file]').setInputFiles([
+        { name: `never-${run}.png`, mimeType: 'image/png', buffer: png(40, 30) },
+    ]);
+    const line = page.locator('.admin-uploads li');
+    for (const [index, wait] of [1000, 2000, 4000, 8000, 16000].entries()) {
+        await expect.poll(() => tries).toBe(index + 1);
+        await expect(line.locator('progress')).toHaveCount(1);
+        await page.clock.runFor(wait);
+    }
+    await expect.poll(() => tries).toBe(6);
+    await expect(line).toContainText('Too many uploads are on their way. Try this file again in a moment.');
+    // And no seventh, however long the page stays open.
+    await page.clock.runFor(60_000);
+    expect(tries).toBe(6);
+});

@@ -268,49 +268,79 @@ interface Sending {
     progress(done: number): void;
 }
 
-/** Sends one file. Resolves with the row of the record it became, or rejects with what to tell the person. */
+/**
+ * How long to wait before sending a file again that found no place: a copy takes only so many uploads at once, and
+ * answers 429 to one more. Five more tries over half a minute, then the person is told.
+ */
+const AGAIN_AFTER = [1000, 2000, 4000, 8000, 16000];
+
+/**
+ * Sends one file. Resolves with the row of the record it became, or rejects with what to tell the person. A file
+ * that finds no place among the uploads on their way is sent again after a wait, a few times.
+ */
 function send(url: string, file: File, sending: Sending): { done: Promise<Row>; stop(): void } {
-    const request = new XMLHttpRequest();
+    let request: XMLHttpRequest | null = null;
+    let waiting: ReturnType<typeof setTimeout> | undefined;
+    let stopped: (() => void) | null = null;
     const done = new Promise<Row>((resolve, reject) => {
-        request.open('POST', url);
-        request.responseType = 'text';
-        request.setRequestHeader('Accept', 'application/json');
-        request.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-        const sent = token();
-        if (sent) request.setRequestHeader('X-XSRF-TOKEN', sent);
-        request.upload.addEventListener('progress', (event) => {
-            if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
-        });
-        request.addEventListener('load', () => {
-            let answer: { row?: Row; error?: string } = {};
-            try {
-                const read: unknown = JSON.parse(request.responseText);
-                if (read && typeof read === 'object') answer = read as typeof answer;
-            } catch {
-                // Not the upload's own answer: said below by its status.
-            }
-            if (request.status === 201 && answer.row && typeof answer.row.id === 'string') {
-                resolve(answer.row);
-            } else if (typeof answer.error === 'string' && answer.error) {
-                reject(new Error(answer.error));
-            } else if (request.status === 413) {
-                reject(new Error(`${file.name} exceeds the maximum upload size for this site.`));
-            } else if (request.status === 401 || request.status === 419) {
-                reject(new Error('You are signed out. Sign in again, and upload the file again.'));
-            } else if (request.status === 403) {
-                reject(new Error('Sorry, you are not allowed to upload files.'));
-            } else {
-                reject(new Error('The file could not be uploaded. Try again.'));
-            }
-        });
-        request.addEventListener('error', () => reject(new Error('The connection was lost. Try again.')));
-        request.addEventListener('abort', () => reject(new Error('Stopped.')));
-        const form = new FormData();
-        form.append('file', file, file.name);
-        request.send(form);
+        stopped = () => reject(new Error('Stopped.'));
+        const attempt = (tries: number) => {
+            const sent = new XMLHttpRequest();
+            request = sent;
+            sent.open('POST', url);
+            sent.responseType = 'text';
+            sent.setRequestHeader('Accept', 'application/json');
+            sent.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+            const proof = token();
+            if (proof) sent.setRequestHeader('X-XSRF-TOKEN', proof);
+            sent.upload.addEventListener('progress', (event) => {
+                if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
+            });
+            sent.addEventListener('load', () => {
+                let answer: { row?: Row; error?: string } = {};
+                try {
+                    const read: unknown = JSON.parse(sent.responseText);
+                    if (read && typeof read === 'object') answer = read as typeof answer;
+                } catch {
+                    // Not the upload's own answer: said below by its status.
+                }
+                if (sent.status === 201 && answer.row && typeof answer.row.id === 'string') {
+                    resolve(answer.row);
+                } else if (sent.status === 429 && tries < AGAIN_AFTER.length) {
+                    sending.progress(0);
+                    waiting = setTimeout(() => attempt(tries + 1), AGAIN_AFTER[tries]);
+                } else if (sent.status === 429) {
+                    reject(new Error('Too many uploads are on their way. Try this file again in a moment.'));
+                } else if (typeof answer.error === 'string' && answer.error) {
+                    reject(new Error(answer.error));
+                } else if (sent.status === 413) {
+                    reject(new Error(`${file.name} exceeds the maximum upload size for this site.`));
+                } else if (sent.status === 401 || sent.status === 419) {
+                    reject(new Error('You are signed out. Sign in again, and upload the file again.'));
+                } else if (sent.status === 403) {
+                    reject(new Error('Sorry, you are not allowed to upload files.'));
+                } else {
+                    reject(new Error('The file could not be uploaded. Try again.'));
+                }
+            });
+            sent.addEventListener('error', () => reject(new Error('The connection was lost. Try again.')));
+            sent.addEventListener('abort', () => reject(new Error('Stopped.')));
+            const form = new FormData();
+            form.append('file', file, file.name);
+            sent.send(form);
+        };
+        attempt(0);
     });
 
-    return { done, stop: () => request.abort() };
+    return {
+        done,
+        stop: () => {
+            // Between two tries there is no request to stop, only the wait for the next.
+            clearTimeout(waiting);
+            request?.abort();
+            stopped?.();
+        },
+    };
 }
 
 export interface UploaderOptions {
@@ -328,7 +358,8 @@ export interface UploaderOptions {
 /**
  * The place to drop files on, as WordPress's: a dashed box, a button that opens the file chooser, the largest
  * file taken, and under it a line for each file with how far it has gone and what became of it. Files go one
- * after another, so a slow line carries one at a time.
+ * after another, so a slow line carries one at a time, and one page holds one of the two places a person has
+ * among the uploads on their way.
  */
 export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
     style();

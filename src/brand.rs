@@ -102,6 +102,7 @@ mod tests {
             cookie_sessions: false,
             confirm_password: true,
             unfiltered_html: true,
+            uploads_at_once: "4".to_owned(),
         }
     }
 

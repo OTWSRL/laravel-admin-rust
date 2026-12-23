@@ -1,9 +1,10 @@
 //! What the application and other packages add to the admin while it starts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use laravel::container::Registrar;
 use laravel::http::header::HeaderValue;
@@ -71,6 +72,7 @@ pub struct Admin {
     library: Option<String>,
     pictures: Pictures,
     largest: Largest,
+    uploading: Uploading,
 }
 
 /// The largest file any registered resource takes, in bytes: the limit the upload route names,
@@ -98,6 +100,121 @@ impl Largest {
     /// `largest` bytes: the file and the form around it.
     pub(crate) fn room_for(largest: u64) -> usize {
         usize::try_from(largest.saturating_add(Self::AROUND)).unwrap_or(usize::MAX)
+    }
+}
+
+/// How many uploads one person may have on their way at once.
+pub(crate) const UPLOADS_EACH: usize = 2;
+
+/// How often, at most, the log says that every place for an upload is taken.
+const SAID_EVERY: Duration = Duration::from_secs(60);
+
+/// The uploads that are on their way in this application, counted: for everyone together and
+/// for each person. An upload on its way holds its file in the copy's temporary folder for as
+/// long as its sender takes, so only so many are let in at once, and of those only
+/// [`UPLOADS_EACH`] are one person's: one person can't take every place.
+///
+/// The count is the application's and not the process's, as [`Rooms`] is, and it is this
+/// copy's alone by design: the temporary folder it protects is this copy's own.
+#[derive(Debug, Default)]
+pub(crate) struct Uploading(Arc<Mutex<OnTheirWay>>);
+
+#[derive(Debug, Default)]
+struct OnTheirWay {
+    all: usize,
+    each: BTreeMap<String, usize>,
+    /// When the log last said that every place is taken.
+    said: Option<Instant>,
+}
+
+impl Uploading {
+    /// Takes a place for an upload by `person`, when they have fewer than [`UPLOADS_EACH`] on
+    /// their way and everyone together fewer than `places`. The person's own count is looked
+    /// at first: someone at their limit is turned away whether or not there is room.
+    ///
+    /// The place is given back when the last copy of what is returned is dropped.
+    pub(crate) fn take(&self, person: &str, places: usize) -> Option<UploadPlace> {
+        let mut say = false;
+        let taken = {
+            let mut on_their_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let theirs = on_their_way.each.get(person).copied().unwrap_or(0);
+            if theirs >= UPLOADS_EACH {
+                None
+            } else if on_their_way.all >= places {
+                let now = Instant::now();
+                say = on_their_way
+                    .said
+                    .is_none_or(|said| now.duration_since(said) >= SAID_EVERY);
+                if say {
+                    on_their_way.said = Some(now);
+                }
+                None
+            } else {
+                on_their_way.all += 1;
+                on_their_way.each.insert(person.to_owned(), theirs + 1);
+                Some(UploadPlace(Arc::new(Taken {
+                    among: Arc::clone(&self.0),
+                    person: person.to_owned(),
+                })))
+            }
+        };
+        // Said with the count alone: who was turned away, and what they sent, is theirs to
+        // choose, and a line that named it would be theirs to write.
+        if say {
+            tracing::warn!(
+                places,
+                "Admin: every place for an upload on its way is taken in this copy, and uploads are answered 429 \
+                 until one ends. ADMIN_UPLOADS_AT_ONCE sets how many there are."
+            );
+        }
+
+        taken
+    }
+}
+
+/// One taken place. Dropping it gives the place back.
+#[derive(Debug)]
+struct Taken {
+    among: Arc<Mutex<OnTheirWay>>,
+    person: String,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut on_their_way = self.among.lock().unwrap_or_else(PoisonError::into_inner);
+        on_their_way.all = on_their_way.all.saturating_sub(1);
+        match on_their_way.each.get_mut(&self.person) {
+            Some(theirs) if *theirs > 1 => *theirs -= 1,
+            _ => {
+                on_their_way.each.remove(&self.person);
+            }
+        }
+    }
+}
+
+/// The place an upload holds among the uploads that are on their way: see "Uploads" in the
+/// README. The admin takes one before it reads anything of an upload and gives it back when the
+/// request is over, however it ends.
+///
+/// A resource whose [`upload`](crate::Resource::upload) carries the file into work that
+/// outlives the request, such as a task of its own that a sender who hangs up can't stop,
+/// carries the place with it, so that the file it still holds is still counted:
+///
+/// ```ignore
+/// let place = UploadPlace::of(request);
+/// laravel::task::spawn(async move {
+///     let _place = place;
+///     // … the work that holds the file …
+/// });
+/// ```
+#[derive(Debug, Clone)]
+pub struct UploadPlace(#[allow(dead_code)] Arc<Taken>);
+
+impl UploadPlace {
+    /// The place the upload `request` holds. `None` on any request but an upload.
+    #[must_use]
+    pub fn of(request: &laravel::prelude::Request) -> Option<Self> {
+        request.extension::<Self>().cloned()
     }
 }
 
@@ -213,6 +330,11 @@ impl Admin {
     /// The places changes take while they are on their way.
     pub(crate) fn rooms(&self) -> &Rooms {
         &self.rooms
+    }
+
+    /// The uploads that are on their way, counted.
+    pub(crate) fn uploading(&self) -> &Uploading {
+        &self.uploading
     }
 
     /// Adds an item to the menu. `path` is inside the admin, such as `users`.

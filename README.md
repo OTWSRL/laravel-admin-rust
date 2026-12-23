@@ -383,6 +383,7 @@ dependencies, not providers.
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
+| `ADMIN_UPLOADS_AT_ONCE` | `4` | How many uploads may be on their way at once in one copy, for everyone together: a whole number from 1 up (see "Files"). |
 
 The brand is the folder `brand/` the crate was built with: see "Under another name". This crate's brand has a name,
 "OTW Admin", a sign-in picture and a tab icon.
@@ -793,6 +794,26 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   comes from, as a visitor with a session of their own can: 64 kB of such a form is what a visitor can have a copy
   read there. A page an application adds takes what its route says (see "Adding to the menu"). The admin's own
   forms are sent as JSON and are not touched by this.
+- **Uploads on their way are counted at the door.** An upload holds its file in the copy's temporary folder for
+  as long as its body takes to arrive, so a copy lets only so many be on their way at once: two for one person,
+  and `ADMIN_UPLOADS_AT_ONCE` (4 unless set) for everyone together. A place is taken once the person is known to
+  be allowed there and before anything of the body is asked for, and is given back when the request is over:
+  taken, refused, given up by its sender or out of time. An upload that finds no place is answered `429` with
+  `Retry-After: 1`, in the upload's own JSON; the admin's page sends such a file again by itself, five more times
+  over half a minute, and then says so. A page sends one file at a time, so one page holds one of a person's two
+  places. The count is each copy's own, as the temporary folder is.
+- **What a copy's temporary folder has to hold** is the number of places times the largest file a resource takes,
+  and 64 kB each for the forms: four places and files of up to 10 MB are 40 MB. A resource that writes a file
+  once more while it works on it, as a package that rewrites pictures may, adds that much again for each place,
+  and says so in its own README. A resource whose work on a file outlives the request carries the upload's place
+  with it (`UploadPlace::of(request)`), so the file it still holds is still counted. A page of the application's
+  own that takes files is not counted (see "Adding to the menu").
+- **Two people can hold all of a copy's places** as it comes: each has two, and a copy has four. For as long as
+  their bodies take to arrive, which the framework bounds (`SERVER_BODY_TIMEOUT`), everyone else's uploads to that
+  copy are told to come back. They are people who may add files there. The log says when every place of a copy is
+  taken, with the count and nothing of the request, and not again within the minute: `Admin: every place for an
+  upload on its way is taken in this copy`. More places need a larger temporary folder; another copy has places
+  of its own.
 - An upload's handler may take five minutes, where a page's has thirty seconds. The framework's own limit on how
   long a request's body may take to arrive comes first (`SERVER_BODY_TIMEOUT`, sixty seconds unless set): raise it
   where large files come over slow lines.

@@ -706,6 +706,9 @@ fn refused(status: u16, message: impl Into<String>) -> Response {
 /// What an upload is told when it is longer than its resource takes, before any of it is read.
 const TOO_LARGE: &str = "This upload is larger than the largest file taken here.";
 
+/// What an upload is told when there is no place for it among the uploads on their way.
+const BUSY: &str = "Too many uploads are on their way at the moment. Wait a moment and send this one again.";
+
 /// Lets an upload's body be read only for someone who may add to the resource it is sent to,
 /// and then only as far as that resource takes.
 ///
@@ -729,7 +732,7 @@ impl Middleware for MayUpload {
             laravel::abort!(404);
         };
         let resource = resource(&request, &slug).await?;
-        authorize(&request, resource.capability(Action::Create)).await?;
+        let access = authorize(&request, resource.capability(Action::Create)).await?;
         let Some(uploads) = resource.uploads() else {
             laravel::abort!(404);
         };
@@ -742,8 +745,21 @@ impl Middleware for MayUpload {
         if declared.is_some_and(|length| usize::try_from(length).map_or(true, |length| length > room)) {
             return Ok(refused(413, TOO_LARGE));
         }
+        // Counted at the door: a place among the uploads on their way is taken before any of
+        // the body is asked for, and whoever finds none is told to come back. The place is
+        // held here until the request is over, however it ends, and goes with the request for
+        // a resource that keeps the file longer than that (`UploadPlace::of`).
+        let places = settings().uploads_at_once().unwrap_or(1);
+        let admin = laravel::resolve::<Admin>().await?;
+        let Some(place) = admin.uploading().take(access.user_id(), places) else {
+            return Ok(refused(429, BUSY).with_header(header::RETRY_AFTER, "1"));
+        };
+        let mut request = no_further_than(request, room);
+        request.extensions_mut().insert(place.clone());
+        let response = next.run(request).await;
+        drop(place);
 
-        Ok(next.run(no_further_than(request, room)).await)
+        Ok(response)
     }
 }
 

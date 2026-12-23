@@ -29,9 +29,14 @@ use laravel::testing::prelude::*;
 use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use laravel_http::axum::http;
-use otwdesign_admin::{Action, Column, Holds, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Uploads};
+use otwdesign_admin::{
+    Action, Column, Holds, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace, Uploads,
+};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 use tower::ServiceExt;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 
 /// The largest film taken, and the largest stamp: two resources whose limits lie far apart.
 const FILM: u64 = 50_000_000;
@@ -94,13 +99,78 @@ async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
     guard
 }
 
+/// Every line the admin logged in this test binary, as `field=value` pairs.
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Log;
+
+struct Line<'a>(&'a mut String);
+
+impl Visit for Line<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl Subscriber for Log {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target().starts_with("otwdesign_admin")
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut Line(&mut line));
+        LINES.lock().unwrap_or_else(PoisonError::into_inner).push(line);
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+fn keep_the_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::subscriber::set_global_default(Log).expect("no other log is installed"));
+}
+
+/// The lines logged since the last call that say `what`.
+fn logged(what: &str) -> Vec<String> {
+    let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
+    let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
+    lines.clear();
+
+    said
+}
+
 /// What the test's resources were handed, for the application of the running test.
 #[derive(Clone, Default)]
-struct Handed(Arc<Mutex<Vec<String>>>);
+struct Handed(Arc<Mutex<Vec<String>>>, Kept);
+
+/// What a resource holds on to after its request is over, as one does whose work outlives it.
+#[derive(Clone, Default)]
+struct Kept {
+    places: Arc<Mutex<Vec<UploadPlace>>>,
+    /// Told when a resource has begun to take its time over a file.
+    slow: Arc<tokio::sync::Notify>,
+}
 
 impl Handed {
     fn names(&self) -> Vec<String> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Lets go of the places the resources kept.
+    fn let_go(&self) {
+        self.1.places.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -147,8 +217,23 @@ impl Resource for Shelf {
         Ok(Listing::default())
     }
 
-    async fn upload(&self, _: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
-        let name = format!("{}/{}", self.slug, file.client_name());
+    async fn upload(&self, request: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
+        let sent = file.client_name();
+        if sent.ends_with(".exe") {
+            return Ok(Err(Invalid::form("Programs are not taken here.")));
+        }
+        // A file the resource takes ten minutes over: longer than an upload's handler is given.
+        if sent.starts_with("slow-") {
+            self.handed.1.slow.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        }
+        // A file the resource goes on holding after the request: it keeps the upload's place.
+        if sent.starts_with("keep-") {
+            let place = UploadPlace::of(request).expect("an upload has a place");
+            let mut places = self.handed.1.places.lock().unwrap_or_else(PoisonError::into_inner);
+            places.push(place);
+        }
+        let name = format!("{}/{}", self.slug, sent);
         let mut handed = self.handed.0.lock().unwrap_or_else(PoisonError::into_inner);
         handed.push(name.clone());
 
@@ -209,10 +294,21 @@ fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
 
 fn create() -> Application {
     temporary();
+    keep_the_log();
     let handed = Handed::default();
     HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
 
     host(handed).create()
+}
+
+/// The same application with one place for an upload on its way: a place that isn't given
+/// back shows at the very next upload.
+fn create_with_one_place() -> Application {
+    temporary();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+
+    host(handed).with_env("ADMIN_UPLOADS_AT_ONCE", "1").create()
 }
 
 /// The same application on sessions kept in the database, where ending one can be seen.
@@ -1654,4 +1750,281 @@ async fn an_upload_reads_its_sender_twice_and_nothing_else(app: Application) -> 
     assert_eq!(ran.len(), 4, "an upload ran:\n  {}", ran.join("\n  "));
 
     Ok(())
+}
+
+/// A film of 300 kB named `name`, sent as the admin's page sends it.
+fn film(name: &str, session: &TestResponse) -> Wire {
+    as_the_page(
+        Wire::post("/admin/films/upload", form_with(&[], name, 300_000)),
+        session,
+    )
+}
+
+/// A stamp of 10 kB, sent as the admin's page sends it.
+fn stamp(name: &str, session: &TestResponse) -> Wire {
+    as_the_page(
+        Wire::post("/admin/stamps/upload", form_with(&[], name, 10_000)),
+        session,
+    )
+}
+
+/// What an upload without a place is answered: told to come back in a second, in the upload's
+/// own format, with nothing of it read.
+#[track_caller]
+fn assert_told_to_come_back(answered: &Answered, what: &str) {
+    assert_eq!(answered.status, 429, "{what}: {}", answered.body);
+    assert_eq!(answered.header("retry-after"), Some("1"), "{what}");
+    let said: serde_json::Value = serde_json::from_str(&answered.body).expect("the upload's own format");
+    assert!(
+        said["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Too many uploads are on their way"),
+        "{what}: {}",
+        answered.body
+    );
+    answered.assert_unread(what);
+}
+
+/// Uploads on their way are counted at the door. One person with one session who sends forty
+/// at once and holds each one's end back has two let in: the other thirty-eight are told to
+/// come back before anything of them is read, so two files wait in the temporary folder and
+/// not forty.
+#[laravel::test(app = create)]
+async fn one_person_has_two_uploads_on_their_way_and_no_more(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    started(&app).await;
+
+    let mut flights: Vec<Flight> = (0..40)
+        .map(|number| Flight::launch(&app, film(&format!("many-{number}.bin"), &dees), true))
+        .collect();
+    let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
+    let let_in = held.iter().filter(|held| **held).count();
+    assert_eq!(let_in, 2, "{let_in} of forty uploads at once were let in");
+    let (files, bytes) = on_disk();
+    assert!(
+        files <= 2 && bytes <= 700_000,
+        "{files} files, {bytes} bytes wait in the temporary folder"
+    );
+    // The two go through when their senders let them, and the rest were answered long before.
+    let answers = futures_util::future::join_all(flights.into_iter().map(Flight::finish)).await;
+    for (answered, held) in answers.iter().zip(&held) {
+        if *held {
+            assert_eq!(answered.status, 201, "{}", answered.body);
+        } else {
+            assert_told_to_come_back(answered, "one of the thirty-eight");
+        }
+    }
+    assert_eq!(handed().names().len(), 2);
+    // Both places are theirs again.
+    for name in ["after-a.bin", "after-b.bin"] {
+        let after = send(&app, film(name, &dees)).await;
+        assert_eq!(after.status, 201, "{}", after.body);
+    }
+    // With the method named in a header the framework's own look before routing steps aside,
+    // and with the browser's word in place of a token so does its look for a token field: then
+    // nothing at all is pulled of an upload that finds no place.
+    let mut two: Vec<Flight> = (0..2)
+        .map(|number| Flight::launch(&app, film(&format!("two-{number}.bin"), &dees), true))
+        .collect();
+    assert_eq!(
+        futures_util::future::join_all(two.iter_mut().map(Flight::until_held)).await,
+        [true, true]
+    );
+    let third = send(
+        &app,
+        Wire::post("/admin/films/upload", form_with(&[], "third.bin", 300_000))
+            .cookies(&dees)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-http-method-override", "POST"),
+    )
+    .await;
+    assert_eq!(
+        (third.status, third.pulled, third.kept),
+        (429, 0, None),
+        "{}",
+        third.body
+    );
+    for flight in two {
+        assert_eq!(flight.finish().await.status, 201);
+    }
+    assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// A copy has four places for everyone together unless it is told otherwise. Five people at
+/// once: four are let in and the fifth is told to come back. The log says so once, with the
+/// count and nothing a request chose.
+#[laravel::test(app = create)]
+async fn a_copy_has_four_uploads_on_their_way_for_everyone_together(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    let mut sessions = Vec::new();
+    for number in 0..6 {
+        account_as(&format!("Flo{number}"), "filmer").await?;
+        sessions.push(enter(&app, &format!("Flo{number}")).await);
+    }
+    started(&app).await;
+    logged("");
+
+    let mut flights: Vec<Flight> = sessions[..5]
+        .iter()
+        .enumerate()
+        .map(|(number, session)| Flight::launch(&app, film(&format!("crowd-{number}.bin"), session), true))
+        .collect();
+    let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
+    assert_eq!(held.iter().filter(|held| **held).count(), 4, "{held:?}");
+    // A sixth person, a moment later, is told the same, and so is the fifth again.
+    for session in [&sessions[5], &sessions[4]] {
+        let late = send(&app, film("late-<script>.bin", session)).await;
+        assert_told_to_come_back(&late, "someone who comes while every place is taken");
+    }
+    let said = logged("every place for an upload on its way is taken");
+    assert_eq!(said.len(), 1, "the log said it {} times: {said:?}", said.len());
+    assert!(said[0].contains("places=4"), "{}", said[0]);
+    for chosen in ["Flo", "films", "late", "script", "crowd"] {
+        assert!(!said[0].contains(chosen), "the line names {chosen}: {}", said[0]);
+    }
+    let answers = futures_util::future::join_all(flights.into_iter().map(Flight::finish)).await;
+    for (answered, held) in answers.iter().zip(&held) {
+        if *held {
+            assert_eq!(answered.status, 201, "{}", answered.body);
+        } else {
+            assert_told_to_come_back(answered, "the fifth");
+        }
+    }
+    // One person's own limit comes first: at their two, they are turned away with room left.
+    let mut two: Vec<Flight> = (0..3)
+        .map(|number| Flight::launch(&app, film(&format!("own-{number}.bin"), &sessions[0]), true))
+        .collect();
+    let held = futures_util::future::join_all(two.iter_mut().map(Flight::until_held)).await;
+    assert_eq!(held.iter().filter(|held| **held).count(), 2);
+    let other = send(&app, film("room-left.bin", &sessions[1])).await;
+    assert_eq!(other.status, 201, "someone else, with two places left: {}", other.body);
+    drop(two);
+    assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// A place is given back however the upload ends: taken, refused by the resource, too large,
+/// unreadable, given up by its sender, or too slow to be dealt with. The copy has one place
+/// here, so a place that was kept shows at the next upload. (A body too slow to arrive is ended
+/// by the framework's server, which a request sent without a socket doesn't pass: not run here.)
+#[laravel::test(app = create_with_one_place)]
+async fn a_place_is_given_back_however_the_upload_ends(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let (dees, coles) = (enter(&app, "Dee").await, enter(&app, "Cole").await);
+    started(&app).await;
+    let next_is_taken = async |after: &str| {
+        let next = send(
+            &app,
+            film(&format!("next-after-{}.bin", after.replace(' ', "-")), &dees),
+        )
+        .await;
+        assert_eq!(next.status, 201, "the upload after one that {after}: {}", next.body);
+    };
+
+    // Taken.
+    assert_eq!(send(&app, film("taken.bin", &dees)).await.status, 201);
+    next_is_taken("was taken").await;
+    // Refused by the resource, measured too large by the admin, and unreadable.
+    assert_eq!(send(&app, film("tool.exe", &dees)).await.status, 422);
+    next_is_taken("the resource refused").await;
+    let large = send(
+        &app,
+        as_the_page(
+            Wire::post("/admin/stamps/upload", form_with(&[], "large.bin", STAMP as usize + 1)),
+            &dees,
+        ),
+    )
+    .await;
+    assert_eq!(large.status, 413, "{}", large.body);
+    next_is_taken("was too large").await;
+    let mut torn = film("torn.bin", &dees);
+    torn.form.pieces.truncate(3);
+    assert_eq!(send(&app, torn.undeclared()).await.status, 400);
+    next_is_taken("could not be read").await;
+
+    // Given up by its sender, in the middle. While it waited, the place was taken.
+    let mut gone = Flight::launch(&app, film("gone.bin", &dees), true);
+    assert!(gone.until_held().await);
+    assert_told_to_come_back(
+        &send(&app, stamp("meanwhile.bin", &coles)).await,
+        "someone else meanwhile",
+    );
+    assert_eq!(
+        on_disk().0,
+        1,
+        "the upload that waits has its file in the temporary folder"
+    );
+    drop(gone);
+    assert_eq!(on_disk(), (0, 0), "nothing is left of an upload its sender gave up");
+    next_is_taken("its sender gave up").await;
+
+    // Too slow to be dealt with: an upload's handler is given five minutes.
+    let mut dealt = Flight::launch(&app, film("slow-film.bin", &dees), false);
+    let resource_began = handed().1.slow.clone();
+    match futures_util::future::select(Box::pin(resource_began.notified()), &mut dealt.answer).await {
+        futures_util::future::Either::Left(_) => {}
+        futures_util::future::Either::Right(_) => panic!("the slow upload was answered before the resource had it"),
+    }
+    assert_told_to_come_back(
+        &send(&app, stamp("meanwhile.bin", &coles)).await,
+        "someone else meanwhile",
+    );
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    tokio::time::resume();
+    let timed_out = dealt.finish().await;
+    assert_eq!(timed_out.status, 503, "{}", timed_out.body);
+    next_is_taken("its handler ran out of time").await;
+
+    // A resource that goes on holding the file after the request keeps the place with it, and
+    // gives it back when it lets go.
+    assert_eq!(send(&app, film("keep-this.bin", &dees)).await.status, 201);
+    assert_told_to_come_back(
+        &send(&app, film("too-soon.bin", &dees)).await,
+        "while the resource holds on",
+    );
+    handed().let_go();
+    next_is_taken("the resource held on to and let go").await;
+    assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// The number of places is a whole number from 1 up, written in digits. Anything else stops the
+/// application at the start, with the setting's name.
+#[laravel::test]
+async fn the_number_of_places_is_a_whole_number_from_one_up_or_the_application_does_not_start() {
+    temporary();
+    for said in ["0", "-1", "+4", "4.5", "four", "1e2", "99999999999999999999"] {
+        let refused = match host(Handed::default())
+            .with_env("ADMIN_UPLOADS_AT_ONCE", said)
+            .create()
+            .boot()
+            .await
+        {
+            Ok(()) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refused.contains("ADMIN_UPLOADS_AT_ONCE") && refused.contains("whole number from 1 up"),
+            "{said:?}: {refused}"
+        );
+    }
+    for said in ["1", "4", "64"] {
+        host(Handed::default())
+            .with_env("ADMIN_UPLOADS_AT_ONCE", said)
+            .create()
+            .boot()
+            .await
+            .unwrap_or_else(|error| panic!("{said}: {error}"));
+    }
 }

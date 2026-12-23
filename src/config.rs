@@ -49,6 +49,12 @@ pub struct AdminConfig {
     /// does. What is already stored stays as it is.
     #[env("ADMIN_UNFILTERED_HTML", default = true)]
     pub unfiltered_html: bool,
+    /// How many uploads may be on their way at once in one copy of the application, for
+    /// everyone together: a whole number from 1 up, written in digits. Each upload on its way
+    /// can hold the largest file its resource takes in the copy's temporary folder. One person
+    /// has two of these places at most, whatever this says.
+    #[env("ADMIN_UPLOADS_AT_ONCE", default = "4")]
+    pub uploads_at_once: String,
 }
 
 /// First segments the framework serves itself. An admin under one of them would be hidden
@@ -125,6 +131,20 @@ impl AdminConfig {
             .is_none_or(|footer| footer.chars().count() <= LONGEST && !footer.chars().any(char::is_control))
     }
 
+    /// How many uploads may be on their way at once in one copy, when the setting says so in
+    /// digits and the number is 1 or more. Anything else is no number of places: no sign, no
+    /// space, no fraction, nothing a parser might read more kindly than a person would.
+    #[must_use]
+    pub fn uploads_at_once(&self) -> Option<usize> {
+        let digits = !self.uploads_at_once.is_empty() && self.uploads_at_once.bytes().all(|byte| byte.is_ascii_digit());
+
+        self.uploads_at_once
+            .parse::<u32>()
+            .ok()
+            .filter(|places| digits && *places >= 1)
+            .and_then(|places| usize::try_from(places).ok())
+    }
+
     /// Whether the application's own sign-in page, when one is named, is outside the admin. A
     /// page inside it would need a signed-in user, and a guest sent there would be sent on to it
     /// again without end.
@@ -179,6 +199,47 @@ mod tests {
             cookie_sessions: false,
             confirm_password: true,
             unfiltered_html: true,
+            uploads_at_once: "4".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_places_for_uploads_are_a_whole_number_from_one_up_in_digits() {
+        let places = |said: &str| {
+            let mut named = settings("admin", None);
+            named.uploads_at_once = said.to_owned();
+            named.uploads_at_once()
+        };
+
+        for (said, expected) in [
+            ("1", 1),
+            ("4", 4),
+            ("250", 250),
+            ("007", 7),
+            ("4294967295", 4_294_967_295),
+        ] {
+            assert_eq!(places(said), Some(expected), "{said}");
+        }
+        for other in [
+            "",
+            "0",
+            "00",
+            "-1",
+            "+4",
+            " 4",
+            "4 ",
+            "4.0",
+            "4,000",
+            "1e2",
+            "0x4",
+            "four",
+            "true",
+            "null",
+            "４",
+            "4294967296",
+            "99999999999999999999",
+        ] {
+            assert_eq!(places(other), None, "{other:?}");
         }
     }
 
