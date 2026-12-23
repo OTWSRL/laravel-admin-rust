@@ -100,6 +100,8 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
         .with(Headers)
         .with(EncryptCookies::default())
         .with(StartSession)
+        // In front of the check below, which would read a whole upload to look for its token.
+        .with(crate::form::UploadsSayWhoSent)
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
 
@@ -110,13 +112,6 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
         .with(History)
 }
 
-/// What a browser may load and do on an admin page: the admin's own files and nothing else.
-/// Styles set on elements are allowed, because the interface's components position themselves
-/// with them.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-     img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; \
-     form-action 'self'; frame-ancestors 'none'";
-
 /// Sets, on every answer from the admin, the headers that keep its pages out of caches, out of
 /// frames and out of other sites' reach. The admin sets them itself, so they are there whatever
 /// the application does with the framework's own.
@@ -125,6 +120,9 @@ pub(crate) struct Headers;
 impl Middleware for Headers {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let origin = request.origin();
+        // What a browser may load and do on an admin page: see `registry::policy`. It is the
+        // application's own, since a package may have named a site its pictures come from.
+        let policy = laravel::resolve::<Admin>().await?.policy().clone();
         let mut response = next.run(request).await;
         let headers = response.headers_mut();
         for (name, value) in [
@@ -134,10 +132,10 @@ impl Middleware for Headers {
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "same-origin"),
-            (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         ] {
             headers.insert(name, HeaderValue::from_static(value));
         }
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
         // Where an old page is told to reload, named by path alone: the framework writes the
         // full address, with whatever host the request claimed.
         let reload = headers

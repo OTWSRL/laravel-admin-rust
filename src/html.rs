@@ -496,6 +496,59 @@ fn alignment(style: &str) -> Option<&'static str> {
     })
 }
 
+/// How a picture may be aligned, as WordPress names it.
+const ALIGNMENTS: [&str; 4] = ["alignleft", "aligncenter", "alignright", "alignnone"];
+
+/// Which of its sizes a picture is shown in, as WordPress names it.
+const SIZES: [&str; 4] = ["size-thumbnail", "size-medium", "size-large", "size-full"];
+
+/// The most classes read of one picture. No picture the editor writes has more than three.
+const MAX_CLASSES: usize = 16;
+
+/// The classes a picture may carry, written out: how it is aligned, which size it is, and
+/// which record of the library it is (`wp-image-12`). One of each at most, the first typed,
+/// always in that order, and nothing else: a class is a hook for a page's styles and scripts,
+/// so no name but these is ever written.
+///
+/// Each name is compared as it was typed, to the letter. An entity in it, or other capitals,
+/// makes it some other name, which is left out.
+fn picture_classes(typed: &str) -> String {
+    let (mut alignment, mut size, mut record) = (None, None, None);
+    for class in typed
+        .split(|c: char| c.is_ascii_whitespace())
+        .filter(|class| !class.is_empty())
+        .take(MAX_CLASSES)
+    {
+        if let Some(known) = ALIGNMENTS.iter().find(|known| **known == class) {
+            alignment.get_or_insert(*known);
+        } else if let Some(known) = SIZES.iter().find(|known| **known == class) {
+            size.get_or_insert(*known);
+        } else if let Some(id) = class.strip_prefix("wp-image-")
+            && !id.is_empty()
+            && id.len() <= 18
+            && id.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            record.get_or_insert(id);
+        }
+    }
+    let mut written = String::new();
+    for class in [alignment, size].into_iter().flatten() {
+        if !written.is_empty() {
+            written.push(' ');
+        }
+        written.push_str(class);
+    }
+    if let Some(id) = record {
+        if !written.is_empty() {
+            written.push(' ');
+        }
+        written.push_str("wp-image-");
+        written.push_str(id);
+    }
+
+    written
+}
+
 /// A whole number of one to `digits` digits, as typed.
 fn number(value: &str, digits: usize) -> Option<&str> {
     let value = value.trim();
@@ -516,6 +569,7 @@ struct Carried<'a> {
     rowspan: Option<&'a str>,
     title: Option<&'a str>,
     style: Option<&'a str>,
+    class: Option<&'a str>,
 }
 
 impl<'a> Carried<'a> {
@@ -537,6 +591,7 @@ impl<'a> Carried<'a> {
                 "rowspan" => &mut carried.rowspan,
                 "title" => &mut carried.title,
                 "style" => &mut carried.style,
+                "class" => &mut carried.class,
                 _ => continue,
             };
             slot.get_or_insert(value);
@@ -583,6 +638,13 @@ fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
                 out.truncate(from);
                 return false;
             };
+            // Only a picture carries classes, and only the ones `picture_classes` writes.
+            let classes = carried.class.map(picture_classes).unwrap_or_default();
+            if !classes.is_empty() {
+                out.push_str(" class=\"");
+                out.push_str(&classes);
+                out.push('"');
+            }
             out.push_str(" src=\"");
             write_value(out, &src);
             out.push_str("\" alt=\"");
@@ -622,8 +684,9 @@ fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
 ///
 /// Kept: paragraphs, headings, lists, quotes, tables, links, pictures by address, and the usual
 /// ways to mark words. Of attributes: a link's address, title and `target="_blank"`; a
-/// picture's address, text and size; a cell's span; and which side a block's text is aligned
-/// to. Everything else is left out, and the text inside a tag that is left out stays, as in
+/// picture's address, text and size, and of its classes the ones that say how it is aligned,
+/// which of its sizes it is and which record of the library it is; a cell's span; and which
+/// side a block's text is aligned to. Everything else is left out, and the text inside a tag that is left out stays, as in
 /// WordPress: a script's source is shown as text, and never run.
 ///
 /// The work is one pass over `html` and the answer is at most a few times as long, so this is
@@ -842,11 +905,106 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_keeps_how_it_is_aligned_which_size_it_is_and_which_record_and_no_other_class() {
+        // What the chooser writes is kept as it is.
+        for kept in [
+            "<img class=\"alignleft size-medium wp-image-12\" src=\"/storage/1/a.jpg\" alt=\"A cat\" width=\"300\" height=\"200\">",
+            "<img class=\"aligncenter size-full wp-image-900000000000000000\" src=\"https://cdn.example.com/a.png\" alt=\"\">",
+            "<img class=\"alignnone\" src=\"/a.png\" alt=\"\">",
+            "<img class=\"size-thumbnail\" src=\"/a.png\" alt=\"\">",
+            "<img class=\"wp-image-7\" src=\"/a.png\" alt=\"\">",
+        ] {
+            assert_eq!(filter_html(kept), kept);
+        }
+        let classes = |typed: &str| {
+            let written = filter_html(&format!("<img class=\"{typed}\" src=/a.png>"));
+            let Some(rest) = written.strip_prefix("<img class=\"") else {
+                assert_eq!(written, "<img src=\"/a.png\" alt=\"\">", "{typed}");
+                return String::new();
+            };
+            let (classes, rest) = rest.split_once('"').unwrap();
+            assert_eq!(rest, " src=\"/a.png\" alt=\"\">", "{typed}");
+            classes.to_owned()
+        };
+        for (typed, written) in [
+            // One of each, the first typed, in one order.
+            ("wp-image-3 size-large alignright", "alignright size-large wp-image-3"),
+            ("alignleft alignright", "alignleft"),
+            ("size-full size-thumbnail", "size-full"),
+            ("wp-image-1 wp-image-2", "wp-image-1"),
+            ("  alignleft\t\n size-medium ", "alignleft size-medium"),
+            // Any other name is a hook for the page's styles and scripts, and is left out.
+            ("alignleft lightbox js-delete btn", "alignleft"),
+            ("screen-reader-text hidden", ""),
+            ("wp-caption", ""),
+            ("size-huge alignmiddle", ""),
+            // A name is one name, to the letter: no capitals, no part of a name, nothing beside it.
+            ("AlignLeft SIZE-MEDIUM WP-IMAGE-1", ""),
+            ("alignleft-x xalignleft alignleft/ alignleft,size-full", ""),
+            (
+                "wp-image- wp-image-x wp-image-1x wp-image--1 wp-image-1.5 wp-image-+1",
+                "",
+            ),
+            ("wp-image-1234567890123456789", ""),
+            ("wp-image-\u{661}", ""),
+            ("align\u{a0}left", ""),
+            ("alignleft\u{a0}size-full", ""),
+            ("alignleft\u{0}", ""),
+            // What a browser would read as a name after decoding stays whatever was typed.
+            ("align&#108;eft", ""),
+            ("alignleft&#32;evil", ""),
+            ("alignleft&quot; onerror=&quot;alert(1)", ""),
+        ] {
+            assert_eq!(classes(typed), written, "{typed:?}");
+        }
+        // A quote can't end the value early and begin another attribute: the filter writes the
+        // names it knows and copies nothing.
+        for typed in [
+            "<img class='alignleft\" onerror=\"alert(1)' src=/a.png>",
+            "<img class=alignleft\"onerror=alert(1) src=/a.png>",
+            "<img class=\"x\" class=\"alignleft\" src=/a.png>",
+            "<img class=`alignleft` src=/a.png>",
+            "<img CLASS=\"evil\" src=/a.png>",
+            "<img class src=/a.png>",
+            "<img class= src=/a.png>",
+            "<img class=\"\" src=/a.png>",
+            "<img classname=alignleft className=alignleft class\u{0}=alignleft src=/a.png>",
+        ] {
+            let written = filter_html(typed);
+            assert!(
+                written == "<img src=\"/a.png\" alt=\"\">" || written.is_empty(),
+                "{typed}: {written}"
+            );
+        }
+        // The first of two is the one a browser takes, and so the one that is read.
+        assert_eq!(
+            filter_html("<img class=alignleft class=evil src=/a.png>"),
+            "<img class=\"alignleft\" src=\"/a.png\" alt=\"\">"
+        );
+        // No other element carries a class, a picture's own names included.
+        for typed in [
+            "<p class=\"alignleft\">x</p>",
+            "<a class=\"alignleft size-full wp-image-1\" href=\"/x\">x</a>",
+            "<figure class=\"alignleft\"><figcaption class=\"wp-image-1\">x</figcaption></figure>",
+            "<div class=\"aligncenter\">x</div><span class=size-full>y</span>",
+            "<table class=alignleft><tr class=alignleft><td class=alignleft>x</td></tr></table>",
+        ] {
+            assert!(!filter_html(typed).contains("class"), "{typed}");
+        }
+        // And a picture with no address it may have is left out, classes and all.
+        assert_eq!(filter_html("<img class=\"alignleft\" src=\"javascript:alert(1)\">"), "");
+        // Many classes are read up to a bound, and no further.
+        let many = format!("<img class=\"{} alignleft\" src=/a.png>", "x ".repeat(MAX_CLASSES));
+        assert_eq!(filter_html(&many), "<img src=\"/a.png\" alt=\"\">");
+    }
+
+    #[test]
     fn filtering_again_changes_nothing() {
         for typed in [
             "<p>say \"hi\" & 'bye' &amp; &lt;b&gt; &bogus; &#106;</p>",
             "<a href=\"/a?x=1&y=2&amp;z=3&colon;\" title='\"&quot;&amp;quot;'>t</a>",
             "<img src=/a.png alt=\"a > b & c\"><b><i>x</b>",
+            "<img class=\"wp-image-9  size-large evil alignright\" src=/a.png>",
             "<script>if (a < b && c > d) alert(\"x\")</script>",
             "</p><x a/=\"><p style='TEXT-ALIGN : Center'>x",
         ] {
@@ -1027,6 +1185,14 @@ mod tests {
                 ),
                 ("links", fill("<a href=\"&#106;&#97;v&#x61;script&colon;x\">")),
                 ("pictures", fill("<img src=x alt=\"&quot;\">")),
+                (
+                    "classes",
+                    format!("<img src=x class=\"{}\">", fill("alignleft wp-image-1 x ")),
+                ),
+                (
+                    "pictures with classes",
+                    fill("<img class=\"alignleft size-full wp-image-1\" src=x>"),
+                ),
                 ("styles", format!("<p style=\"{}\">", fill("a:b;"))),
                 ("closing what is open", format!("{}{}", fill("<b>"), fill("</b>"))),
                 ("one long name", format!("<{}>", fill("a"))),

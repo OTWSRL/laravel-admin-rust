@@ -39,8 +39,63 @@ export interface Options {
      * as anything but what they typed.
      */
     writing?: { start: number; end: number };
+    /**
+     * Opens the admin's library for a file to put into the text, when there is one this person may choose from:
+     * the editor then has WordPress's "Add Media" button. It resolves with the choice, or with nothing.
+     */
+    media?: () => Promise<unknown>;
     /** Told the HTML after every change the person makes. Empty text is the empty string. */
     onChange(html: string): void;
+}
+
+/** What the library hands back, as far as the editor reads it. Every part is checked before it is written. */
+interface Chosen {
+    id?: unknown;
+    file?: { url?: unknown; name?: unknown; title?: unknown; picture?: unknown };
+    size?: { name?: unknown; url?: unknown; width?: unknown; height?: unknown };
+    align?: unknown;
+    alt?: unknown;
+}
+
+/** Text as the value of a quoted attribute, or between tags. */
+function escaped(value: string): string {
+    return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/** An address on the web or on this site, written as a path where it is this site's own. */
+function webAddress(value: unknown): string {
+    if (typeof value !== 'string' || value === '') return '';
+    try {
+        const read = new URL(value, window.location.href);
+        if (read.protocol !== 'https:' && read.protocol !== 'http:') return '';
+        return read.origin === window.location.origin ? read.pathname + read.search + read.hash : read.href;
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * The HTML that puts a chosen file into a text, as WordPress writes it: a picture with its text, its size and
+ * the classes that say how it is aligned, which size it is and which record it is; or, for any other file, a
+ * link to it. Nothing of the choice is written but what it is checked to be.
+ */
+export function chosenHtml(chosen: Chosen): string {
+    const file = chosen.file ?? {};
+    const text = (value: unknown) => (typeof value === 'string' ? value : '');
+    if (file.picture !== true) {
+        const address = webAddress(file.url);
+        return address ? `<a href="${escaped(address)}">${escaped(text(file.title) || text(file.name) || address)}</a>` : '';
+    }
+    const address = webAddress(chosen.size?.url) || webAddress(file.url);
+    if (!address) return '';
+    const align = ['left', 'center', 'right'].includes(text(chosen.align)) ? text(chosen.align) : 'none';
+    const size = ['thumbnail', 'medium', 'large'].includes(text(chosen.size?.name)) ? text(chosen.size?.name) : 'full';
+    const record = /^[0-9]{1,18}$/.test(text(chosen.id)) ? ` wp-image-${text(chosen.id)}` : '';
+    const whole = (value: unknown) => (typeof value === 'number' && Number.isInteger(value) && value > 0 && value < 100000 ? value : 0);
+    const [width, height] = [whole(chosen.size?.width), whole(chosen.size?.height)];
+    const measures = width && height ? ` width="${width}" height="${height}"` : '';
+
+    return `<img class="align${align} size-${size}${record}" src="${escaped(address)}" alt="${escaped(text(chosen.alt))}"${measures} />`;
 }
 
 export interface Mounted {
@@ -56,6 +111,8 @@ export interface Mounted {
 const STYLE = `
 .admin-editor{position:relative}
 .admin-editor-tabs{display:flex;justify-content:flex-end;padding:0;height:31px;align-items:flex-end}
+.admin-editor-media{margin:0 auto 4px 0;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0 10px 0 7px;font-size:13px}
+.admin-editor-media svg{width:18px;height:18px;fill:currentColor}
 .admin-editor-tab{box-sizing:content-box;position:relative;top:1px;height:20px;margin:5px 0 0 5px;padding:3px 8px 4px;border:1px solid #dcdcde;border-radius:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46153846;cursor:pointer}
 .admin-editor-tab:hover{background:#fff;color:#1d2327}
 .admin-editor-tab[aria-selected=true]{background:#f6f7f7;color:#50575e;border-bottom-color:#f6f7f7}
@@ -108,7 +165,10 @@ const STYLE = `
 /** How the text looks in the Visual tab: as WordPress's classic editor shows it. */
 const CONTENT_STYLE =
     'body{margin:10px 14px;font-family:Georgia,"Times New Roman","Bitstream Charter",Times,serif;font-size:16px;line-height:1.5;color:#1d2327}' +
-    'img{max-width:100%;height:auto}';
+    'img{max-width:100%;height:auto}' +
+    // A picture's sides, as WordPress's themes draw them.
+    'img.alignleft{float:left;margin:.5em 1em .5em 0}img.alignright{float:right;margin:.5em 0 .5em 1em}' +
+    'img.aligncenter{display:block;margin-left:auto;margin-right:auto}';
 
 function style() {
     if (document.getElementById('admin-editor-style')) return;
@@ -162,12 +222,8 @@ export function mount(host: HTMLElement, options: Options): Mounted {
     });
     const textual = element('div', { class: 'admin-editor-textual' }, quicktags, source);
     const box = element('div', { class: 'admin-editor-box' }, visual, textual);
-    const frame = element(
-        'div',
-        { class: 'admin-editor' },
-        element('div', { class: 'admin-editor-tabs', role: 'tablist', 'aria-label': `${options.label} editor` }, visualTab, textTab),
-        box,
-    );
+    const tabs = element('div', { class: 'admin-editor-tabs', role: 'tablist', 'aria-label': `${options.label} editor` }, visualTab, textTab);
+    const frame = element('div', { class: 'admin-editor' }, tabs, box);
     if (options.filtered) {
         frame.append(
             element(
@@ -280,6 +336,36 @@ export function mount(host: HTMLElement, options: Options): Mounted {
         quicktags.append(button);
     }
 
+    // WordPress's "Add Media", at the editor's top left: it opens the library, and what is chosen there goes
+    // into the text where the cursor is, in whichever tab is open.
+    if (options.media && !options.disabled) {
+        const open = options.media;
+        const camera = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        camera.setAttribute('viewBox', '0 0 20 20');
+        camera.setAttribute('aria-hidden', 'true');
+        const outline = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        outline.setAttribute('d', DASHICONS['wp-media'] ?? '');
+        camera.append(outline);
+        const add = element('button', { type: 'button', class: 'button admin-editor-media' }, camera, 'Add Media');
+        add.addEventListener('click', () => {
+            void open()
+                .then((chosen) => {
+                    if (gone || !chosen || typeof chosen !== 'object') return;
+                    const html = chosenHtml(chosen as Chosen);
+                    if (!html) return;
+                    if (tab === 'visual' && editor) {
+                        editor.focus();
+                        editor.insertContent(html);
+                    } else {
+                        put(html, '');
+                    }
+                })
+                // Without the library's own file the button does nothing, and the text stays as it is.
+                .catch(() => undefined);
+        });
+        tabs.prepend(add);
+    }
+
     try {
         if (window.localStorage.getItem('admin.editor.wide')) frame.classList.add('is-wide');
     } catch {
@@ -319,8 +405,21 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             ],
             block_formats:
                 'Paragraph=p; Heading 1=h1; Heading 2=h2; Heading 3=h3; Heading 4=h4; Heading 5=h5; Heading 6=h6; Preformatted=pre',
-            // Underlined text as the element of that name, which the server's filter keeps.
-            formats: { underline: { inline: 'u' } },
+            formats: {
+                // Underlined text as the element of that name, which the server's filter keeps.
+                underline: { inline: 'u' },
+                // A picture's side is a class, as WordPress writes it, and a block's the side its text is aligned to.
+                // The server's filter keeps both, and nothing else of a style.
+                ...Object.fromEntries(
+                    (['left', 'center', 'right'] as const).map((side) => [
+                        `align${side}`,
+                        [
+                            { selector: 'p,h1,h2,h3,h4,h5,h6,td,th,div,li', styles: { textAlign: side } },
+                            { selector: 'img', collapsed: false, classes: `align${side}` },
+                        ],
+                    ]),
+                ),
+            },
             // Addresses and characters are written as they were typed.
             convert_urls: false,
             entity_encoding: 'raw',

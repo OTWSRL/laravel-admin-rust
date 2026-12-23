@@ -8,6 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use laravel::http::UploadedFile;
 use laravel::prelude::Request;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +83,9 @@ pub struct BulkAction {
     pub label: String,
     /// A question the admin asks before running the action. Without one it runs at once.
     pub confirm: Option<String>,
+    /// Whether the action is also offered for one record alone: as a link under its row in the
+    /// list, and beside the button that saves on its edit screen.
+    pub row: bool,
 }
 
 impl BulkAction {
@@ -91,7 +95,17 @@ impl BulkAction {
             key: key.into(),
             label: label.into(),
             confirm: None,
+            row: false,
         }
+    }
+
+    /// Offers the action for one record alone too, as WordPress offers "Delete permanently"
+    /// under a row and on the record's own screen. It runs through [`Resource::bulk`] with that
+    /// one id, behind the same checks as any other run of the action.
+    #[must_use]
+    pub const fn on_row(mut self) -> Self {
+        self.row = true;
+        self
     }
 
     /// Asks `question` before the action runs, for one that can't be undone.
@@ -205,6 +219,10 @@ pub struct ListQuery {
     pub page: u64,
     /// How many rows a page holds.
     pub per_page: u64,
+    /// Whether the rows are for a grid of tiles or for a picker, which show each row's
+    /// [`Attachment`] and its first cell and nothing else: a resource may then leave out what
+    /// only the table's other columns show.
+    pub grid: bool,
 }
 
 impl ListQuery {
@@ -215,6 +233,145 @@ impl ListQuery {
     }
 }
 
+/// One size a picture is kept in, such as a thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Size {
+    /// The size's name, as the page's own objects and a picture's `size-…` class carry it:
+    /// `thumbnail`, `medium`, `large`.
+    pub name: String,
+    /// What a person is shown: `Thumbnail`.
+    pub label: String,
+    /// Where the picture is, in this size.
+    pub url: String,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+}
+
+/// A file a record stands for, as WordPress's attachment: what a tile of a grid shows, what a
+/// picker hands to the editor, and what an attachment field of a form previews.
+///
+/// The page draws nothing of it as HTML. Its addresses become the `src` of a picture or the
+/// `href` of a link only when they are `http`, `https` or a path on this site, and a picture
+/// from another site is drawn only when that site was named with
+/// [`Admin::pictures_from`](crate::Admin::pictures_from): the admin's content security policy
+/// lets no other in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Attachment {
+    /// Where the file itself is.
+    pub url: String,
+    /// The file's name, such as `photo.jpg`.
+    pub name: String,
+    /// The record's title.
+    pub title: String,
+    /// The file's type, such as `image/jpeg`.
+    pub mime: String,
+    /// The text that stands in for a picture where it can't be seen.
+    pub alt: String,
+    /// Whether a browser draws the file as a picture.
+    pub picture: bool,
+    /// The picture's width in pixels, when it is one and its size is known.
+    pub width: Option<u32>,
+    /// The picture's height in pixels.
+    pub height: Option<u32>,
+    /// The smaller sizes the picture is kept in, smallest first. The file itself is not among
+    /// them: it is the full size.
+    pub sizes: Vec<Size>,
+}
+
+impl Attachment {
+    /// A file at `url`, named `name`, of the type `mime`. Its title starts as its name.
+    pub fn new(url: impl Into<String>, name: impl Into<String>, mime: impl Into<String>) -> Self {
+        let name = name.into();
+
+        Self {
+            url: url.into(),
+            title: name.clone(),
+            name,
+            mime: mime.into(),
+            alt: String::new(),
+            picture: false,
+            width: None,
+            height: None,
+            sizes: Vec::new(),
+        }
+    }
+
+    /// Sets the record's title.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// Sets the text that stands in for the picture.
+    #[must_use]
+    pub fn alt(mut self, alt: impl Into<String>) -> Self {
+        self.alt = alt.into();
+        self
+    }
+
+    /// Says that the file is a picture a browser draws, `width` pixels by `height`.
+    #[must_use]
+    pub const fn picture(mut self, width: u32, height: u32) -> Self {
+        self.picture = true;
+        self.width = Some(width);
+        self.height = Some(height);
+        self
+    }
+
+    /// Adds a smaller size the picture is kept in. Add them smallest first.
+    #[must_use]
+    pub fn size(
+        mut self,
+        name: impl Into<String>,
+        label: impl Into<String>,
+        url: impl Into<String>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        self.sizes.push(Size {
+            name: name.into(),
+            label: label.into(),
+            url: url.into(),
+            width,
+            height,
+        });
+        self
+    }
+}
+
+/// What a resource's upload screen takes: see [`Resource::uploads`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Uploads {
+    /// The largest file taken, in bytes. The admin reads no more of a request than this and
+    /// room for the form around the file, and reads nothing at all from someone who may not
+    /// add to the resource.
+    pub max_bytes: u64,
+    /// The endings of the names the file chooser offers, without their dots: `jpg`, `pdf`. It
+    /// is a help to the person choosing and no check: [`Resource::upload`] judges each file.
+    pub accept: Vec<String>,
+}
+
+impl Uploads {
+    /// Uploads of files up to `max_bytes` bytes.
+    #[must_use]
+    pub const fn new(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            accept: Vec::new(),
+        }
+    }
+
+    /// Names the endings the file chooser offers, without their dots.
+    #[must_use]
+    pub fn accept<E: Into<String>>(mut self, endings: impl IntoIterator<Item = E>) -> Self {
+        self.accept = endings.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
 /// One row of a list.
 #[derive(Debug, Clone, Serialize)]
 pub struct Row {
@@ -222,6 +379,8 @@ pub struct Row {
     cells: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     locked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<Attachment>,
 }
 
 impl Row {
@@ -231,7 +390,16 @@ impl Row {
             id: id.to_string(),
             cells: BTreeMap::new(),
             locked: false,
+            file: None,
         }
+    }
+
+    /// Says which file the row stands for. A grid shows it as the row's tile, the table beside
+    /// the row's title, and a picker hands it to whatever asked for a file.
+    #[must_use]
+    pub fn attachment(mut self, file: Attachment) -> Self {
+        self.file = Some(file);
+        self
     }
 
     /// Shows the row without a way into its edit screen: someone else's post, for a person
@@ -325,6 +493,12 @@ pub enum FieldKind {
     /// is, written by people the application trusts with its pages or made safe for them.
     #[serde(rename = "richtext")]
     RichText,
+    /// A file of the library named with [`Admin::library`](crate::Admin::library), as
+    /// WordPress's featured image is one: its value is that record's id, or empty. The form
+    /// shows the file [`Field::shows`] names, and, unless the field is disabled, a button that
+    /// opens the library to choose another. The admin checks that the value could be an id;
+    /// whether it names a record, and one this person may use, is the resource's to judge.
+    Attachment,
 }
 
 /// Where a field stands on a screen laid out like WordPress's post screen: see
@@ -384,6 +558,9 @@ pub struct Field {
     /// Set on the field that is the status of what the screen saves: see
     /// [`post_status`](Self::post_status).
     pub status: Option<PostStatus>,
+    /// The file an attachment field shows: see [`shows`](Self::shows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<Attachment>,
 }
 
 impl Field {
@@ -400,6 +577,7 @@ impl Field {
             place: Place::Row,
             group: None,
             status: None,
+            attachment: None,
         }
     }
 
@@ -454,6 +632,20 @@ impl Field {
     /// on MySQL a `MEDIUMTEXT`, since a `TEXT` holds 65,535 bytes.
     pub fn rich_text(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::RichText, 200_000)
+    }
+
+    /// A file of the admin's library, by its record's id: a picture or any other file. Disabled,
+    /// it is a preview and nothing else, as on the screen that edits the file's own record.
+    pub fn attachment(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new(key, label, FieldKind::Attachment, MAX_ID)
+    }
+
+    /// Says which file an attachment field shows: the one its value names now. The resource
+    /// gives it with the field, since only the resource knows the record behind an id.
+    #[must_use]
+    pub fn shows(mut self, file: Attachment) -> Self {
+        self.attachment = Some(file);
+        self
     }
 
     /// Requires the field to be filled in.
@@ -745,6 +937,38 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether the list can be shown as a grid of tiles, as WordPress's media library is: each
+    /// row is then a tile that shows the row's [`Attachment`]. The grid is what a plain visit
+    /// shows, and the table is one click away.
+    fn grid(&self) -> bool {
+        false
+    }
+
+    /// What the resource's upload screen takes, when records are added by uploading files.
+    /// `{admin}/{slug}/new` is then a screen to drop files on, in place of a form, and each
+    /// file is handed to [`upload`](Self::upload). The capability asked is the one for
+    /// [`Action::Create`].
+    fn uploads(&self) -> Option<Uploads> {
+        None
+    }
+
+    /// Takes one uploaded file and answers with the row of the record it became, or says why
+    /// the file can't be taken.
+    ///
+    /// The admin has checked who is asking, and has read no more than the resource's
+    /// [`Uploads::max_bytes`] and the form around it. Everything about the file is still the
+    /// resource's to judge: its name comes from the browser, and so does the type the browser
+    /// claims. Its bytes lie in a temporary file that is removed when the request ends.
+    fn upload(
+        &self,
+        request: &Request,
+        file: &UploadedFile,
+    ) -> impl Future<Output = laravel::Result<Result<Row, Invalid>>> + Send {
+        let _ = (request, file);
+        let message = format!("{} takes no uploads.", self.label());
+        async move { Err(laravel::Error::msg(message)) }
+    }
+
     /// Whether the screen's forms and changes are only for someone who typed their password in
     /// the last fifteen minutes. Anyone else is sent to type it first, and then back. It is for
     /// screens that decide who may do what, where an open session alone shouldn't be enough:
@@ -824,6 +1048,9 @@ pub(crate) trait AnyResource: Send + Sync {
     fn creatable(&self) -> bool;
     fn editable(&self) -> bool;
     fn confirms_password(&self) -> bool;
+    fn grid(&self) -> bool;
+    fn uploads(&self) -> Option<Uploads>;
+    fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
@@ -891,6 +1118,18 @@ impl<R: Resource> AnyResource for R {
 
     fn confirms_password(&self) -> bool {
         Resource::confirms_password(self)
+    }
+
+    fn grid(&self) -> bool {
+        Resource::grid(self)
+    }
+
+    fn uploads(&self) -> Option<Uploads> {
+        Resource::uploads(self)
+    }
+
+    fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>> {
+        Box::pin(Resource::upload(self, request, file))
     }
 
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {

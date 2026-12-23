@@ -1,9 +1,12 @@
 //! What the application and other packages add to the admin while it starts.
 
+use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use laravel::container::Registrar;
+use laravel::http::header::HeaderValue;
 use laravel::routing::Router;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -65,6 +68,88 @@ pub struct Admin {
     packages: Packages,
     routes: Pages,
     rooms: Rooms,
+    library: Option<String>,
+    pictures: Pictures,
+    largest: Largest,
+}
+
+/// The largest file any registered resource takes, in bytes: what the upload route reads up
+/// to. It is shared with the route, which is registered before the packages that add
+/// resources and built after them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Largest(Arc<AtomicU64>);
+
+impl Largest {
+    /// Room for the form around a file: its boundary lines, its part's headers and a token.
+    const AROUND: u64 = 64 * 1024;
+
+    /// How many bytes of an upload's request are read: the largest file and the form around it.
+    pub(crate) fn room(&self) -> usize {
+        let largest = self.0.load(Ordering::Relaxed);
+
+        usize::try_from(largest.saturating_add(Self::AROUND)).unwrap_or(usize::MAX)
+    }
+}
+
+/// The other sites the admin's pages may load pictures from, and the content security policy
+/// that says so. The policy is put together once, when the first page is answered: by then
+/// every package has started and named its site.
+#[derive(Debug, Default)]
+struct Pictures {
+    origins: Mutex<BTreeSet<String>>,
+    policy: OnceLock<HeaderValue>,
+}
+
+/// Whether `origin` is the address of a site and nothing more: `https://cdn.example.com` or
+/// `http://127.0.0.1:9000`. It is written into a header, where a space, a `;` or a `,` would
+/// begin something else, so only a scheme, a host of letters, digits, `-` and `.`, and a port
+/// are taken: no path, no user, no wildcard.
+pub(crate) fn is_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rest, None),
+    };
+    let label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+
+    origin.len() <= 255
+        && host.split('.').all(label)
+        && port.is_none_or(|port| {
+            !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        })
+}
+
+/// What a browser may load and do on an admin page: the admin's own files and nothing else,
+/// but for pictures, which may also come from the sites in `pictures`. Styles set on elements
+/// are allowed, because the interface's components position themselves with them.
+fn policy(pictures: &BTreeSet<String>) -> String {
+    let mut from = String::new();
+    for origin in pictures.iter().filter(|origin| is_origin(origin)) {
+        from.push(' ');
+        from.push_str(origin);
+    }
+
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:{from}; \
+         font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+         frame-ancestors 'none'"
+    )
 }
 
 /// How many changes may be on their way at once, in this application: see
@@ -139,6 +224,9 @@ impl Admin {
         let resource: Arc<dyn AnyResource> = Arc::new(resource);
         let (label, slug) = (resource.label().to_owned(), resource.slug().to_owned());
         let needed = resource.capability(Action::List).to_owned();
+        if let Some(uploads) = resource.uploads() {
+            self.largest.0.fetch_max(uploads.max_bytes, Ordering::Relaxed);
+        }
         self.resources.push(resource);
 
         self.menu(label, slug).capability(needed)
@@ -171,6 +259,11 @@ impl Admin {
         self
     }
 
+    /// The largest upload any resource takes, as it stands once every resource is registered.
+    pub(crate) fn largest_upload(&self) -> Largest {
+        self.largest.clone()
+    }
+
     /// The routes added so far and from here on, for the admin to register with its own.
     pub(crate) fn pages(&self) -> Pages {
         self.routes.clone()
@@ -187,6 +280,63 @@ impl Admin {
         });
         let last = self.capabilities.len() - 1;
         &mut self.capabilities[last]
+    }
+
+    /// Names the resource that is the admin's library of files: the one the editor's "Add
+    /// Media" button and a form's attachment fields choose from, by its slug. It is a resource
+    /// whose rows carry an [`Attachment`](crate::Attachment), and which takes uploads when
+    /// files can be added from where they are chosen. The button and the chooser are shown to
+    /// whoever may see that resource's list, and the application doesn't start when no
+    /// resource has the slug.
+    pub fn library(&mut self, slug: impl Into<String>) -> &mut Self {
+        self.library = Some(slug.into());
+        self
+    }
+
+    /// The slug of the library, when one was named.
+    pub(crate) fn library_slug(&self) -> Option<&str> {
+        self.library.as_deref()
+    }
+
+    /// Lets the admin's pages load pictures from another site, such as the bucket or the
+    /// content delivery network a library's files are served from: `https://cdn.example.com`.
+    /// The admin's content security policy then names that site for pictures, and for nothing
+    /// else. A site's own files need no naming.
+    ///
+    /// It can be called while the application registers its services or while it boots, and
+    /// not after the first page was answered: the policy is put together once.
+    ///
+    /// # Errors
+    ///
+    /// `origin` is refused unless it is a scheme, a host and at most a port, in lowercase: it
+    /// is written into a header. So is a site named after the policy was put together.
+    pub fn pictures_from(&self, origin: &str) -> Result<(), String> {
+        if !is_origin(origin) {
+            return Err(format!(
+                "the admin was told that pictures come from `{origin}`, which is not the address of a site such as \
+                 `https://cdn.example.com`: a scheme, a host in lowercase and at most a port"
+            ));
+        }
+        let mut origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pictures.policy.get().is_some() && !origins.contains(origin) {
+            return Err(format!(
+                "the admin was told that pictures come from `{origin}` after its first page was answered: name \
+                 the site while the application starts"
+            ));
+        }
+        origins.insert(origin.to_owned());
+
+        Ok(())
+    }
+
+    /// The content security policy of every answer from the admin.
+    pub(crate) fn policy(&self) -> &HeaderValue {
+        self.pictures.policy.get_or_init(|| {
+            let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
+
+            // Every origin was judged when it was named, and is judged again as it is written.
+            HeaderValue::from_str(&policy(&origins)).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
+        })
     }
 
     /// Gives the Packages screen the application's dependencies, as
@@ -262,6 +412,13 @@ impl Admin {
                     ));
                 }
             }
+        }
+        if let Some(library) = &self.library
+            && self.find(library).is_none()
+        {
+            problems.push(format!(
+                "the admin's library is named `{library}`, and no resource has that slug"
+            ));
         }
         for item in &self.menu {
             if !self.knows(&item.capability) {

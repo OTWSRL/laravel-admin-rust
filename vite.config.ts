@@ -2,42 +2,45 @@ import react from '@vitejs/plugin-react';
 import { build, defineConfig, type Plugin } from 'vite';
 
 /**
- * Builds the editor for formatted text as a file of its own, dist/editor.js, after the admin's script. A page
- * fetches it only when its form has such a field, so no other page pays for it. It is a second build and not a
- * second entry of the first: the two share nothing, and the admin's script stays one file.
+ * Builds the files a page fetches only when it needs them, each as a file of its own, after the admin's script:
+ * dist/editor.js, the editor for formatted text, and dist/media.js, the grid of a list, the upload screen, the
+ * attachment field and the chooser. No other page pays for either. Each is a build of its own and not another
+ * entry of the first: they share nothing, and the admin's script stays one file.
  */
-function editor(): Plugin {
+function onDemand(): Plugin {
     return {
-        name: 'admin-editor',
+        name: 'admin-on-demand',
         apply: 'build',
         async closeBundle() {
-            await build({
-                configFile: false,
-                base: '/vendor/admin/',
-                publicDir: false,
-                logLevel: 'warn',
-                build: {
-                    outDir: 'dist',
-                    emptyOutDir: false,
-                    rolldownOptions: {
-                        input: 'resources/js/editor.ts',
-                        // The page calls `mount`, so the file keeps what it exports.
-                        preserveEntrySignatures: 'strict',
-                        output: { format: 'es', entryFileNames: 'editor.js', codeSplitting: false },
+            for (const name of ['editor', 'media']) {
+                await build({
+                    configFile: false,
+                    base: '/vendor/admin/',
+                    publicDir: false,
+                    logLevel: 'warn',
+                    build: {
+                        outDir: 'dist',
+                        emptyOutDir: false,
+                        rolldownOptions: {
+                            input: `resources/js/${name}.ts`,
+                            // The page calls what the file exports, so the file keeps it.
+                            preserveEntrySignatures: 'strict',
+                            output: { format: 'es', entryFileNames: `${name}.js`, codeSplitting: false },
+                        },
                     },
-                },
-            });
+                });
+            }
         },
     };
 }
 
-// One script and one stylesheet with fixed names, and the editor beside them, which the crate embeds and
-// serves under /vendor/admin. An application that installs the crate needs no Node.
+// One script and one stylesheet with fixed names, and the two files fetched on demand beside them, which the crate
+// embeds and serves under /vendor/admin. An application that installs the crate needs no Node.
 export default defineConfig({
     base: '/vendor/admin/',
     // The brand's pictures (brand/public/) are copied into dist/ as they are, beside the script.
     publicDir: 'brand/public',
-    plugins: [react(), editor()],
+    plugins: [react(), onDemand()],
     build: {
         outDir: 'dist',
         emptyOutDir: true,

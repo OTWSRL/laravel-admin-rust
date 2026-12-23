@@ -7,9 +7,10 @@
 
 use std::collections::BTreeMap;
 
+use laravel::http::{Middleware, Next, UploadedFile};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel::validation::InvalidInput;
+use laravel::validation::{InvalidInput, Validate};
 use serde::Serialize;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -19,9 +20,11 @@ use crate::capability::UNFILTERED_HTML;
 use crate::confirm;
 use crate::html::{blank, filter_html};
 use crate::http::{NOTICE, local, settings};
-use crate::list::resource;
+use crate::list::{blocks, resource};
+use crate::registry::Admin;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Values, fingerprint, is_key, shown,
+    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Uploads, Values,
+    fingerprint, is_key, shown,
 };
 
 /// What a form sends: its fields' values, by field key.
@@ -164,6 +167,9 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
             Some(format!("Choose one of the options for {label}."))
         }
+        // The id of a record of the library: what an id in an address may be, and no more is
+        // known of it here.
+        FieldKind::Attachment if !bounded(value) => Some(format!("Choose a file for {label} from the library.")),
         _ => None,
     }
 }
@@ -332,6 +338,66 @@ fn editor_for(fields: &[Field]) -> Option<String> {
         .then(|| local(&laravel::url::vendor_asset("admin", "editor.js")).to_owned())
 }
 
+/// What a form is told of the admin's library, when one of its fields can use it.
+#[derive(Serialize)]
+struct Library {
+    /// Where the page fetches the chooser and the attachment field's own drawing from.
+    src: String,
+    /// The library's address inside the admin, when this person may see its list: where the
+    /// chooser reads its rows from. Without it an attachment field is a preview and the editor
+    /// has no "Add Media" button.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pick: Option<String>,
+    /// What the library takes, when this person may add to it from the chooser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uploads: Option<Uploads>,
+}
+
+/// The library as this form may use it: for a form with formatted text or an attachment field,
+/// and for nobody who may not see the library's own list. What a person is offered here is
+/// what the library's own routes would let them do: each of those asks again.
+async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Option<Library>> {
+    let attaches = fields.iter().any(|field| field.kind == FieldKind::Attachment);
+    let writes = fields.iter().any(|field| field.kind == FieldKind::RichText);
+    if !attaches && !writes {
+        return Ok(None);
+    }
+    let admin = laravel::resolve::<Admin>().await?;
+    let named = admin.library_slug().and_then(|slug| Some((slug, admin.find(slug)?)));
+    let mut library = Library {
+        src: blocks(),
+        pick: None,
+        uploads: None,
+    };
+    if let (Some((slug, source)), Some(access)) = (named, Access::of(request))
+        && source.grid()
+        && access.can(source.capability(Action::List)).await?
+    {
+        library.pick = Some(settings().url(slug));
+        if access.can(source.capability(Action::Create)).await? {
+            library.uploads = source.uploads();
+        }
+    }
+
+    // Formatted text alone needs the file only for the button: without a library, nothing.
+    Ok((attaches || library.pick.is_some()).then_some(library))
+}
+
+/// The actions this person may run on the one record a form shows: those the resource offers
+/// for a row alone.
+async fn row_actions(resource: &dyn AnyResource, access: &Access) -> laravel::Result<Vec<BulkAction>> {
+    let mut actions = Vec::new();
+    for action in resource.bulk_actions().into_iter().filter(|action| action.row) {
+        if access.can(resource.capability(Action::Bulk(&action.key))).await?
+            && access.can(resource.capability(Action::List)).await?
+        {
+            actions.push(action);
+        }
+    }
+
+    Ok(actions)
+}
+
 /// Whether the person asking may save any HTML they write into a formatted text: they hold
 /// `unfiltered_html`, and the application hasn't switched that off for everyone. Asked only for
 /// a form that has such a field, and answered from what the request already knows of them.
@@ -402,7 +468,27 @@ fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid
 /// `GET {admin}/{resource}/new`: the screen that adds a record.
 pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
-    authorize(&request, resource.capability(Action::Create)).await?;
+    let access = authorize(&request, resource.capability(Action::Create)).await?;
+    // A resource that takes uploads adds its records there, not from a form.
+    if let Some(uploads) = resource.uploads() {
+        if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+            return Ok(confirm.into_response());
+        }
+        let lists = access.can(resource.capability(Action::List)).await?;
+        let edits = resource.editable() && access.can(resource.capability(Action::Edit)).await?;
+
+        return Ok(inertia::render(
+            "Upload",
+            props! {
+                resource => About::of(&slug, &*resource),
+                uploads => uploads,
+                blocks => blocks(),
+                lists => lists,
+                edits => edits,
+            },
+        )
+        .into_response());
+    }
     if !resource.creatable() {
         laravel::abort!(404);
     }
@@ -427,6 +513,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
             resource => About::of(&slug, &*resource),
             editor => editor_for(&fields),
             unfiltered => unfiltered(&request, &fields).await?,
+            library => library_for(&request, &fields).await?,
             fields => fields,
             values => values,
             id => None::<String>,
@@ -478,7 +565,7 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
 /// `GET {admin}/{resource}/{id}/edit`: the screen that edits a record.
 pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
-    authorize(&request, resource.capability(Action::Edit)).await?;
+    let access = authorize(&request, resource.capability(Action::Edit)).await?;
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
     }
@@ -501,6 +588,8 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
             resource => About::of(&slug, &*resource),
             editor => editor_for(&fields),
             unfiltered => unfiltered(&request, &fields).await?,
+            library => library_for(&request, &fields).await?,
+            actions => row_actions(&*resource, &access).await?,
             fields => fields,
             values => values,
             id => Some(id),
@@ -578,6 +667,157 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     request.session()?.flash(NOTICE, Notice::success(updated));
 
     Ok(Redirect::to(form))
+}
+
+/// What the upload screen sends: one file at a time, in a field named `file`.
+#[derive(serde::Deserialize, Validate)]
+#[validate(anyone)]
+pub struct Sent {
+    file: Option<UploadedFile>,
+}
+
+/// What an upload is answered with: the row of the record it became, or what was wrong.
+#[derive(Serialize)]
+struct Taken {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<crate::resource::Row>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn answer(status: u16, taken: Taken) -> Response {
+    laravel::http::Json(taken).into_response().with_status(status)
+}
+
+fn refused(status: u16, message: impl Into<String>) -> Response {
+    answer(
+        status,
+        Taken {
+            row: None,
+            error: Some(message.into()),
+        },
+    )
+}
+
+/// The resource an upload's address names: the part between the admin's root and `/upload`.
+fn uploads_to(path: &str) -> Option<&str> {
+    let root = settings().root();
+    let slug = path
+        .strip_prefix(root.as_str())?
+        .strip_prefix('/')?
+        .strip_suffix("/upload")?;
+
+    (!slug.is_empty() && !slug.contains('/')).then_some(slug)
+}
+
+/// Lets an upload's body be read only for someone who may add to the resource it is sent to.
+///
+/// The framework reads a request's body, files included, before the route's handler is
+/// called, and an upload's body is the largest a site takes. So who is asking is settled
+/// here, in front of the handler: a person without the capability, and an address that names
+/// no resource that takes uploads, are refused with nothing of the body read.
+pub(crate) struct MayUpload;
+
+impl Middleware for MayUpload {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let Some(slug) = uploads_to(request.path()).map(str::to_owned) else {
+            laravel::abort!(404);
+        };
+        let resource = resource(&request, &slug).await?;
+        authorize(&request, resource.capability(Action::Create)).await?;
+        if resource.uploads().is_none() {
+            laravel::abort!(404);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// Refuses an upload that says neither that it comes from one of this site's own pages nor
+/// carries the session's token in a header, before anything of its body is read.
+///
+/// The framework's own check looks for the token in a form's fields when no header carries
+/// it, and to do that it reads the whole body: the files of a stranger's upload would be
+/// written to this machine's temporary folder, up to the route's limit, before the request is
+/// refused. The admin's own pages send the token in a header, and so must whatever else
+/// uploads here.
+pub(crate) struct UploadsSayWhoSent;
+
+impl Middleware for UploadsSayWhoSent {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let reads = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
+        );
+        if !reads && uploads_to(request.path()).is_some() {
+            let said = request.header("sec-fetch-site") == Some("same-origin")
+                || ["x-csrf-token", "x-xsrf-token"]
+                    .iter()
+                    .any(|name| request.header(*name).is_some_and(|token| !token.is_empty()));
+            if !said {
+                return Ok(refused(
+                    403,
+                    "This upload doesn't say where it comes from. Reload the page and try again.",
+                ));
+            }
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// `POST {admin}/{resource}/upload`: takes one file, and answers as JSON with the row of the
+/// record it became or with what was wrong. [`MayUpload`] has already let the person in.
+pub async fn upload(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
+    let resource = resource(&request, &slug).await?;
+    authorize(&request, resource.capability(Action::Create)).await?;
+    let Some(uploads) = resource.uploads() else {
+        laravel::abort!(404);
+    };
+    if confirm::needed(&*resource, &request, &settings().url(&format!("{slug}/new")))?.is_some() {
+        return Ok(refused(
+            403,
+            "Type your password again first: reload the page and you are asked for it.",
+        ));
+    }
+    let file = match request.validate::<Sent>().await {
+        Ok(Sent { file: Some(file) }) => file,
+        _ => return Ok(refused(422, "No file was sent.")),
+    };
+    // The route reads room for the form around the file, so the file itself is measured here.
+    if file.size() > uploads.max_bytes {
+        return Ok(refused(
+            413,
+            format!(
+                "{} is larger than the largest file taken here.",
+                shown_name(file.client_name())
+            ),
+        ));
+    }
+    Ok(match contained(resource.upload(&request, &file).await)? {
+        Ok(Ok(row)) => answer(
+            201,
+            Taken {
+                row: Some(row),
+                error: None,
+            },
+        ),
+        Ok(Err(invalid)) | Err(invalid) => {
+            let said = invalid.0.get(FORM).or_else(|| invalid.0.values().next()).cloned();
+            refused(422, said.unwrap_or_else(|| "That file can't be taken.".to_owned()))
+        }
+    })
+}
+
+/// A file's name as a message may say it: short, and with nothing in it that isn't printed.
+fn shown_name(name: &str) -> String {
+    let plain: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+
+    if plain.is_empty() {
+        "That file".to_owned()
+    } else {
+        plain
+    }
 }
 
 #[cfg(test)]

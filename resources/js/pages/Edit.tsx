@@ -1,8 +1,8 @@
-import { Head, useForm, usePage } from '@inertiajs/react';
-import { FormField as Row, FormTable, Notice, SubmitButton } from '../kit';
+import { Head, router, useForm, usePage } from '@inertiajs/react';
+import { Block, FormField as Row, FormTable, Notice, SubmitButton } from '../kit';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdminNotice } from '../layout';
-import type { FormField, SharedProps } from '../types';
+import type { FormField, Library, ListResource, SharedProps } from '../types';
 
 interface Props {
     resource: { slug: string; label: string; noun: [string, string] };
@@ -19,6 +19,10 @@ interface Props {
     editor?: string | null;
     /** Whether this person saves the HTML they write as they wrote it. Anyone else's is filtered. */
     unfiltered?: boolean;
+    /** The admin's library of files, when a field of this form can use it. */
+    library?: Library | null;
+    /** What this person may do to the record itself, beside saving it: delete it, say. */
+    actions?: ListResource['bulk_actions'];
 }
 
 interface ControlProps {
@@ -42,6 +46,7 @@ interface EditorFile {
             describedBy?: string;
             filtered: boolean;
             writing?: { start: number; end: number };
+            media?: () => Promise<unknown>;
             onChange(html: string): void;
         },
     ): { invalid(invalid: boolean): void; destroy(): void };
@@ -59,7 +64,8 @@ function RichText({
     onChange,
     src,
     filtered,
-}: ControlProps & { src: string | null; filtered: boolean }) {
+    library,
+}: ControlProps & { src: string | null; filtered: boolean; library: Library | null }) {
     const host = useRef<HTMLDivElement>(null);
     const mounted = useRef<ReturnType<EditorFile['mount']> | null>(null);
     const [ready, setReady] = useState(false);
@@ -90,6 +96,13 @@ function RichText({
                     describedBy,
                     filtered,
                     writing,
+                    // "Add Media": the chooser is a file of its own, fetched when the button is first pressed.
+                    media: library?.pick
+                        ? () =>
+                              (import(/* @vite-ignore */ library.src) as Promise<{ pick(options: object): Promise<unknown> }>).then(
+                                  (file) => file.pick({ pick: library.pick, uploads: library.uploads ?? null }),
+                              )
+                        : undefined,
                     onChange: (html) => latest.current.onChange(html),
                 });
                 setReady(true);
@@ -212,7 +225,7 @@ export default function Edit(props: Props) {
 }
 
 /** WordPress's form table, one row for each field. */
-function EditForm({ resource, fields, values, id, seen, action, editor, unfiltered }: Props) {
+function EditForm({ resource, fields, values, id, seen, action, editor, unfiltered, library, actions }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -267,7 +280,21 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
             props,
             control:
                 field.type === 'richtext' ? (
-                    <RichText {...props} src={editor ?? null} filtered={!unfiltered} />
+                    <RichText {...props} src={editor ?? null} filtered={!unfiltered} library={library ?? null} />
+                ) : field.type === 'attachment' && library ? (
+                    <Block
+                        src={library.src}
+                        draw="field"
+                        options={{
+                            id: `field-${field.key}`,
+                            label: field.label,
+                            value: props.value,
+                            shown: field.attachment ?? null,
+                            disabled: field.disabled,
+                            library,
+                            onChange: props.onChange,
+                        }}
+                    />
                 ) : (
                     <Control {...props} />
                 ),
@@ -280,6 +307,23 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
     };
     const save = id === null ? title : `Update ${singular}`;
     const heading = fields.find((field) => field.place === 'title');
+    // What may be done to the record itself, as links beside the button that saves: "Delete permanently".
+    const beside =
+        id === null
+            ? null
+            : (actions ?? []).map((offered) => (
+                  <button
+                      key={offered.key}
+                      type="button"
+                      className="button-link button-link-delete submitdelete"
+                      onClick={() => {
+                          if (offered.confirm && !window.confirm(offered.confirm)) return;
+                          router.post(`${base}/bulk`, { action: offered.key, ids: [id] });
+                      }}
+                  >
+                      {offered.label}
+                  </button>
+              ));
 
     return (
         <div className="wrap">
@@ -304,6 +348,7 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
                         heading={heading}
                         part={part}
                         save={save}
+                        beside={beside}
                         saving={form.processing}
                         stored={id === null ? null : values}
                         press={(values) => {
@@ -330,6 +375,7 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
                             })}
                         </FormTable>
                         <SubmitButton disabled={form.processing}>{save}</SubmitButton>
+                        {beside}
                     </>
                 )}
             </form>
@@ -373,6 +419,7 @@ function PostScreen({
     heading,
     part,
     save,
+    beside,
     saving,
     stored,
     press,
@@ -381,6 +428,8 @@ function PostScreen({
     heading: FormField;
     part(field: FormField): Part;
     save: string;
+    /** What may be done to the record itself, shown beside the button that saves. */
+    beside: ReactNode;
     saving: boolean;
     /** The record's values as the form was drawn, or null when one is being added. */
     stored: Record<string, string> | null;
@@ -388,8 +437,10 @@ function PostScreen({
     press(values: Record<string, string>): void;
 }) {
     const under = fields.filter((field) => field.place === 'under');
-    const editors = fields.filter((field) => field.place === 'row' && field.type === 'richtext');
-    const boxes = fields.filter((field) => field.place === 'row' && field.type !== 'richtext');
+    // The editor and a file's own preview stand under the title without a box round them.
+    const bare = (field: FormField) => field.type === 'richtext' || (field.type === 'attachment' && field.disabled);
+    const editors = fields.filter((field) => field.place === 'row' && bare(field));
+    const boxes = fields.filter((field) => field.place === 'row' && !bare(field));
     // The boxes at the side, in the order their first fields come.
     const sides: [string, FormField[]][] = [];
     for (const field of fields.filter((field) => field.place === 'side')) {
@@ -494,6 +545,7 @@ function PostScreen({
                                     </div>
                                     {index === 0 && (
                                         <div id="major-publishing-actions">
+                                            {beside && <div id="delete-action">{beside}</div>}
                                             <div id="publishing-action">
                                                 <button
                                                     type="submit"

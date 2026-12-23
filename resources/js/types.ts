@@ -29,7 +29,7 @@ export interface ListResource {
     noun: [string, string];
     columns: { key: string; label: string; sortable: boolean; numeric: boolean }[];
     searchable: boolean;
-    bulk_actions: { key: string; label: string; confirm: string | null }[];
+    bulk_actions: { key: string; label: string; confirm: string | null; row: boolean }[];
     /** Whether the list has an "Add" button and each row an edit screen. */
     creatable: boolean;
     editable: boolean;
@@ -37,13 +37,46 @@ export interface ListResource {
     views: { key: string; label: string; count: number | null }[];
     /** The drop-downs that narrow the list: what each shows while nothing is chosen, and its choices. */
     filters: { key: string; label: string; options: [string, string][] }[];
+    /** Whether the list can be shown as a grid of tiles. */
+    grid?: boolean;
+    /** Whether records are added by uploading files. */
+    uploads?: boolean;
+}
+
+/** A file a record stands for: what a tile shows and a chooser hands back. */
+export interface Attachment {
+    url: string;
+    name: string;
+    title: string;
+    mime: string;
+    alt: string;
+    picture: boolean;
+    width: number | null;
+    height: number | null;
+    sizes: { name: string; label: string; url: string; width: number; height: number }[];
+}
+
+/** What a resource's upload screen takes. */
+export interface Uploads {
+    max_bytes: number;
+    accept: string[];
+}
+
+/** The admin's library of files, as a form may use it. */
+export interface Library {
+    /** Where the chooser and the attachment field's own drawing are fetched from. */
+    src: string;
+    /** The library's address inside the admin, when this person may choose from it. */
+    pick?: string;
+    /** What the library takes, when this person may add to it. */
+    uploads?: Uploads;
 }
 
 /** One field of a resource's add and edit screens. */
 export interface FormField {
     key: string;
     label: string;
-    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'checkbox' | 'datetime' | 'richtext';
+    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'checkbox' | 'datetime' | 'richtext' | 'attachment';
     /** A select's choices, as value and label. */
     options?: [string, string][];
     required: boolean;
@@ -57,6 +90,8 @@ export interface FormField {
     group: string | null;
     /** Set on the field that is the status of what the screen saves: which of its values mean what. */
     status: { draft: string; pending: string; published: string } | null;
+    /** The file an attachment field shows. */
+    attachment?: Attachment;
 }
 
 export interface ListRow {
@@ -65,6 +100,8 @@ export interface ListRow {
     cells: Record<string, string>;
     /** Not this person's to open: the row has no way into an edit screen. */
     locked?: boolean;
+    /** The file the row stands for. */
+    file?: Attachment;
 }
 
 /** How a list is shown now: the search, the sort, the view and the page. */
@@ -78,6 +115,8 @@ export interface ListShown {
     page: number;
     pages: number;
     total: number;
+    /** How a list that has a grid is shown now. */
+    mode?: 'grid' | 'list';
 }
 
 export type SharedProps = { admin: AdminShared; errors: Record<string, string> };

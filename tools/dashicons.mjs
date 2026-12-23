@@ -30,6 +30,8 @@ const ICONS = {
     indent: 'editor-indent',
     undo: 'undo',
     redo: 'redo',
+    // The "Add Media" button above the editor.
+    'wp-media': 'admin-media',
 };
 
 const sprite = readFileSync(process.argv[2], 'utf8');

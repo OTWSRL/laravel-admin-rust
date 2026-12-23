@@ -35,7 +35,9 @@ use laravel::config::session::{Driver, Session};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
+use laravel::http::middleware::{LimitUploads, Timeout};
 use laravel::http::{IntoMiddleware, MiddlewareGroup};
+use laravel::time::ToSpan;
 use spatie_permission::Role;
 
 pub use access::{Access, authorize};
@@ -46,8 +48,8 @@ pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
-    Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE, Notice, Place,
-    PostStatus, Resource, Row, Sort, Values, View, fingerprint, seen, shown,
+    Action, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE,
+    Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values, View, fingerprint, seen, shown,
 };
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
 
@@ -147,6 +149,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         }
         let stack = http::stack::<U>(&self.middleware);
         let pages = app.admin().pages();
+        let largest = app.admin().largest_upload();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
         app.routing().routes(move |route| {
@@ -171,6 +174,15 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                     route.get("/{resource}", list::index);
                     route.post("/{resource}", form::create);
                     route.post("/{resource}/bulk", list::bulk);
+                    route.get("/{resource}/pick", list::pick);
+                    // An upload's body is read up to the largest file a resource takes, with
+                    // room for the form around it, and only for someone who may add there. It
+                    // may take longer to arrive than a page takes to answer.
+                    route
+                        .post("/{resource}/upload", form::upload)
+                        .middleware(LimitUploads::bytes(largest.room()))
+                        .middleware(Timeout::after(5.minutes()))
+                        .middleware(form::MayUpload);
                     route.get("/{resource}/new", form::new);
                     route.get("/{resource}/{id}/edit", form::edit);
                     route.put("/{resource}/{id}/edit", form::update);

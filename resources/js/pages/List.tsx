@@ -1,5 +1,5 @@
 import { Head, router, usePage } from '@inertiajs/react';
-import { Button, ListTable, TableNav, Views, type Column } from '../kit';
+import { Block, Button, ListTable, TableNav, Views, type Column } from '../kit';
 import type { FormEvent } from 'react';
 import { AdminNotice } from '../layout';
 import type { ListResource, ListRow, ListShown, SharedProps } from '../types';
@@ -8,6 +8,8 @@ interface Props {
     resource: ListResource;
     rows: ListRow[];
     shown: ListShown;
+    /** Where the grid's own file is fetched from, when the list is shown as one. */
+    blocks?: string | null;
 }
 
 /** The part of a list's address that says how it is shown. */
@@ -18,11 +20,14 @@ interface Address {
     orderby: string | null;
     order: 'asc' | 'desc' | null;
     paged: number;
+    /** `list`, where a list that has a grid is shown as a table. */
+    mode: string | null;
 }
 
 /** A list's query string, with WordPress's names and only what differs from a plain visit. */
-function queryOf({ view, filters, s, orderby, order, paged }: Address): string {
+function queryOf({ view, filters, s, orderby, order, paged, mode }: Address): string {
     const query = new URLSearchParams();
+    if (mode) query.set('mode', mode);
     if (view) query.set('view', view);
     for (const [key, value] of Object.entries(filters)) if (value) query.set(`filter[${key}]`, value);
     if (s) query.set('s', s);
@@ -50,7 +55,7 @@ function own(record: Record<string, string>, key: string): string | undefined {
 }
 
 /** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
-export default function List({ resource, rows, shown }: Props) {
+export default function List({ resource, rows, shown, blocks }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const base = `${root}/${resource.slug}`;
     const here: Address = {
@@ -60,6 +65,7 @@ export default function List({ resource, rows, shown }: Props) {
         orderby: shown.orderby,
         order: shown.order,
         paged: shown.page,
+        mode: shown.mode === 'list' ? 'list' : null,
     };
     const url = (change: Partial<Address>) => base + queryOf({ ...here, ...change });
     const [primary] = resource.columns;
@@ -82,8 +88,15 @@ export default function List({ resource, rows, shown }: Props) {
             render: (row) => {
                 const text = cell(row, column.key) || '—';
                 if (column !== primary) return text;
+                // A row that stands for a picture shows it small beside its title, as WordPress's list does.
+                const small = row.file?.picture ? (row.file.sizes[0]?.url ?? row.file.url) : null;
                 return (
-                    <strong>
+                    <strong className={small ? 'has-media-icon' : undefined}>
+                        {small && /^(https?:)?\//.test(small) && (
+                            <span className="media-icon image-icon">
+                                <img src={small} alt="" width={60} height={60} loading="lazy" />
+                            </span>
+                        )}
                         {resource.editable && !row.locked ? (
                             <a className="row-title" href={editUrl(row)} aria-label={`Edit ${text}`}>
                                 {text}
@@ -115,6 +128,12 @@ export default function List({ resource, rows, shown }: Props) {
         router.post(`${base}/bulk${queryOf(here)}`, { action, ids }, { preserveScroll: true, onFinish: () => form.reset() });
     };
 
+    /** Runs one of the actions offered for a row alone on that row. */
+    const runOn = (row: ListRow, action: ListResource['bulk_actions'][number]) => {
+        if (action.confirm && !window.confirm(action.confirm)) return;
+        router.post(`${base}/bulk${queryOf(here)}`, { action: action.key, ids: [row.id] }, { preserveScroll: true });
+    };
+
     /** The drop-downs narrow the list as they stand when "Filter" is pressed, from its first page. */
     const filter = (form: HTMLFormElement) => {
         const data = new FormData(form);
@@ -136,6 +155,20 @@ export default function List({ resource, rows, shown }: Props) {
                 <a className="page-title-action" href={`${base}/new`}>
                     Add {singular}
                 </a>
+            )}
+            {resource.grid && (
+                <span className="view-switch">
+                    {(['list', 'grid'] as const).map((mode) => (
+                        <a
+                            key={mode}
+                            href={url({ mode: mode === 'list' ? 'list' : null, paged: 1 })}
+                            className={`view-${mode}${shown.mode === mode ? ' current' : ''}`}
+                            aria-current={shown.mode === mode ? 'page' : undefined}
+                        >
+                            <span className="screen-reader-text">{mode === 'list' ? 'List view' : 'Grid view'}</span>
+                        </a>
+                    ))}
+                </span>
             )}
             {shown.s && (
                 <span className="subtitle">
@@ -216,20 +249,45 @@ export default function List({ resource, rows, shown }: Props) {
                         </Button>
                     )}
                 </TableNav>
+                {blocks && shown.mode === 'grid' ? (
+                    <Block
+                        // Drawn again whenever the page of rows is another.
+                        key={rows.map((row) => row.id).join(' ')}
+                        src={blocks}
+                        draw="grid"
+                        options={{
+                            rows,
+                            base,
+                            editable: resource.editable,
+                            select: hasBulk ? 'ids' : null,
+                            empty: `No ${resource.noun[1]} found.`,
+                        }}
+                    />
+                ) : (
                 <ListTable
                     caption={resource.label}
                     columns={columns}
                     rows={rows}
                     rowKey={(row) => row.id}
-                    rowActions={(row) =>
-                        resource.editable && !row.locked
+                    rowActions={(row) => [
+                        ...(resource.editable && !row.locked
                             ? [
                                   <a key="edit" href={editUrl(row)}>
                                       Edit
                                   </a>,
                               ]
-                            : []
-                    }
+                            : []),
+                        ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row)).map((action) => (
+                            <button
+                                key={action.key}
+                                type="button"
+                                className="button-link button-link-delete"
+                                onClick={() => runOn(row, action)}
+                            >
+                                {action.label}
+                            </button>
+                        )),
+                    ]}
                     select={
                         hasBulk
                             ? {
@@ -241,6 +299,7 @@ export default function List({ resource, rows, shown }: Props) {
                     }
                     empty={`No ${resource.noun[1]} found.`}
                 />
+                )}
                 <TableNav {...nav} pageUrl={pageUrl} />
             </form>
         </div>

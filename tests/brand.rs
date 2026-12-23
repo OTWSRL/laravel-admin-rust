@@ -65,7 +65,7 @@ fn dist_holds_what_the_frontend_builds_and_the_brands_pictures_and_nothing_else(
     // A picture left in dist/ from another brand would be served to whoever asks for it by name,
     // and would say whose the admin was before.
     let pictures = folder().join("public");
-    let mut expected = vec!["app.js".to_owned(), "editor.js".to_owned(), "style.css".to_owned()];
+    let mut expected: Vec<String> = ["app.js", "editor.js", "media.js", "style.css"].map(str::to_owned).to_vec();
     if pictures.is_dir() {
         for entry in fs::read_dir(&pictures).expect("brand/public") {
             expected.push(entry.expect("a picture").file_name().to_string_lossy().into_owned());

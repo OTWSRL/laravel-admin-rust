@@ -7,3 +7,4 @@ export { Notice } from './notice';
 export { FormField, FormTable, SubmitButton } from './forms';
 export { AdminIcon, type AdminIconSource } from './icon';
 export { ListTable, TableNav, Views, type Column } from './list-table';
+export { Block } from './block';
