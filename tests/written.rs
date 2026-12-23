@@ -644,7 +644,7 @@ async fn a_column_that_keeps_another_character_is_caught() -> laravel::Result<()
 }
 
 /// A connection in `utf8mb3` can't carry a character of four bytes: outside strict mode the
-/// server stores the text up to it.
+/// server stores something else in its place, or the text up to it.
 #[laravel::test]
 async fn a_connection_that_cannot_carry_a_character_is_caught() -> laravel::Result<()> {
     if !can_shorten() {
@@ -657,9 +657,9 @@ async fn a_connection_that_cannot_carry_a_character_is_caught() -> laravel::Resu
 
         let text = "<p><a href=\"/x\" title=\"more \u{1f600} here\">on</a></p>";
         let answer = add(&app, &devs, text, "").await;
-        // MariaDB 11.4 stores the text up to the emoji, and the look catches it. MySQL 8.4 refuses
-        // the statement itself where the table is in `utf8mb4` (it stores it cut where the
-        // database is in `utf8mb3` too). Either way nothing of it is kept.
+        // MariaDB 11.4 stores a `?` for each byte of the emoji and says nothing, and the look
+        // catches it. MySQL 8.4 refuses the statement itself where the table is in `utf8mb4`.
+        // Either way nothing of it is kept.
         if answer.status().is_server_error() {
             assert_eq!(database().0, "mysql");
         } else {
