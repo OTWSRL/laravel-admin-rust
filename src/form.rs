@@ -163,9 +163,9 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
             Some(format!("Choose one of the options for {label}."))
         }
-        // A lookup's choices are one page of many, so its value isn't held to them: whether it
-        // is a choice of this person's is the resource's to say. It is held to what a choice's
-        // value can be, a line of plain text.
+        // A lookup's choices are one page of many, so its value isn't held to them here: whether
+        // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
+        // is held to what a choice's value can be, a line of plain text.
         FieldKind::Lookup(_) if has_control(value, &[]) || value.chars().any(|c| breaks_line(c) || reorders(c)) => {
             Some(format!("Choose one of the options for {label}."))
         }
@@ -288,6 +288,41 @@ pub(crate) fn clean(
     }
 
     if invalid.0.is_empty() { Ok(values) } else { Err(invalid) }
+}
+
+/// A lookup's value that its resource doesn't say is this person's to choose, as the form's
+/// problem with that field. A lookup's choices are one page of many, so the admin can't hold
+/// the value to them: the resource is asked, for each lookup that is read and holds something.
+///
+/// `stored` is the record an edit form was drawn from. A value sent back exactly as the record
+/// holds it is not asked about: nothing would change, and a rule on what may be chosen is for
+/// what is chosen.
+async fn not_a_choice(
+    resource: &dyn AnyResource,
+    request: &Request,
+    id: Option<&str>,
+    fields: &[Field],
+    values: &Values,
+    stored: Option<&Values>,
+) -> laravel::Result<Option<Invalid>> {
+    let mut invalid = Invalid::default();
+    for field in fields {
+        if field.disabled || !matches!(field.kind, FieldKind::Lookup(_)) {
+            continue;
+        }
+        let Some(value) = values.get(&field.key).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if stored.and_then(|stored| stored.get(&field.key)) == Some(value) {
+            continue;
+        }
+        if !resource.allows_choice(request, id, &field.key, value).await? {
+            // The words a value of the wrong shape gets: the answer doesn't say which it was.
+            invalid = invalid.and(&field.key, format!("Choose one of the options for {}.", field.label));
+        }
+    }
+
+    Ok((!invalid.0.is_empty()).then_some(invalid))
 }
 
 /// What the form screen knows about its resource.
@@ -464,6 +499,9 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
+    if let Some(invalid) = not_a_choice(&*resource, &request, None, &fields, &values, None).await? {
+        return Ok(refuse(form, &invalid));
+    }
     let id = match contained(resource.create(&request, &values).await)? {
         Ok(Ok(id)) => id,
         Ok(Err(invalid)) | Err(invalid) => return Ok(refuse(form, &invalid)),
@@ -573,6 +611,9 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         Ok(values) => values,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
+    if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
+        return Ok(refuse(form, &invalid));
+    }
     // Handed on, for a resource that looks again once it holds its own lock.
     if let Some(seen) = seen {
         request.extensions_mut().insert(Seen(seen));

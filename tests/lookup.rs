@@ -1,5 +1,6 @@
 //! A field that chooses one of many by searching: the form is sent one page of choices, a
-//! search asks the form again, and the value that comes back is the resource's to check.
+//! search asks the form again, and the resource is asked whether the value that comes back is
+//! a choice.
 
 mod common;
 
@@ -25,10 +26,12 @@ fn person(number: usize) -> String {
     }
 }
 
-/// What the resource was last handed by a search, and what it was last asked to save.
+/// What the resource was handed by each search, each value it was asked about as a choice
+/// (with the record's id, on an edit), and what it was asked to save.
 #[derive(Default)]
 struct Heard {
     typed: Vec<Option<String>>,
+    asked: Vec<(Option<String>, String, String)>,
     saved: Vec<Values>,
 }
 
@@ -97,16 +100,20 @@ impl Resource for Tasks {
             .cloned())
     }
 
-    /// The admin doesn't hold a lookup's value to the choices it sent, so the resource does.
+    /// The admin doesn't hold a lookup's value to the choices it sent: it asks here.
+    async fn allows_choice(&self, _: &Request, id: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
+        let mut heard = self.0.lock().unwrap();
+        heard
+            .asked
+            .push((id.map(str::to_owned), key.to_owned(), value.to_owned()));
+
+        Ok(key == "owner" && (1..=PEOPLE).any(|number| number.to_string() == value))
+    }
+
+    /// And so `create` and `update` store what they are handed.
     async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
         let mut heard = self.0.lock().unwrap();
         heard.saved.push(values.clone());
-        let known = values["owner"]
-            .parse::<usize>()
-            .is_ok_and(|owner| (1..=PEOPLE).contains(&owner));
-        if !known {
-            return Ok(Err(Invalid::field("owner", "Choose an owner from the list.")));
-        }
 
         Ok(Ok((heard.saved.len() - 1).to_string()))
     }
@@ -117,6 +124,72 @@ impl Resource for Tasks {
             return Ok(None);
         };
         *task = values.clone();
+
+        Ok(Some(Ok(())))
+    }
+}
+
+/// Things, as a package's author writes them when the one sentence about a lookup's value was
+/// not read: a lookup among its fields, and a `create` and an `update` that store what they
+/// are handed. Nothing says which values are choices.
+#[derive(Default, Clone)]
+struct Things(Arc<Mutex<Vec<Values>>>);
+
+impl Resource for Things {
+    fn slug(&self) -> &str {
+        "things"
+    }
+
+    fn label(&self) -> &str {
+        "Things"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "list_users"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![
+            Field::text("title", "Title").required(),
+            Field::lookup("owner", "Owner", [("1", "Person 001"), ("2", "Person 002")]),
+        ])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        let things = self.0.lock().unwrap();
+
+        Ok(id.parse::<usize>().ok().and_then(|index| things.get(index)).cloned())
+    }
+
+    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let mut things = self.0.lock().unwrap();
+        things.push(values.clone());
+
+        Ok(Ok((things.len() - 1).to_string()))
+    }
+
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        let mut things = self.0.lock().unwrap();
+        let Some(thing) = id.parse::<usize>().ok().and_then(|index| things.get_mut(index)) else {
+            return Ok(None);
+        };
+        *thing = values.clone();
 
         Ok(Some(Ok(())))
     }
@@ -300,7 +373,7 @@ async fn a_choices_name_reaches_the_page_as_text(app: Application) -> laravel::R
 }
 
 #[laravel::test]
-async fn a_lookups_value_is_the_resources_to_check_and_the_admin_holds_it_to_a_plain_line() -> laravel::Result<()> {
+async fn a_lookups_value_is_a_plain_line_that_the_resource_says_is_a_choice() -> laravel::Result<()> {
     let (app, tasks) = with_tasks();
     app.scope(async || {
         let session = sign_in(&app).await?;
@@ -322,11 +395,20 @@ async fn a_lookups_value_is_the_resources_to_check_and_the_admin_holds_it_to_a_p
         // A disabled lookup is shown and never read.
         assert_eq!(tasks.0.lock().unwrap().saved[0]["reviewer"], "");
 
-        // And so the resource is asked about a value that names nobody, and says so.
-        let unknown = add("999999".to_owned()).await;
-        unknown.assert_redirect_to("/admin/tasks/new");
-        assert_eq!(problems(&app, &unknown).await, ["owner"]);
-        assert_eq!(saved(&tasks), 2, "the resource was not asked");
+        // The resource was asked about the one lookup that is read, and about nothing else.
+        let asked = |tasks: &Tasks| tasks.0.lock().unwrap().asked.clone();
+        assert_eq!(asked(&tasks), [(None, "owner".to_owned(), "250".to_owned())]);
+
+        // A value that names nobody, and each spelling of one that does which is not its own:
+        // the resource says no, the form goes back with the field's problem, nothing is stored.
+        for unknown in ["999999", "0", "07", "+7", "７", "7.0", "Person 007"] {
+            let answer = add(unknown.to_owned()).await;
+            answer.assert_redirect_to("/admin/tasks/new");
+            assert_eq!(problems(&app, &answer).await, ["owner"], "{unknown}");
+            assert_eq!(saved(&tasks), 1, "{unknown} was stored");
+            assert_eq!(asked(&tasks).last().unwrap().2, unknown);
+        }
+        let questions = asked(&tasks).len();
 
         // What the admin does hold it to: a line of plain text, no longer than the field takes.
         for refused in [
@@ -344,8 +426,32 @@ async fn a_lookups_value_is_the_resources_to_check_and_the_admin_holds_it_to_a_p
             let answer = add(refused.clone()).await;
             answer.assert_redirect_to("/admin/tasks/new");
             assert_eq!(problems(&app, &answer).await, ["owner"], "{refused:?}");
-            assert_eq!(saved(&tasks), 2, "{refused:?} reached the resource");
+            assert_eq!(saved(&tasks), 1, "{refused:?} reached the resource");
+            assert_eq!(asked(&tasks).len(), questions, "{refused:?} was asked about");
         }
+
+        // On an edit the question carries the record's id. A value sent back as the record
+        // holds it is not asked about; a changed one is, and a no stores nothing.
+        let edit = |owner: &'static str| {
+            app.put("/admin/tasks/0/edit")
+                .with_cookies_from(&session)
+                .form([("values[title]", "A task, renamed"), ("values[owner]", owner)])
+        };
+        edit("250").await.assert_redirect_to("/admin/tasks/0/edit");
+        assert_eq!(tasks.0.lock().unwrap().saved[0]["title"], "A task, renamed");
+        assert_eq!(asked(&tasks).len(), questions, "an unchanged choice was asked about");
+        edit("12").await.assert_redirect_to("/admin/tasks/0/edit");
+        assert_eq!(
+            asked(&tasks).last().unwrap(),
+            &(Some("0".to_owned()), "owner".to_owned(), "12".to_owned())
+        );
+        assert_eq!(tasks.0.lock().unwrap().saved[0]["owner"], "12");
+        edit("999999").await.assert_redirect_to("/admin/tasks/0/edit");
+        assert_eq!(
+            tasks.0.lock().unwrap().saved[0]["owner"],
+            "12",
+            "a value that is no choice was stored"
+        );
 
         Ok::<_, laravel::Error>(())
     })
@@ -437,6 +543,62 @@ async fn a_search_is_answered_only_to_someone_who_may_open_the_form() -> laravel
         );
         assert!(!refused.text().contains("Person 0"), "{}", refused.text());
         assert_eq!(asked(&tasks), before, "the resource was asked for choices");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_resource_that_does_not_say_which_values_are_choices_stores_none() -> laravel::Result<()> {
+    let things = Things::default();
+    let registered = things.clone();
+    let app = bare()
+        .with_services(move |app| {
+            app.admin().resource(registered.clone());
+        })
+        .create();
+    app.scope(async || {
+        let session = sign_in(&app).await?;
+        let stored = || things.0.lock().unwrap().clone();
+
+        // With no owner chosen the thing is added: nothing was asked for.
+        app.post("/admin/things")
+            .with_cookies_from(&session)
+            .form([("values[title]", "A thing"), ("values[owner]", "")])
+            .await
+            .assert_redirect_to("/admin/things");
+        assert_eq!(stored().len(), 1);
+
+        // A value nobody was offered, markup, and a value the form did offer: each is refused
+        // as no choice, on the add form and on the edit form, and the resource stores nothing.
+        for owner in [
+            "n9999",
+            "no such choice at all",
+            "<script>window.__hit(9)</script>",
+            "'; drop table x; --",
+            "1",
+        ] {
+            let added = app
+                .post("/admin/things")
+                .with_cookies_from(&session)
+                .form([("values[title]", "Another"), ("values[owner]", owner)])
+                .await;
+            added.assert_redirect_to("/admin/things/new");
+            let page = inertia(&app, &added, "/admin/things/new").await;
+            assert_eq!(
+                page["props"]["errors"]["owner"], "Choose one of the options for Owner.",
+                "{owner}"
+            );
+            let saved = app
+                .put("/admin/things/0/edit")
+                .with_cookies_from(&session)
+                .form([("values[title]", "A thing"), ("values[owner]", owner)])
+                .await;
+            saved.assert_redirect_to("/admin/things/0/edit");
+            assert_eq!(stored().len(), 1, "{owner}");
+            assert_eq!(stored()[0]["owner"], "", "{owner}");
+        }
 
         Ok::<_, laravel::Error>(())
     })

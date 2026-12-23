@@ -917,7 +917,7 @@ it is, the address in the browser doesn't change, and the choice made so far sta
 for next.
 
 ```rust
-use otwdesign_admin::{searched, Field, Invalid};
+use otwdesign_admin::{searched, Field};
 
 async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
     // One bounded query: the record's own owner first, then up to a hundred people this person
@@ -927,12 +927,10 @@ async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<V
     Ok(vec![Field::lookup("owner", "Owner", people).required()])
 }
 
-async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
-    // The value is whatever the browser sent. Look it up, as this person, before it is stored.
-    if !self.may_choose(request, &values["owner"]).await? {
-        return Ok(Some(Err(Invalid::field("owner", "Choose an owner from the list."))));
-    }
-    ..
+async fn allows_choice(&self, request: &Request, id: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
+    // The value is whatever the browser sent. One query by key: is it someone this person
+    // would have been offered? The same condition `people_for` searches under.
+    Ok(key == "owner" && self.is_offered(request, id, value).await?)
 }
 ```
 
@@ -943,10 +941,14 @@ Two things are the resource's to do, because the admin can't do them:
   The record's current choice has to be among the choices, first, or the form can't show it by its name.
 - **The value that comes back is not held to the choices that were sent.** They were one page of many, and the
   form may have searched since. The admin holds a lookup's value to a line of plain text within the field's
-  length (255 characters unless `.max(..)` says otherwise): no control character, no line break, nothing that
-  changes the direction text is read in. Whether it is a choice at all, and one this person may make, is asked
-  by `create` and `update`, which answer `Invalid::field` when it isn't. A resource that leaves this out stores
-  whatever was sent.
+  length (255 characters unless `.max(..)` says otherwise), and then asks the resource whether it is a choice,
+  and one this person may make: `allows_choice`, before `create` and before `update`, for every lookup that is
+  read and holds a value. **Its answer is no until the resource writes it**, and a no sends the form back with
+  "Choose one of the options for …" and stores nothing. So a resource that gives a lookup and leaves the
+  question unanswered can store no choice at all, which its author sees the first time the form is saved; it
+  can't store what was never offered. Answer from what `fields` would offer that person, by the value as it is
+  spelled: `07` is not `7`. On an edit form a value sent back exactly as `find` gave it is not asked about,
+  because nothing would change: a record may hold a choice its editor wouldn't be offered today, and keeps it.
 
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.

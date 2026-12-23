@@ -469,9 +469,9 @@ impl Field {
     ///   given their request: offer only what that person may be shown, by value and by label.
     /// - **The value that comes back is not held to the choices that were sent**: they were one
     ///   page of many, and the form may have searched since. The admin holds it to a line of
-    ///   plain text within [`max`](Self::max) characters, 255 unless set, and nothing more.
-    ///   [`create`](Resource::create) and [`update`](Resource::update) must look the value up,
-    ///   as this person, and answer [`Invalid::field`] when it isn't a choice of theirs.
+    ///   plain text within [`max`](Self::max) characters, 255 unless set, and then asks the
+    ///   resource, in [`allows_choice`](Resource::allows_choice), whether it is a choice of this
+    ///   person's. Until the resource answers that, every value is refused.
     pub fn lookup<V: Into<String>, L: Into<String>>(
         key: impl Into<String>,
         label: impl Into<String>,
@@ -887,6 +887,35 @@ pub trait Resource: Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// Whether `value` is a choice this person may make in the [lookup](Field::lookup) field
+    /// `key`: of the record `id` on an edit form, of a new record otherwise.
+    ///
+    /// A lookup's form is sent one page of choices, so the admin can't hold the value that
+    /// comes back to them as it holds a select's. It asks here instead, before
+    /// [`create`](Self::create) and before [`update`](Self::update), for every lookup that is
+    /// not disabled and holds a value, and a no goes back to the form as that field's error
+    /// with nothing stored. **The answer is no until the resource says otherwise**: a resource
+    /// that gives a lookup and leaves this out can store no choice at all, which shows the
+    /// first time its form is saved.
+    ///
+    /// Answer from what [`fields`](Self::fields) would offer this person: look the value up
+    /// with the same condition, as this request, by its exact value. `value` is a line of plain
+    /// text within the field's length and nothing more is known about it.
+    ///
+    /// It is not asked for a value an edit form sends back exactly as [`find`](Self::find)
+    /// gave it: nothing would change, and a record may hold a choice its editor wouldn't be
+    /// offered today.
+    fn allows_choice(
+        &self,
+        request: &Request,
+        id: Option<&str>,
+        key: &str,
+        value: &str,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let _ = (request, id, key, value);
+        async { Ok(false) }
+    }
+
     /// Adds a record from `values` and returns its id, or says which values it can't accept.
     fn create(
         &self,
@@ -933,6 +962,13 @@ pub(crate) trait AnyResource: Send + Sync {
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
+    fn allows_choice<'a>(
+        &'a self,
+        request: &'a Request,
+        id: Option<&'a str>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Pending<'a, bool>;
     fn create<'a>(&'a self, request: &'a Request, values: &'a Values) -> Pending<'a, Result<String, Invalid>>;
     fn update<'a>(
         &'a self,
@@ -1005,6 +1041,16 @@ impl<R: Resource> AnyResource for R {
 
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>> {
         Box::pin(Resource::find(self, request, id))
+    }
+
+    fn allows_choice<'a>(
+        &'a self,
+        request: &'a Request,
+        id: Option<&'a str>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(Resource::allows_choice(self, request, id, key, value))
     }
 
     fn create<'a>(&'a self, request: &'a Request, values: &'a Values) -> Pending<'a, Result<String, Invalid>> {

@@ -96,15 +96,6 @@ fn owners(typed: Option<&str>, current: Option<&str>) -> Vec<(String, String)> {
     own.chain(found).take(MAX_LOOKUP_OPTIONS).collect()
 }
 
-/// What is wrong with the owner a form sent, if anything. The admin passes on whatever value a
-/// lookup was sent, so the resource is what says whether it is one of the people.
-fn not_an_owner(values: &Values) -> Option<Invalid> {
-    let owner = values.get("owner").map(String::as_str).unwrap_or_default();
-    let known = owner.is_empty() || people().any(|(number, _)| number == owner);
-
-    (!known).then(|| Invalid::field("owner", "Choose an owner from the list."))
-}
-
 pub struct Notes;
 
 impl Resource for Notes {
@@ -206,10 +197,13 @@ impl Resource for Notes {
         Ok(Some(note.clone()))
     }
 
+    /// The admin sends one page of owners and can't hold what comes back to it, so it asks
+    /// here before it calls `create` or `update`: one of the people, by their own number.
+    async fn allows_choice(&self, _: &Request, _: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
+        Ok(key == "owner" && people().any(|(number, _)| number == value))
+    }
+
     async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        if let Some(invalid) = not_an_owner(values) {
-            return Ok(Err(invalid));
-        }
         let mut notes = NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         notes.push(values.clone());
 
@@ -222,9 +216,6 @@ impl Resource for Notes {
             return Ok(None);
         };
         refuse_kept(note)?;
-        if let Some(invalid) = not_an_owner(values) {
-            return Ok(Some(Err(invalid)));
-        }
         *note = values.clone();
 
         Ok(Some(Ok(())))
