@@ -761,8 +761,27 @@ A page that takes a file says how large on its route. Nothing under the admin's 
 form with a file in it otherwise (see "Forms with files" under "Security"):
 
 ```rust
-route.post("/reports/import", import).middleware(LimitUploads::megabytes(5));
+route
+    .post("/reports/import", import)
+    .middleware(LimitUploads::megabytes(5))
+    .middleware(MayImport);
+
+struct MayImport;
+
+impl Middleware for MayImport {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        otwdesign_admin::authorize(&request, "see_reports").await?;
+
+        Ok(next.run(request).await)
+    }
+}
 ```
+
+The route's limit is how much of such a form is taken from anyone who may enter the admin: the framework writes
+a form's files to the temporary folder while the form is read, and a handler is handed its request with the form
+already read, so a capability asked in the handler is asked after the files were written. Asked in a middleware
+on the route, as `MayImport` asks, it comes first: someone without it is answered `403` and nothing of theirs is
+written. A guest's is refused unread either way.
 
 A page that decides something an open session shouldn't can ask for the person's password again, as the Users
 screen does:

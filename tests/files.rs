@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use common::*;
 use laravel::http::client::Attachment;
 use laravel::http::middleware::LimitUploads;
+use laravel::http::{Middleware, Next, Response};
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -97,8 +98,29 @@ async fn taken(mut request: Request) -> laravel::Result<&'static str> {
     Ok("Taken.")
 }
 
-/// The usual host, with two pages of its own under the admin that a form is sent to: one that
-/// says nothing of files, and one whose route says how large a form with files it takes.
+/// A page that takes a file as the handler alone would write it: the form is read, files and
+/// all, before the first line that asks who is sending it.
+async fn imported(mut request: Request) -> laravel::Result<&'static str> {
+    otwdesign_admin::authorize(&request, "delete_accounts").await?;
+    request.load_input().await?;
+
+    Ok("Imported.")
+}
+
+/// The README's few lines for such a page: its capability is asked in front of the form.
+struct MayImport;
+
+impl Middleware for MayImport {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        otwdesign_admin::authorize(&request, "delete_accounts").await?;
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// The usual host, with pages of its own under the admin that a form is sent to: one that says
+/// nothing of files, one whose route says how large a form with files it takes, and two that
+/// take a file from whoever holds a capability, the second asking for it in front of the form.
 fn with_pages_of_its_own() -> Application {
     folder();
 
@@ -109,6 +131,13 @@ fn with_pages_of_its_own() -> Application {
                 route
                     .post("/reports/import", taken)
                     .middleware(LimitUploads::bytes(3 * MEGABYTE));
+                route
+                    .post("/reports/late", imported)
+                    .middleware(LimitUploads::bytes(3 * MEGABYTE));
+                route
+                    .post("/reports/sales", imported)
+                    .middleware(LimitUploads::bytes(3 * MEGABYTE))
+                    .middleware(MayImport);
             });
         })
         .create()
@@ -255,6 +284,52 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
     assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
     // The admin still works for the people it let in.
     app.get("/admin").with_cookies_from(&ada).await.assert_ok();
+
+    Ok(())
+}
+
+/// A route's own limit says how much of a form with files is taken from anyone who may enter
+/// the admin, whatever the page then asks of them: the files are written while the form is
+/// read, and a page reads its form before its own first line runs. A page for some people asks
+/// for its capability in front of the form, in a middleware on its route, as the README shows.
+#[laravel::test(app = with_pages_of_its_own)]
+async fn a_page_that_takes_a_file_asks_who_is_sending_it_before_the_form_is_read(
+    app: Application,
+) -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    account("Ada", true).await?;
+    account_as("Sue", "subscriber").await?;
+    let (ada, sue) = (enter(&app, "Ada").await, enter(&app, "Sue").await);
+
+    // Asked by the handler alone, the capability comes after the form: Sue is refused, and her
+    // two megabytes were in the temporary folder first.
+    let (answer, most) = send(&app, "POST", "/admin/reports/late", Some(&sue), 2 * MEGABYTE).await;
+    answer.assert_forbidden();
+    assert!(
+        most >= MEGABYTE as u64,
+        "{most} bytes were written before the page asked"
+    );
+    // Asked in front of the form, nothing of hers is written.
+    let (answer, most) = send(&app, "POST", "/admin/reports/sales", Some(&sue), 2 * MEGABYTE).await;
+    answer.assert_forbidden();
+    assert_eq!(most, 0, "a form from someone the page isn't for was written");
+    // Ada holds the capability: her file is taken, at both.
+    for path in ["/admin/reports/late", "/admin/reports/sales"] {
+        let (answer, most) = send(&app, "POST", path, Some(&ada), 2 * MEGABYTE).await;
+        answer.assert_ok();
+        assert_eq!(answer.text(), "Imported.");
+        assert!(most >= MEGABYTE as u64, "{path}: the watch saw {most} bytes");
+    }
+    // A guest's is refused unread at both, as everywhere under the admin.
+    for path in ["/admin/reports/late", "/admin/reports/sales"] {
+        let (answer, most) = send(&app, "POST", path, None, 2 * MEGABYTE).await;
+        assert!(
+            answer.status().is_client_error() || answer.status().is_redirection(),
+            "{path}"
+        );
+        assert_eq!(most, 0, "{path}: a guest's form was written");
+    }
+    assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
 
     Ok(())
 }
