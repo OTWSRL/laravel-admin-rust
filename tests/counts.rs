@@ -1,8 +1,10 @@
 //! Where the admin's counts are kept, as the settings say it: the tries at a password, and the
 //! lines it holds to a few a minute, live in the application's cache store. One that each
 //! process keeps for itself is said by the first request to the admin; one the settings call a
-//! store that keeps nothing switches the admin off, and that is said at every start. What a
-//! store does that the settings call a keeping one is asked of the store: tests/store.rs.
+//! store that keeps nothing switches the admin off, and that is said at every start; one kept by
+//! a driver of the application's own is said by name, since nobody can ask it whether every copy
+//! shares it. What a store does that the settings call a keeping one is asked of the store:
+//! tests/store.rs.
 //!
 //! One test, so that nothing else in this binary writes to the log it reads.
 

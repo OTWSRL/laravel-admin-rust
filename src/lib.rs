@@ -155,7 +155,8 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         if !settings.has_plain_path() {
             return;
         }
-        // One door for every stack: what the cache store answered is asked and kept once.
+        // One door for every stack: the cache store is asked by one asking at a time, and that it
+        // keeps is remembered in one place.
         let counts = counts(app.config());
         let off = !sessions_end(app.config()) || matches!(counts.kept, Kept::Nowhere);
         let door = http::Door::new(
