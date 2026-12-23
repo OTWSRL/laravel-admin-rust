@@ -706,6 +706,10 @@ fn refused(status: u16, message: impl Into<String>) -> Response {
 /// What an upload is told when it is longer than its resource takes, before any of it is read.
 const TOO_LARGE: &str = "This upload is larger than the largest file taken here.";
 
+/// What an upload is told at a screen that asks for the password again, when it was typed too
+/// long ago.
+const UNCONFIRMED: &str = "Type your password again first: reload the page and you are asked for it.";
+
 /// What an upload is told when there is no place for it among the uploads on their way.
 const BUSY: &str = "Too many uploads are on their way at the moment. Wait a moment and send this one again.";
 
@@ -736,6 +740,12 @@ impl Middleware for MayUpload {
         let Some(uploads) = resource.uploads() else {
             laravel::abort!(404);
         };
+        // A screen that asks for the password again takes no upload from someone who typed it
+        // too long ago: said here, in front of the body, and asked again by the handler, since
+        // the time may run out while the body arrives.
+        if confirm::needed(&*resource, &request, &settings().url(&format!("{slug}/new")))?.is_some() {
+            return Ok(refused(403, UNCONFIRMED));
+        }
         let room = Largest::room_for(uploads.max_bytes);
         // A length that is declared is believed when it is already too long. One that isn't
         // declared, or can't be read, is counted as the body is read.
@@ -883,10 +893,7 @@ pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request
         laravel::abort!(404);
     };
     if confirm::needed(&*resource, &request, &settings().url(&format!("{slug}/new")))?.is_some() {
-        return Ok(refused(
-            403,
-            "Type your password again first: reload the page and you are asked for it.",
-        ));
+        return Ok(refused(403, UNCONFIRMED));
     }
     let file = match request.validate::<Sent>().await {
         Ok(Sent { file: Some(file) }) => file,

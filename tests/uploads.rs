@@ -189,6 +189,8 @@ struct Shelf {
     slug: &'static str,
     capability: &'static str,
     largest: Option<u64>,
+    /// Whether the screen is one that asks for the password again.
+    confirms: bool,
     handed: Handed,
 }
 
@@ -211,6 +213,10 @@ impl Resource for Shelf {
 
     fn uploads(&self) -> Option<Uploads> {
         self.largest.map(Uploads::new)
+    }
+
+    fn confirms_password(&self) -> bool {
+        self.confirms
     }
 
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
@@ -266,6 +272,7 @@ fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
             for (name, label) in [
                 ("add_films", "Add films"),
                 ("add_stamps", "Add stamps"),
+                ("add_deeds", "Add deeds"),
                 ("write_papers", "Write papers"),
                 ("import_reports", "Import reports"),
             ] {
@@ -275,11 +282,14 @@ fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
                 slug,
                 capability,
                 largest,
+                confirms: slug == "deeds",
                 handed: handed.clone(),
             };
             admin.resource(shelf("films", "add_films", Some(FILM)));
             admin.resource(shelf("stamps", "add_stamps", Some(STAMP)));
             admin.resource(shelf("papers", "write_papers", None));
+            // A screen that takes uploads and asks for the password again.
+            admin.resource(shelf("deeds", "add_deeds", Some(FILM)));
             admin.routes(|route| {
                 // As the README writes it, line for line.
                 route
@@ -2027,4 +2037,132 @@ async fn the_number_of_places_is_a_whole_number_from_one_up_or_the_application_d
             .await
             .unwrap_or_else(|error| panic!("{said}: {error}"));
     }
+}
+
+/// A screen that asks for the password again and takes uploads asks for it at both doors: the
+/// upload screen sends someone who typed it too long ago to type it, and the upload address
+/// takes nothing from them, before the body is read and again once it has arrived.
+#[laravel::test(app = create)]
+async fn a_screen_that_asks_for_the_password_again_takes_no_upload_without_it(app: Application) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    let _one = alone().await;
+    people().await?;
+    role_with("notary", &["access_admin", "add_deeds"]).await?;
+    account_as("Nora", "notary").await?;
+    let noras = enter(&app, "Nora").await;
+    let deed =
+        |name: &str, bytes: usize| as_the_page(Wire::post("/admin/deeds/upload", form_with(&[], name, bytes)), &noras);
+
+    // Signing in is typing the password: the screen is the upload screen, and an upload is taken.
+    let screen = inertia(&app, &noras, "/admin/deeds/new").await;
+    assert_eq!(screen["component"], "Upload");
+    assert_eq!(send(&app, deed("fresh.bin", 20_000)).await.status, 201);
+
+    // One that is on its way when the fifteen minutes run out is not handed on: the question
+    // is asked again once the body has arrived.
+    let late = send_while(&app, deed("meanwhile.bin", 300_000), async || {
+        app.travel(16.minutes());
+        Ok(())
+    })
+    .await;
+    assert_eq!(late.status, 403, "{}", late.body);
+    assert!(late.body.contains("Type your password again first"), "{}", late.body);
+
+    // Sixteen minutes on, the screen sends the person to type it, and comes back afterwards.
+    let asked = app.get("/admin/deeds/new").with_cookies_from(&noras).await;
+    asked.assert_redirect_to("/admin/confirm");
+    // And the upload address takes nothing, with none of the body asked for.
+    let refused = send(&app, deed("aged.bin", 9_000_000)).await;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(
+        refused.body.contains("Type your password again first"),
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.pulled <= PEEKED && refused.kept.is_none(),
+        "{} bytes of an upload that needed the password first were pulled",
+        refused.pulled
+    );
+    assert_eq!(handed().names(), ["deeds/fresh.bin"]);
+    // A screen that doesn't ask is not held to it.
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    named("Nora").await?.assign_role("filmer").await?;
+    let film = send(&app, film("no-password-needed.bin", &noras)).await;
+    assert_eq!(film.status, 201, "{}", film.body);
+
+    Ok(())
+}
+
+/// Three answers at these addresses are the framework's own, made before anything of the
+/// admin's runs. One is new with the limits on forms with files: a form that declares a
+/// length over its route's limit, and over the framework's 2 MB for any body, is answered
+/// `413` with none of the admin's headers and no session, and nothing of it read.
+#[laravel::test(app = create)]
+async fn a_form_that_declares_too_much_is_answered_by_the_framework_without_the_admins_headers(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    // What the admin puts on every answer of its own. The framework has defaults of its own
+    // for some of these names, so each is held against the admin's value.
+    const THE_ADMINS: [(&str, Option<&str>); 5] = [
+        ("content-security-policy", None),
+        ("cache-control", Some("no-store, private")),
+        ("x-frame-options", Some("DENY")),
+        ("referrer-policy", Some("same-origin")),
+        ("set-cookie", None),
+    ];
+    let carries = |answered: &Answered, (name, value): (&str, Option<&str>)| match (answered.header(name), value) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(sent), Some(admins)) => sent == admins,
+    };
+
+    for (path, declares) in [
+        // Over the route's limit for a form with files and over the framework's 2 MB for a body.
+        ("/admin/login", 3_000_000),
+        ("/admin/papers", 3_000_000),
+        ("/admin/films/upload", 60_000_000),
+        ("/admin/reports/import", 6_000_000),
+    ] {
+        for signed_in in [false, true] {
+            let mut wire = Wire::post(path, form(declares));
+            if signed_in {
+                wire = as_the_page(wire, &dees);
+            }
+            let answered = send(&app, wire).await;
+            answered.assert_unread(path);
+            assert_eq!(answered.status, 413, "{path}");
+            for header in THE_ADMINS {
+                assert!(
+                    !carries(&answered, header),
+                    "{path}, signed in: {signed_in}: {} is {:?}",
+                    header.0,
+                    answered.header(header.0)
+                );
+            }
+        }
+    }
+    // A form without a declared length, and one that declares less than the framework's 2 MB,
+    // get as far as the admin, and its headers.
+    for wire in [
+        Wire::post("/admin/login", form(3_000_000)).undeclared(),
+        Wire::post("/admin/login", form(70_000)),
+    ] {
+        let answered = send(&app, wire).await;
+        assert_eq!(answered.status, 403);
+        for header in THE_ADMINS {
+            assert!(
+                carries(&answered, header),
+                "{}: {:?}",
+                header.0,
+                answered.header(header.0)
+            );
+        }
+    }
+
+    Ok(())
 }

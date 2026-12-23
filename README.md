@@ -504,6 +504,9 @@ plain HTTP.
 files and nothing else, but for pictures from a site a package named (`pictures_from`, under "Files"). The framework answers three things itself, with a bare status and none of these headers: a
 change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
 a page an application added with `routes`), and so tells a guest that an address exists under some other method.
+A fourth is a form with files that declares a length over its route's limit and over the framework's limit for a
+body (2 MB unless set): the framework answers `413` before the admin's middleware has run, with its own headers
+and not these, without starting a session, and with nothing of the form read.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
@@ -794,6 +797,9 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   comes from, as a visitor with a session of their own can: 64 kB of such a form is what a visitor can have a copy
   read there. A page an application adds takes what its route says (see "Adding to the menu"). The admin's own
   forms are sent as JSON and are not touched by this.
+- **A screen that asks for the password again** (`confirms_password`) asks at both doors: its upload screen sends
+  someone who typed it more than fifteen minutes ago to type it, and its upload address answers them `403` in
+  front of the body, and again once the body has arrived.
 - **Uploads on their way are counted at the door.** An upload holds its file in the copy's temporary folder for
   as long as its body takes to arrive, so a copy lets only so many be on their way at once: two for one person,
   and `ADMIN_UPLOADS_AT_ONCE` (4 unless set) for everyone together. A place is taken once the person is known to
@@ -809,8 +815,8 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   with it (`UploadPlace::of(request)`), so the file it still holds is still counted. A page of the application's
   own that takes files is not counted (see "Adding to the menu").
 - **Two people can hold all of a copy's places** as it comes: each has two, and a copy has four. For as long as
-  their bodies take to arrive, which the framework bounds (`SERVER_BODY_TIMEOUT`), everyone else's uploads to that
-  copy are told to come back. They are people who may add files there. The log says when every place of a copy is
+  their bodies take to arrive, which the framework bounds (`SERVER_BODY_TIMEOUT`), and their files take to be dealt
+  with, which is five minutes at most, everyone else's uploads to that copy are told to come back. They are people who may add files there. The log says when every place of a copy is
   taken, with the count and nothing of the request, and not again within the minute: `Admin: every place for an
   upload on its way is taken in this copy`. More places need a larger temporary folder; another copy has places
   of its own.
