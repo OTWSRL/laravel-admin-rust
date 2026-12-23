@@ -279,7 +279,9 @@ function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) 
                     onChange(picked);
                 }}
             >
-                {!field.required && <option value="">—</option>}
+                {/* A box that holds nothing stands on "none", whether or not one has to be chosen:
+                    otherwise it would show its first choice, which the form doesn't hold. */}
+                {(!field.required || value === '') && <option value="">—</option>}
                 {shown.map(([option, label]) => (
                     <option key={option} value={option}>
                         {label}
@@ -322,7 +324,7 @@ function Control({ field, value, invalid, describedBy, onChange }: ControlProps)
         case 'select':
             return (
                 <select {...shared} value={value} onChange={(event) => onChange(event.target.value)}>
-                    {!field.required && <option value="">—</option>}
+                    {(!field.required || value === '') && <option value="">—</option>}
                     {field.options?.map(([option, label]) => (
                         <option key={option} value={option}>
                             {label}

@@ -1,0 +1,106 @@
+//! Tasks: a form whose two choices both have to be made, a kind among three and an owner found
+//! by searching. Kept in memory. The browser tests go by it for what a choice shows before one
+//! is made.
+
+use std::sync::Mutex;
+
+use laravel::prelude::Request;
+use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, searched};
+
+use crate::notes::{owners, people};
+
+static TASKS: Mutex<Vec<Values>> = Mutex::new(Vec::new());
+
+const KINDS: [(&str, &str); 3] = [("call", "A call"), ("visit", "A visit"), ("letter", "A letter")];
+
+pub struct Tasks;
+
+fn tasks() -> std::sync::MutexGuard<'static, Vec<Values>> {
+    TASKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Resource for Tasks {
+    fn slug(&self) -> &str {
+        "tasks"
+    }
+
+    fn label(&self) -> &str {
+        "Tasks"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("task", "tasks")
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "list_accounts"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let current = id
+            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(|index| tasks().get(index).and_then(|task| task.get("owner").cloned()));
+        let owners = owners(searched(request, "owner").as_deref(), current.as_deref());
+
+        Ok(vec![
+            Field::text("title", "Title").required(),
+            // Neither starts on a choice: each has to be made.
+            Field::select("kind", "Kind", KINDS).required(),
+            Field::lookup("owner", "Owner", owners).required(),
+        ])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let tasks = tasks();
+        let rows = tasks
+            .iter()
+            .enumerate()
+            .rev()
+            .skip(usize::try_from(query.offset()).unwrap_or(usize::MAX))
+            .take(usize::try_from(query.per_page).unwrap_or(usize::MAX))
+            .map(|(index, task)| Row::new(index).cell("title", &task["title"]))
+            .collect();
+
+        Ok(Listing {
+            rows,
+            total: tasks.len() as u64,
+        })
+    }
+
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        Ok(id.parse::<usize>().ok().and_then(|index| tasks().get(index).cloned()))
+    }
+
+    async fn allows_choice(&self, _: &Request, _: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
+        Ok(key == "owner" && people().any(|(number, _)| number == value))
+    }
+
+    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let mut tasks = tasks();
+        tasks.push(values.clone());
+
+        Ok(Ok((tasks.len() - 1).to_string()))
+    }
+
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        let mut tasks = tasks();
+        let Some(task) = id.parse::<usize>().ok().and_then(|index| tasks.get_mut(index)) else {
+            return Ok(None);
+        };
+        *task = values.clone();
+
+        Ok(Some(Ok(())))
+    }
+}

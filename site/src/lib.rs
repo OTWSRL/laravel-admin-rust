@@ -6,5 +6,6 @@ mod app;
 mod console;
 pub mod models;
 mod notes;
+mod tasks;
 
 pub use app::configure;

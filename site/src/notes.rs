@@ -76,7 +76,7 @@ const LAST_NAMES: [&str; 15] = [
 ];
 
 /// The people a note can belong to, by number: three hundred of them, more than a form carries.
-fn people() -> impl Iterator<Item = (String, String)> {
+pub(crate) fn people() -> impl Iterator<Item = (String, String)> {
     FIRST_NAMES
         .iter()
         .flat_map(|first| LAST_NAMES.iter().map(move |last| format!("{first} {last}")))
@@ -86,7 +86,7 @@ fn people() -> impl Iterator<Item = (String, String)> {
 
 /// The owner's choices for one request: the note's own owner first, so the form can name them,
 /// then the people whose name holds what was typed, one page of them at most.
-fn owners(typed: Option<&str>, current: Option<&str>) -> Vec<(String, String)> {
+pub(crate) fn owners(typed: Option<&str>, current: Option<&str>) -> Vec<(String, String)> {
     let typed = typed.map(str::to_lowercase);
     let own = people().filter(|(number, _)| current == Some(number.as_str()));
     let found = people()
