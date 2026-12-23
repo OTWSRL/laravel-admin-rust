@@ -465,13 +465,22 @@ shut the others out. So one client can try a password on many accounts, many cli
 one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. Where that
 matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
+that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
+path, for ten refusals a minute from one person and not for more. A request that the forgery check or the
+application's own middleware turned away leaves none: both come before the admin has read who is signed in. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
 client that hangs up while its save is on its way stops neither. Changes to users and roles go one after another,
 and a change waits for a lock someone else holds as long as the database makes it wait: while something outside
 the admin holds a user's row for long (an application's slow transaction, a migration), such changes wait behind
 it. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
-roles and two saves of people's own profiles at once. One that finds no room is answered `503` at once and has
-changed nothing, and the rest of the application keeps its connections. A change that outwaits the time the
+roles and two saves of people's own profiles at once, and the rest of the application keeps its connections. A
+change to users or roles takes one of its three places only for someone who manages users and roles, which is
+asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
+Anyone who may enter the admin saves their own profile, so those two places are shared out: one person's saves
+go one after another, and the one whose turn it is waits for a place in the order it arrived, holding no
+connection. A save that has waited five seconds for its turn and a place is answered `503` and has changed
+nothing. Someone who sends saves without end is one in that line, on however many connections, and so delays
+other people's saves by one of theirs at a time. A change that outwaits the time the
 framework gives a request is answered `503` too, and what becomes of it is the database's to say: PostgreSQL
 goes on waiting and the change is made once the lock is free; MySQL and MariaDB give up after their own limit
 (`innodb_lock_wait_timeout`, fifty seconds unless set) and the change is not made. After a `503` that came late,

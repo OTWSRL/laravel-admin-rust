@@ -3,72 +3,14 @@
 
 mod common;
 
-use std::fmt::{Debug, Write};
 use std::future::{Future, IntoFuture, poll_fn};
 use std::pin::pin;
-use std::sync::{Mutex, Once};
 use std::task::Poll;
 
 use common::*;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::capability::{ADMINISTRATOR, EDITOR};
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
-
-/// Every line the admin logged, as `field=value` pairs.
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Keeps the admin's log lines, for the whole test binary: a change is recorded by a task of its
-/// own, on whichever thread runs it.
-struct Kept;
-
-struct Line<'a>(&'a mut String);
-
-impl Visit for Line<'_> {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        let _ = write!(self.0, "{}={value:?} ", field.name());
-    }
-}
-
-impl Subscriber for Kept {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target().starts_with("otwdesign_admin")
-    }
-
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-
-    fn record(&self, _: &Id, _: &Record<'_>) {}
-
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let mut line = String::new();
-        event.record(&mut Line(&mut line));
-        LINES.lock().unwrap().push(line);
-    }
-
-    fn enter(&self, _: &Id) {}
-
-    fn exit(&self, _: &Id) {}
-}
-
-fn keep_the_log() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
-}
-
-/// The lines logged since the last call that say `what`.
-fn logged(what: &str) -> Vec<String> {
-    let mut lines = LINES.lock().unwrap();
-    let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
-    lines.clear();
-
-    said
-}
 
 fn typed(password: &str) -> String {
     serde_json::to_string(password).unwrap()

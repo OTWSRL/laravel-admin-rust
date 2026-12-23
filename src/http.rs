@@ -106,6 +106,7 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
     stack
         // Read once, here, so the pages' shared values and every check below see one answer.
         .with(LoadAccess::<U>::new())
+        .with(Refusals)
         .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
         .with(History)
 }
@@ -157,6 +158,62 @@ impl Middleware for Headers {
             .and_then(|path| HeaderValue::from_str(if path.is_empty() { "/" } else { path }).ok());
         if let Some(onward) = onward {
             headers.insert(header::LOCATION, onward);
+        }
+
+        Ok(response)
+    }
+}
+
+/// How many refused changes one person leaves a line for in a minute.
+const REFUSALS_SAID: u32 = 10;
+
+/// The longest path a refusal's line quotes, in characters.
+const MAX_SAID_PATH: usize = 200;
+
+/// Writes down a change that a signed-in person asked for and was not let make: who, by which
+/// method and at which path. A change that is made leaves its own line, which names the person
+/// too; without this one, someone trying each door in turn would leave nothing but the
+/// framework's list of answers, which names nobody.
+///
+/// A refusal is a `403`, which is also what a screen the person isn't shown answers. Reading a
+/// page leaves no line, refused or not. Nor does a request the application's own middleware or
+/// the forgery check turned away: both come before the admin has read who is signed in.
+///
+/// It stands where every such answer passes on its way out, so no handler has to remember it.
+/// It costs nothing for a change that is let through: the count of lines, which keeps one
+/// person to ten a minute, is asked only once a change was refused.
+pub(crate) struct Refusals;
+
+impl Middleware for Refusals {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let reads = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
+        );
+        let Some(user) = Access::of(&request)
+            .filter(|_| !reads)
+            .map(|access| access.user_id().to_owned())
+        else {
+            return Ok(next.run(request).await);
+        };
+        let method = request.method().to_string();
+        // What was typed into the address, cut to a length and written as quoted text.
+        let path: String = request.path().chars().take(MAX_SAID_PATH).collect();
+        let response = next.run(request).await;
+        if response.status().as_u16() == 403 {
+            let said =
+                rate_limit::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
+            match said {
+                Ok(Ok(_)) => {
+                    tracing::warn!(user = %user, method = %method, path = ?path, "Admin: a change was refused");
+                }
+                // Over ten this minute: this person's refusals are already on record.
+                Ok(Err(_)) => {}
+                // The count can't be kept. The line is what matters, so it is written.
+                Err(error) => {
+                    tracing::warn!(user = %user, method = %method, path = ?path, %error, "Admin: a change was refused, and the count of such lines can't be kept");
+                }
+            }
         }
 
         Ok(response)
