@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use laravel::config::Section;
 use laravel::console::{Command, Console, PromptError, clap};
-use laravel::db;
+use laravel::db::{self, AssertSqlSafe, Driver};
 use laravel::model::Model;
 use spatie_permission::{Role, RoleModel};
 
@@ -261,12 +261,38 @@ async fn administrators<U: AdminUser>() -> laravel::Result<Option<u64>> {
 
 /// Whether a user has `address`, in any capitals. The address asked about is plain ASCII in
 /// lowercase, as the Users screen stores one; an application may have stored the same address
-/// as someone typed it. The database is asked for the rows that match it without regard to
-/// capitals, with nothing in it read as a pattern, and each is then compared letter for letter.
+/// as someone typed it.
+///
+/// The database is asked for the rows whose address, with its letters made small, is the one
+/// asked about, and each is then compared here, letter for letter but for the capitals of the
+/// plain letters. Nothing is read as a pattern.
+///
+/// The making small is spelled out for each database, because a database's own way with
+/// capitals is its locale's and its column's: under a Turkish locale PostgreSQL's small letter
+/// of `I` is the dotless one, so a match that ignores capitals there doesn't find `INFO@…` for
+/// `info@…`, and a column with a binary collation on MySQL or MariaDB tells every capital
+/// apart. PostgreSQL is told the "C" collation, whose small letters are the plain ones alone;
+/// MySQL and MariaDB are handed the column as utf8mb4 text, whatever it is stored as; SQLite's
+/// own `lower` knows the plain letters only. A database that makes more letters small than the
+/// plain ones hands back a row too many, never one too few, and the comparison here decides.
 async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> {
-    let column = || db::col(U::LOGIN_FIELD);
+    // The name of a column of the application's own model, which nobody typed. It is written
+    // into the statement in the database's own quotes, and only a name made of plain letters,
+    // digits and `_` is written at all.
+    let column = U::LOGIN_FIELD;
+    if column.is_empty() || !column.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return Err(laravel::Error::msg(format!(
+            "the users' sign-in column is named `{column}`, which the command can't look an address up by. \
+             Nothing was created."
+        )));
+    }
+    let small = match db::default_connection()?.driver() {
+        Driver::Postgres => format!("lower(\"{column}\"::text collate \"C\")"),
+        Driver::MySql | Driver::MariaDb => format!("lower(convert(`{column}` using utf8mb4))"),
+        Driver::Sqlite => format!("lower(\"{column}\")"),
+    };
     let like: Vec<String> = db::table(U::META.table)
-        .filter(column().eq(address.to_owned()) | (column().starts_with(address) & column().ends_with(address)))
+        .filter(db::Expr::from(db::raw!(AssertSqlSafe(small))).eq(address.to_ascii_lowercase()))
         .pluck(U::LOGIN_FIELD)
         .await?;
 

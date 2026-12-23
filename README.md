@@ -184,7 +184,9 @@ Administrator role, whether or not the application's `admin_users()` shows them,
 so, whatever it is given, and of several runs at the same moment one makes the administrator. Both of those
 outcomes exit with 0, so that the command can stay in a deploy; what it prints tells them apart: "The
 administrator was created" or "There is already an administrator". It changes no user who is already there:
-where the address is taken, in whatever capitals the users table has it, it stops, with 1. It stops the same way
+where the address is taken, in whatever capitals of the plain letters the users table has it, it stops, with 1 (the
+look is the command's own and leans on no rule of the database's for capitals: a Turkish locale and a binary column
+find the same user). It stops the same way
 where `admin:install` has not been run, or stopped on roles of the application's own. And what it makes has to
 be a way in: the new user is read back through the application's `admin_users()` and asked whether they manage
 users and roles, and where the answer is no (an `admin_users()` that leaves out the user `admin_create` makes,

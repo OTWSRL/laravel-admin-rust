@@ -562,6 +562,114 @@ async fn an_address_stored_in_other_capitals_is_taken(app: Application) -> larav
     Ok(())
 }
 
+fn told_in_small_letters() -> Application {
+    given("Ada Admin", "info@example.test", MARKER)
+}
+
+/// Makes the address column one whose own way with capitals would hide an address from a look
+/// that leans on it. On PostgreSQL: a Turkish collation, under which the small letter of `I` is
+/// the dotless one, so `INFO` is not `info` to a match that ignores capitals. On MySQL and
+/// MariaDB: a binary collation, under which no two capitals are alike.
+///
+/// MySQL and MariaDB end a transaction at a change to a table, the tests' own among them, but
+/// not at a temporary table, which stands in front of the table of its name for the one
+/// connection a test runs on, and goes with it.
+async fn the_column_tells_capitals_apart() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    match database().0.as_str() {
+        "postgres" => {
+            connection
+                .query("alter table accounts alter column email type varchar(255) collate \"tr-TR-x-icu\"")
+                .statement()
+                .await?;
+            let small: Option<String> = connection
+                .query("select lower('INFO' collate \"tr-TR-x-icu\")")
+                .scalar()
+                .await?;
+            assert_eq!(small.as_deref(), Some("\u{131}nfo"), "the Turkish small letter of I");
+        }
+        "mysql" | "mariadb" => {
+            connection
+                .query(
+                    "create temporary table accounts (id bigint unsigned not null auto_increment primary key, \
+                     name varchar(255) not null, email varchar(255) collate utf8mb4_bin not null, \
+                     password varchar(255) not null, remember_token varchar(100) null, \
+                     staff tinyint(1) not null default 0, created_at timestamp null, updated_at timestamp null)",
+                )
+                .statement()
+                .await?;
+            let alike: Option<i64> = connection
+                .query("select 'A' collate utf8mb4_bin = 'a'")
+                .scalar()
+                .await?;
+            assert_eq!(alike, Some(0), "a binary collation tells capitals apart");
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+/// The look for a taken address is the command's own, letter for letter but for the capitals of
+/// plain letters: it leans on no rule of the database's for capitals. Where the database's rule
+/// would hide `INFO@…` from `info@…` (a Turkish locale), or tells every capital apart (a binary
+/// collation), the address is still someone's. Each stored spelling below is refused; the
+/// control at the end is a stored address that is another one, and the administrator is made.
+#[laravel::test(app = told_in_small_letters)]
+async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: Application) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    the_column_tells_capitals_apart().await?;
+    for stored in ["INFO@EXAMPLE.TEST", "Info@Example.Test", "info@example.test"] {
+        Account::query().delete().await?;
+        laravel::model::create!(Account {
+            name: "Someone",
+            email: stored,
+            password: PASSWORD,
+            staff: false,
+        })
+        .await?;
+
+        let ran = app.command("admin:first-admin").await;
+        let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+        assert!(
+            said.contains("already exists. Nothing was changed."),
+            "{stored}: {said}"
+        );
+        ran.assert_exit_code(1);
+        assert_eq!(accounts().await, 1, "{stored}");
+        assert_eq!(rows("model_has_roles").await, 0, "{stored}");
+    }
+
+    // The control: an address with a letter that is no plain one is another address, whatever a
+    // database's folding makes of it (the dotted capital I, and the Kelvin sign for a k).
+    Account::query().delete().await?;
+    for other in ["\u{130}NFO@EXAMPLE.TEST", "info@example.test.u\u{212a}"] {
+        laravel::model::create!(Account {
+            name: "Other",
+            email: other,
+            password: PASSWORD,
+            staff: false,
+        })
+        .await?;
+    }
+    app.command("admin:first-admin").await.assert_successful();
+    assert_eq!(
+        Account::query()
+            .filter(Account::email.eq("info@example.test"))
+            .count()
+            .await?,
+        1
+    );
+    if matches!(database().0.as_str(), "mysql" | "mariadb") {
+        db::default_connection()?
+            .query("drop temporary table accounts")
+            .statement()
+            .await?;
+    }
+
+    Ok(())
+}
+
 /// A role named `administrator` that the installer didn't make or adopt is the application's
 /// own: where `admin:install` stopped on it, this stops too.
 #[laravel::test(app = told)]
