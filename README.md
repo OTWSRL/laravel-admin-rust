@@ -444,8 +444,10 @@ Nothing else a person sees, a browser receives or a database keeps says whose th
 The company is named in three places only: the crate's name, this README with the notices, and `brand/`. The
 crate's macros refer to it as `$crate`, so an application may bring it in under a name of its own
 (`desk = { package = "otwdesign-laravel-admin", … }`, then `desk::service_provider`). The Packages screen lists
-what the application is built from by Cargo's names, with one difference: this publisher's crates are shown without
-the publisher's mark, `laravel-admin` for `otwdesign-laravel-admin`. `tests/white_label.rs` holds all of this.
+what the application is built from by Cargo's names, with one difference: a crate whose name begins with this
+publisher's mark is shown without it, `laravel-admin` for `otwdesign-laravel-admin`. Anyone can publish a crate
+under that mark, so the screen says what the lock file names and vouches for nobody: two crates may stand there
+under one name, each on a row of its own. `tests/white_label.rs` holds all of this.
 
 A package that adds to the admin keeps the same rule: no company's name in a table, an index, a capability, a
 class name or a storage key.

@@ -279,11 +279,13 @@ impl Resource for Screen {
         let total = shown.len() as u64;
         let rows = shown
             .into_iter()
+            .enumerate()
             .skip(query.offset() as usize)
             .take(query.per_page as usize)
-            .map(|package| {
-                // The name is the row's id: the list offers nothing to do with it.
-                Row::new(&package.name)
+            .map(|(place, package)| {
+                // The row's id is its place in the list: the list offers nothing to do with a
+                // row, and two crates can be shown by one name, which would make one id of two.
+                Row::new(place + 1)
                     .cell("name", &package.name)
                     .cell("version", &package.version)
                     .cell("kind", package.kind.label())

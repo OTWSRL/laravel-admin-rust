@@ -202,3 +202,47 @@ async fn a_package_from_elsewhere_is_never_taken_for_the_application(app: Applic
 
     Ok(())
 }
+
+/// A lock file in which a crate carries the mark this crate's publisher puts before its
+/// crates' names, beside the crate that has the name without it.
+fn with_a_namesake_under_the_publishers_mark() -> Application {
+    let name = env!("CARGO_PKG_NAME");
+    let mark = &name[..=name.find('-').expect("the crate's name has a publisher's mark")];
+    let registry = "registry+https://github.com/rust-lang/crates.io-index";
+    let lock = format!(
+        "[[package]]\nname = \"{mark}serde\"\nversion = \"9.9.9\"\nsource = \"{registry}\"\n\n[[package]]\nname = \
+         \"serde\"\nversion = \"1.0.0\"\nsource = \"{registry}\"\n\n[[package]]\nname = \"shop\"\nversion = \
+         \"0.1.0\"\ndependencies = [\n \"{mark}serde\",\n \"serde\",\n]\n"
+    );
+    bare()
+        .with_services(move |app| {
+            app.admin().packages(Packages::from_lock("shop", &lock));
+        })
+        .create()
+}
+
+/// The screen shows Cargo's names without the publisher's mark, for any crate that carries it,
+/// so two crates can stand there under one name. Each still has a row of its own, with an id
+/// of its own that says nothing of the mark.
+#[laravel::test(app = with_a_namesake_under_the_publishers_mark)]
+async fn two_crates_shown_by_one_name_are_two_rows(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    for address in [
+        "/admin/packages",
+        "/admin/packages?orderby=name&order=desc",
+        "/admin/packages?s=serde",
+    ] {
+        let page = inertia(&app, &session, address).await;
+        assert_eq!(cells(&page, "name"), ["serde", "serde"], "{address}");
+        let mut versions = cells(&page, "version");
+        versions.sort_unstable();
+        assert_eq!(versions, ["1.0.0", "9.9.9"], "{address}");
+        let rows = page["props"]["rows"].as_array().unwrap();
+        assert_ne!(rows[0]["id"], rows[1]["id"], "{address}");
+        assert_eq!([&rows[0]["id"], &rows[1]["id"]], ["1", "2"], "{address}");
+    }
+
+    Ok(())
+}
