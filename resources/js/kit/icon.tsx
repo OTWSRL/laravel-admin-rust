@@ -24,7 +24,9 @@ export function AdminIcon({ icon, className }: { icon: AdminIconSource; classNam
             />
         );
     }
-    const { d, holes } = ICONS[icon as AdminIconName] ?? ICONS.admin;
+    // Only a name the list has of its own is an icon. Every object also has `constructor`, `toString` and
+    // `__proto__`, and a plain lookup would take whatever those are for a shape.
+    const { d, holes } = Object.prototype.hasOwnProperty.call(ICONS, icon) ? ICONS[icon as AdminIconName] : ICONS.admin;
     return (
         <svg
             className={className}
