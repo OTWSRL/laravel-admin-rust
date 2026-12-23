@@ -106,6 +106,7 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, served: bool) -> Midd
     if !served {
         stack = stack.with(SwitchedOff);
     }
+    stack = stack.with(OneSpelling);
     let mut stack = stack
         .with(EncryptCookies::default())
         .with(StartSession)
@@ -139,6 +140,54 @@ impl Middleware for SwitchedOff {
             .into_response()
             .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE))
     }
+}
+
+/// Serves each address of the admin under one spelling.
+///
+/// The framework's router takes an address with slashes after it for the address itself:
+/// `/admin/login/` is served as `/admin/login`. A rule someone puts in front of the site for
+/// one address, such as a proxy's limit on the sign-in form, is written for the address as it
+/// is named, and the other spelling would walk past it. So a path that ends in a slash is not
+/// served: a page that is asked for is sent to its one spelling, and anything else, a form
+/// among them, is answered `404` here, before a session is started or a password is looked at.
+///
+/// The path is compared as the framework hands it over, with its own ending taken off: nothing
+/// is decoded or read apart here. Every other spelling was run against the router (an empty
+/// segment, a dot segment, an encoded or a capital letter, `;x`): each is another address to
+/// it, and none is the sign-in form.
+pub(crate) struct OneSpelling;
+
+impl Middleware for OneSpelling {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let path = request.path();
+        let one = path.trim_end_matches('/');
+        if one == path {
+            return Ok(next.run(request).await);
+        }
+        let asked_for = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD
+        );
+        // The one spelling is what was asked for less its ending, so it is a path under the
+        // admin as this one was, and names no host.
+        if asked_for && inside(one, &settings()) {
+            let onward = match request.uri().query() {
+                Some(query) => format!("{one}?{query}"),
+                None => one.to_owned(),
+            };
+            return Ok(Redirect::to(onward).into_response());
+        }
+
+        Ok("Not Found"
+            .into_response()
+            .with_status(laravel::http::StatusCode::NOT_FOUND))
+    }
+}
+
+/// Whether `path` is the admin's root or lies under it.
+fn inside(path: &str, settings: &AdminConfig) -> bool {
+    path.strip_prefix(&settings.root())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// What a browser may load and do on an admin page: the admin's own files and nothing else.

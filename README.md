@@ -255,6 +255,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
+- **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and anything else sent there, a form among them, is answered `404`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 
@@ -613,7 +614,10 @@ one, and a client that picks a new address for each try, as most can on IPv6, is
 decision, and it stands in this version: the admin's limit is Laravel's own and no more, and it adds no count that
 would cost a query on every try and shut honest people out. What slows guessing across accounts or across clients
 is the operator's to put in front of the admin: a rate limit on `POST {admin}/login` at the proxy or the load
-balancer, which sees every client and every copy of the application; more than a password, asked in the
+balancer, which sees every client and every copy of the application, written for that exact path (in nginx,
+`location = /admin/login`): the sign-in form answers at that one spelling and at no other, and the same address
+with a slash after it is answered `404` before a password is looked at, so a rule on the exact path is a rule on
+every way to the form; more than a password, asked in the
 middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
 that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
