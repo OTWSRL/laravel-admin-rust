@@ -413,4 +413,26 @@ test('a file chosen for a form does not load the page afresh, and neither does a
     await expect.poll(() => said.filter((line) => /frame-src|media-src|default-src/.test(line)).length).toBeGreaterThan(0);
     await page.waitForTimeout(1500);
     expect(documents).toEqual([]);
+
+    // The same for the list. The document is a note's form here, which names the library's sources, so the
+    // list come to inside it shows its pictures. Then something that is no picture is refused at the very
+    // address of one of them: the test asks for it as a script would, which nothing of the admin's does.
+    await page.goto('/admin/notes/new');
+    await expect(page.getByRole('heading', { name: 'Add Note', level: 1 })).toBeVisible();
+    documents.length = 0;
+    await menu(page, 'Files').click();
+    await expect(tileOf(page, name)).toBeVisible();
+    await expect.poll(() => drawn(tileOf(page, name))).toBe(true);
+    const kind = await page.evaluate(
+        (shown) =>
+            new Promise<string>((resolve) => {
+                document.addEventListener('securitypolicyviolation', (event) => resolve(event.effectiveDirective), { once: true });
+                void fetch(shown).catch(() => undefined);
+            }),
+        await tileOf(page, name).evaluate((one: HTMLImageElement) => one.src),
+    );
+    expect(kind).toBe('connect-src');
+    await page.waitForTimeout(1500);
+    expect(documents).toEqual([]);
+    await expect.poll(() => drawn(tileOf(page, name))).toBe(true);
 });
