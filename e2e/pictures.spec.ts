@@ -350,4 +350,53 @@ test('a list is not loaded afresh while someone stands in one of its boxes, nor 
     await page.waitForTimeout(1500);
     expect(documents).toEqual([]);
     await expect(line.getByRole('link', { name: 'Edit' })).toBeVisible();
+
+    // On to the record of the file just sent, by its line's link, still inside the dashboard's document. Nobody
+    // stands in a box there: the screen is loaded afresh, once, and shows the file as the form has it.
+    await line.getByRole('link', { name: 'Edit' }).click();
+    await expect.poll(() => documents, { timeout: 20_000 }).toHaveLength(1);
+    expect(documents[0]).toMatch(/^\/admin\/files\/\d+\/edit$/);
+    const preview = page.locator('.admin-attachment img');
+    await expect(preview).toBeVisible();
+    await expect.poll(() => drawn(preview)).toBe(true);
+    await page.waitForTimeout(1000);
+    expect(documents).toHaveLength(1);
+});
+
+test('a file chosen for a form does not load the page afresh, and a text with code that is no picture does not either', async ({ page }) => {
+    await signIn(page);
+    const name = `far-cover-${run}.png`;
+    await add(page, name);
+
+    await page.goto('/admin');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    const documents = documentsOf(page);
+    // A new record that holds a file, come to from the dashboard: its file is chosen from the library.
+    await menu(page, 'Covers').click();
+    await page.getByRole('link', { name: 'Add Cover' }).first().click();
+    await expect(page.getByRole('heading', { name: 'Add Cover', level: 1 })).toBeVisible();
+    const cover = page.getByRole('group', { name: 'File' });
+    await cover.getByRole('button', { name: 'Select' }).click();
+    const dialog = page.getByRole('dialog', { name: 'File' });
+    await dialog.getByRole('button', { name: name.replace(/\.png$/, ''), exact: true }).click();
+    await dialog.getByRole('button', { name: 'Select', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    // The form shows the chosen file: refused in this document, and the form stays, with the choice made.
+    await expect(cover.locator('img')).toBeVisible();
+    await expect.poll(() => refused(cover.locator('img'))).toBe(true);
+    await page.waitForTimeout(1500);
+    expect(documents).toEqual([]);
+    await expect(cover.getByRole('button', { name: 'Replace' })).toBeVisible();
+
+    // The note the site starts with holds handlers and a script, which the page's policy refuses to run when
+    // the Visual tab reads the text, and no picture from another site. That is no reason to load a page afresh.
+    await menu(page, 'Notes').click();
+    await page.getByRole('link', { name: 'Edit From before' }).click();
+    await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
+    await expect(page.getByRole('tab', { name: 'Text' })).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('tab', { name: 'Visual' }).click();
+    await expect(page.locator('.admin-editor-note')).toBeVisible();
+    await expect(visualOf(page)).toContainText('Old text');
+    await page.waitForTimeout(1500);
+    expect(documents).toEqual([]);
 });

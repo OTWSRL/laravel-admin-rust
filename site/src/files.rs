@@ -1,6 +1,7 @@
 //! Files: a small library kept in memory, for the browser tests of the admin's building blocks
 //! for files. It is shown as a grid, takes uploads, and is the library the editor's "Add Media"
 //! button and an attachment field choose from. A real one is a package: the media library.
+//! Beside it, a list whose records each hold one file of the library.
 
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -79,6 +80,16 @@ fn shown(index: usize, name: &str, bytes: &[u8]) -> Attachment {
     file.picture(width, height)
         .size("thumbnail", "Thumbnail", format!("{address}?size=thumbnail"), 150, 150)
         .size("medium", "Medium", format!("{address}?size=medium"), 300, 225)
+}
+
+/// The file a record's id names, as a form's attachment field shows it. `None` for an id that
+/// names no file, or one that was deleted.
+pub fn named(id: &str) -> Option<Attachment> {
+    let files = files();
+    let index = id.parse::<usize>().ok()?;
+    let (name, bytes) = files.get(index).filter(|(name, _)| !name.is_empty())?;
+
+    Some(shown(index, name, bytes))
 }
 
 fn row(index: usize, name: &str, bytes: &[u8]) -> Row {
@@ -282,6 +293,110 @@ pub async fn kept(Params(index): Params<String>) -> laravel::Result<Response> {
     Ok(Response::new(bytes.clone())
         .with_header("content-type", kind)
         .with_header("x-content-type-options", "nosniff"))
+}
+
+/// Covers: records that each hold a name and one file chosen from the library, kept in memory.
+/// It is here for the browser tests of an attachment field that can be changed.
+pub struct Covers;
+
+static COVERS: LazyLock<Mutex<Vec<Values>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn covers() -> std::sync::MutexGuard<'static, Vec<Values>> {
+    COVERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a file is the library's is the resource's to judge: the admin has only checked that
+/// the value could be a record's id.
+fn holds_a_file(values: &Values) -> Result<(), Invalid> {
+    match values.get("file") {
+        Some(file) if !file.is_empty() && named(file).is_none() => {
+            Err(Invalid::field("file", "Choose a file of the library."))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl Resource for Covers {
+    fn slug(&self) -> &str {
+        "covers"
+    }
+
+    fn label(&self) -> &str {
+        "Covers"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("cover", "covers")
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "list_accounts"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        // The file the record holds now, for the field to show.
+        let held = id
+            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(|index| covers().get(index)?.get("file").cloned());
+        let mut file = Field::attachment("file", "File");
+        if let Some(shown) = held.as_deref().and_then(named) {
+            file = file.shows(shown);
+        }
+
+        Ok(vec![Field::text("name", "Name").required(), file])
+    }
+
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        Ok(id.parse::<usize>().ok().and_then(|index| covers().get(index).cloned()))
+    }
+
+    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        if let Err(invalid) = holds_a_file(values) {
+            return Ok(Err(invalid));
+        }
+        let mut covers = covers();
+        covers.push(values.clone());
+
+        Ok(Ok((covers.len() - 1).to_string()))
+    }
+
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        if let Err(invalid) = holds_a_file(values) {
+            return Ok(Some(Err(invalid)));
+        }
+        let mut covers = covers();
+        let Some(cover) = id.parse::<usize>().ok().and_then(|index| covers.get_mut(index)) else {
+            return Ok(None);
+        };
+        *cover = values.clone();
+
+        Ok(Some(Ok(())))
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        let rows: Vec<Row> = covers()
+            .iter()
+            .enumerate()
+            .map(|(index, cover)| Row::new(index).cell("name", &cover["name"]))
+            .collect();
+
+        Ok(Listing {
+            total: rows.len() as u64,
+            rows,
+        })
+    }
 }
 
 /// Scans: a box that takes larger files from whoever may enter the admin and keeps nothing of

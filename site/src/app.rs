@@ -3,7 +3,7 @@ use laravel::{Application, model};
 use otwdesign_admin::RegistersAdmin;
 
 use crate::admin::Accounts;
-use crate::files::{self, Files, Scans};
+use crate::files::{self, Covers, Files, Scans};
 use crate::models::Account;
 use crate::notes::Notes;
 
@@ -26,6 +26,8 @@ pub fn configure() -> ApplicationBuilder {
             // A library of files kept in memory, which the editor of a note chooses from.
             app.admin().resource(Files).icon("media").order(81);
             app.admin().library("files");
+            // Records that each hold one file of the library, chosen in an attachment field.
+            app.admin().resource(Covers).icon("media").order(81);
             // A box for larger files, which keeps nothing: for the tests of uploads without a place.
             app.admin().resource(Scans).icon("media").order(82);
             // And a page of the application's own that takes a file, made as the README says.
