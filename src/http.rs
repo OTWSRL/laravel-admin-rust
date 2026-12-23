@@ -1079,6 +1079,37 @@ async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::R
     Ok(Err(over.retry_after()))
 }
 
+/// How many refused sign-ins of one kind a client leaves a line for in a minute.
+const SIGN_INS_SAID: u32 = 10;
+
+/// Whether a refused sign-in from `client` is written down. A try at one account's password
+/// is one of five a minute, but a client may type any number of addresses, and each wrong
+/// password that is looked at would be a line: so a client's lines of one kind are ten a
+/// minute, and what is refused after the tenth leaves one line more, `more`, which says there
+/// were more than are written.
+///
+/// `kind` names the count. A wrong password and the right password of an account that may not
+/// enter are counted apart, so that a client can't use up the lines of the second, which says
+/// that someone's password is known, with any number of the first.
+///
+/// It costs a sign-in that is made nothing: it is asked once a sign-in was refused. Nothing
+/// but lines is bounded by it. The refusal, the count of tries and the event the application
+/// is told are as they were.
+async fn is_written(kind: &str, client: &str, more: &str) -> bool {
+    match rate_limit::attempt(&format!("{kind}:{client}:said"), Limit::per_minute(SIGN_INS_SAID)).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(_)) => {
+            let once = rate_limit::attempt(&format!("{kind}:{client}:more"), Limit::per_minute(1)).await;
+            if matches!(once, Ok(Ok(_))) {
+                tracing::warn!(client, "{more}");
+            }
+            false
+        }
+        // The count can't be kept. The line is what matters, so it is written.
+        Err(_) => true,
+    }
+}
+
 /// Whether the account may enter the admin. When that can't be read the answer is no, and the
 /// reason goes to the log: an error here would tell whoever typed the password that it was right.
 async fn may_enter<U: AdminUser>(user: &U) -> bool {
@@ -1215,11 +1246,18 @@ pub async fn login<U: AdminUser>(
         user => {
             match &user {
                 Some(user) => {
-                    tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
+                    let more = "Admin: more sign-ins to accounts that may not enter the admin were refused from this \
+                                client than are written down this minute";
+                    if is_written("admin-login-kept-out", &client, more).await {
+                        tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
+                    }
                 }
                 None => {
-                    let account = account_id::<U>(&login).await?;
-                    tracing::warn!(client, user = account, "Admin sign-in refused");
+                    let more = "Admin: more sign-ins from this client were refused than are written down this minute";
+                    if is_written("admin-login-refused", &client, more).await {
+                        let account = account_id::<U>(&login).await?;
+                        tracing::warn!(client, user = account, "Admin sign-in refused");
+                    }
                 }
             }
             emit(LoginFailed { user, login }).await;

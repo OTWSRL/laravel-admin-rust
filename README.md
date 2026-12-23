@@ -269,6 +269,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. 0.1.0 counted nothing there and said nothing.
 - **A cache store that a driver of the application's own keeps gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done.
+- **A client's refused sign-ins leave ten lines a minute in the log, then one that says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. The refusals and the count of tries are as they were.
 - **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
@@ -672,7 +673,13 @@ balancer, which sees every client and every copy of the application, written for
 with a slash after it is answered `404` before a password is looked at, so a rule on the exact path is a rule on
 every way to the form; more than a password, asked in the
 middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
-every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
+every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A sign-in
+that is looked at and refused leaves a line with the client's address and the account's id, or `unknown`: ten such
+lines a minute for one client, and what is refused after the tenth leaves one line more, which says that more
+sign-ins from that client were refused than are written down. Everyone the application sees under one address (a
+proxy that isn't named, a shared network) is one client and shares those ten. Only lines are held to it, never the
+refusal or the count of tries. The right password of an account that may not enter the admin has ten lines of its
+own, so wrong passwords use up none of them. A change
 that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
 path, for ten refusals a minute from one person; what is refused after the tenth leaves one line more, which
 says that more of that person's changes were refused than are written down. A request that the forgery check or the
