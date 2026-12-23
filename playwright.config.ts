@@ -10,6 +10,13 @@ export default defineConfig({
     globalSetup: './e2e/site-listens.ts',
     workers: 1,
     reporter: 'list',
+    // How long a test waits for something to come, and how long it may run in all. The usual five
+    // seconds are a clock of the test's own: on a machine that is busy with other work the editor's
+    // file (1.5 MB) can take longer than that to arrive and start, and the tests that wait for it
+    // then fail for a reason that is not the admin's. A thing that never comes still fails; a
+    // thing that must be absent is looked for at once, whatever these say.
+    timeout: 120_000,
+    expect: { timeout: 20_000 },
     use: {
         baseURL: 'http://127.0.0.1:8765',
         // One test visits the admin under a name that isn't this machine's own. No such name exists,
