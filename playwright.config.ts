@@ -6,6 +6,8 @@ export const PASSWORD = 'e2e-only-password-1';
 // Port 8765: the starter's own 8000 is often taken by another application on the same machine.
 export default defineConfig({
     testDir: 'e2e',
+    // Before the first test: the one listener on the port is the application `webServer` started.
+    globalSetup: './e2e/site-listens.ts',
     workers: 1,
     reporter: 'list',
     use: {

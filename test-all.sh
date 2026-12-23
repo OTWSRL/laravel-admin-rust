@@ -36,6 +36,8 @@ step() { printf '\n== %s\n' "$1"; }
 SERVERS='postgres|postgres://postgres@127.0.0.1:54339|docker exec admin-tests-postgres-1 psql -U postgres -At -d admin_e2e -c
 mysql|mysql://root@127.0.0.1:33069|docker exec admin-tests-mysql-1 mysql -uroot -N -B admin_e2e -e
 mariadb|mariadb://root@127.0.0.1:33079|docker exec admin-tests-mariadb-1 mariadb -uroot -N -B admin_e2e -e'
+# Where the browser tests' application listens: the port e2e/serve.sh and playwright.config.ts name.
+PORT=8765
 
 step "The start script takes a server's name and no address"
 # It empties the database it runs on. Each of these must be refused before anything is built or run.
@@ -65,6 +67,7 @@ case "$said" in
         exit 1
         ;;
 esac
+./tests/listener.sh
 
 step "Frontend: install, types, build"
 npm ci --no-audit --no-fund
@@ -176,11 +179,22 @@ for database in admin_tests admin_e2e; do
     docker exec admin-tests-mysql-1 mysql -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
     docker exec admin-tests-mariadb-1 mariadb -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
 done
-# The browser tests' application listens on 8765. Something else there would be taken for it, and
-# signed in to with the test accounts' password.
-port_is_free() { ! lsof -nP -iTCP:8765 -sTCP:LISTEN >/dev/null 2>&1; }
+# The browser tests' application listens on this port. Something else there would be taken for
+# it, and signed in to with the test accounts' password.
+port_is_free() { ! lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; }
+# The processes that listen on the application's port, on any address of this machine: one id to a line.
+listeners() { lsof -nP -iTCP:$PORT -sTCP:LISTEN -t 2>/dev/null | sort -u || true; }
+# Stops the script unless the one listener on the port is the application it started. `serve.sh`
+# ends by becoming the application, so the application's process is the one this script started.
+the_site_listens() {
+    listening=$(listeners)
+    if [ "$listening" != "$site" ]; then
+        echo "On port $PORT listens process $(echo $listening), and not the application this script started on $1 ($site). Nothing was asked of it." >&2
+        exit 1
+    fi
+}
 if ! port_is_free; then
-    echo "Something is already listening on port 8765, which the browser tests' application uses. Stop it and run this again." >&2
+    echo "Something is already listening on port $PORT, which the browser tests' application uses. Stop it and run this again." >&2
     exit 1
 fi
 
@@ -209,7 +223,7 @@ while IFS='|' read -r name url sql <&3; do
 
     step "Two administrators at once on $name"
     if ! port_is_free; then
-        echo "Something is listening on port 8765, and it isn't this script's application." >&2
+        echo "Something is listening on port $PORT, and it isn't this script's application." >&2
         exit 1
     fi
     # The application logs to stderr. The check reads the log for the line a change leaves. It is
@@ -219,12 +233,25 @@ while IFS='|' read -r name url sql <&3; do
     E2E_DATABASE="$name" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>"$log" &
     site=$!
     tries=0
-    until curl -s -o /dev/null http://127.0.0.1:8765/admin/login; do
+    # Nothing is asked of the port until something listens there, and then only if that is the
+    # process this script started. The port was free a moment ago, but the application builds,
+    # migrates and seeds before it listens: whatever took the port in those seconds would be
+    # taken for the application, asked for its pages and sent the test accounts' password.
+    until [ -n "$(listeners)" ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 1200 ] || ! kill -0 "$site" 2>/dev/null; then
+            echo "The application didn't start on $name. Its log is $log." >&2
+            exit 1
+        fi
+        sleep 0.5
+    done
+    the_site_listens "$name"
+    until curl -s -o /dev/null "http://127.0.0.1:$PORT/admin/login"; do
         tries=$((tries + 1))
         # Only the application this script started is waited for: once it is gone, whatever
         # answers on the port is something else.
-        if [ "$tries" -gt 600 ] || ! kill -0 "$site" 2>/dev/null; then
-            echo "The application didn't start on $name." >&2
+        if [ "$tries" -gt 1200 ] || ! kill -0 "$site" 2>/dev/null; then
+            echo "The application didn't start on $name. Its log is $log." >&2
             exit 1
         fi
         sleep 0.5
@@ -233,8 +260,9 @@ while IFS='|' read -r name url sql <&3; do
         echo "The application stopped on $name before it could be checked." >&2
         exit 1
     fi
+    the_site_listens "$name"
     status=0
-    ADMIN_E2E_LOG="$log" python3 tests/concurrency.py http://127.0.0.1:8765 "$sql" || status=$?
+    ADMIN_E2E_LOG="$log" python3 tests/concurrency.py "http://127.0.0.1:$PORT" "$sql" || status=$?
     # serve.sh ends by becoming the application, so this stops the application.
     kill "$site" 2>/dev/null || true
     wait "$site" 2>/dev/null || true

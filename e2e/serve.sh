@@ -89,4 +89,7 @@ site key:generate
 site migrate:fresh --force
 site e2e:seed
 
+# Whoever started this script can ask whether what listens on the port is the application it
+# started: the script ends by becoming the application, so this is the application's own id.
+echo $$ > "$run/site.pid"
 exec env -i PATH="$PATH" HOME="$HOME" "$bin" serve --host 127.0.0.1 --port 8765
