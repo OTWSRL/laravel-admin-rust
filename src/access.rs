@@ -422,6 +422,29 @@ pub async fn authorize(request: &Request, capability: &str) -> laravel::Result<A
     Ok(access)
 }
 
+/// Lets a request through only for a signed-in person who holds a capability, and answers `403`
+/// to anyone else, in front of the route's handler. It is for a route added with
+/// [`Admin::routes`](crate::Admin::routes) whose handler would otherwise ask too late: the
+/// framework reads a request's body, a form's files included, before a handler is called, so a
+/// capability asked inside the handler is asked after the body was read.
+///
+/// ```ignore
+/// route
+///     .post("/reports/import", import)
+///     .middleware(LimitUploads::megabytes(5))
+///     .middleware(Holds("import_reports"));
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct Holds(pub &'static str);
+
+impl Middleware for Holds {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        authorize(&request, self.0).await?;
+
+        Ok(next.run(request).await)
+    }
+}
+
 /// Reads the signed-in user's access for every admin route, before anything asks about it.
 pub(crate) struct LoadAccess<U>(PhantomData<fn() -> U>);
 

@@ -27,7 +27,7 @@ use laravel::testing::prelude::*;
 use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use laravel_http::axum::http;
-use otwdesign_admin::{Action, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Uploads};
+use otwdesign_admin::{Action, Column, Holds, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Uploads};
 use tower::ServiceExt;
 
 /// The largest film taken, and the largest stamp: two resources whose limits lie far apart.
@@ -153,11 +153,10 @@ impl Resource for Shelf {
     }
 }
 
-/// The page of the application's own that takes a file, as the README writes it.
-async fn import(mut request: Request) -> laravel::Result<&'static str> {
+/// The page of the application's own that takes a file, as the README writes it. By the time
+/// its first line runs, the framework has read the form.
+async fn import(request: Request) -> laravel::Result<&'static str> {
     otwdesign_admin::authorize(&request, "import_reports").await?;
-    // Whoever gets this far has their form read.
-    request.load_input().await?;
 
     Ok("Imported.")
 }
@@ -194,9 +193,11 @@ fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
             admin.resource(shelf("stamps", "add_stamps", Some(STAMP)));
             admin.resource(shelf("papers", "write_papers", None));
             admin.routes(|route| {
+                // As the README writes it, line for line.
                 route
                     .post("/reports/import", import)
-                    .middleware(LimitUploads::megabytes(5));
+                    .middleware(LimitUploads::megabytes(5))
+                    .middleware(Holds("import_reports"));
                 // A page of the application's own at an address shaped like an upload's.
                 route.post("/reports/upload", own_page);
             });
@@ -1315,6 +1316,62 @@ async fn an_applications_own_page_at_an_address_shaped_like_an_uploads_is_its_ow
         .await;
     forged.assert_status(403);
     assert_eq!(forged.header("x-csrf-error"), Some("token-mismatch"));
+
+    Ok(())
+}
+
+/// The README's page that takes a file, registered as the README writes it: its form is read
+/// only for someone who holds the page's capability, asked in front of the handler, since the
+/// framework has read the form by the time a handler's first line runs.
+#[laravel::test(app = create)]
+async fn the_readmes_page_that_takes_a_file_reads_it_only_for_whoever_holds_its_capability(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("importer", &["access_admin", "import_reports"]).await?;
+    account_as("Ines", "importer").await?;
+    let (sues, ines) = (enter(&app, "Sue").await, enter(&app, "Ines").await);
+    let five = || form(4_900_000);
+
+    // Signed in, let into the admin, with a valid token, and without the page's capability.
+    for declared in [true, false] {
+        let mut wire = as_the_page(Wire::post("/admin/reports/import", five()), &sues);
+        if !declared {
+            wire = wire.undeclared();
+        }
+        let refused = send(&app, wire).await;
+        refused.assert_unread(&format!("someone without the capability, length declared: {declared}"));
+        assert_eq!(refused.status, 403, "{}", refused.body);
+    }
+    // A guest, by each way of proving where the request comes from.
+    let guest = app.get("/admin/login").await;
+    for wire in [
+        Wire::post("/admin/reports/import", five()).header("sec-fetch-site", "same-origin"),
+        as_the_page(Wire::post("/admin/reports/import", five()), &guest),
+    ] {
+        let refused = send(&app, wire.header("accept", "application/json")).await;
+        assert_eq!(refused.status, 401, "{}", refused.body);
+        assert!(
+            refused.pulled <= PEEKED && refused.kept.is_none(),
+            "{} pulled",
+            refused.pulled
+        );
+    }
+    // Whoever holds it has the form read, whole, and no further than the route says.
+    let sent = five();
+    let length = sent.length;
+    let taken = send(&app, as_the_page(Wire::post("/admin/reports/import", sent), &ines)).await;
+    assert_eq!((taken.status, taken.body.as_str()), (200, "Imported."));
+    assert_eq!(taken.pulled, length);
+    let over = send(
+        &app,
+        as_the_page(Wire::post("/admin/reports/import", form(9_000_000)).undeclared(), &ines),
+    )
+    .await;
+    assert_eq!(over.status, 413, "{}", over.body);
+    assert!(over.pulled <= 5 * 1024 * 1024 + 2 * PIECE, "{} pulled", over.pulled);
+    assert_eq!(on_disk(), (0, 0));
 
     Ok(())
 }

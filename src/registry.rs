@@ -247,7 +247,9 @@ impl Admin {
     /// That is the session, the application's middleware for the admin
     /// ([`AdminServiceProvider::middleware`](crate::AdminServiceProvider::middleware)), the
     /// sign-in, the capability to enter, and the admin's headers. What more a page asks, such
-    /// as a capability of its own, it asks itself with [`authorize`](crate::authorize).
+    /// as a capability of its own, it asks itself with [`authorize`](crate::authorize). A page
+    /// that takes a file asks in front of its handler, with [`Holds`](crate::Holds) on its
+    /// route: by the time a handler runs, the framework has read the request's body.
     ///
     /// ```ignore
     /// app.admin().menu("Reports", "reports").capability("see_reports");

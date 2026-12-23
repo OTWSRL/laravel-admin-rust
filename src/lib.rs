@@ -40,7 +40,7 @@ use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use laravel::time::ToSpan;
 use spatie_permission::Role;
 
-pub use access::{Access, authorize};
+pub use access::{Access, Holds, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
 pub use html::filter_html;

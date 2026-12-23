@@ -556,12 +556,25 @@ the capability. Don't put an admin page on a route of the `web` group and check 
 own rules for the admin, such as a second factor, would not be asked. The admin's content security policy applies
 to the page, so its scripts and styles come from this site's own files.
 
-A page that takes a file says how large on its route. Nothing under the admin's path takes more than 64 kB of a
-form with a file in it otherwise (see "Files"):
+A page that takes a file says on its route how large, and who may send one. Nothing under the admin's path takes
+more than 64 kB of a form with a file in it otherwise (see "Files"). And the framework reads a request's body, a
+form's files included, before a handler is called: a capability asked inside the handler is asked after the file
+was written to the temporary folder. `Holds` asks in front of the handler:
 
 ```rust
-route.post("/reports/import", import).middleware(LimitUploads::megabytes(5));
+use otwdesign_admin::Holds;
+
+route
+    .post("/reports/import", import)
+    .middleware(LimitUploads::megabytes(5))
+    .middleware(Holds("import_reports"));
 ```
+
+A form sent there is then read for a signed-in person who may enter the admin and holds `import_reports`, when
+the request proves where it comes from in a header (see "Files": a form with its token in a field alone is
+refused), and up to 5 MB. Everyone else is refused with none of it written. The admin does not count how many
+such forms one person has on the way at once, as it does at a resource's upload address: each can hold the
+route's limit in the temporary folder while it arrives.
 
 A page that decides something an open session shouldn't can ask for the person's password again, as the Users
 screen does:
