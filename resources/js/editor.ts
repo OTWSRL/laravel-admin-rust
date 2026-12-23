@@ -115,14 +115,17 @@ function cameFromElsewhere(): boolean {
 }
 
 /**
- * Whether the person has done something in the page since an editor was last put into it: typed, ticked or chosen
- * something in one of the form's boxes, or changed the text in either tab.
+ * Whether the person has done something in the form since an editor was last put into the page: typed, ticked or
+ * chosen something in one of its boxes, the Text tab's included.
  */
 let worked = false;
 document.addEventListener('input', () => (worked = true), true);
 
-/** Whether someone is at work in the page, as far as can be told: they did something in it, or stand in a box. */
-const atWork = () => worked || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.nodeName ?? '');
+/**
+ * Whether someone is at work in the page, as far as can be told: they did something in the form, changed the text
+ * in the Visual tab, or stand in one of the form's boxes.
+ */
+const atWork = (editor: Editor) => worked || editor.isDirty() || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.nodeName ?? '');
 
 /** Whether this document is on its way out: the page was asked to load afresh. */
 let leaving = false;
@@ -384,7 +387,6 @@ export function mount(host: HTMLElement, options: Options): Mounted {
                     if (gone || !chosen || typeof chosen !== 'object') return;
                     const html = chosenHtml(chosen as Chosen);
                     if (!html) return;
-                    worked = true;
                     if (tab === 'visual' && editor) {
                         editor.focus();
                         editor.insertContent(html);
@@ -489,7 +491,6 @@ export function mount(host: HTMLElement, options: Options): Mounted {
                     if (giving || tab !== 'visual' || !made.isDirty()) return;
                     const html = made.getContent();
                     if (html === text) return;
-                    worked = true;
                     text = html;
                     given = html;
                     options.onChange(text);
@@ -506,10 +507,11 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             // A picture of the text was refused by the document's content security policy. When the document was
             // loaded elsewhere and nobody is at work in the page, the page is loaded afresh: its own document
             // names where the library's pictures come from. That happens once: the document is then this page's
-            // own, and a picture it still refuses comes from a site named nowhere. Nothing is kept for it, in the
-            // browser or on the server.
+            // own, and a picture it still refuses comes from a site named nowhere. A picture the person has just
+            // put into the text is their work, so it never does this. Nothing is kept for it, in the browser or
+            // on the server.
             made.getDoc()?.addEventListener('securitypolicyviolation', (event) => {
-                if (event.effectiveDirective !== 'img-src' || !cameFromElsewhere() || atWork()) return;
+                if (event.effectiveDirective !== 'img-src' || !cameFromElsewhere() || atWork(made)) return;
                 // Asked for once, however many pictures were refused: a second asking would end the first.
                 if (!leaving) window.location.reload();
                 leaving = true;

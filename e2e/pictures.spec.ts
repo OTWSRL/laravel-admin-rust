@@ -281,6 +281,22 @@ test('nobody at work is interrupted: the chooser says what to do, and a page som
     expect(documents).toEqual([]);
     await expect(page.getByLabel('Title')).toHaveValue(`${title}, renamed`);
 
+    // The same with a tag put into the text by one of the Text tab's buttons, which is no typing.
+    await menu(page, 'Notes').click();
+    await page.getByRole('link', { name: `Edit ${title}` }).click();
+    await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
+    await expect(page.getByRole('tab', { name: 'Text' })).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('toolbar').getByRole('button', { name: 'b', exact: true }).click();
+    await expect(sourceOf(page)).toHaveValue(/<strong><\/strong>/);
+    await page.getByRole('heading', { name: 'Edit Note', level: 1 }).click();
+    await page.getByRole('tab', { name: 'Visual' }).click();
+    await expect(visualOf(page).locator('img')).toHaveCount(1);
+    await expect.poll(() => refused(visualOf(page).locator('img'))).toBe(true);
+    await page.waitForTimeout(1500);
+    expect(documents).toEqual([]);
+    await page.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(page)).toHaveValue(/<strong><\/strong>/);
+
     // The control: the same note with nothing typed. Its Visual tab loads the page afresh, once.
     await menu(page, 'Notes').click();
     await page.getByRole('link', { name: `Edit ${title}` }).click();
