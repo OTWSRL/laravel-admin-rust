@@ -293,8 +293,9 @@ pub async fn index(
 /// Puts onto `page`, a page of `resource`'s own that is about to be answered, the picture
 /// sources it names for this one answer: see
 /// [`Resource::picture_sources`](crate::Resource::picture_sources). `library` says that the
-/// page shows files of the admin's library as well, as a form with an attachment field does:
-/// the resource that is the library is then asked too, once if it is the page's own.
+/// page shows files of the admin's library as well, as a form with an attachment field or
+/// formatted text does: the resource that is the library is then asked too, once if it is the
+/// page's own.
 ///
 /// Nobody is asked for a visit inside the open page: a browser takes a policy with a document,
 /// and such a visit brings none. A visit is told as the page's own script tells one, by its

@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
 use laravel::db;
+use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::Access;
+use otwdesign_admin::{Access, Action, Column, Field, ListQuery, Listing, RegistersAdmin, Resource};
 use spatie_permission::{GrantModel, HasRoles, Permission, PermissionRegistrar, Subject};
 
 /// Every query run since the last `take`.
@@ -44,6 +45,14 @@ async fn visit(app: &Application, session: &TestResponse, queries: &Queries, pat
     queries.take()
 }
 
+/// The queries `path` runs when a browser loads it as a document, not from inside the open page.
+async fn document(app: &Application, session: &TestResponse, queries: &Queries, path: &str) -> Vec<String> {
+    queries.take();
+    app.get(path).with_cookies_from(session).await.assert_ok();
+
+    queries.take()
+}
+
 /// What each page may run. The signed-in user is one query and their grants are one more, on
 /// every page; the rest is the page's own. Raising a number here is a decision, not a fix.
 const BUDGET: [(&str, usize); 9] = [
@@ -72,6 +81,10 @@ async fn assert_within_budget(app: &Application, session: &TestResponse, queries
             .replace("{user}", &user.to_string());
         let ran = visit(app, session, queries, path).await;
         assert_eq!(ran.len(), budget, "{path} ran:\n  {}", ran.join("\n  "));
+        // Loaded as a document, the page runs the same: none of these names a picture source,
+        // so nothing is read for the policy of its answer.
+        let ran = document(app, session, queries, path).await;
+        assert_eq!(ran.len(), budget, "{path}, as a document, ran:\n  {}", ran.join("\n  "));
     }
 }
 
@@ -316,6 +329,154 @@ async fn a_name_in_other_capitals_is_answered_as_spatie_answers_it(_app: Applica
         .await?;
     registrar.forget_cached_permissions().await?;
     compare("with one of the admin's capabilities respelled").await?;
+
+    Ok(())
+}
+
+/// A library that reads the database to say where its pictures come from, as a package does
+/// that keeps its places in a table: one query each time it is asked.
+struct Shelves;
+
+impl Resource for Shelves {
+    fn slug(&self) -> &str {
+        "shelves"
+    }
+
+    fn label(&self) -> &str {
+        "Shelves"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "list_accounts"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    fn grid(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
+        // A count no page of the admin makes, so the test can tell this read from the page's own.
+        let places = db::table("permissions").count().await?;
+
+        Ok(vec![format!("https://storage.example.com/shelf-{places}")])
+    }
+}
+
+/// A form with formatted text, which shows the library's pictures, and a list that shows none.
+struct Leaflets;
+
+impl Resource for Leaflets {
+    fn slug(&self) -> &str {
+        "leaflets"
+    }
+
+    fn label(&self) -> &str {
+        "Leaflets"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "list_accounts"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![Field::rich_text("body", "Body")])
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+}
+
+fn with_a_library_that_reads() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().resource(Shelves);
+            app.admin().resource(Leaflets);
+            app.admin().library("shelves");
+        })
+        .create()
+}
+
+/// What naming a page's picture sources costs, and where: the resource's own read, once, on a
+/// document of a page that shows its pictures, and nothing anywhere else.
+#[laravel::test(app = with_a_library_that_reads)]
+async fn only_a_document_that_shows_a_resources_pictures_pays_for_naming_them(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let queries = Queries::listen();
+    let reads = |ran: &[String]| {
+        ran.iter()
+            .filter(|sql| sql.contains("count(") && sql.contains("permissions"))
+            .count()
+    };
+
+    // The library's own list, in either shape, and a form that shows its pictures: the signed-in
+    // user, their grants, and the library's one read. From inside the open page: the two.
+    for path in ["/admin/shelves", "/admin/shelves?mode=list", "/admin/leaflets/new"] {
+        let ran = document(&app, &session, &queries, path).await;
+        assert_eq!((ran.len(), reads(&ran)), (3, 1), "{path} ran:\n  {}", ran.join("\n  "));
+        let ran = visit(&app, &session, &queries, path).await;
+        assert_eq!(
+            (ran.len(), reads(&ran)),
+            (2, 0),
+            "a visit of {path} ran:\n  {}",
+            ran.join("\n  ")
+        );
+    }
+    // The chooser's rows are no document.
+    queries.take();
+    app.get("/admin/shelves/pick")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok();
+    let ran = queries.take();
+    assert_eq!(
+        (ran.len(), reads(&ran)),
+        (2, 0),
+        "the chooser ran:\n  {}",
+        ran.join("\n  ")
+    );
+    // A list that shows nothing of the library, the dashboard and the sign-in page: nothing more
+    // than without a library, as a document or from inside the page.
+    for (path, budget) in [("/admin/leaflets", 2), ("/admin", 2), ("/admin/users", 10)] {
+        let ran = document(&app, &session, &queries, path).await;
+        assert_eq!(
+            (ran.len(), reads(&ran)),
+            (budget, 0),
+            "{path} ran:\n  {}",
+            ran.join("\n  ")
+        );
+        let ran = visit(&app, &session, &queries, path).await;
+        assert_eq!(
+            (ran.len(), reads(&ran)),
+            (budget, 0),
+            "a visit of {path} ran:\n  {}",
+            ran.join("\n  ")
+        );
+    }
+    queries.take();
+    app.get("/admin/login").await.assert_ok();
+    assert_eq!(
+        queries.take(),
+        Vec::<String>::new(),
+        "the sign-in page read the database"
+    );
 
     Ok(())
 }

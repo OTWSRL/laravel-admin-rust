@@ -361,6 +361,16 @@ struct Library {
     uploads: Option<Uploads>,
 }
 
+/// Whether a form of these fields shows files of the admin's library, whoever is given it: an
+/// attachment field shows the file it holds, and a formatted text the pictures that were put
+/// into it, by this person or by someone before them. It does not ask what the person may do in
+/// the library: a text holds its pictures for everyone who may open it.
+fn shows_library(fields: &[Field]) -> bool {
+    fields
+        .iter()
+        .any(|field| matches!(field.kind, FieldKind::Attachment | FieldKind::RichText))
+}
+
 /// The library as this form may use it: for a form with formatted text or an attachment field,
 /// and for nobody who may not see the library's own list. What a person is offered here is
 /// what the library's own routes would let them do: each of those asks again.
@@ -518,8 +528,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         .collect();
 
     let library = library_for(&request, &fields).await?;
-    // A form that is told of the library shows its files.
-    let shows = library.is_some();
+    let shows = shows_library(&fields);
     let page = inertia::render(
         "Edit",
         props! {
@@ -598,8 +607,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     let seen = fingerprint(&values);
 
     let library = library_for(&request, &fields).await?;
-    // A form that is told of the library shows its files.
-    let shows = library.is_some();
+    let shows = shows_library(&fields);
     let page = inertia::render(
         "Edit",
         props! {

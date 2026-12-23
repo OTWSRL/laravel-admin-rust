@@ -13,6 +13,7 @@ use laravel::model;
 use laravel::prelude::{Request, Response};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::{
     Action, Admin, Attachment, Column, Field, ListQuery, Listing, RegistersAdmin, Resource, Row, Unfit, Uploads, Values,
 };
@@ -32,7 +33,7 @@ const ROOM: usize = 1024;
 const SMALLEST_BUFFER: usize = 4096;
 /// What an answer with every byte of that room used leaves of the buffer, at the least, for
 /// what an application adds to its answers.
-const SPARE: usize = 1600;
+const SPARE: usize = 1700;
 
 /// The tests of this file run one at a time: each reads the one log and its own counters.
 async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
@@ -516,6 +517,16 @@ async fn a_page_names_the_picture_sources_of_its_own_answer_and_of_no_other(app:
         "the resource was asked for someone who may not see its page"
     );
 
+    // What the resource says next time is what is named next time: a source it no longer
+    // says is in no answer from then on.
+    tell(&["https://later.example"]);
+    assert_eq!(
+        policy(&document(&app, &kays, "/admin/prints").await),
+        naming("https://cdn.example.com https://later.example")
+    );
+    tell(&[]);
+    assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), every);
+
     Ok(())
 }
 
@@ -536,25 +547,37 @@ async fn a_form_that_shows_the_librarys_files_names_the_librarys_sources(app: Ap
     form.assert_ok();
     assert_eq!(policy(&form), librarys);
     assert_eq!(asked(), 1);
-    // Formatted text alone shows the library to someone who has its button, and to no one else.
+    // So does formatted text, which holds the pictures that were put into it: to someone who
+    // may not see the library, and so has no "Add Media" button, as to someone who has it.
     let without = document(&app, &wes, "/admin/letters/new").await;
     without.assert_ok();
-    assert_eq!(policy(&without), PLAIN);
-    assert_eq!(asked(), 1);
-    assert_eq!(policy(&document(&app, &pia, "/admin/letters/new").await), librarys);
+    assert_eq!(policy(&without), librarys);
     assert_eq!(asked(), 2);
+    assert_eq!(policy(&document(&app, &pia, "/admin/letters/new").await), librarys);
+    assert_eq!(asked(), 3);
+    // (That the two differ in what they are offered: the chooser's address is Pia's alone.)
+    let offered =
+        async |session| inertia(&app, session, "/admin/letters/new").await["props"]["library"]["pick"].clone();
+    assert_eq!(offered(&wes).await, serde_json::Value::Null);
+    assert_eq!(offered(&pia).await, "/admin/prints");
     // A visit inside the open page asks nobody.
     assert_eq!(policy(&visit(&app, &pia, "/admin/letters/new").await), PLAIN);
     assert_eq!(policy(&visit(&app, &wes, "/admin/essays/new").await), PLAIN);
-    assert_eq!(asked(), 2);
+    assert_eq!(asked(), 3);
     // A list is no form: the list of a resource that names nothing names nothing.
     assert_eq!(policy(&document(&app, &pia, "/admin/essays").await), PLAIN);
-    assert_eq!(asked(), 2);
+    assert_eq!(asked(), 3);
+    // Nor is a form without such a field one that shows the library's files.
+    account("Ada", true).await?;
+    let plain = document(&app, &enter(&app, "Ada").await, "/admin/users/new").await;
+    plain.assert_ok();
+    assert_eq!(policy(&plain), PLAIN);
+    assert_eq!(asked(), 3);
 
     // The library's own record has an attachment field too: the library is asked once, not
     // once as the page's resource and once more as the library.
     assert_eq!(policy(&document(&app, &kay, "/admin/prints/0/edit").await), librarys);
-    assert_eq!(asked(), 3);
+    assert_eq!(asked(), 4);
 
     // A resource with sources of its own, whose form shows the library's files as well: both
     // are asked, each once, and both are named.
@@ -564,13 +587,13 @@ async fn a_form_that_shows_the_librarys_files_names_the_librarys_sources(app: Ap
         policy(&maps),
         naming("https://maps.example.com/tiles/ https://storage.example.com/prints/")
     );
-    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (4, 1));
+    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (5, 1));
     // Its list shows nothing of the library: the resource alone is asked.
     assert_eq!(
         policy(&document(&app, &wes, "/admin/maps").await),
         naming("https://maps.example.com/tiles/")
     );
-    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (4, 2));
+    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (5, 2));
 
     Ok(())
 }
@@ -663,6 +686,85 @@ async fn an_address_a_policy_cant_name_is_left_out_and_the_log_says_so_without_i
         assert_eq!(policy(&again), naming("https://fine.example.com/kept/"));
     }
     assert_eq!(logged("can't name"), Vec::<String>::new());
+    // The minute over, it is written again: once.
+    app.travel(61.seconds());
+    for _ in 0..3 {
+        document(&app, &kays, "/admin/prints").await.assert_ok();
+    }
+    assert_eq!(logged("can't name").len(), 1);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_line_that_was_written_keeps_no_other_line_from_the_log(app: Application) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    let (kays, wes) = (enter(&app, "Kay").await, enter(&app, "Wes").await);
+    logged("");
+
+    // Three things to say about one resource in one minute: each is said, once.
+    tell(&["https://user:secret@storage.example.com/x"]);
+    for _ in 0..3 {
+        document(&app, &kays, "/admin/prints").await.assert_ok();
+    }
+    let long = eleven_long();
+    tell(&long.iter().map(String::as_str).collect::<Vec<_>>());
+    for _ in 0..3 {
+        document(&app, &kays, "/admin/prints").await.assert_ok();
+    }
+    FAILS.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        document(&app, &kays, "/admin/prints").await.assert_ok();
+    }
+    FAILS.store(false, Ordering::SeqCst);
+    let said = logged("Admin:");
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[0].contains("can't name"), "{}", said[0]);
+    assert!(said[1].contains("longer"), "{}", said[1]);
+    assert!(said[2].contains("failed when it was asked"), "{}", said[2]);
+    // And what was said of the library's own page keeps nothing of another resource's page
+    // from the log: the form of a resource whose page is too long with the library's sources.
+    document(&app, &wes, "/admin/maps/new").await.assert_ok();
+    let said = logged("longer");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("maps"), "{}", said[0]);
+
+    Ok(())
+}
+
+/// Where the framework's limiter keeps the minute of the line "can't name" about `prints`: the
+/// first sixteen bytes of the SHA-256 of the admin's key `admin-pictures:refused:prints:said`.
+const MINUTE_OF_THE_LINE: &str = "rate_limit:a681e87fd87ed36c04eefc26b494f7bf";
+
+#[laravel::test(app = create)]
+async fn a_minute_that_cant_be_read_silences_no_line_and_fails_no_page(app: Application) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    // The cache holds, where the minute is kept, something that is no time: reading it fails.
+    laravel::cache::put(MINUTE_OF_THE_LINE, "not a time", 1.hours()).await?;
+    assert!(
+        laravel::rate_limit::check(
+            "admin-pictures:refused:prints:said",
+            laravel::rate_limit::Limit::per_minute(1)
+        )
+        .await
+        .is_err(),
+        "the minute of this test can be read"
+    );
+    tell(&[
+        "https://fine.example.com/kept",
+        "https://user:secret@storage.example.com/x",
+    ]);
+    let kays = enter(&app, "Kay").await;
+    logged("");
+
+    for _ in 0..3 {
+        let page = document(&app, &kays, "/admin/prints").await;
+        page.assert_ok();
+        assert_eq!(policy(&page), naming("https://fine.example.com/kept/"));
+    }
+    assert_eq!(logged("can't name").len(), 3);
 
     Ok(())
 }
@@ -700,11 +802,7 @@ async fn the_picture_sources_of_one_answer_are_held_to_a_length(app: Application
     let _alone = alone().await;
     people().await?;
     let long = eleven_long();
-    assert!(
-        long.iter().all(|address| address.len() > 480),
-        "{}",
-        long[0].len()
-    );
+    assert!(long.iter().all(|address| address.len() > 480), "{}", long[0].len());
     let kays = enter(&app, "Kay").await;
     let sign_in = app.get("/admin/login").await;
     let before = (policy(&sign_in), head_bytes(&sign_in));
@@ -761,15 +859,10 @@ async fn the_picture_sources_of_one_answer_are_held_to_a_length(app: Application
     assert_eq!(fit(&[&long[0], &long[1]]), Ok(()));
     assert_eq!(fit(&[&long[0], &long[1], "https://z.example"]), Ok(()));
     assert_eq!(fit(&[&long[0], &long[1], &long[2]]), Err(Unfit::TooLong));
-    assert_eq!(
-        fit(&long.iter().map(String::as_str).collect::<Vec<_>>()),
-        Err(Unfit::TooLong)
-    );
+    // (Asked as the README writes it.)
+    assert_eq!(admin.pictures_fit(long.iter().map(String::as_str)), Err(Unfit::TooLong));
     // The same site twice, in any spelling that reads the same, is one source.
-    assert_eq!(
-        fit(&[&long[0], &long[1], &long[0], &format!("{}/", long[1])]),
-        Ok(())
-    );
+    assert_eq!(fit(&[&long[0], &long[1], &long[0], &format!("{}/", long[1])]), Ok(()));
     // To the byte: 1,024 with the space in front of each.
     let exactly = format!(
         "https://a.example/{}",
@@ -787,6 +880,29 @@ async fn the_picture_sources_of_one_answer_are_held_to_a_length(app: Application
     );
     tell(&[&format!("{exactly}b")]);
     assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), PLAIN);
+    // Room for twelve sources of 84 bytes each, a bucket's address with a folder, and for no
+    // thirteenth.
+    let buckets: Vec<String> = (10..23)
+        .map(|number| {
+            format!(
+                "https://bucket-{number}.s3.eu-central-1.amazonaws.com/{}",
+                "f".repeat(35)
+            )
+        })
+        .collect();
+    assert!(
+        buckets
+            .iter()
+            .all(|address| address.len() == 83 && admin.pictures_fit([address.as_str()]).is_ok())
+    );
+    assert_eq!(
+        fit(&buckets[..12].iter().map(String::as_str).collect::<Vec<_>>()),
+        Ok(())
+    );
+    assert_eq!(
+        fit(&buckets.iter().map(String::as_str).collect::<Vec<_>>()),
+        Err(Unfit::TooLong)
+    );
     // One that can't be named is said first, with which one and why.
     assert_eq!(
         fit(&[

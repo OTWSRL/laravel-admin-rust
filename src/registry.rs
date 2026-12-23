@@ -293,11 +293,11 @@ const LONGEST_LABEL: usize = 63;
 /// The policy is a header, and a proxy in front of the application reads an answer's headers
 /// into one buffer. The smallest such buffer a proxy has by default is nginx's: one memory
 /// page, 4,096 bytes on most machines, for the status line and every header together. An
-/// answer of the admin's with no source named is about 1,150 bytes of that with the framework's
-/// two cookies (measured on the example site: 1,144 for a list's page). With this much for
-/// sources an answer stays under 2,200, which leaves about 1,900 for what an application adds:
-/// a session kept in a cookie, a cookie that remembers a sign-in, headers of its own middleware.
-/// It is room for twelve sources of 84 bytes each, a bucket's address with a folder.
+/// answer of the admin's with no source named is about 1,370 bytes of that with the framework's
+/// two cookies (measured on the example site: 1,368 for a list's page). With this much for
+/// sources an answer is 2,392 at the most there, which leaves 1,700 for what an application
+/// adds: a cookie that remembers a sign-in, headers of its own middleware. It is room for
+/// twelve sources of 84 bytes each, a bucket's address with a folder.
 pub(crate) const ROOM_FOR_SOURCES: usize = 1024;
 
 /// The picture sources one answer names beside the application's own, each made by
@@ -485,9 +485,10 @@ fn fitting<'a>(sources: impl IntoIterator<Item = &'a String>, room: &mut usize) 
 /// `resource` named. Such a line is written while a page is answered, and whoever may load the
 /// page may load it as often as they like: without this, the log would be theirs to fill.
 ///
-/// The minute is counted where the application counts its other limits, in its cache, which
-/// every copy shares, so nothing is kept in a process for it. It is asked only when there is a
-/// line to write. A cache that can't be asked silences nothing.
+/// The minute is counted where the application counts its other limits, in its cache, so
+/// nothing is kept in a process for it: one key for a kind of line and a resource, which the
+/// cache forgets when the minute is over. It is asked only when there is a line to write. A
+/// minute that can't be read silences nothing.
 async fn said_lately(kind: &str, resource: &str) -> bool {
     let key = format!("admin-pictures:{kind}:{resource}:said");
 
