@@ -163,6 +163,12 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
             Some(format!("Choose one of the options for {label}."))
         }
+        // A lookup's choices are one page of many, so its value isn't held to them: whether it
+        // is a choice of this person's is the resource's to say. It is held to what a choice's
+        // value can be, a line of plain text.
+        FieldKind::Lookup(_) if has_control(value, &[]) || value.chars().any(|c| breaks_line(c) || reorders(c)) => {
+            Some(format!("Choose one of the options for {label}."))
+        }
         _ => None,
     }
 }

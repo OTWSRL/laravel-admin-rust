@@ -758,13 +758,14 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`, `date_time` and `rich_text`. `values` holds one entry for each of the
+Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checkbox`, `date_time` and `rich_text`. `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
 of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
 too: it starts with a letter or digit, and its host ends in a name), text holds no character that changes the
-direction it is read in, a select is one of its options, a tick box is `1` or empty. A textarea takes 16,000
+direction it is read in, a select is one of its options, a lookup is a line of plain text that the resource checks
+(below), a tick box is `1` or empty. A textarea takes 16,000
 characters unless `.max(..)` says otherwise. An address in another script goes in a text field, and the resource
 judges it. Text that comes back from an edit form exactly as the record holds it is not judged again, so a record
 from before a rule, or from outside the admin, can still be saved when something else on its form changes. The
@@ -778,6 +779,51 @@ or empty: a day the calendar has and a minute the clock has, in one spelling, wi
 reads it in the zone it keeps its times in. Years 1000 to 9999 are taken, which a `DATETIME` column holds on every
 database; a MySQL or MariaDB `TIMESTAMP` column holds 1970 to 2038 only, and a resource that stores into one
 checks the year itself.
+
+**One of many, by searching** (`Field::lookup`) is for a choice among more than a form should carry: a page's
+parent among every page, an owner among every user. A select sends every choice with the form. A lookup sends one
+page of them, a hundred at most (`MAX_LOOKUP_OPTIONS`), under a search box, and typing in the box asks the form's
+own address again for its fields, with the field's key and the text in the query string
+(`{admin}/posts/7/edit?lookup=owner&s=ada`). `searched(request, "owner")` gives the resource that text: trimmed,
+a hundred characters at most, with no control character, and `None` on an ordinary visit, for another field's
+search and for anything that couldn't have been typed into the box. What was typed elsewhere in the form stays as
+it is, the address in the browser doesn't change, and the choice made so far stays on the list whatever is searched
+for next.
+
+```rust
+use otwdesign_admin::{searched, Field, Invalid};
+
+async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+    // One bounded query: the record's own owner first, then up to a hundred people this person
+    // may be shown, narrowed by what was typed. `%`, `_` and the escape character are escaped.
+    let people = self.people_for(request, id, searched(request, "owner").as_deref()).await?;
+
+    Ok(vec![Field::lookup("owner", "Owner", people).required()])
+}
+
+async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    // The value is whatever the browser sent. Look it up, as this person, before it is stored.
+    if !self.may_choose(request, &values["owner"]).await? {
+        return Ok(Some(Err(Invalid::field("owner", "Choose an owner from the list."))));
+    }
+    ..
+}
+```
+
+Two things are the resource's to do, because the admin can't do them:
+
+- **The choices go to whoever opened the form.** `fields` is given that person's request. Offer only what they may
+  be shown, the label as much as the value: a title they aren't shown elsewhere must not be a choice's name here.
+  The record's current choice has to be among the choices, first, or the form can't show it by its name.
+- **The value that comes back is not held to the choices that were sent.** They were one page of many, and the
+  form may have searched since. The admin holds a lookup's value to a line of plain text within the field's
+  length (255 characters unless `.max(..)` says otherwise): no control character, no line break, nothing that
+  changes the direction text is read in. Whether it is a choice at all, and one this person may make, is asked
+  by `create` and `update`, which answer `Invalid::field` when it isn't. A resource that leaves this out stores
+  whatever was sent.
+
+A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
+read), `.help(..)`, and the form's fingerprint all treat it the same way.
 
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
 headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its

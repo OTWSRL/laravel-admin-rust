@@ -309,6 +309,9 @@ pub enum FieldKind {
     Textarea,
     /// One of a few choices, as `(value, label)` pairs. The admin accepts only these values.
     Select(Vec<(String, String)>),
+    /// One of many choices, found by searching: the `(value, label)` pairs are one page of them,
+    /// the ones the resource chose for this request. See [`Field::lookup`].
+    Lookup(Vec<(String, String)>),
     /// A tick box. Its value is `1` when ticked and empty when not.
     Checkbox,
     /// A date and a time of day, as `2026-12-22T14:30`: the form a browser's own date-and-time
@@ -437,6 +440,38 @@ impl Field {
             .map(|(value, label)| (value.into(), label.into()))
             .collect();
         Self::new(key, label, FieldKind::Select(options), 255)
+    }
+
+    /// One of many choices, found by searching, such as a page's parent among every page there
+    /// is. Where a [`select`](Self::select) lists every choice, a lookup is sent one page of
+    /// them, and the form has a search box that asks for another.
+    ///
+    /// `options` are the `(value, label)` choices for THIS request, in the order they are shown:
+    /// what [`searched`] says the person typed into this field's box, or with nothing typed
+    /// whatever the resource shows first. The record's current choice has to be among them, or
+    /// the form can't show it by its label. Only the first [`MAX_LOOKUP_OPTIONS`] are kept, so
+    /// put the current choice first and ask the database for no more than that many.
+    ///
+    /// Two things are the resource's to do, because the admin can't:
+    ///
+    /// - **The choices are sent to whoever opened the form.** [`fields`](Resource::fields) is
+    ///   given their request: offer only what that person may be shown, by value and by label.
+    /// - **The value that comes back is not held to the choices that were sent**: they were one
+    ///   page of many, and the form may have searched since. The admin holds it to a line of
+    ///   plain text within [`max`](Self::max) characters, 255 unless set, and nothing more.
+    ///   [`create`](Resource::create) and [`update`](Resource::update) must look the value up,
+    ///   as this person, and answer [`Invalid::field`] when it isn't a choice of theirs.
+    pub fn lookup<V: Into<String>, L: Into<String>>(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        options: impl IntoIterator<Item = (V, L)>,
+    ) -> Self {
+        let options = options
+            .into_iter()
+            .take(MAX_LOOKUP_OPTIONS)
+            .map(|(value, label)| (value.into(), label.into()))
+            .collect();
+        Self::new(key, label, FieldKind::Lookup(options), 255)
     }
 
     /// A tick box.
@@ -580,6 +615,48 @@ pub(crate) struct Seen(pub(crate) String);
 #[must_use]
 pub fn seen(request: &Request) -> Option<&str> {
     request.extension::<Seen>().map(|seen| seen.0.as_str())
+}
+
+/// The most choices a [lookup](Field::lookup) sends with a form.
+pub const MAX_LOOKUP_OPTIONS: usize = 100;
+
+/// The longest text a lookup's search box hands a resource, in characters.
+const MAX_SEARCHED: usize = 100;
+
+/// What the person typed into the search box of the [lookup](Field::lookup) field `key`, when
+/// this request is that box asking the form for its choices again.
+///
+/// The box asks the form's own address, `{admin}/{resource}/new` or `…/{id}/edit`, with two
+/// values in the query string: `lookup`, the field's key, and `s`, the text.
+/// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`.
+///
+/// The text is handed on trimmed, and only when it could have been typed into the box: one to a
+/// hundred characters, none of them a control character. For anything else, for another field's
+/// search, and where `lookup` or `s` is given more than once, the answer is `None`, which is
+/// also what an ordinary visit to the form gives: show the first page of choices.
+///
+/// It is still what someone typed. Match it as text (in a `LIKE`, escape `%`, `_` and the escape
+/// character), and search only among what [`fields`](Resource::fields)' request may be shown.
+#[must_use]
+pub fn searched(request: &Request, key: &str) -> Option<String> {
+    let query = request.uri().query()?;
+    let (mut field, mut text) = (None, None);
+    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+        let said = match &*name {
+            "lookup" => &mut field,
+            "s" => &mut text,
+            _ => continue,
+        };
+        // Said twice, neither is the one that was meant.
+        if said.replace(value).is_some() {
+            return None;
+        }
+    }
+    let text = text.filter(|_| field.as_deref() == Some(key))?;
+    let text = text.trim();
+    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && !text.chars().any(char::is_control);
+
+    typed.then(|| text.to_owned())
 }
 
 /// What an edit form shows of a record: a value for each of the `fields` this person was given,

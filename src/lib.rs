@@ -46,8 +46,8 @@ pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
-    Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE, Notice, Place,
-    PostStatus, Resource, Row, Sort, Values, View, fingerprint, seen, shown,
+    Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS,
+    MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Sort, Values, View, fingerprint, searched, seen, shown,
 };
 pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
 

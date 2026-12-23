@@ -1,10 +1,12 @@
-//! Notes: a list with a filter, formatted text and a date, kept in memory. The browser tests
-//! write them with the admin's editor.
+//! Notes: a list with a filter, formatted text, a date and an owner found by searching, kept in
+//! memory. The browser tests write them with the admin's editor.
 
 use std::sync::{LazyLock, Mutex};
 
 use laravel::prelude::Request;
-use otwdesign_admin::{Action, Column, Field, Filter, Invalid, ListQuery, Listing, Resource, Row, Values};
+use otwdesign_admin::{
+    Action, Column, Field, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS, Resource, Row, Values, searched,
+};
 
 /// The notes, starting with one whose text holds code, as someone trusted with any HTML may
 /// write it. The editor is shown it as it is, and runs none of it.
@@ -51,6 +53,58 @@ fn refuse_kept(note: &Values) -> laravel::Result<()> {
 
 const STATUSES: [(&str, &str); 2] = [("draft", "Draft"), ("published", "Published")];
 
+const FIRST_NAMES: [&str; 20] = [
+    "Ada", "Alan", "Barbara", "Claude", "Dennis", "Edsger", "Frances", "Grace", "Hedy", "Ivan", "Joan", "Ken", "Linus",
+    "Margaret", "Niklaus", "Olga", "Radia", "Sophie", "Tim", "Vint",
+];
+const LAST_NAMES: [&str; 15] = [
+    "Allen",
+    "Bartik",
+    "Cerf",
+    "Dijkstra",
+    "Easley",
+    "Feigenbaum",
+    "Goldberg",
+    "Hopper",
+    "Iverson",
+    "Johnson",
+    "Kay",
+    "Lamarr",
+    "Moore",
+    "Naur",
+    "Perlman",
+];
+
+/// The people a note can belong to, by number: three hundred of them, more than a form carries.
+fn people() -> impl Iterator<Item = (String, String)> {
+    FIRST_NAMES
+        .iter()
+        .flat_map(|first| LAST_NAMES.iter().map(move |last| format!("{first} {last}")))
+        .enumerate()
+        .map(|(index, name)| ((index + 1).to_string(), name))
+}
+
+/// The owner's choices for one request: the note's own owner first, so the form can name them,
+/// then the people whose name holds what was typed, one page of them at most.
+fn owners(typed: Option<&str>, current: Option<&str>) -> Vec<(String, String)> {
+    let typed = typed.map(str::to_lowercase);
+    let own = people().filter(|(number, _)| current == Some(number.as_str()));
+    let found = people()
+        .filter(|(number, _)| current != Some(number.as_str()))
+        .filter(|(_, name)| typed.as_ref().is_none_or(|typed| name.to_lowercase().contains(typed)));
+
+    own.chain(found).take(MAX_LOOKUP_OPTIONS).collect()
+}
+
+/// What is wrong with the owner a form sent, if anything. The admin passes on whatever value a
+/// lookup was sent, so the resource is what says whether it is one of the people.
+fn not_an_owner(values: &Values) -> Option<Invalid> {
+    let owner = values.get("owner").map(String::as_str).unwrap_or_default();
+    let known = owner.is_empty() || people().any(|(number, _)| number == owner);
+
+    (!known).then(|| Invalid::field("owner", "Choose an owner from the list."))
+}
+
 pub struct Notes;
 
 impl Resource for Notes {
@@ -82,7 +136,15 @@ impl Resource for Notes {
         Ok(vec![Filter::new("status", "All statuses", STATUSES)])
     }
 
-    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+    async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let current = {
+            let notes = NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            id.and_then(|id| id.parse::<usize>().ok())
+                .and_then(|index| notes.get(index))
+                .and_then(|note| note.get("owner").cloned())
+        };
+        let owners = owners(searched(request, "owner").as_deref(), current.as_deref());
+
         Ok(vec![
             // Laid out as WordPress lays out a post: the title on top, the editor, Publish at the side.
             Field::text("title", "Title").required().title(),
@@ -93,6 +155,7 @@ impl Resource for Notes {
                 .side("Publish")
                 .post_status("draft", "pending", "published"),
             Field::date_time("at", "Publish on").side("Publish"),
+            Field::lookup("owner", "Owner", owners).side("Owner"),
         ])
     }
 
@@ -142,6 +205,9 @@ impl Resource for Notes {
     }
 
     async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        if let Some(invalid) = not_an_owner(values) {
+            return Ok(Err(invalid));
+        }
         let mut notes = NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         notes.push(values.clone());
 
@@ -154,6 +220,9 @@ impl Resource for Notes {
             return Ok(None);
         };
         refuse_kept(note)?;
+        if let Some(invalid) = not_an_owner(values) {
+            return Ok(Some(Err(invalid)));
+        }
         *note = values.clone();
 
         Ok(Some(Ok(())))
