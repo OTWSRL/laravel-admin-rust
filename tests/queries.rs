@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
 use laravel::db;
+use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::Access;
+use otwdesign_admin::{Access, Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Values};
 use spatie_permission::{GrantModel, HasRoles, Permission, PermissionRegistrar, Subject};
 
 /// Every query run since the last `take`.
@@ -171,6 +172,99 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
 }
 
 /// What Spatie itself says `user` holds in its default guard.
+/// Jottings, kept nowhere: a resource with a formatted text that asks its database nothing, so
+/// that every statement of its save is the admin's own.
+struct Jottings;
+
+impl otwdesign_admin::Resource for Jottings {
+    fn slug(&self) -> &str {
+        "jottings"
+    }
+
+    fn label(&self) -> &str {
+        "Jottings"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![Field::text("title", "Title"), Field::rich_text("body", "Body")])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing {
+            total: 0,
+            rows: Vec::new(),
+        })
+    }
+
+    async fn create(&self, _: &Request, _: &Values) -> laravel::Result<Result<String, Invalid>> {
+        Ok(Ok("1".to_owned()))
+    }
+}
+
+fn with_jottings() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().resource(Jottings);
+        })
+        .create()
+}
+
+/// What an add through a resource's form runs for the admin itself: the signed-in user and
+/// their grants.
+const ADD: usize = 2;
+
+/// A formatted text from someone whose HTML is filtered is safe only whole, and MySQL and
+/// MariaDB shorten a text that doesn't fit when their connection is outside strict mode. So the
+/// save of such a text asks the connection for its mode: ONE statement more, on those two
+/// servers, on that save. It is asked each time, because the mode is a connection's and nothing
+/// of it is kept. No page, no other save and no other database pays it.
+const ASKS_THE_MODE: usize = 1;
+
+#[laravel::test(app = with_jottings)]
+async fn a_save_of_filtered_formatted_text_asks_its_connection_once(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    account_as("Dev", "subscriber").await?;
+    let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
+    let queries = Queries::listen();
+    let shortens = matches!(database().0.as_str(), "mysql" | "mariadb");
+    let asked = if shortens { ASKS_THE_MODE } else { 0 };
+    let saves: [(&str, &TestResponse, &str, usize); 4] = [
+        ("a filtered text", &devs, "<p>Filtered</p>", ADD + asked),
+        ("no formatted text", &devs, "", ADD),
+        ("a text that says nothing", &devs, "<p> </p>", ADD),
+        (
+            "a text from someone who writes any HTML",
+            &adas,
+            "<p>As written</p>",
+            ADD,
+        ),
+    ];
+    for (what, session, body, budget) in saves {
+        queries.take();
+        app.post("/admin/jottings")
+            .with_cookies_from(session)
+            .form([("values[title]", "A jotting"), ("values[body]", body)])
+            .await
+            .assert_redirect_to("/admin/jottings");
+        let ran = queries.take();
+        assert_eq!(ran.len(), budget, "an add with {what} ran:\n  {}", ran.join("\n  "));
+    }
+
+    Ok(())
+}
+
 async fn spatie_says(user: &Account) -> laravel::Result<BTreeSet<String>> {
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;
     let held = registrar.for_model(user)?.get_all_permissions().await?;

@@ -49,8 +49,8 @@ pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
     Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS,
-    MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Sort, Values, View, fingerprint, kept_as_stored, searched,
-    seen, shown,
+    MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Sort, Values, View, filtered, fingerprint, kept_as_stored,
+    searched, seen, shown, stores_text_whole,
 };
 pub use user::{AdminUser, IntegerKey, NewUser, UserChanges, UserColumn};
 

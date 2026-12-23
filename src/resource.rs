@@ -8,6 +8,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use laravel::db::{Driver, Query, Transaction};
 use laravel::prelude::Request;
 use serde::{Deserialize, Serialize};
 
@@ -505,7 +508,10 @@ impl Field {
     /// servers refuse it, and a formatted text cut inside one of its tags leaves that tag
     /// open on the page: the same author's next text, printed after it, can finish the tag
     /// with a handler of their own, which is a script on the page. So raise the limit only
-    /// for a column that holds it: see [`max`](Self::max).
+    /// for a column that holds it: see [`max`](Self::max). And because a column smaller than a
+    /// `TEXT`, or a connection whose character set can't hold a character, cuts a text under
+    /// any limit, a text the filter wrote is saved only on a connection that refuses what
+    /// doesn't fit: see [`stores_text_whole`].
     pub fn rich_text(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::RichText, 16_000)
     }
@@ -524,7 +530,9 @@ impl Field {
     /// bytes, so 16,000 characters; a `MEDIUMTEXT` sixteen million bytes. The admin doesn't
     /// know the column and can't look. For a [formatted text](Self::rich_text) a limit past
     /// what the column holds is not only a lost ending: on a server that cuts, it ends in
-    /// someone's script on the page.
+    /// someone's script on the page, which is why a filtered text is not saved on a connection
+    /// that cuts ([`stores_text_whole`]). In strict mode a text past its column is the server's
+    /// error, and the person's save fails.
     #[must_use]
     pub const fn max(mut self, characters: usize) -> Self {
         self.max = characters;
@@ -679,6 +687,127 @@ pub fn kept_as_stored(request: &Request, key: &str) -> bool {
         .is_some_and(|kept| kept.0.iter().any(|kept| kept == key))
 }
 
+/// The formatted texts of this save that the admin's filter wrote, each with its field's label:
+/// the texts that are safe only whole.
+#[derive(Debug, Clone)]
+pub(crate) struct Filtered(pub(crate) Vec<(String, String)>);
+
+/// Whether the formatted text `key` of this save went through the admin's filter: it was typed
+/// or changed by someone who may not write any HTML, and it says something.
+///
+/// Such a text is safe only whole. Everything a browser makes of it is a tag the filter wrote
+/// and closed; cut short inside one of those tags, the tag is left open, and whatever the page
+/// prints next is read as part of it: the same person's next text can then finish it with a
+/// handler of their own, which is a script on the page. So a resource asks this before it writes
+/// such a text, and where it answers yes asks [`stores_text_whole`] of the transaction it writes
+/// in.
+///
+/// It is `false` for a text sent back as the record holds it ([`kept_as_stored`]), for a text
+/// from someone who writes any HTML, for a text that says nothing, and for any other kind of
+/// field.
+#[must_use]
+pub fn filtered(request: &Request, key: &str) -> bool {
+    request
+        .extension::<Filtered>()
+        .is_some_and(|filtered| filtered.0.iter().any(|(filtered, _)| filtered == key))
+}
+
+/// The statement that asks a MySQL or MariaDB connection how it treats a value that doesn't fit.
+/// The mode is the session's: connections of one pool can differ (an application or a proxy may
+/// set it when a connection opens, and a server-wide change reaches only connections opened
+/// after it), so it is asked of the connection that is about to write, each time.
+const MODE: &str = "select @@SESSION.sql_mode";
+
+/// Whether `mode`, a connection's `sql_mode`, has the server refuse a value that doesn't fit.
+/// Outside these two words MySQL and MariaDB store what fits and drop the rest, with a warning
+/// nobody reads: the end of a text longer than its column, and everything from the first
+/// character the column's or the connection's character set can't hold.
+fn refuses_what_does_not_fit(mode: &str) -> bool {
+    mode.split(',').any(|word| {
+        let word = word.trim();
+        word.eq_ignore_ascii_case("STRICT_TRANS_TABLES") || word.eq_ignore_ascii_case("STRICT_ALL_TABLES")
+    })
+}
+
+/// When this process last said in the log that a connection shortens text, in seconds. The line
+/// is for the site's owner and is written once a minute at most, however many saves meet it.
+/// Nothing is decided by it: every save asks its own connection.
+static SAID: AtomicI64 = AtomicI64::new(0);
+
+/// The answer to [`MODE`] on a MySQL or MariaDB connection, as whether a text is stored whole
+/// there. A connection that doesn't say is taken to shorten.
+async fn whole(driver: Driver, mode: Query<'_>) -> laravel::Result<bool> {
+    let mode: Option<String> = mode.scalar().await?;
+    let whole = mode.as_deref().is_some_and(refuses_what_does_not_fit);
+    if !whole {
+        let now = laravel::now().timestamp().as_second();
+        let last = SAID.load(Ordering::Relaxed);
+        if now - last >= 60
+            && SAID
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::error!(
+                database = if driver == Driver::MariaDb { "MariaDB" } else { "MySQL" },
+                "A formatted text was not saved: this connection's `sql_mode` has neither STRICT_TRANS_TABLES nor \
+                 STRICT_ALL_TABLES, so the database shortens a text that doesn't fit its column or its character \
+                 set, and a filtered text cut inside a tag is not safe to show. Until strict mode is on, formatted \
+                 text from people whose HTML is filtered is refused."
+            );
+        }
+    }
+
+    Ok(whole)
+}
+
+/// Whether the connection `tx` writes on stores a text whole or not at all. A resource asks it
+/// inside the transaction that writes a [`filtered`] text, and refuses the save with
+/// [`Invalid::shortened`] when the answer is no:
+///
+/// ```ignore
+/// db::transaction(async |tx| {
+///     if filtered(request, "body") && !stores_text_whole(tx).await? {
+///         return Ok(Err(Invalid::shortened("body", "Body")));
+///     }
+///     // ... write the record
+/// })
+/// ```
+///
+/// PostgreSQL refuses a text that doesn't fit and SQLite keeps all of it: the answer there is
+/// yes and nothing is asked. MySQL and MariaDB are asked for the session's `sql_mode`, with one
+/// statement on this connection, and the answer is yes in strict mode (`STRICT_TRANS_TABLES` or
+/// `STRICT_ALL_TABLES`, which both servers start with), where a text that doesn't fit is an
+/// error and nothing is stored. Nothing is remembered from one save to the next: the mode is a
+/// connection's, and the next save may write on another.
+///
+/// A resource that asks here says so in
+/// [`asks_its_own_connection`](Resource::asks_its_own_connection). One that doesn't is asked
+/// for by the admin, on a connection that may not be the one that writes.
+///
+/// # Errors
+///
+/// Returns the database's error when the connection can't be asked; the save is then not made.
+pub async fn stores_text_whole(tx: &mut Transaction<'_>) -> laravel::Result<bool> {
+    let driver = tx.driver();
+    match driver {
+        Driver::MySql | Driver::MariaDb => whole(driver, tx.query(MODE)).await,
+        Driver::Postgres | Driver::Sqlite => Ok(true),
+    }
+}
+
+/// What [`stores_text_whole`] answers for the application's default connection, asked of its
+/// writer outside any transaction of the resource's: the look the admin takes for a resource
+/// that doesn't ask itself. Inside a transaction on that connection it is that transaction's
+/// own connection that answers.
+pub(crate) async fn default_connection_stores_text_whole() -> laravel::Result<bool> {
+    let connection = laravel::db::default_connection()?;
+    let driver = connection.driver();
+    match driver {
+        Driver::MySql | Driver::MariaDb => whole(driver, connection.query(MODE).use_write_connection()).await,
+        Driver::Postgres | Driver::Sqlite => Ok(true),
+    }
+}
+
 /// The most choices a [lookup](Field::lookup) sends with a form.
 pub const MAX_LOOKUP_OPTIONS: usize = 100;
 
@@ -778,6 +907,26 @@ impl Invalid {
 
     pub(crate) fn is_stale(&self) -> bool {
         self.0.contains_key(STALE)
+    }
+
+    /// The formatted text `key`, shown as `label`, is not saved because the database would
+    /// shorten it where it doesn't fit ([`stores_text_whole`]). The words are the same wherever
+    /// a save meets this, so the person and the site's owner can name it to each other.
+    pub fn shortened(key: impl Into<String>, label: &str) -> Self {
+        Self::default().and_shortened(key, label)
+    }
+
+    /// Adds another formatted text that is not saved for that reason.
+    #[must_use]
+    pub fn and_shortened(self, key: impl Into<String>, label: &str) -> Self {
+        self.and(
+            key,
+            format!(
+                "{label} can't be saved as formatted text on this site yet: its database shortens a text that \
+                 doesn't fit, and formatted text that is cut short isn't safe to show. The site's owner has to switch \
+                 the database's strict mode on."
+            ),
+        )
     }
 
     /// One field's problem.
@@ -898,6 +1047,25 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether this resource asks the connection it writes on, inside its own transaction,
+    /// whether a [`filtered`] text is stored whole there ([`stores_text_whole`]), and refuses
+    /// the save where it isn't.
+    ///
+    /// **The answer is no until the resource says otherwise**, and then the admin asks for it,
+    /// before [`create`](Self::create) and [`update`](Self::update), whenever the save carries a
+    /// text its filter wrote: one statement on MySQL and MariaDB, on the writer of the
+    /// application's default connection, and a text that would be shortened there goes back to
+    /// the form with nothing stored. So a resource that leaves this out is not left open.
+    ///
+    /// The admin's own look is worth less than the resource's: it is taken on a connection of
+    /// the default pool before the resource runs, and the connection the resource then writes
+    /// on may be another one, in another mode, or belong to another database altogether. A
+    /// resource that writes in a transaction asks there and answers yes here; the admin then
+    /// asks nothing.
+    fn asks_its_own_connection(&self) -> bool {
+        false
+    }
+
     /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
     /// who is looking.
     fn list(&self, request: &Request, query: &ListQuery) -> impl Future<Output = laravel::Result<Listing>> + Send;
@@ -998,6 +1166,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn creatable(&self) -> bool;
     fn editable(&self) -> bool;
     fn confirms_password(&self) -> bool;
+    fn asks_its_own_connection(&self) -> bool;
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
@@ -1072,6 +1241,10 @@ impl<R: Resource> AnyResource for R {
 
     fn confirms_password(&self) -> bool {
         Resource::confirms_password(self)
+    }
+
+    fn asks_its_own_connection(&self) -> bool {
+        Resource::asks_its_own_connection(self)
     }
 
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {

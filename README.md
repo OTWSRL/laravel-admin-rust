@@ -264,6 +264,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and a form or any other change the admin serves at the address is answered `404` when it is sent there. Two answers stay the framework's own at such an address, as they are at the address without the slash, because it makes them before anything of the admin's runs: `405` for a method the address isn't served by (`DELETE /admin/users/`), and `200` with the list of methods for `OPTIONS`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
+- **On MySQL and MariaDB outside strict mode, formatted text from someone whose HTML is filtered is not saved.** The save asks the connection for its `sql_mode` (one statement, on that save only) and, without `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`, sends the text back to the form: a server in that mode shortens a text that doesn't fit, and a filtered text cut inside a tag can be finished as a script. Both servers start in strict mode, where nothing changes; Administrators and Editors are never asked about. A resource that writes in a transaction asks its own connection with `stores_text_whole(tx)` and says so in `Resource::asks_its_own_connection`.
 
 ## Roles and capabilities
 
@@ -1076,13 +1077,60 @@ headings, bold, italic, lists, quotes, alignment, links and pictures by address,
 value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
 that many fit a MySQL `TEXT` column (65,535 bytes), the column a migration's `table.text(..)` makes, whatever the
 characters. Raise it with `.max(..)` only for a column that holds that many characters at four bytes each, such as
-a `MEDIUMTEXT`. The admin doesn't know the column and can't look. This is about more than a lost ending. A
-filtered text is safe whole. MySQL and MariaDB, outside strict mode, cut a value that doesn't fit its column
-where other servers refuse it. A formatted text cut inside a tag leaves that tag open on the page, and the same
-author's next text, printed after it, can finish the tag with a handler of their own: a script on the page, for
-whoever opens it, from someone whose HTML is filtered. It was run on MySQL 8.4 and MariaDB 11.4 with a `TEXT`
-column and a text of 65,863 characters, in three browser engines. In strict mode, which is both servers' default,
-the same save is an error and nothing is stored.
+a `MEDIUMTEXT`. The admin doesn't know the column and can't look.
+
+This is about more than a lost ending. A filtered text is safe only whole: everything a browser makes of it is a
+tag the filter wrote and closed. MySQL and MariaDB, outside strict mode, shorten a value that doesn't fit where
+other servers refuse it, and a formatted text cut inside a tag leaves that tag open on the page: the same author's
+next text, printed after it, can finish the tag with a handler of their own, which is a script on the page, for
+whoever opens it, from someone whose HTML is filtered. A server outside strict mode shortens a text three ways,
+and each was run to that script on MySQL 8.4 or MariaDB 11.4:
+
+- a text longer than its column: a limit raised past a `TEXT` (65,863 characters, cut at 65,535 bytes);
+- a column smaller than the field's limit: a formatted text at the default limit in a `table.string(..)` column,
+  which holds 255 characters;
+- a character the connection's or the column's character set can't hold: on MySQL, a connection the application
+  set to `utf8mb3` ends a text at its first four-byte character, an emoji for one, whatever the limit and the
+  column.
+
+Strict mode closes all three: `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES` in the connection's `sql_mode`, which
+both servers start with. There a text that doesn't fit is an error and nothing is stored. So **a text the filter
+wrote is saved only on a connection in strict mode**. On MySQL and MariaDB the connection is asked for its
+`sql_mode` at the save, and outside strict mode the text goes back to the form with nothing stored: "… can't be
+saved as formatted text on this site yet …", and one line a minute in the log for the site's owner, at `error`.
+PostgreSQL refuses a text that doesn't fit and SQLite keeps all of it, so nothing is asked there. What someone
+who holds `unfiltered_html` writes is theirs and is never asked about, and neither is a text sent back as the
+record holds it.
+
+The mode is a connection's, not a server's: an application or a proxy can set it when a connection opens, and a
+server-wide change reaches only connections opened after it. So nothing is remembered from one save to the next,
+and it is the connection that writes the text that has to answer. That costs **one statement on a save of
+formatted text by someone whose HTML is filtered, on MySQL and MariaDB**, and nothing on any page, on any other
+save or on the other two databases (`tests/queries.rs` pins it). Who asks:
+
+- **A resource that writes in a transaction asks there**, with `stores_text_whole(tx)`, for a text that
+  `filtered(request, key)` says the filter wrote, refuses with `Invalid::shortened(key, label)`, and says that it
+  asks in `asks_its_own_connection`:
+
+  ```rust
+  fn asks_its_own_connection(&self) -> bool {
+      true
+  }
+
+  // In `create` and `update`, inside the transaction that writes:
+  if filtered(request, "body") && !stores_text_whole(tx).await? {
+      return Ok(Err(Invalid::shortened("body", "Body")));
+  }
+  ```
+- **For every other resource the admin asks**, before `create` and `update`, on the writer of the application's
+  default connection. That look is worth less: it is taken on a connection of the pool before the resource runs,
+  and the resource may then write on another connection, in another mode. Run with a pool in strict mode and the
+  one connection that wrote outside it, the look passed and the text was stored cut. A resource that stores
+  formatted text through a connection of its own, or in a pool whose connections don't all open the same way,
+  asks itself.
+
+A text that reaches a table by any other way than a form of the admin's (an import, a page of the application's
+own) is not asked about by anyone: whatever stores a filtered text asks `stores_text_whole` first.
 
 Who may save what follows WordPress:
 

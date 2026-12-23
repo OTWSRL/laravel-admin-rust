@@ -20,8 +20,8 @@ use crate::html::{bare, blank, filter_html};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, fingerprint, is_key,
-    shown,
+    Action, AnyResource, Field, FieldKind, Filtered, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values,
+    default_connection_stores_text_whole, fingerprint, is_key, shown,
 };
 
 /// What a form sends: its fields' values, by field key.
@@ -242,23 +242,35 @@ pub(crate) fn clean(
     stored: Option<&Values>,
     unfiltered: bool,
 ) -> Result<Values, Invalid> {
-    clean_noting(fields, sent, adding, stored, unfiltered).map(|(values, _)| values)
+    clean_noting(fields, sent, adding, stored, unfiltered).map(|cleaned| cleaned.values)
 }
 
-/// [`clean`], and beside the values the keys of the formatted texts that were handed on as the
-/// record holds them for someone whose own HTML is filtered: what [`kept_as_stored`] answers
-/// from.
-///
-/// [`kept_as_stored`]: crate::resource::kept_as_stored
+/// What [`clean_noting`] makes of a form.
+struct Cleaned {
+    /// The values the resource is handed.
+    values: Values,
+    /// The formatted texts handed on as the record holds them, for someone whose own HTML is
+    /// filtered: what [`kept_as_stored`] answers from.
+    ///
+    /// [`kept_as_stored`]: crate::resource::kept_as_stored
+    kept: Vec<String>,
+    /// The formatted texts the filter wrote, each with its field's label: what
+    /// [`filtered`](crate::resource::filtered) answers from.
+    filtered: Vec<(String, String)>,
+}
+
+/// [`clean`], and beside the values which formatted texts were handed on as the record holds
+/// them and which the filter wrote.
 fn clean_noting(
     fields: &[Field],
     mut sent: BTreeMap<String, Option<String>>,
     adding: bool,
     stored: Option<&Values>,
     unfiltered: bool,
-) -> Result<(Values, Vec<String>), Invalid> {
+) -> Result<Cleaned, Invalid> {
     let mut values = Values::new();
     let mut kept = Vec::new();
+    let mut filtered = Vec::new();
     let mut invalid = Invalid::default();
     for field in fields {
         let typed = sent.remove(&field.key).flatten().unwrap_or_default();
@@ -305,7 +317,13 @@ fn clean_noting(
             // What a rich-text field hands on that the record didn't already hold is HTML from
             // someone trusted to write any, or HTML the filter wrote.
             FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered) {
-                Ok(written) => written,
+                Ok(written) => {
+                    // What the filter wrote is safe only whole: noted, for whoever stores it.
+                    if !unfiltered && !written.is_empty() {
+                        filtered.push((field.key.clone(), field.label.clone()));
+                    }
+                    written
+                }
                 Err(problem) => {
                     invalid = invalid.and(&field.key, problem);
                     values.insert(field.key.clone(), String::new());
@@ -326,10 +344,29 @@ fn clean_noting(
     }
 
     if invalid.0.is_empty() {
-        Ok((values, kept))
+        Ok(Cleaned { values, kept, filtered })
     } else {
         Err(invalid)
     }
+}
+
+/// The formatted texts of this save that would be shortened where they are stored, as the form's
+/// problem with each: the look the admin takes for a resource that doesn't ask the connection it
+/// writes on ([`Resource::asks_its_own_connection`]).
+///
+/// It is taken only for a save that carries a text the filter wrote, and it remembers nothing:
+/// the mode it asks about is a connection's, and may be another one's a moment later.
+///
+/// [`Resource::asks_its_own_connection`]: crate::Resource::asks_its_own_connection
+async fn shortened(resource: &dyn AnyResource, filtered: &[(String, String)]) -> laravel::Result<Option<Invalid>> {
+    if filtered.is_empty() || resource.asks_its_own_connection() || default_connection_stores_text_whole().await? {
+        return Ok(None);
+    }
+    let invalid = filtered.iter().fold(Invalid::default(), |invalid, (key, label)| {
+        invalid.and_shortened(key, label)
+    });
+
+    Ok(Some(invalid))
 }
 
 /// A lookup's value that its resource doesn't say is this person's to choose, as the form's
@@ -523,7 +560,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
 }
 
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened.
-pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::Result<Redirect> {
+pub async fn create(Params(slug): Params<String>, mut request: Request) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
     authorize(&request, resource.capability(Action::Create)).await?;
     if !resource.creatable() {
@@ -538,12 +575,19 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
     };
     let fields = fields_of(&*resource, &request, None).await?;
     let unfiltered = unfiltered(&request, &fields).await?;
-    let values = match clean(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
-        Ok(values) => values,
-        Err(invalid) => return Ok(refuse(form, &invalid)),
-    };
+    let Cleaned { values, filtered, .. } =
+        match clean_noting(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
+            Ok(cleaned) => cleaned,
+            Err(invalid) => return Ok(refuse(form, &invalid)),
+        };
     if let Some(invalid) = not_a_choice(&*resource, &request, None, &fields, &values, None).await? {
         return Ok(refuse(form, &invalid));
+    }
+    if let Some(invalid) = shortened(&*resource, &filtered).await? {
+        return Ok(refuse(form, &invalid));
+    }
+    if !filtered.is_empty() {
+        request.extensions_mut().insert(Filtered(filtered));
     }
     let id = match contained(resource.create(&request, &values).await)? {
         Ok(Ok(id)) => id,
@@ -644,7 +688,7 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         return changed_since(&request, &noun, form);
     }
     let unfiltered = unfiltered(&request, &fields).await?;
-    let (values, kept) = match clean_noting(
+    let Cleaned { values, kept, filtered } = match clean_noting(
         &fields,
         sent.values.unwrap_or_default(),
         false,
@@ -656,6 +700,12 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     };
     if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
         return Ok(refuse(form, &invalid));
+    }
+    if let Some(invalid) = shortened(&*resource, &filtered).await? {
+        return Ok(refuse(form, &invalid));
+    }
+    if !filtered.is_empty() {
+        request.extensions_mut().insert(Filtered(filtered));
     }
     // Handed on, for a resource that looks again once it holds its own lock.
     if let Some(seen) = seen {
