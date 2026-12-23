@@ -1247,6 +1247,13 @@ format, lint, the Rust tests on SQLite, the other brand and the packed crate. Ru
 script before a release. The three servers are containers from
 `tests/databases.yml`, so Docker has to be running; the script starts them and stops them again.
 
+The script and the browser tests each start the application on port 8765 themselves, and ask nothing of that port
+until its one listener is the process they started: `e2e/serve.sh` leaves its process id in `e2e/.run/site.pid`
+before it becomes the application, the browser tests hold the port's listener against it before the first test
+(`e2e/site-listens.ts`), and the script does the same with the process it started (`tests/listener.sh` holds that
+look). The check of two administrators (`tests/concurrency.py`) gives nothing a head start by the clock: the session
+that holds a lock says when it has it, and the server is asked whether the request has come to wait for it.
+
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:
 
 ```sh

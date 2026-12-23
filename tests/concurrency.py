@@ -9,12 +9,19 @@ up, sends two requests at once, and looks at what the database holds afterwards.
 It runs against the browser tests' application (e2e/serve.sh) and exits 1 if any round ends
 wrong. `./test-all.sh` runs it on PostgreSQL, MySQL and MariaDB. With `ADMIN_E2E_LOG` naming the
 file the application's log is written to, the last scenario also looks for the line a change leaves.
+
+Nothing here is given a head start by the clock. Where a request has to arrive while a lock is held,
+the session that holds it says when it has it, the server is asked whether the request has come to
+wait for it, and only then is the lock let go: so "the request waited" is what the server said, on a
+busy machine as on a quiet one. (Each used to get half a second, and on a busy machine the lock was
+not yet taken when the request went: the check failed by its own clock.)
 """
 import collections
 import http.cookiejar
 import json
 import os
 import pathlib
+import queue
 import re
 import shlex
 import socket
@@ -55,8 +62,8 @@ def client():
     return session
 
 
-def hang_up(session, method, path, form, after):
-    """Sends a request and leaves `after` seconds later without waiting for the answer, as a client whose
+def hang_up(session, method, path, form, once):
+    """Sends a request and leaves, once `once()` returns, without waiting for the answer, as a client whose
     connection drops does. The server stops that request's handler where it stands."""
     data = urllib.parse.urlencode(form, doseq=True).encode()
     request = urllib.request.Request(BASE + path, data=data, method=method)
@@ -67,7 +74,7 @@ def hang_up(session, method, path, form, after):
             f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(data)}\r\n\r\n")
     connection = socket.create_connection((address.hostname, address.port))
     connection.sendall(head.encode() + data)
-    time.sleep(after)
+    once()
     # Closed at once, with nothing left to wait for: the server sees the connection reset.
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     connection.close()
@@ -166,27 +173,130 @@ def put_back(user):
             f"values ({user}, '{name}', '{email}', '{HASH}', '{staff}')")
 
 
-def change_behind_the_lock(user, held, role=None):
-    """Takes the lock every change to users and roles takes, takes the user's roles away behind it and gives
-    them `role` if one is named, and holds the lock for `held` seconds: as a change by someone else that is
-    still being made."""
-    sleep = f"select pg_sleep({held})" if POSTGRES else f"select sleep({held})"
-    begin = "begin" if POSTGRES else "start transaction"
-    give = (f"insert into model_has_roles (role_id, model_type, model_id) "
-            f"select id, '{MODEL}', {user} from roles where name = '{role}'; ") if role else ""
-    sql(f"{begin}; select id from roles where name = 'administrator' and guard_name = 'web' for update; "
-        f"delete from model_has_roles where model_id = {user}; {give}{sleep}; commit")
-
-
 MANAGEMENT = "select id from roles where name = 'administrator' and guard_name = 'web' for update"
 
 
-def write_behind_the_lock(statement, held, lock=MANAGEMENT):
-    """Takes a lock, runs `statement` behind it, and holds the lock for `held` seconds: by default the lock
-    every change to users and roles takes, or the row a `lock` statement names."""
-    sleep = f"select pg_sleep({held})" if POSTGRES else f"select sleep({held})"
-    begin = "begin" if POSTGRES else "start transaction"
-    sql(f"{begin}; {lock}; {statement}; {sleep}; commit")
+def a_session():
+    """The command for a database session that stays open and takes statements as they are sent: the
+    command that runs one statement, without its last word, with its input left open."""
+    command = list(SQL)
+    if command[-1] not in ("-c", "-e") or "exec" not in command:
+        sys.exit("The command that runs SQL is `docker exec <container> <client> ... -c` (or `-e`): "
+                 "a session of its own is started from it.")
+    command.pop()
+    command.insert(command.index("exec") + 1, "-i")
+    # MySQL's and MariaDB's clients keep their answers back until they end unless told otherwise.
+    return command + ([] if POSTGRES else ["-n"])
+
+
+class Holder:
+    """A database session of its own, in a transaction, that takes a lock and says when it has it.
+
+    Each statement is followed by one that says a mark, and the session is read until the mark comes
+    back: so whoever asked knows the statement has run, and a lock asked for is a lock held, however
+    busy the machine is."""
+
+    def __init__(self):
+        self.session = subprocess.Popen(a_session(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, bufsize=1)
+        self.said = queue.Queue()
+        self.marks = 0
+        threading.Thread(target=self._read, daemon=True).start()
+        self.run("begin" if POSTGRES else "start transaction")
+
+    def _read(self):
+        for line in self.session.stdout:
+            self.said.put(line.strip())
+        self.said.put(None)
+
+    def run(self, statement, wait=60):
+        """Runs a statement and returns what the session said of it, once it has run."""
+        self.marks += 1
+        mark = f"mark-{os.getpid()}-{self.marks}"
+        self.session.stdin.write(f"{statement};\nselect '{mark}';\n")
+        self.session.stdin.flush()
+        lines, until = [], time.monotonic() + wait
+        while True:
+            try:
+                line = self.said.get(timeout=max(0.01, until - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError(f"a database session did not answer in {wait}s: {statement}") from None
+            assert line is not None and not line.startswith("ERROR"), \
+                f"a database session was refused `{statement}`: {line or 'the session ended'}"
+            if line == mark:
+                return lines
+            lines.append(line)
+
+    def let_go(self):
+        """Keeps what the session made, which gives its locks back, and ends it."""
+        self.run("commit")
+        try:
+            self.session.stdin.close()
+        except OSError:
+            pass
+        self.session.wait(timeout=30)
+
+
+def held(*statements, lock=MANAGEMENT):
+    """A session of its own that has taken `lock` and made `statements` behind it, not yet kept: as a
+    change by someone else that is still being made. By default the lock is the one every change to
+    users and roles takes; or it is the row a `lock` statement names. Returned once all of it is done."""
+    holder = Holder()
+    for statement in (lock, *statements):
+        holder.run(statement)
+    return holder
+
+
+def role_changed_behind_the_lock(user, role=None):
+    """Takes the lock every change to users and roles takes, takes the user's roles away behind it and
+    gives them `role` if one is named, and goes on holding the lock."""
+    give = [f"insert into model_has_roles (role_id, model_type, model_id) "
+            f"select id, '{MODEL}', {user} from roles where name = '{role}'"] if role else []
+    return held(f"delete from model_has_roles where model_id = {user}", *give)
+
+
+def waiting_for_a_lock():
+    """How many of the server's sessions on this database are waiting for a lock now, by its own account."""
+    if POSTGRES:
+        return int(one("select count(*) from pg_stat_activity "
+                       "where datname = current_database() and wait_event_type = 'Lock'"))
+    return int(one("select count(*) from information_schema.innodb_trx t "
+                   "join information_schema.processlist p on p.id = t.trx_mysql_thread_id "
+                   "where t.trx_state = 'LOCK WAIT' and p.db = database()"))
+
+
+def once_waiting(count=1, unless=lambda: False, wait=30):
+    """Returns True once `count` sessions of the server are waiting for a lock. Returns False when
+    `unless()` says there is nothing left to wait for (what was sent has been answered without
+    waiting), or after `wait` seconds."""
+    until = time.monotonic() + wait
+    while waiting_for_a_lock() < count:
+        if unless() or time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def sent_while_held(holder, *sends):
+    """Sends every one of `sends` at once while `holder` holds its lock, lets the lock go once the
+    server says that as many sessions wait for a lock as were sent, and returns whether each of them
+    waited: it stood at the lock, and was answered only after the lock was let go. A request that is
+    answered without coming to wait did not wait, however long it took."""
+    ended = {}
+
+    def sent(number, send):
+        send()
+        ended[number] = time.monotonic()
+
+    senders = [threading.Thread(target=sent, args=(number, send)) for number, send in enumerate(sends)]
+    for sender in senders:
+        sender.start()
+    stood = once_waiting(len(sends), unless=lambda: not any(sender.is_alive() for sender in senders))
+    let_go_at = time.monotonic()
+    holder.let_go()
+    for sender in senders:
+        sender.join()
+    return stood and all(at >= let_go_at for at in ended.values())
 
 
 def shown(session, path):
@@ -249,15 +359,10 @@ for _ in range(rounds):
     answers = {}
     # Cara's request arrives while the lock is held, as an administrator's: it passes every check made
     # before the lock. Behind the lock she is one no longer, and what she asked for must not happen.
-    behind = threading.Thread(target=change_behind_the_lock, args=(CARA, 1.5))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    save(cara, GUS, *PEOPLE[GUS], "administrator", answers, "change")
-    waited = time.monotonic() - began
-    behind.join()
+    waited = sent_while_held(role_changed_behind_the_lock(CARA),
+                             lambda: save(cara, GUS, *PEOPLE[GUS], "administrator", answers, "change"))
     # A request that didn't wait proves nothing about what it read behind the lock.
-    wrong += answers["change"] != 403 or roles_of(GUS) != [] or waited < 0.5
+    wrong += answers["change"] != 403 or roles_of(GUS) != [] or not waited
 check("An administrator loses the role while their change waits for the lock: the change is refused", wrong, rounds)
 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
@@ -268,18 +373,13 @@ for _ in range(rounds):
     # Ada's form shows Gus as an editor. While her save waits for the lock, someone makes him a subscriber.
     # Her form, saved as it was drawn, would make him an editor again: nothing of it may be saved.
     seen = shown(ada, f"/admin/users/{GUS}/edit")["seen"]
-    behind = threading.Thread(target=change_behind_the_lock, args=(GUS, 1.5, "subscriber"))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    call(ada, "PUT", f"/admin/users/{GUS}/edit", {
-        "values[name]": "Gus Gray II", "values[email]": PEOPLE[GUS][1], "values[password]": "",
-        "values[role]": "editor", "seen": seen,
-    })
-    waited = time.monotonic() - began
-    behind.join()
+    waited = sent_while_held(role_changed_behind_the_lock(GUS, "subscriber"), lambda: call(
+        ada, "PUT", f"/admin/users/{GUS}/edit", {
+            "values[name]": "Gus Gray II", "values[email]": PEOPLE[GUS][1], "values[password]": "",
+            "values[role]": "editor", "seen": seen,
+        }))
     name = one(f"select name from accounts where id = {GUS}")
-    wrong += roles_of(GUS) != ["subscriber"] or name != PEOPLE[GUS][0] or waited < 0.5
+    wrong += roles_of(GUS) != ["subscriber"] or name != PEOPLE[GUS][0] or not waited
 check("A user is changed while a save of an older form waits for the lock: nothing of the older form is saved",
       wrong, rounds)
 
@@ -295,15 +395,11 @@ for _ in range(rounds):
     # for it, a manager's change to her account lands. Her form, saved as it was drawn, would undo it: nothing
     # of it may be saved.
     seen = shown(cara, "/admin/profile")["seen"]
-    behind = threading.Thread(target=write_behind_the_lock, args=(
-        f"update accounts set name = 'Cara by a manager' where id = {CARA}", 1.5, CARAS_ROW))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    call(cara, "PUT", "/admin/profile", {"values[name]": "Cara by herself", "values[password]": "", "seen": seen})
-    waited = time.monotonic() - began
-    behind.join()
-    wrong += one(f"select name from accounts where id = {CARA}") != "Cara by a manager" or waited < 0.5
+    waited = sent_while_held(
+        held(f"update accounts set name = 'Cara by a manager' where id = {CARA}", lock=CARAS_ROW),
+        lambda: call(cara, "PUT", "/admin/profile",
+                     {"values[name]": "Cara by herself", "values[password]": "", "seen": seen}))
+    wrong += one(f"select name from accounts where id = {CARA}") != "Cara by a manager" or not waited
 check("A user's account is changed while a save of their own older Profile form waits for its row: nothing of "
       "the older form is saved", wrong, rounds)
 
@@ -314,20 +410,16 @@ for _ in range(rounds):
     # Someone holds Cara's session. A manager resets her password to take it from them. A Profile save from that
     # session, already on its way, waits for her row and then finds the account is no longer the one it was let
     # in as: it must set nothing, and above all not the password.
-    behind = threading.Thread(target=write_behind_the_lock, args=(
-        f"update accounts set password = 'reset-by-a-manager' where id = {CARA}", 1.5, CARAS_ROW))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    answer = call(cara, "PUT", "/admin/profile", {
-        "values[name]": "Cara the holder", "values[current_password]": json.dumps(PASSWORD),
-        "values[password]": json.dumps("the-holders-own-1"),
-    })
-    waited = time.monotonic() - began
-    behind.join()
+    answers = {}
+    waited = sent_while_held(
+        held(f"update accounts set password = 'reset-by-a-manager' where id = {CARA}", lock=CARAS_ROW),
+        lambda: answers.update(save=call(cara, "PUT", "/admin/profile", {
+            "values[name]": "Cara the holder", "values[current_password]": json.dumps(PASSWORD),
+            "values[password]": json.dumps("the-holders-own-1"),
+        })))
     kept = one(f"select password from accounts where id = {CARA}") == "reset-by-a-manager"
     named = one(f"select name from accounts where id = {CARA}") == PEOPLE[CARA][0]
-    wrong += answer != 403 or not kept or not named or waited < 0.5
+    wrong += answers["save"] != 403 or not kept or not named or not waited
 check("A user's password is reset while a Profile save from a session of theirs waits: the save sets nothing",
       wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
@@ -342,18 +434,13 @@ for _ in range(rounds):
     # which holds Cara's row and not the lock on users and roles, lands. Ada's form, saved as it was drawn, would
     # undo it: nothing of it may be saved.
     seen = shown(ada, f"/admin/users/{CARA}/edit")["seen"]
-    behind = threading.Thread(target=write_behind_the_lock, args=(
-        f"update accounts set name = 'Cara by herself' where id = {CARA}", 1.5, CARAS_ROW))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    call(ada, "PUT", f"/admin/users/{CARA}/edit", {
-        "values[name]": "Cara by a manager", "values[email]": PEOPLE[CARA][1], "values[password]": "",
-        "values[role]": "editor", "seen": seen,
-    })
-    waited = time.monotonic() - began
-    behind.join()
-    wrong += one(f"select name from accounts where id = {CARA}") != "Cara by herself" or waited < 0.5
+    waited = sent_while_held(
+        held(f"update accounts set name = 'Cara by herself' where id = {CARA}", lock=CARAS_ROW),
+        lambda: call(ada, "PUT", f"/admin/users/{CARA}/edit", {
+            "values[name]": "Cara by a manager", "values[email]": PEOPLE[CARA][1], "values[password]": "",
+            "values[role]": "editor", "seen": seen,
+        }))
+    wrong += one(f"select name from accounts where id = {CARA}") != "Cara by herself" or not waited
 check("A user changes their own account while a manager's save of an older form of it waits for its row: "
       "nothing of the older form is saved", wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
@@ -376,18 +463,20 @@ for round_ in range(rounds):
     # Cara's save waits for her row, and her connection drops while it waits. A change the client could stop
     # by leaving is one it could also leave half done: made, and without the line that records it. So the
     # save is carried out all the same, once the row is free, and leaves its line.
-    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 1.5, CARAS_ROW))
-    behind.start()
-    time.sleep(0.5)
-    hang_up(cara, "PUT", "/admin/profile", {"values[name]": f"Cara cut off {round_}", "values[password]": ""}, 0.3)
-    behind.join()
+    # The client leaves once the server says a session has come to wait for the row, and not before:
+    # a client that left earlier would have cut a handler that had not yet begun the change.
+    row, stood = held("select 1", lock=CARAS_ROW), {}
+    hang_up(cara, "PUT", "/admin/profile", {"values[name]": f"Cara cut off {round_}", "values[password]": ""},
+            lambda: stood.update(waiting=once_waiting()))
+    row.let_go()
     made = False
-    for _ in range(40):
+    for _ in range(300):
         made = one(f"select name from accounts where id = {CARA}") == f"Cara cut off {round_}"
         if made and (not LOG or lines_since(start, "a user changed their own profile")):
             break
         time.sleep(0.1)
-    wrong += not made or (LOG is not None and lines_since(start, "a user changed their own profile") != 1)
+    wrong += not stood["waiting"] or not made
+    wrong += LOG is not None and lines_since(start, "a user changed their own profile") != 1
 check("A client hangs up while its save waits for a lock: the save is carried out and "
       + ("leaves its line in the log" if LOG else "(no log named: its line was not looked for)"), wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
@@ -412,22 +501,13 @@ for round_ in range(rounds):
         "delete a role": ("POST", "/admin/roles/bulk", {"action": "delete", "ids[]": [spare_id]}),
     }
     answers = {}
-    behind = threading.Thread(target=change_behind_the_lock, args=(CARA, 1.5))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    senders = [threading.Thread(target=lambda key=key, request=request: answers.update({key: call(cara, *request)}))
-               for key, request in asked.items()]
-    for sender in senders:
-        sender.start()
-    for sender in senders:
-        sender.join()
-    waited = time.monotonic() - began
-    behind.join()
+    waited = sent_while_held(role_changed_behind_the_lock(CARA), *[
+        lambda key=key, request=request: answers.update({key: call(cara, *request)})
+        for key, request in asked.items()])
     made = (one(f"select count(*) from accounts where email = 'waiting-{round_}@example.test'") != "0"
             or one(f"select count(*) from roles where name = 'waiting-{round_}'") != "0"
             or one(f"select count(*) from roles where name = '{spare}'") != "1")
-    wrong += made or any(answer != 403 for answer in answers.values()) or len(answers) != 3 or waited < 0.5
+    wrong += made or any(answer != 403 for answer in answers.values()) or len(answers) != 3 or not waited
 check("An administrator loses the role while they add a user, add a role and delete a role: none is made",
       wrong, rounds)
 sql("delete from accounts where email like 'waiting-%'")
@@ -441,27 +521,28 @@ for _ in range(rounds):
     put_back(GUS)
     set_role(ADA, "administrator"), set_role(GUS, None)
     sql(f"update accounts set password = '{HASH}' where id = {ADA}")
-    holder = login(PEOPLE[ADA][1])
+    theirs = login(PEOPLE[ADA][1])
     # Someone holds a session of Ada's and makes Gus an administrator with it. While that change waits for
     # Gus's row, Ada takes her account back with a new password on her own Profile, which holds her row and not
     # the lock on users and roles. The two must come one after the other: a reset that the waiting change lets
     # through, and then goes on regardless of, took nothing back.
-    answers, reset = {}, {}
-    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 2.0, GUSS_ROW))
-    behind.start()
-    time.sleep(0.5)
-    change = threading.Thread(target=save, args=(holder, GUS, *PEOPLE[GUS], "administrator", answers, "change"))
+    answers = {}
+    row = held("select 1", lock=GUSS_ROW)
+    change = threading.Thread(target=save, args=(theirs, GUS, *PEOPLE[GUS], "administrator", answers, "change"))
     change.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    sql(f"update accounts set password = 'taken-back' where id = {ADA}")
-    reset["waited"] = time.monotonic() - began
+    # The change stands at Gus's row, by the server's account, before the reset is sent; and the reset
+    # waited if the server then counts a second session waiting, for the row of Ada's the change holds.
+    once_waiting(1, unless=lambda: not change.is_alive())
+    reset = threading.Thread(target=sql, args=(f"update accounts set password = 'taken-back' where id = {ADA}",))
+    reset.start()
+    reset_waited = once_waiting(2, unless=lambda: not reset.is_alive())
+    row.let_go()
     change.join()
-    behind.join()
+    reset.join()
     made = roles_of(GUS) == ["administrator"]
     # Made before the reset, with the reset kept waiting for it, is in order. Made after a reset that went
     # straight through is not.
-    wrong += (made and reset["waited"] < 0.5) or answers["change"] not in (302, 303, 403)
+    wrong += (made and not reset_waited) or answers["change"] not in (302, 303, 403)
     wrong += one(f"select password from accounts where id = {ADA}") != "taken-back"
 check("A manager takes their account back while a change from a session of theirs waits: the change is made "
       "first or not at all", wrong, rounds)
@@ -477,37 +558,39 @@ for _ in range(rounds):
     # the admin. Changes that arrive meanwhile wait for it, and each waiting one holds a database connection.
     # Only a few may wait: the rest are told at once that there is no room, and have changed nothing. So the
     # application keeps connections for everyone else, and a visitor's page comes as quickly as ever.
-    answers, took = {}, {}
-    behind = threading.Thread(target=write_behind_the_lock, args=("select 1", 4.0))
-    behind.start()
-    time.sleep(0.5)
+    answers, ended = {}, {}
+    lock = held("select 1")
 
     def send(number):
-        began = time.monotonic()
         answers[number] = call(ada, "PUT", f"/admin/users/{GUS}/edit", {
             "values[name]": f"Gus {number}", "values[email]": PEOPLE[GUS][1], "values[password]": "",
             "values[role]": "editor",
         })
-        took[number] = time.monotonic() - began
+        ended[number] = time.monotonic()
 
     senders = [threading.Thread(target=send, args=(number,)) for number in range(12)]
     for sender in senders:
         sender.start()
-    time.sleep(1.0)
-    began = time.monotonic()
+    # "At once" and "meanwhile" are not seconds here: while the lock is still held, the server counts
+    # three sessions waiting for it, nine changes have their answer, and a visitor's page is asked for
+    # and answered. Only then is the lock let go.
+    until = time.monotonic() + 60
+    while (waiting_for_a_lock() < 3 or len(ended) < 9) and time.monotonic() < until:
+        time.sleep(0.05)
+    stood = waiting_for_a_lock()
     visitor = call(client(), "GET", "/admin/login")
-    visited = time.monotonic() - began
+    let_go_at = time.monotonic()
+    lock.let_go()
     for sender in senders:
         sender.join()
-    behind.join()
     refused = [number for number, answer in answers.items() if answer == 503]
     made = [number for number, answer in answers.items() if answer in (302, 303)]
     # Three waited and were made; nine were refused without waiting; nothing else happened.
-    wrong += len(made) != 3 or len(refused) != 9 or any(took[number] > 1.5 for number in refused)
-    wrong += any(took[number] < 2.0 for number in made) or visitor != 200 or visited > 1.5
+    wrong += len(made) != 3 or len(refused) != 9 or stood != 3 or visitor != 200
+    wrong += any(ended[number] >= let_go_at for number in refused) or any(ended[number] < let_go_at for number in made)
     wrong += one(f"select name from accounts where id = {GUS}") not in [f"Gus {number}" for number in made]
-check("Twelve changes arrive while the lock is held: three wait and are made, nine are refused at once, "
-      "and a visitor is served meanwhile", wrong, rounds)
+check("Twelve changes arrive while the lock is held: three wait and are made, nine are refused while it is "
+      "still held, and a visitor is served meanwhile", wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[GUS][0]}' where id = {GUS}")
 set_role(GUS, None)
 
@@ -524,18 +607,14 @@ for _ in range(rounds):
     # takes it from the role. Her form, saved as it was drawn, would give it back: nothing of it may be saved.
     page = shown(ada, f"/admin/roles/{ROLE}/edit")
     ticked = {f"values[{key}]": value for key, value in page["values"].items() if key != "name"}
-    behind = threading.Thread(target=write_behind_the_lock, args=(
+    waited = sent_while_held(
         # With the cache emptied, as Spatie empties it when a role changes: what roles hold is kept there.
-        f"delete from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}; delete from cache",
-        1.5))
-    behind.start()
-    time.sleep(0.5)
-    began = time.monotonic()
-    call(ada, "PUT", f"/admin/roles/{ROLE}/edit", {**ticked, "values[name]": "author", "seen": page["seen"]})
-    waited = time.monotonic() - began
-    behind.join()
-    held = one(f"select count(*) from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}")
-    wrong += held != "0" or waited < 0.5
+        held(f"delete from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}",
+             "delete from cache"),
+        lambda: call(ada, "PUT", f"/admin/roles/{ROLE}/edit",
+                     {**ticked, "values[name]": "author", "seen": page["seen"]}))
+    still = one(f"select count(*) from role_has_permissions where role_id = {ROLE} and permission_id = {PACKAGES}")
+    wrong += still != "0" or not waited
 check("A capability is taken from a role while a save of an older form of that role waits for the lock: "
       "it is not given back", wrong, rounds)
 sql("delete from cache")
@@ -547,7 +626,8 @@ EMAILS = {2: "reader@example.test", DEV: "dev@example.test", 5: "eli@example.tes
 
 def flood(sessions, request, connections=24):
     """Sends `request` over and over on `connections` connections, shared out among `sessions`, until the
-    returned `stop` is called. `stop` gives back how often each answer came."""
+    returned `stop` is called, and returns once the flood is under way. `stop` gives back how often each
+    answer came."""
     stopping, answers = threading.Event(), collections.Counter()
 
     def over_and_over(session):
@@ -558,6 +638,12 @@ def flood(sessions, request, connections=24):
                for number in range(connections)]
     for sender in senders:
         sender.start()
+    # The flood is under way once it has had as many answers as it has connections: whoever sends beside
+    # it is then sending beside it, and not before it began.
+    until = time.monotonic() + 60
+    while sum(answers.values()) < connections:
+        assert time.monotonic() < until, "a flood had not got under way after a minute"
+        time.sleep(0.02)
 
     def stop():
         stopping.set()
@@ -587,7 +673,6 @@ for _ in range(rounds):
     for door in ("/admin/users/bulk", "/admin/roles/bulk"):
         target = HANA if door == "/admin/users/bulk" else one("select id from roles where name = 'almost'")
         stop = flood([gus], ("POST", door, {"action": "delete", "ids[]": [str(target)]}))
-        time.sleep(0.3)
         saves = collections.Counter(
             call(ada, "PUT", f"/admin/users/{HANA}/edit", {
                 "values[name]": "Hana Hill", "values[email]": EMAILS[HANA], "values[password]": "",
@@ -616,7 +701,6 @@ for round_ in range(rounds):
     # theirs wait behind it, so hers is never refused.
     for crowd in (theirs[:1], theirs):
         stop = flood(crowd, ("PUT", "/admin/profile", name))
-        time.sleep(0.3)
         saves = collections.Counter(
             call(cara, "PUT", "/admin/profile", {"values[name]": f"Cara {round_}", "values[password]": ""})
             for _ in range(30))
@@ -626,7 +710,6 @@ for round_ in range(rounds):
     # A second session of her own account does the same, as whoever holds a copy of her session could: her
     # own saves wait their turn behind its saves, and are made.
     stop = flood([login(PEOPLE[CARA][1])], ("PUT", "/admin/profile", name))
-    time.sleep(0.3)
     saves = collections.Counter(
         call(cara, "PUT", "/admin/profile", {"values[name]": f"Cara herself {round_}", "values[password]": ""})
         for _ in range(30))
