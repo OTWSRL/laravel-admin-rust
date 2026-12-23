@@ -96,12 +96,14 @@ fn look(settings: &AdminConfig) -> String {
 /// the session is there and before the admin reads who is signed in, so it can refuse a request
 /// or send it elsewhere: a second factor, an address list, a check for suspended accounts.
 ///
-/// `sessions_end` is whether signing out can end the application's sessions, or the application
-/// has said it accepts that it can't. When it is neither, [`SwitchedOff`] stands in front of
-/// everything but the headers, and nothing behind it is reached.
-pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, sessions_end: bool) -> MiddlewareGroup {
+/// `served` is whether the application is set up with what the admin can't be served without:
+/// sessions that signing out can end (or the application's word that it accepts ones that
+/// can't), and a cache store that keeps the counts of tries at a password. When it isn't,
+/// [`SwitchedOff`] stands in front of everything but the headers, and nothing behind it is
+/// reached.
+pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, served: bool) -> MiddlewareGroup {
     let mut stack = MiddlewareGroup::new().with(Headers);
-    if !sessions_end {
+    if !served {
         stack = stack.with(SwitchedOff);
     }
     let mut stack = stack
@@ -120,7 +122,8 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, sessions_end: bool) -
         .with(History)
 }
 
-/// Answers `503` at every address the admin serves, on sessions that signing out can't end.
+/// Answers `503` at every address the admin serves, on sessions that signing out can't end and
+/// on a cache store that keeps no count.
 /// It is the first thing a request meets after the headers: no cookie is read, no session is
 /// started and nobody is signed in or looked up. The application's start says why, in the log.
 pub(crate) struct SwitchedOff;

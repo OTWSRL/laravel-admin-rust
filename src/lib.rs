@@ -31,6 +31,7 @@ mod users;
 
 use std::marker::PhantomData;
 
+use laravel::config::cache::{Cache, StoreConfig};
 use laravel::config::session::{Driver, Session};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
@@ -148,7 +149,8 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         if !settings.has_plain_path() {
             return;
         }
-        let stack = http::stack::<U>(&self.middleware, sessions_end(app.config()));
+        let served = sessions_end(app.config()) && !matches!(counts(app.config()), Counts::Nowhere);
+        let stack = http::stack::<U>(&self.middleware, served);
         let pages = app.admin().pages();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
@@ -273,11 +275,43 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                  typed the password that the Users and Roles screens ask for."
             );
         }
+        // The tries at a password are counted in the application's cache store, and so are the
+        // lines the admin holds to a few a minute.
+        match counts(app.config()) {
+            Counts::Nowhere => tracing::error!(
+                "The admin is switched off: it answers `503` at every address it serves. It counts the tries at a                  password in the application's cache store, and CACHE_STORE names one that keeps nothing: any                  number of wrong passwords would be looked at. Set CACHE_STORE to a store that keeps what it is                  given, such as `database`."
+            ),
+            Counts::EachCopy => tracing::warn!(
+                "The admin's counts are kept by each copy of the application for itself: CACHE_STORE is a store                  in the process's own memory, the framework's default. Where more than one copy runs, each gives                  a client its own five tries a minute at a password, and a copy that starts again has forgotten                  them. Set CACHE_STORE to a store every copy shares, such as `database`."
+            ),
+            Counts::Kept => {}
+        }
         if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
             return Err(laravel::Error::msg(problem));
         }
 
         Ok(())
+    }
+}
+
+/// Where the application's default cache store keeps what the admin counts.
+enum Counts {
+    /// In a store that outlives a process and that every copy can share, or in one the admin
+    /// can't judge: a driver of the application's own, or a list of stores tried in turn.
+    Kept,
+    /// In the memory of each process.
+    EachCopy,
+    /// Nowhere: the store keeps nothing, so every count stays at nothing.
+    Nowhere,
+}
+
+/// Asks the framework's own settings which store its rate limiter counts in: the default one.
+fn counts(config: &Config) -> Counts {
+    let cache = config.section::<Cache>();
+    match cache.stores.get(&cache.default) {
+        Some(StoreConfig::Discard) => Counts::Nowhere,
+        Some(StoreConfig::Memory) => Counts::EachCopy,
+        _ => Counts::Kept,
     }
 }
 

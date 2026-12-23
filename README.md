@@ -565,6 +565,17 @@ application whose provider finds a user in some other way (capitals read alike o
 minute. On PostgreSQL and SQLite, which count a try in other capitals is charged to also tells whoever keeps
 count whether an address stored with capitals has an account.
 
+**Where the counts are kept.** Every count the admin keeps lives in the application's default cache store, through
+the framework's rate limiter: the tries at a password, at the sign-in page and wherever a password is asked for
+again, and the lines it holds to a few a minute (a client over its tries, a sign-in with an address the admin
+doesn't take, a person's refused changes). The framework's default store, `CACHE_STORE=memory`, is each process's
+own memory. One copy of the application counts as said above. Where several copies run behind a load balancer,
+each counts for itself, so a client has five tries a minute at each copy; and a copy that starts again has
+forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
+says so in the log at start, once, while the store is a process's own. On a store that keeps nothing
+(`CACHE_STORE=discard`) no try would ever be counted, so there the admin is switched off as it is on cookie
+sessions: `503` at every address it serves, and the reason in the log at start.
+
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
 lets a visitor choose the address they are counted under. The proxy itself must write the visitor's address at the
