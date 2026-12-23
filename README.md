@@ -267,7 +267,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing.
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
-- **A cache store that keeps no count switches the admin off, whatever its settings call it.** The first request to the admin after a start asks the store itself; a driver of the application's own that keeps nothing, under any name, answers `503` at every address of the admin from then on, and the log says why. 0.1.0 counted nothing there and said nothing.
+- **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. 0.1.0 counted nothing there and said nothing.
 - **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
@@ -712,32 +712,45 @@ own memory. One copy of the application counts as said above. Where several copi
 each counts for itself, so a client has five tries a minute at each copy; and a copy that starts again has
 forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
 says so in the log, as a warning, while the store is a process's own. On a store that keeps nothing no try
-would ever be counted, so there the admin is switched off as it is on cookie sessions: `503` at every address it
+would ever be counted, so there the admin answers as it does on cookie sessions: `503` at every address it
 serves, and the reason in the log.
 
 What a store keeps is asked of the store, not read off its name. The settings name a kind of store, and the
 framework lets an application, or a package it installs, put a driver of its own under any name, `database` and
-`redis` included. So the first request to the admin after a start asks: it counts one try under a key of the
-admin's own, through the limiter it counts with, and tries again; a store that kept the first refuses the second.
-A store that let both through keeps nothing, whatever it is called, and the admin is switched off until the
-application is started again on another. A store that can't be asked, because it is down, gives that request a
-`503`, and the next request asks again. A store that keeps is asked once in a process's life: four cache
-operations at the first request, and none after. Requests that arrive before
-the first answer each ask for themselves and wait for nobody.
+`redis` included. So the first request to the admin after a start asks: the store is given a value of the admin's
+own to keep for an hour, under a key of the admin's own, and the value is read back, compared and taken away
+again. A store that has it keeps, and that one answer is remembered for the life of the process: three cache
+operations at the first request, and none after. Nothing else is remembered. A store that didn't have the value,
+one that answered with an error and one that has given no answer after five seconds each give the request a
+`503`, and the next request asks again: the admin is served from the moment the store keeps, with no new start.
+The log says what was seen, as an error, once a minute for as long as it lasts, with the store's name and how
+long after the asking began the value was read.
+
+One asking is on its way at a time in a process, and it runs by itself: the requests that arrive meanwhile wait
+for its answer, five seconds at most from when it began, and ask the store nothing themselves. A hundred first
+requests at once are three cache operations. While something holds a lock on the cache's table that makes a write
+wait (a dump taken with table locks, a migration), the asking waits behind it on one connection, a request that
+comes in its first five seconds waits until they are over, every later one is answered `503` at once, and the
+application's own pages are served beside them; when the lock is gone the asking ends and the admin is served. A
+store that gives no answer holds that one asking and its connection for as long, and the admin answers `503`
+meanwhile.
 
 Two things the settings do say are taken from them when the application starts. `CACHE_STORE=discard` is the
 framework's own store that keeps nothing: the admin is off from the start, and every start says so. And a store
 that is a list of stores tried in turn (the framework's `failover` kind, lists inside lists included) is as good
 as the worst store in it: while the stores before a store are down, that one counts. So a list that holds
 `discard` anywhere switches the admin off, and one that holds `memory`, as the framework's own `failover` store
-does, gets the line about each copy. Every other store behind a list is asked by name, with a value of the admin's
-own that it has to give back, when the list itself is asked: one that keeps nothing switches the admin off though
-the list counts in another store today. One that is down at that moment is asked again when it may be back, by one
-request in ten seconds, and nothing is held against it until it answers. What the admin learnt is true of the
-stores as they were asked: a store an application swaps for another while it runs is not asked again before the
-next start.
+does, gets the line about each copy. Every other store behind a list is asked by name, in the same way, when the
+list itself is asked: with one that keeps nothing the admin answers `503` though the list counts in another store
+today. One that is down at that moment is asked again when it may be back, once in ten
+seconds, beside the request that found it was time, and nothing is held against it until it answers; one that
+keeps nothing when it is back takes the admin's answer back, and the next request asks every store again. What
+the admin learnt is true of the stores as they were asked: a store an application swaps for another while it runs
+is not asked again before the next start.
 
-**What the log says, and when.** A setup the admin is switched off on is said at every start, as an error. What an
+**What the log says, and when.** A setup the admin is switched off on is said at every start, as an error. A cache
+store that kept nothing when it was asked, answered with an error or gave no answer is said as an error too, by
+the process that asked, once a minute while the admin answers `503` for it. What an
 operator should know about a setup it is served on is said once in the life of a process that serves, as a
 warning, when the first request to the admin arrives: that the admin's own sign-in page is on, that sessions or
 counts are each copy's own, that it runs on cookie sessions by `ADMIN_COOKIE_SESSIONS`, that it can't judge a
