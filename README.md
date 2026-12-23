@@ -1367,6 +1367,10 @@ format, lint, the Rust tests on SQLite, the other brand and the packed crate. Ru
 script before a release. The three servers are containers from
 `tests/databases.yml`, so Docker has to be running; the script starts them and stops them again.
 
+Before it builds anything, the script, its quick part too, checks that this repository's `Cargo.lock` holds one
+version of the framework (`tools/one-framework.sh`; `tests/one-framework.sh` holds that look), and stops with the
+step from "Installing" when it holds two.
+
 The script and the browser tests each start the application on port 8765 themselves, and ask nothing of that port
 until its one listener is the process they started: `e2e/serve.sh` leaves its process id in `e2e/.run/site.pid`
 before it becomes the application, the browser tests hold the port's listener against it before the first test

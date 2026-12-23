@@ -69,6 +69,11 @@ case "$said" in
 esac
 ./tests/listener.sh
 
+step "The lock file holds one version of the framework"
+# Before anything is built: two of them fail deep inside the framework, with errors that name neither.
+./tools/one-framework.sh
+./tests/one-framework.sh
+
 step "Frontend: install, types, build"
 npm ci --no-audit --no-fund
 npx tsc --noEmit
