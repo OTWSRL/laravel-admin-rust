@@ -76,6 +76,23 @@ const HOLDING: [&str; 47] = [
 /// Elements that hold nothing, and that the filter writes.
 const ALONE: [&str; 3] = ["br", "hr", "img"];
 
+/// The elements one of which has to be open, opened by the text itself, for `name` to be
+/// written: an item stands in a list, a term or its meaning in a list of terms, and a part of a
+/// table in a table. Nothing for every other element.
+///
+/// A browser attaches such a part to whatever list or table is open where the text is shown.
+/// Written with none of the text's own round it, an item would end the item the page printed
+/// the text in and become the next item of the page's own list, and a cell or a row would
+/// become one of the page's own table.
+fn stands_in(name: &str) -> &'static [&'static str] {
+    match name {
+        "li" => &["ol", "ul"],
+        "dd" | "dt" => &["dl"],
+        "caption" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => &["table"],
+        _ => &[],
+    }
+}
+
 /// Elements that say nothing by themselves: a text made of these and of spaces is no text.
 const SILENT: [&str; 25] = [
     "a",
@@ -656,6 +673,17 @@ pub fn filter_html(html: &str) -> String {
                     continue;
                 };
                 if !closing {
+                    // A part of a list or of a table with none of the text's own open is left
+                    // out, and its text stays. Its end tag then closes nothing, and is left out
+                    // as every such end tag is.
+                    let holders = stands_in(HOLDING[place]);
+                    let stands = holders.is_empty()
+                        || holders
+                            .iter()
+                            .any(|holder| HOLDING.binary_search(holder).is_ok_and(|holder| opened[holder] > 0));
+                    if !stands {
+                        continue;
+                    }
                     if open.len() == MAX_OPEN {
                         left_out[place] += 1;
                     } else if write_open(&mut out, HOLDING[place], rest) {
@@ -710,6 +738,23 @@ pub(crate) fn blank(html: &str) -> bool {
         Piece::Text(text) => is_spaces(text),
         Piece::Less => false,
         Piece::Tag { name, .. } => name.len() <= 10 && SILENT.contains(&name.to_ascii_lowercase().as_str()),
+    })
+}
+
+/// Whether `html` is nothing even to someone who writes any HTML: it says nothing ([`blank`])
+/// and none of its tags carries anything. An empty paragraph is what an editor leaves in an
+/// empty text. An empty element with a name, a class or anything else written on it is there
+/// for a script or a stylesheet to fill, or to be linked to, and whoever may write any HTML
+/// wrote it on purpose.
+pub(crate) fn bare(html: &str) -> bool {
+    Pieces::of(html).all(|piece| match piece {
+        Piece::Text(text) => is_spaces(text),
+        Piece::Less => false,
+        Piece::Tag { name, rest, .. } => {
+            name.len() <= 10
+                && SILENT.contains(&name.to_ascii_lowercase().as_str())
+                && rest.trim_matches(|c: char| c.is_whitespace() || c == '/').is_empty()
+        }
     })
 }
 
@@ -780,6 +825,59 @@ mod tests {
         }
     }
 
+    /// A page prints a filtered text inside an element of its own. An item, a term or a part
+    /// of a table that the text wrote with no list or table of its own round it would be the
+    /// page's: the next item of its list, the next cell or row of its table.
+    #[test]
+    fn a_part_of_a_list_or_a_table_is_written_only_inside_one_of_the_texts_own() {
+        for (typed, written) in [
+            // What was sent to add rows to a page's list and to its table.
+            ("</li><li>a row of my own<li>and another", "a row of my ownand another"),
+            (
+                "</td><td>a cell of my own<tr><td>a row of my own",
+                "a cell of my owna row of my own",
+            ),
+            ("<li>one</li><li>two</li>", "onetwo"),
+            ("<dt>term</dt><dd>meaning</dd>", "termmeaning"),
+            ("<tr><td>a</td><th>b</th></tr>", "ab"),
+            ("<caption>c</caption><thead></thead><tbody></tbody><tfoot></tfoot>", "c"),
+            // After its own list or table has ended, the text has none.
+            ("<ul><li>a</li></ul><li>b</li>", "<ul><li>a</li></ul>b"),
+            ("<ol></ol><li>b", "<ol></ol>b"),
+            ("<dl><dt>t</dt></dl><dd>m</dd>", "<dl><dt>t</dt></dl>m"),
+            (
+                "<table><tr><td>a</td></tr></table><tr><td>b</td></tr>",
+                "<table><tr><td>a</td></tr></table>b",
+            ),
+            // A list is no table, and a table no list.
+            ("<ul><td>a</td></ul>", "<ul>a</ul>"),
+            ("<table><li>a</li></table>", "<table>a</table>"),
+            ("<ul><dd>a</dd></ul>", "<ul>a</ul>"),
+            // What is left out keeps its attributes out too, and closes nothing later.
+            ("<td colspan=3>x</td><p>y</p>", "x<p>y</p>"),
+            ("<p><li style=\"text-align:right\">x</li></p>", "<p>x</p>"),
+        ] {
+            assert_eq!(filter_html(typed), written, "{typed}");
+            assert_eq!(filter_html(written), written, "{typed}, again");
+        }
+        // Inside its own, however deep, each is written as before.
+        for kept in [
+            "<ul><li>a<ul><li>b</li></ul></li></ul>",
+            "<ol><li><p>a</p><table><tbody><tr><td><ul><li>b</li></ul></td></tr></tbody></table></li></ol>",
+            "<dl><dt>t</dt><dd>m</dd></dl>",
+            "<table><caption>c</caption><thead><tr><th>h</th></tr></thead><tfoot><tr><td>f</td></tr></tfoot></table>",
+            "<div><ul><li><div><li>a</li></div></li></ul></div>",
+        ] {
+            assert_eq!(filter_html(kept), kept);
+        }
+        // Left unclosed by the person, a list still holds every item typed after it.
+        assert_eq!(filter_html("<ul><li>a<li>b"), "<ul><li>a<li>b</li></li></ul>");
+        assert_eq!(
+            filter_html("<table><tr><td>a<td>b"),
+            "<table><tr><td>a<td>b</td></td></tr></table>"
+        );
+    }
+
     #[test]
     fn a_tag_is_only_ever_written_by_the_filter() {
         for (typed, written) in [
@@ -827,7 +925,10 @@ mod tests {
                 "<a href=javascript:x href=/second>x</a>",
                 "<a rel=\"noopener noreferrer\">x</a>",
             ),
-            ("<td colspan=3 rowspan=999 width=10>x</td>", "<td colspan=\"3\">x</td>"),
+            (
+                "<table><tr><td colspan=3 rowspan=999 width=10>x</td></tr></table>",
+                "<table><tr><td colspan=\"3\">x</td></tr></table>",
+            ),
             (
                 "<img src=/a.png width=100% height=1e9>",
                 "<img src=\"/a.png\" alt=\"\">",
@@ -992,6 +1093,40 @@ mod tests {
             "<",
         ] {
             assert!(!blank(something), "{something:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_element_with_something_written_on_it_is_not_bare() {
+        for nothing in [
+            "",
+            "  \n ",
+            "<p></p>",
+            "<p><br></p>",
+            "<p><br /></p>",
+            "<p>&nbsp;</p><p>&#160;</p>",
+            "<div><strong> </strong></div>",
+            "<!-- only a note -->",
+            "<P ></P >",
+        ] {
+            assert!(bare(nothing), "{nothing:?}");
+            assert!(blank(nothing), "{nothing:?}");
+        }
+        for something in [
+            "<div id=\"map\"></div>",
+            "<i class=\"fa fa-star\"></i>",
+            "<a name=\"top\"></a>",
+            "<div class=\"widget\" data-id=\"7\"></div><!-- filled by the theme's script -->",
+            "<p hidden></p>",
+            "<span id=x></span>",
+        ] {
+            assert!(!bare(something), "{something:?}");
+            // To the filter, which writes none of that, it is still nothing.
+            assert!(blank(&filter_html(something)), "{something:?}");
+        }
+        // Whatever isn't blank isn't bare.
+        for something in ["x", "<hr>", "<script src=\"/a.js\"></script>", "<", "<table></table>"] {
+            assert!(!bare(something), "{something:?}");
         }
     }
 

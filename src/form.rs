@@ -16,7 +16,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
 use crate::confirm;
-use crate::html::{blank, filter_html};
+use crate::html::{bare, blank, filter_html};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
@@ -193,7 +193,11 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, Str
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect();
     let written = if unfiltered { typed } else { filter_html(&typed) };
-    if blank(&written) {
+    // What says nothing is no text: an empty paragraph doesn't fill a required field. Someone
+    // who writes any HTML keeps an empty element they wrote something on, which the filter
+    // would have left bare for anyone else.
+    let nothing = if unfiltered { bare(&written) } else { blank(&written) };
+    if nothing {
         return Ok(String::new());
     }
     if written.chars().count() > field.max {
@@ -880,6 +884,21 @@ mod tests {
             }
             // A line across the page is something.
             assert_eq!(saved("<hr>", unfiltered).unwrap()["body"], "<hr>");
+        }
+        // An empty element with something written on it, for a script or a stylesheet to fill
+        // or to be linked to, is something to whoever may write any HTML, and is kept as they
+        // wrote it. To anyone else it is what the filter makes of it: nothing.
+        for theirs in [
+            "<div id=\"map\"></div>",
+            "<i class=\"fa fa-star\"></i>",
+            "<a name=\"top\"></a>",
+            "<div class=\"widget\" data-id=\"7\"></div><!-- filled by the theme's script -->",
+        ] {
+            assert_eq!(saved(theirs, true).unwrap()["body"], theirs);
+            let Err(invalid) = saved(theirs, false) else {
+                panic!("{theirs:?} filled a required field for someone whose HTML is filtered");
+            };
+            assert_eq!(invalid.0["body"], "Body is required.", "{theirs:?}");
         }
         // A script and nothing else is something to whoever may write one.
         assert_eq!(

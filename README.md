@@ -850,7 +850,9 @@ read), `.help(..)`, and the form's fingerprint all treat it the same way.
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
 headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
 value is HTML, up to 200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT`
-column).
+column). Give the column room for `max` characters at four bytes each: a server that cuts a long value short where
+others refuse it, as MySQL and MariaDB do outside strict mode, would cut a filtered text inside a tag, and what
+follows it on a page would be read as part of that tag.
 
 Who may save what follows WordPress:
 
@@ -869,6 +871,16 @@ Who may save what follows WordPress:
   kept is which side a block's text is aligned to. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
+- **A part of a list or of a table is kept only inside one the text itself opened**: `li` inside its own `ul` or
+  `ol`, `dt` and `dd` inside its own `dl`, and `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th` and `td` inside its
+  own `table`. Typed with none round it, the tag is left out and its text stays, so a text printed inside an item
+  of a page's list can't write the next item of that list. A filtered text is still a block of its own: print it
+  in a `div`, not inside a page's own list item, table cell, heading, paragraph or link, where a paragraph or a
+  table in the text would end that element as it would in any HTML.
+- **A text that says nothing is stored as no text**, and doesn't fill a required field: spaces, empty paragraphs
+  and comments, which is what an editor leaves in an empty text. For someone who holds `unfiltered_html`, an empty
+  element with something written on it is something, and is stored as written: `<div id="map"></div>` for a script
+  to fill, `<a name="top"></a>` to link to.
 - `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's
   `DISALLOW_UNFILTERED_HTML` does. What is already stored stays as it is.
 - **The admin asks who may save any HTML when a form arrives**, of what the request carries, and hands the
