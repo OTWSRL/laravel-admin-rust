@@ -139,7 +139,9 @@ The installer knows what it made by a mark it leaves: a permission named `admin_
 holds and no screen shows. Without the mark, nothing in the tables can say whose a role is: an application can
 have every role and permission an install makes. So there is no flag that takes them for an earlier install's.
 `--adopt-existing` is the one way to use what is there, and it gives each capability to the roles it is registered
-for, as a first install does: look over the Roles screen afterwards.
+for, as a first install does: look over the Roles screen afterwards. The mark is a row like any other: whoever
+can write to the database, or run the application's console, can make it, and gets from an install with it what
+`--adopt-existing` gives them and no more.
 
 After an install, a permission that the Administrator role holds is the admin's. Give that role nothing of the
 application's own that might one day be a capability's name.
