@@ -98,38 +98,6 @@ export function chosenHtml(chosen: Chosen): string {
     return `<img class="align${align} size-${size}${record}" src="${escaped(address)}" alt="${escaped(text(chosen.alt))}"${measures} />`;
 }
 
-/** The address of the page now shown, without what follows a `#`. */
-const here = () => window.location.href.replace(/#.*/, '');
-
-/**
- * Whether the browser's document was loaded at another address than the page now shown: the person came to this
- * page from inside the admin. A browser takes a content security policy with a document, and the admin names the
- * site a library's pictures come from only in the document of a page that shows them, so a document that was
- * loaded elsewhere may refuse the pictures of a text. Where a browser doesn't say where its document was loaded,
- * the answer is no.
- */
-function cameFromElsewhere(): boolean {
-    const loaded = performance.getEntriesByType?.('navigation')[0]?.name;
-
-    return !!loaded && loaded.replace(/#.*/, '') !== here();
-}
-
-/**
- * Whether the person has done something in the form since an editor was last put into the page: typed, ticked or
- * chosen something in one of its boxes, the Text tab's included.
- */
-let worked = false;
-document.addEventListener('input', () => (worked = true), true);
-
-/**
- * Whether someone is at work in the page, as far as can be told: they did something in the form, changed the text
- * in the Visual tab, or stand in one of the form's boxes.
- */
-const atWork = (editor: Editor) => worked || editor.isDirty() || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.nodeName ?? '');
-
-/** Whether this document is on its way out: the page was asked to load afresh. */
-let leaving = false;
-
 export interface Mounted {
     /** Marks the field as having a problem, or not. */
     invalid(invalid: boolean): void;
@@ -235,7 +203,6 @@ function code(html: string): boolean {
 /** Puts the editor into `host`. */
 export function mount(host: HTMLElement, options: Options): Mounted {
     style();
-    worked = false;
     const visualTab = element('button', { type: 'button', class: 'admin-editor-tab', role: 'tab' }, 'Visual');
     const textTab = element('button', { type: 'button', class: 'admin-editor-tab', role: 'tab' }, 'Text');
     const note = element(
@@ -316,7 +283,6 @@ export function mount(host: HTMLElement, options: Options): Mounted {
         source.focus();
     });
     const typed = () => {
-        worked = true;
         text = source.value;
         options.onChange(text);
     };
@@ -504,18 +470,6 @@ export function mount(host: HTMLElement, options: Options): Mounted {
                 return;
             }
             editor = made;
-            // A picture of the text was refused by the document's content security policy. When the document was
-            // loaded elsewhere and nobody is at work in the page, the page is loaded afresh: its own document
-            // names where the library's pictures come from. That happens once: the document is then this page's
-            // own, and a picture it still refuses comes from a site named nowhere. A picture the person has just
-            // put into the text is their work, so it never does this. Nothing is kept for it, in the browser or
-            // on the server.
-            made.getDoc()?.addEventListener('securitypolicyviolation', (event) => {
-                if (event.effectiveDirective !== 'img-src' || !cameFromElsewhere() || atWork(made)) return;
-                // Asked for once, however many pictures were refused: a second asking would end the first.
-                if (!leaving) window.location.reload();
-                leaving = true;
-            });
             if (tab === 'visual') give();
         });
 

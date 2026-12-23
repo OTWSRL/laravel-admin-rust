@@ -132,8 +132,8 @@ fi
 
 step "Browsers: Chromium, Firefox and WebKit"
 # Asked before the long part: what a browser does with an answer that comes while it sends a file,
-# and what it says of a picture its page's policy refuses, differ by engine, so a run with one of
-# them left out has not run those tests.
+# and with a page that is answered with a load of itself as a document, differs by engine, so a
+# run with one of them left out has not run those tests.
 node e2e/engines.mjs
 
 step "Databases: PostgreSQL, MySQL and MariaDB"
@@ -202,8 +202,8 @@ other_brand
 packed_crate
 
 step "Browser tests on SQLite, with e2e/places.spec.ts and e2e/pictures.spec.ts in Chromium, Firefox and WebKit"
-# The engines are asked for once: what they do with an upload or a refused picture does not depend
-# on the database.
+# The engines are asked for once: what they do with an upload or with a page loaded as a document
+# does not depend on the database.
 E2E_ENGINES=all npx playwright test
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 while IFS='|' read -r name url sql <&3; do

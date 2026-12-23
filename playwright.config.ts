@@ -5,8 +5,9 @@ export const PASSWORD = 'e2e-only-password-1';
 
 /**
  * The tests run in Chromium. Two files of them are about what each browser engine does: with an answer that comes
- * while it is still sending a file (e2e/places.spec.ts), and with a picture its page's content security policy
- * refuses (e2e/pictures.spec.ts). With E2E_ENGINES=all those two also run in Firefox and in WebKit, and fail
+ * while it is still sending a file (e2e/places.spec.ts), and with a page that is answered with a load of itself as
+ * a document, whose pictures its policy then lets through or refuses (e2e/pictures.spec.ts). With
+ * E2E_ENGINES=all those two also run in Firefox and in WebKit, and fail
  * where one of those is not installed. ./test-all.sh runs them that way, and says first how to install an engine
  * that is missing. E2E_FIREFOX names a Firefox to start when the installed build isn't the one this version of
  * Playwright looks for.

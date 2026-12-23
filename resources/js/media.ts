@@ -151,50 +151,6 @@ export function address(url: unknown): string {
     }
 }
 
-/** The address of the page now shown, without what follows a `#`. */
-const here = () => window.location.href.replace(/#.*/, '');
-
-/**
- * Whether the browser's document was loaded at another address than the page now shown: the person came to this
- * page from inside the admin. A browser takes a content security policy with a document, and the admin names the
- * site a page's pictures come from only in the document of such a page, so a document that was loaded elsewhere
- * may refuse them. Where a browser doesn't say where its document was loaded, the answer is no.
- */
-function cameFromElsewhere(): boolean {
-    const loaded = performance.getEntriesByType?.('navigation')[0]?.name;
-
-    return !!loaded && loaded.replace(/#.*/, '') !== here();
-}
-
-/** Whether someone is at work in the page, as far as can be told: they stand in one of its boxes. */
-const atWork = () => /^(INPUT|TEXTAREA|SELECT|IFRAME)$/.test(document.activeElement?.nodeName ?? '');
-
-/** Whether this document is on its way out: the page was asked to load afresh. */
-let leaving = false;
-
-// A picture this file drew was refused by the document's content security policy. When it was drawn with the page
-// (a list's tiles, a form's file as it stands), the document was loaded elsewhere and nobody stands in a box of
-// the page, the page is loaded afresh: its own document names where its pictures come from. That happens once:
-// the document is then this page's own, and a picture it still refuses comes from a site that is named nowhere.
-// A picture that comes later (the chooser's, a file just sent) never loads the page afresh, since what the person
-// was doing would be lost: the chooser says what to do. Nothing is kept for any of this, in the browser or on the
-// server.
-document.addEventListener('securitypolicyviolation', (event) => {
-    if (event.effectiveDirective !== 'img-src' || !event.blockedURI || !cameFromElsewhere()) return;
-    const refused = (among: string) =>
-        Array.from(document.querySelectorAll<HTMLImageElement>(among)).filter((picture) => picture.src.startsWith(event.blockedURI));
-    if (refused('img[data-with-page]').length > 0 && !atWork()) {
-        // Asked for once, however many pictures were refused: a second asking would end the first.
-        if (!leaving) window.location.reload();
-        leaving = true;
-        return;
-    }
-    for (const picture of refused('.admin-picker img')) {
-        const said = picture.closest('.admin-picker')?.querySelector('[role=status]');
-        if (said) said.textContent = 'Pictures show here once this page is loaded again. Save your changes first.';
-    }
-});
-
 /** A size in words: `2 MB`. */
 export function bytes(count: number): string {
     const units = ['B', 'KB', 'MB', 'GB'];
@@ -229,20 +185,11 @@ function sheet(): SVGElement {
     return svg;
 }
 
-/**
- * What a tile shows of a file: its picture, or a sheet of paper with its name. `withPage` says that the tile is
- * drawn as the page is, and not later, while someone is at work in it.
- */
-function face(file: Attachment | undefined, title: string, withPage = false): HTMLElement {
+/** What a tile shows of a file: its picture, or a sheet of paper with its name. */
+function face(file: Attachment | undefined, title: string): HTMLElement {
     const picture = file ? thumbnail(file) : '';
     if (file && picture) {
-        return element('img', {
-            src: picture,
-            alt: file.alt || title,
-            loading: 'lazy',
-            decoding: 'async',
-            ...(withPage ? { 'data-with-page': '' } : {}),
-        });
+        return element('img', { src: picture, alt: file.alt || title, loading: 'lazy', decoding: 'async' });
     }
 
     return element('span', { class: 'admin-file' }, sheet(), file?.name || title);
@@ -283,7 +230,7 @@ export function grid(host: HTMLElement, options: GridOptions): Mounted {
                 element('input', { type: 'checkbox', name: options.select, value: row.id, 'aria-label': `Select ${title}` }),
             );
         }
-        const inside = face(row.file, title, true);
+        const inside = face(row.file, title);
         if (options.editable && !row.locked) {
             tile.append(
                 element(
@@ -324,21 +271,29 @@ interface Sending {
 /**
  * How long to wait before sending a file again that found no place: a copy takes only so many uploads at once, and
  * answers 429 to one more. Five more tries over half a minute, then the person is told.
- *
- * The copy answers such an upload at once, while the file is still being sent, and closes the connection. A
- * browser may then report a lost connection and no answer at all, and a proxy in front may answer 502 for the
- * copy that hung up on it. Both are tried again the same way: a file that had not been sent whole was not kept.
- * A connection lost after the whole file was sent is not: the file may have been taken, and the answer lost.
  */
 const AGAIN_AFTER = [1000, 2000, 4000, 8000, 16000];
+
+/**
+ * Whether the page may send a file again by itself, after an answer of `status` (none is 0: the connection was
+ * lost). `whole` says whether the whole file had been sent when the answer came, or the connection went.
+ *
+ * It may when nothing of the file can have been kept, and never otherwise. A 429 is the copy's own word that it
+ * took nothing. The copy answers an upload it turns away at once, while the file is still being sent, and closes
+ * the connection: a browser may then report a lost connection and no answer at all, and a proxy in front may
+ * answer 502 for the copy that hung up on it. A file that had not been sent whole was not kept, so both are tried
+ * again. Once the whole file was sent, neither is: a lost connection may be a lost answer, and a 502 is also what
+ * a proxy says for a copy that took the file and then went away. Nothing else is tried again: a 503 or a 504 is
+ * a copy that may still be at work on the file.
+ */
+const mayResend = (status: number, whole: boolean) => status === 429 || ((status === 502 || !status) && !whole);
 
 /** How long a request is given to end by itself once a refusal's status has arrived, in milliseconds. */
 const EARLY = 3000;
 
 /**
  * Sends one file. Resolves with the row of the record it became, or rejects with what to tell the person. A file
- * that finds no place among the uploads on their way, or whose connection is lost, is sent again after a wait, a
- * few times.
+ * of which nothing can have been kept is sent again after a wait, a few times: see `mayResend`.
  */
 function send(url: string, file: File, sending: Sending): { done: Promise<Row>; stop(): void } {
     let request: XMLHttpRequest | null = null;
@@ -364,9 +319,11 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
                 whole = event.loaded >= event.total;
             });
-            // Whether this try has had its answer, and the status of an answer that came early.
+            // Whether this try has had its answer, the status of an answer that came early, and whether the whole
+            // file had been sent when an answer's status first arrived.
             let over = false;
             let early = 0;
+            let wholeThen: boolean | undefined;
             let unended: ReturnType<typeof setTimeout> | undefined;
             const answered = (status: number, text: string) => {
                 if (over) return;
@@ -379,8 +336,8 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 } catch {
                     // Not the upload's own answer: said below by its status.
                 }
-                // No status is a connection that was lost while the file was being sent.
-                const again = status === 429 || status === 502 || !status;
+                // No status is a lost connection.
+                const again = mayResend(status, wholeThen ?? whole);
                 if (status === 201 && answer.row && typeof answer.row.id === 'string') {
                     resolve(answer.row);
                 } else if (again && tries < AGAIN_AFTER.length) {
@@ -390,7 +347,7 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                     reject(new Error('Too many uploads are on their way. Try this file again in a moment.'));
                 } else if (again) {
                     reject(new Error('The connection was lost, or the site had no place for this upload. Try again.'));
-                } else if (status < 0) {
+                } else if (status === 502 || !status) {
                     reject(new Error('The connection was lost after this file was sent. Look whether it is there before you send it again.'));
                 } else if (typeof answer.error === 'string' && answer.error) {
                     reject(new Error(answer.error));
@@ -409,15 +366,20 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             // was signed out meanwhile, and answers at once. What a browser then does with the request differs:
             // one hands the answer on, one reports a lost connection, one never ends the request. So a refusal's
             // status is noted as it arrives, and said if the request then fails, or has not ended a moment later.
+            // (Of the browser tests' three engines only WebKit never ends such a request: the noting and the
+            // ending are held by e2e/places.spec.ts in WebKit alone, which the whole test script runs.)
             sent.addEventListener('readystatechange', () => {
-                if (over || early || sent.readyState < 2 || sent.status < 400) return;
+                if (sent.readyState < 2) return;
+                // How far the file had gone when an answer began: what was sent after it reached nobody.
+                wholeThen ??= whole;
+                if (over || early || sent.status < 400) return;
                 early = sent.status;
                 unended = setTimeout(() => {
                     answered(early, '');
                     sent.abort();
                 }, EARLY);
             });
-            sent.addEventListener('error', () => answered(early || (whole ? -1 : 0), ''));
+            sent.addEventListener('error', () => answered(early, ''));
             sent.addEventListener('abort', () => {
                 if (!over) reject(new Error('Stopped.'));
             });
@@ -895,8 +857,6 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
     const frame = element('div', { class: 'admin-attachment', id: options.id, role: 'group', 'aria-label': options.label });
     let value = options.value;
     let shown = options.shown;
-    // The file the form came with is drawn with the page; one chosen afterwards is not.
-    let withPage = true;
 
     const draw = () => {
         const parts: (Node | string)[] = [];
@@ -906,11 +866,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
                 // The largest of the smaller sizes is enough for a preview; the file itself is what it links to.
                 const sizes = Array.isArray(shown.sizes) ? shown.sizes : [];
                 const preview = address(sizes[sizes.length - 1]?.url) || url;
-                const picture = element('img', {
-                    src: preview,
-                    alt: shown.alt || shown.title,
-                    ...(withPage ? { 'data-with-page': '' } : {}),
-                });
+                const picture = element('img', { src: preview, alt: shown.alt || shown.title });
                 parts.push(element('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, picture));
             } else {
                 const name = shown.name || shown.title;
@@ -953,7 +909,6 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
         frame.replaceChildren(...parts);
     };
     draw();
-    withPage = false;
     host.replaceChildren(frame);
 
     return { destroy: () => frame.remove() };

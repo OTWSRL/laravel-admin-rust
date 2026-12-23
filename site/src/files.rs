@@ -8,7 +8,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use laravel::http::UploadedFile;
 use laravel::prelude::*;
 use otwdesign_admin::{
-    Action, Attachment, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Uploads, Values,
+    Action, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, Resource, Row, Uploads,
+    Values,
 };
 
 /// A kept file: its name and what it holds. One that was deleted holds nothing and has no name.
@@ -153,6 +154,16 @@ impl Resource for Files {
         ]
     }
 
+    /// Pictures or everything else: a drop-down above the list, for the browser tests of a
+    /// list that names a picture source and is narrowed.
+    async fn filters(&self, _: &Request) -> laravel::Result<Vec<Filter>> {
+        Ok(vec![Filter::new(
+            "kind",
+            "All files",
+            [("picture", "Pictures"), ("document", "Documents")],
+        )])
+    }
+
     async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
         let files = files();
         let kept = id
@@ -207,6 +218,11 @@ impl Resource for Files {
                     .as_ref()
                     .is_none_or(|search| name.contains(search.as_str()))
             })
+            .filter(|(_, (name, _))| match query.filters.get("kind").map(String::as_str) {
+                Some("picture") => is_picture(name),
+                Some("document") => !is_picture(name),
+                _ => true,
+            })
             .map(|(index, (name, bytes))| row(index, name, bytes))
             .collect();
         let total = found.len() as u64;
@@ -244,7 +260,7 @@ impl Resource for Files {
 
     /// The folder of the other site that some of the pictures are served from. The admin names
     /// it in the content security policy of this library's own pages, and of a form that shows
-    /// its files, when a browser loads one as a document.
+    /// its files: a browser loads each of those as a document.
     async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
         Ok(elsewhere().map(|site| format!("{site}/kept")).into_iter().collect())
     }

@@ -1,9 +1,9 @@
 // Starts each engine the browser tests run in, and stops with how to install one that doesn't start.
 //
 // Two files of the browser tests are about what each engine does: places.spec.ts with an answer that comes while
-// it is sending a file, where two protections of the page's script are held by one engine alone, and
-// pictures.spec.ts with a picture its page's policy refuses. So the whole test script runs those files in all
-// three, and asks here first: a run never passes with an engine left out.
+// it is sending a file, where two protections of the page's script are held by WebKit alone, and
+// pictures.spec.ts with a page that is answered with a load of itself as a document. So the whole test script
+// runs those files in all three, and asks here first: a run never passes with an engine left out.
 import { chromium, firefox, webkit } from '@playwright/test';
 
 const missing = [];
