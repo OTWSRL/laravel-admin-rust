@@ -342,6 +342,76 @@ async fn filters_are_asked_for_only_once_the_person_is_let_in() -> laravel::Resu
     .await
 }
 
+/// A text that is already stored and longer than its field now takes, as a record from before a
+/// limit was lowered is, or one something else wrote: its form opens with the whole text, and
+/// a save that sends it back as it is stored keeps it, to the character. Changed, it is typed
+/// text, held to the limit, and the person is told the limit.
+#[laravel::test]
+async fn a_stored_text_longer_than_its_field_takes_opens_and_is_saved_as_it_is() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        let con = account_as("Con", "contributor").await?;
+        let cons = enter(&app, "Con").await;
+        // The body's field takes 200,000 characters here and a title 255.
+        let long_body = format!("<p>{}</p>", "a".repeat(200_100));
+        let long_title = "t".repeat(300);
+        notes.notes.lock().unwrap().push((
+            con.id.to_string(),
+            Values::from([
+                ("title".to_owned(), long_title.clone()),
+                ("body".to_owned(), long_body.clone()),
+                ("at".to_owned(), String::new()),
+            ]),
+        ));
+        let stored = || notes.notes.lock().unwrap()[0].1.clone();
+
+        let page = inertia(&app, &cons, "/admin/notes/0/edit").await;
+        assert_eq!(page["props"]["values"]["body"], long_body.as_str());
+        assert_eq!(page["props"]["values"]["title"], long_title.as_str());
+
+        // Sent back as stored, with something else on the form changed: saved, and both kept.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
+            .form(note_form(&long_title, &long_body, "2026-12-24T09:00"))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored()["at"], "2026-12-24T09:00");
+        assert_eq!(stored()["body"], long_body);
+        assert_eq!(stored()["title"], long_title);
+
+        // Changed and still too long: nothing is saved, and each field says what it takes.
+        let refused = app
+            .put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
+            .form(note_form(
+                &format!("{long_title}!"),
+                &format!("{long_body}<p>more</p>"),
+                "",
+            ))
+            .await;
+        refused.assert_redirect_to("/admin/notes/0/edit");
+        let said = inertia(&app, &refused, "/admin/notes/0/edit").await;
+        assert_eq!(
+            said["props"]["errors"]["body"],
+            "Body can be at most 200000 characters."
+        );
+        assert_eq!(said["props"]["errors"]["title"], "Title can be at most 255 characters.");
+        assert_eq!(stored()["body"], long_body);
+        assert_eq!(stored()["at"], "2026-12-24T09:00");
+
+        // Cut to what the field takes, it is saved.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
+            .form(note_form("Short", "<p>short</p>", ""))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored()["body"], "<p>short</p>");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 /// A record's formatted text that comes back from the form as it is stored is left exactly as
 /// it is, whoever saves: a contributor who changes a title doesn't take the scripts out of a body
 /// someone trusted wrote. Changed, it is their typed text, and filtered.
