@@ -46,7 +46,7 @@ pub use form::takes_files;
 pub use html::filter_html;
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
-pub use registry::{Admin, MenuItem, RegistersAdmin, UploadPlace};
+pub use registry::{Admin, MenuItem, RegistersAdmin, Unfit, UploadPlace};
 pub use resource::{
     Action, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE,
     Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values, View, fingerprint, seen, shown,

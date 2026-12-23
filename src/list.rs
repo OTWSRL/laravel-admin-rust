@@ -281,11 +281,44 @@ pub async fn index(
     // The grid is a file of its own, which only a list shown as one fetches.
     let blocks = query.grid.then(blocks);
 
-    Ok(inertia::render(
+    let page = inertia::render(
         "List",
         props! { resource => about, rows => rows, shown => shown, blocks => blocks },
     )
-    .into_response())
+    .into_response();
+
+    pictures(page, &request, &*resource, false).await
+}
+
+/// Puts onto `page`, a page of `resource`'s own that is about to be answered, the picture
+/// sources it names for this one answer: see
+/// [`Resource::picture_sources`](crate::Resource::picture_sources). `library` says that the
+/// page shows files of the admin's library as well, as a form with an attachment field does:
+/// the resource that is the library is then asked too, once if it is the page's own.
+///
+/// Nobody is asked for a visit inside the open page: a browser takes a policy with a document,
+/// and such a visit brings none. A visit is told as the page's own script tells one, by its
+/// header being there.
+pub(crate) async fn pictures(
+    mut page: Response,
+    request: &Request,
+    resource: &dyn AnyResource,
+    library: bool,
+) -> laravel::Result<Response> {
+    if request.headers().contains_key("x-inertia") {
+        return Ok(page);
+    }
+    let admin = laravel::resolve::<Admin>().await?;
+    let shown = library
+        .then(|| admin.library_slug().and_then(|slug| admin.find(slug)))
+        .flatten()
+        .filter(|shown| shown.slug() != resource.slug());
+    let asked: Vec<&dyn AnyResource> = std::iter::once(resource).chain(shown.as_deref()).collect();
+    if let Some(named) = admin.pictures_named(request, &asked).await {
+        page.extensions_mut().insert(named);
+    }
+
+    Ok(page)
 }
 
 /// One page of a library's rows, as a chooser reads them.

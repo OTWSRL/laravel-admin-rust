@@ -973,6 +973,31 @@ pub trait Resource: Send + Sync + 'static {
         async move { Err(laravel::Error::msg(message)) }
     }
 
+    /// The sites, or folders of them, that the pictures on this resource's pages are served
+    /// from, when that is not the application itself: `https://cdn.example.com`, or
+    /// `https://storage.example.com/my-bucket`. The admin's content security policy names them
+    /// for pictures, in the one answer that was asked for and in no other. Each address is
+    /// judged as [`Admin::pictures_from`](crate::Admin::pictures_from) judges one, and one that
+    /// can't be named is left out, as is one that no longer fits beside the others
+    /// ([`Admin::pictures_fit`](crate::Admin::pictures_fit) says beforehand whether a set
+    /// fits). Name a handful: every address given is read.
+    ///
+    /// It is asked when the admin is about to answer with a whole document, which is when a
+    /// browser takes a policy, and not for a visit inside the open page, which keeps the
+    /// policy its document came with. It is asked for this resource's own pages (its list as
+    /// a grid or a table, its upload screen, its add and edit screens), after the admin has
+    /// checked the page's capability. The resource named with
+    /// [`Admin::library`](crate::Admin::library) is asked for another resource's form as
+    /// well, when that form shows the library's files: an attachment field, or formatted text
+    /// with its "Add Media" button. There the person asking holds the form's capability and
+    /// not always the library's, so name what a file's own address would tell them anyway,
+    /// and keep nothing else in the answer. It may ask the database: nothing is kept between
+    /// requests, here or in the admin.
+    fn picture_sources(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<String>>> + Send {
+        let _ = request;
+        async { Ok(Vec::new()) }
+    }
+
     /// Whether the screen's forms and changes are only for someone who typed their password in
     /// the last fifteen minutes. Anyone else is sent to type it first, and then back. It is for
     /// screens that decide who may do what, where an open session alone shouldn't be enough:
@@ -1052,6 +1077,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn creatable(&self) -> bool;
     fn editable(&self) -> bool;
     fn confirms_password(&self) -> bool;
+    fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>>;
     fn grid(&self) -> bool;
     fn uploads(&self) -> Option<Uploads>;
     fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
@@ -1122,6 +1148,10 @@ impl<R: Resource> AnyResource for R {
 
     fn confirms_password(&self) -> bool {
         Resource::confirms_password(self)
+    }
+
+    fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>> {
+        Box::pin(Resource::picture_sources(self, request))
     }
 
     fn grid(&self) -> bool {

@@ -27,7 +27,7 @@ use crate::capability::UNFILTERED_HTML;
 use crate::confirm;
 use crate::html::{blank, filter_html};
 use crate::http::{NOTICE, local, settings};
-use crate::list::{blocks, resource};
+use crate::list::{blocks, pictures, resource};
 use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Uploads, Values,
@@ -485,7 +485,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         let lists = access.can(resource.capability(Action::List)).await?;
         let edits = resource.editable() && access.can(resource.capability(Action::Edit)).await?;
 
-        return Ok(inertia::render(
+        let page = inertia::render(
             "Upload",
             props! {
                 resource => About::of(&slug, &*resource),
@@ -495,7 +495,9 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
                 edits => edits,
             },
         )
-        .into_response());
+        .into_response();
+
+        return pictures(page, &request, &*resource, false).await;
     }
     if !resource.creatable() {
         laravel::abort!(404);
@@ -515,19 +517,24 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         })
         .collect();
 
-    Ok(inertia::render(
+    let library = library_for(&request, &fields).await?;
+    // A form that is told of the library shows its files.
+    let shows = library.is_some();
+    let page = inertia::render(
         "Edit",
         props! {
             resource => About::of(&slug, &*resource),
             editor => editor_for(&fields),
             unfiltered => unfiltered(&request, &fields).await?,
-            library => library_for(&request, &fields).await?,
+            library => library,
             fields => fields,
             values => values,
             id => None::<String>,
         },
     )
-    .into_response())
+    .into_response();
+
+    pictures(page, &request, &*resource, shows).await
 }
 
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened.
@@ -590,13 +597,16 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     // sent with it and of nothing the person isn't shown.
     let seen = fingerprint(&values);
 
-    Ok(inertia::render(
+    let library = library_for(&request, &fields).await?;
+    // A form that is told of the library shows its files.
+    let shows = library.is_some();
+    let page = inertia::render(
         "Edit",
         props! {
             resource => About::of(&slug, &*resource),
             editor => editor_for(&fields),
             unfiltered => unfiltered(&request, &fields).await?,
-            library => library_for(&request, &fields).await?,
+            library => library,
             actions => row_actions(&*resource, &access).await?,
             fields => fields,
             values => values,
@@ -604,7 +614,9 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
             seen => seen,
         },
     )
-    .into_response())
+    .into_response();
+
+    pictures(page, &request, &*resource, shows).await
 }
 
 /// Sends the person back to the form, drawn again from the record as it is now, with word that

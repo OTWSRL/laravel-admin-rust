@@ -126,10 +126,13 @@ pub(crate) struct Headers;
 impl Middleware for Headers {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let origin = request.origin();
-        // What a browser may load and do on an admin page: see `registry::policy`. It is the
-        // application's own, since a package may have named a site its pictures come from.
-        let policy = laravel::resolve::<Admin>().await?.policy().clone();
+        let admin = laravel::resolve::<Admin>().await?;
         let mut response = next.run(request).await;
+        // What a browser may load and do on an admin page: see `registry::policy`. It is the
+        // application's own, since a package may have named a site its pictures come from,
+        // and this answer's own where its page named more for it: see `Admin::policy_of`.
+        // Whatever a layer inside has written under the header's name is replaced below.
+        let policy = admin.policy_of(&mut response);
         let headers = response.headers_mut();
         for (name, value) in [
             // A page, or the data of one, names users and what they may do. No cache, shared or

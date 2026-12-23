@@ -273,9 +273,10 @@ impl UploadPlace {
     }
 }
 
-/// The other sites, or folders of them, the admin's pages may load pictures from, each as the
-/// policy names it, and the content security policy that says so. The policy is put together once, when the first page is answered: by then
-/// every package has started and named its site.
+/// The other sites, or folders of them, that every page of the admin may load pictures from,
+/// each as the policy names it, and the content security policy that says so. The policy is put
+/// together once, when the first page is answered: by then every package has started and named
+/// its site. What a page names for its own answer ([`Named`]) is kept nowhere.
 #[derive(Debug, Default)]
 struct Pictures {
     origins: Mutex<BTreeSet<String>>,
@@ -285,6 +286,63 @@ struct Pictures {
 /// The longest a source in the policy may be, in bytes, and the longest a host's label.
 const LONGEST_SOURCE: usize = 1024;
 const LONGEST_LABEL: usize = 63;
+
+/// How long the picture sources of one answer may be together, in bytes: the application's own
+/// and the ones a page names, each with the space that stands in front of it.
+///
+/// The policy is a header, and a proxy in front of the application reads an answer's headers
+/// into one buffer. The smallest such buffer a proxy has by default is nginx's: one memory
+/// page, 4,096 bytes on most machines, for the status line and every header together. An
+/// answer of the admin's with no source named is about 1,150 bytes of that with the framework's
+/// two cookies (measured on the example site: 1,144 for a list's page). With this much for
+/// sources an answer stays under 2,200, which leaves about 1,900 for what an application adds:
+/// a session kept in a cookie, a cookie that remembers a sign-in, headers of its own middleware.
+/// It is room for twelve sources of 84 bytes each, a bucket's address with a folder.
+pub(crate) const ROOM_FOR_SOURCES: usize = 1024;
+
+/// The picture sources one answer names beside the application's own, each made by
+/// [`picture_source`], in the order they are written. A page's handler puts it on its answer,
+/// and [`Headers`](crate::http::Headers), which writes the policy, takes it off again. The
+/// type is the admin's own, so nothing outside the admin can put one there.
+#[derive(Debug, Clone)]
+pub(crate) struct Named(Vec<String>);
+
+/// Why addresses can't all be named in one answer's policy: what
+/// [`Admin::pictures_fit`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfit {
+    /// One of the addresses can't be named in a policy at all: the one at this place among
+    /// those asked about, counted from zero, and why, in the words
+    /// [`Admin::pictures_from`] refuses it with.
+    Unnamed {
+        /// Which of the addresses, counted from zero.
+        at: usize,
+        /// Why it can't be named.
+        why: &'static str,
+    },
+    /// Each can be named, and together with the application's own they are longer than what
+    /// one answer names.
+    TooLong,
+}
+
+impl fmt::Display for Unfit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unnamed { at, why } => write!(
+                formatter,
+                "address {} can't be named in the content security policy: {why}",
+                at + 1
+            ),
+            Self::TooLong => write!(
+                formatter,
+                "together with the application's own, the addresses are longer than the {ROOM_FOR_SOURCES} bytes of \
+                 picture sources one answer names"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unfit {}
 
 /// What the admin's content security policy names for the pictures served at `address`: the
 /// site, `https://cdn.example.com`, or the site and a folder on it,
@@ -383,7 +441,7 @@ pub(crate) fn picture_source(address: &str) -> Result<String, &'static str> {
 /// but for pictures, which may also come from the sources in `pictures`. Each of those was
 /// made by [`picture_source`], and nothing else puts one there. Styles set on elements are
 /// allowed, because the interface's components position themselves with them.
-fn policy(pictures: &BTreeSet<String>) -> String {
+fn policy<'a>(pictures: impl IntoIterator<Item = &'a String>) -> String {
     let mut from = String::new();
     for source in pictures {
         from.push(' ');
@@ -394,6 +452,48 @@ fn policy(pictures: &BTreeSet<String>) -> String {
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:{from}; \
          font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
          frame-ancestors 'none'"
+    )
+}
+
+/// The policy as a header. Every source was made by [`picture_source`]. Should one not fit a
+/// header all the same, the policy that is sent allows nothing at all.
+fn written<'a>(pictures: impl IntoIterator<Item = &'a String>) -> HeaderValue {
+    HeaderValue::from_str(&policy(pictures)).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
+}
+
+/// Which of `sources` one answer names, and how many it leaves out: each in turn is named when
+/// it still fits into `room`, and left out when it doesn't. So what is named depends on what
+/// the sources are and never on the order they were given in, as long as they come sorted,
+/// which a `BTreeSet` does.
+fn fitting<'a>(sources: impl IntoIterator<Item = &'a String>, room: &mut usize) -> (Vec<String>, usize) {
+    let (mut named, mut left_out) = (Vec::new(), 0);
+    for source in sources {
+        // The space in front of it is counted with it.
+        match room.checked_sub(source.len() + 1) {
+            Some(rest) => {
+                *room = rest;
+                named.push(source.clone());
+            }
+            None => left_out += 1,
+        }
+    }
+
+    (named, left_out)
+}
+
+/// Whether the log already has, from the last minute, the line of this `kind` about what
+/// `resource` named. Such a line is written while a page is answered, and whoever may load the
+/// page may load it as often as they like: without this, the log would be theirs to fill.
+///
+/// The minute is counted where the application counts its other limits, in its cache, which
+/// every copy shares, so nothing is kept in a process for it. It is asked only when there is a
+/// line to write. A cache that can't be asked silences nothing.
+async fn said_lately(kind: &str, resource: &str) -> bool {
+    let key = format!("admin-pictures:{kind}:{resource}:said");
+
+    matches!(
+        laravel::rate_limit::attempt(&key, laravel::rate_limit::Limit::per_minute(1)).await,
+        Ok(Err(_))
     )
 }
 
@@ -595,15 +695,146 @@ impl Admin {
         Ok(())
     }
 
-    /// The content security policy of every answer from the admin.
+    /// The application's own picture sources as an answer names them, and the room they leave
+    /// for a page's: the ones named with [`pictures_from`](Self::pictures_from), as far as they
+    /// fit [`ROOM_FOR_SOURCES`], with how many don't.
+    fn own_pictures(&self) -> (Vec<String>, usize, usize) {
+        let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut room = ROOM_FOR_SOURCES;
+        let (named, left_out) = fitting(origins.iter(), &mut room);
+
+        (named, room, left_out)
+    }
+
+    /// The content security policy of every answer from the admin whose page names no picture
+    /// source of its own.
     pub(crate) fn policy(&self) -> &HeaderValue {
         self.pictures.policy.get_or_init(|| {
-            let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
+            let (named, _, left_out) = self.own_pictures();
+            if left_out > 0 {
+                tracing::warn!(
+                    left_out,
+                    room = ROOM_FOR_SOURCES,
+                    "Admin: the sites named with `pictures_from` are longer together than the picture sources one \
+                     answer names, so `left_out` of them are in no policy, and their pictures don't show in the \
+                     admin's pages. Name fewer, or shorter ones."
+                );
+            }
 
-            // Every source was made by `picture_source`. Should one not fit a header all the
-            // same, the policy that is sent allows nothing at all.
-            HeaderValue::from_str(&policy(&origins)).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
+            written(&named)
         })
+    }
+
+    /// The content security policy of one answer: the one every answer has, with the picture
+    /// sources the answer's own page named, when it named any, after the application's own.
+    /// What a page named is taken off the answer here, and is in no other answer.
+    pub(crate) fn policy_of(&self, answer: &mut laravel::http::Response) -> HeaderValue {
+        // Put together first in any case: from the first answer on, no site is named at start.
+        let every = self.policy();
+        match answer.extensions_mut().remove::<Named>() {
+            Some(Named(more)) => written(self.own_pictures().0.iter().chain(&more)),
+            None => every.clone(),
+        }
+    }
+
+    /// Asks each of `resources` which sites the pictures of its pages come from, for the one
+    /// answer `request` is about to get, and judges every address as
+    /// [`pictures_from`](Self::pictures_from) does. `None` when nothing is named.
+    ///
+    /// An address that can't be named is left out, and so is one that no longer fits beside
+    /// the others ([`ROOM_FOR_SOURCES`]): the same ones every time, whatever order they were
+    /// given in. The log says so in one line for each case, with the resource's name and with
+    /// nothing of an address in it, since an address may carry a user and a password. A
+    /// resource that fails names nothing: its failure is logged, and the page is answered.
+    /// Each of these lines is written once a minute for a resource ([`said_lately`]).
+    pub(crate) async fn pictures_named(
+        &self,
+        request: &laravel::prelude::Request,
+        resources: &[&dyn AnyResource],
+    ) -> Option<Named> {
+        let mut sources = BTreeSet::new();
+        for resource in resources {
+            let addresses = match resource.picture_sources(request).await {
+                Ok(addresses) => addresses,
+                Err(error) => {
+                    if said_lately("failed", resource.slug()).await {
+                        continue;
+                    }
+                    tracing::error!(
+                        resource = resource.slug(),
+                        %error,
+                        "Admin: a resource failed when it was asked where its pictures come from. The page is \
+                         answered without them."
+                    );
+                    continue;
+                }
+            };
+            let (mut refused, mut first) = (0_usize, "");
+            for address in &addresses {
+                match picture_source(address) {
+                    Ok(source) => {
+                        sources.insert(source);
+                    }
+                    Err(why) => {
+                        if refused == 0 {
+                            first = why;
+                        }
+                        refused += 1;
+                    }
+                }
+            }
+            if refused > 0 && !said_lately("refused", resource.slug()).await {
+                tracing::warn!(
+                    resource = resource.slug(),
+                    left_out = refused,
+                    why = first,
+                    "Admin: a resource named picture sources that a content security policy can't name. \
+                     `left_out` of its addresses are in no policy, and pictures from them don't show in the \
+                     admin's pages. `why` is what is wrong with the first of them."
+                );
+            }
+        }
+        let (own, mut room, _) = self.own_pictures();
+        let (named, left_out) = fitting(sources.iter().filter(|source| !own.contains(source)), &mut room);
+        let asked: Vec<&str> = resources.iter().map(|resource| resource.slug()).collect();
+        if left_out > 0 && !said_lately("long", asked.first().copied().unwrap_or_default()).await {
+            tracing::warn!(
+                resources = ?asked,
+                left_out,
+                room = ROOM_FOR_SOURCES,
+                "Admin: the picture sources a page named are longer, together with the application's own, than \
+                 what one answer names. `left_out` of them are not in this answer's policy, and pictures from \
+                 them don't show. A package that saves such addresses asks `Admin::pictures_fit` first."
+            );
+        }
+
+        (!named.is_empty()).then_some(Named(named))
+    }
+
+    /// Whether one answer can name every one of `addresses` as a picture source, beside the
+    /// sites the application named with [`pictures_from`](Self::pictures_from): each can be
+    /// named in a policy, and all of them together fit what one answer names. It judges them
+    /// as an answer does, so a package that saves addresses for
+    /// [`Resource::picture_sources`](crate::Resource::picture_sources) asks here before it
+    /// saves, and refuses what would not fit.
+    ///
+    /// Ask about all the addresses a page would name together, the ones saved before
+    /// included: what fits is a matter of all of them. The same site named twice, in any
+    /// spelling that reads the same, counts once.
+    ///
+    /// # Errors
+    ///
+    /// [`Unfit::Unnamed`] for the first address that can't be named, with why;
+    /// [`Unfit::TooLong`] when each can be and one or more would be left out for length.
+    pub fn pictures_fit<'a>(&self, addresses: impl IntoIterator<Item = &'a str>) -> Result<(), Unfit> {
+        let mut sources = BTreeSet::new();
+        for (at, address) in addresses.into_iter().enumerate() {
+            sources.insert(picture_source(address).map_err(|why| Unfit::Unnamed { at, why })?);
+        }
+        let (own, mut room, _) = self.own_pictures();
+        let (_, left_out) = fitting(sources.iter().filter(|source| !own.contains(source)), &mut room);
+
+        if left_out == 0 { Ok(()) } else { Err(Unfit::TooLong) }
     }
 
     /// Gives the Packages screen the application's dependencies, as
