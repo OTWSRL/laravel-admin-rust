@@ -656,7 +656,13 @@ each counts for itself, so a client has five tries a minute at each copy; and a 
 forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
 says so in the log at start, once, while the store is a process's own. On a store that keeps nothing
 (`CACHE_STORE=discard`) no try would ever be counted, so there the admin is switched off as it is on cookie
-sessions: `503` at every address it serves, and the reason in the log at start.
+sessions: `503` at every address it serves, and the reason in the log at start. A store that is a list of stores
+tried in turn (the framework's `failover` kind, lists inside lists included) is judged by each store in it and is
+as good as the worst of them: while the stores before a store are down, that one counts. So a list that holds
+`discard` anywhere switches the admin off, and one that holds `memory`, as the framework's own `failover` store
+does, gets the line about each copy. A store kept by a driver of the application's own can't be judged from the
+settings: the admin takes it to keep what it is given, as the framework says such a store does, and says at
+start that it did.
 
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
