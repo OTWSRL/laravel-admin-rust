@@ -33,8 +33,8 @@ pub struct AdminConfig {
     #[env("ADMIN_LOGIN")]
     pub login: Option<String>,
     /// Lets the admin run on cookie sessions. A cookie session lives in the browser alone, so
-    /// signing out can't end a copy of it. The admin refuses to start on them unless this is
-    /// set.
+    /// signing out can't end a copy of it, and a copy carries what is left of the password
+    /// confirmation too. The admin answers nothing on them unless this is set.
     #[env("ADMIN_COOKIE_SESSIONS", default = false)]
     pub cookie_sessions: bool,
     /// Whether the Users and Roles screens, and any screen that asks for it, take changes only

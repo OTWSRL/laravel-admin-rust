@@ -435,9 +435,15 @@ class name or a storage key.
 
 ## Security
 
-**Sessions.** Signing out has to end the session, so the admin refuses to start on `SESSION_DRIVER=cookie`, the
-framework's default: a cookie session lives in the browser alone, and a copy of the cookie keeps working until it
-expires or the password changes. Use `database`, `redis` or `file`. Signing out ends the session it is done from;
+**Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, the
+admin is switched off: every address under its path answers `503`, and the start says why in the log. A cookie
+session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
+changes. Use `database`, `redis` or `file`. The application itself starts on the default, and the rest of it is
+served: the framework's console commands, `key:generate` and `migrate` among them, have to run in a new
+application before anyone has chosen a driver. `ADMIN_COOKIE_SESSIONS=true` runs the admin on cookie sessions all
+the same. A copy of the cookie made before signing out then stays signed in, and for what is left of the fifteen
+minutes it also counts as having typed the password that the Users and Roles screens ask for: until those run
+out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the session it is done from;
 a user's other sessions end when their password changes. The framework starts a session for every visitor, so a
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 

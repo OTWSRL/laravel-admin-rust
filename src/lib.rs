@@ -145,7 +145,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         if !settings.has_plain_path() {
             return;
         }
-        let stack = http::stack::<U>(&self.middleware);
+        let stack = http::stack::<U>(&self.middleware, sessions_end(app.config()));
         let pages = app.admin().pages();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
@@ -226,19 +226,22 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             )));
         }
         // Signing out has to end the session, and a cookie session can't be ended: a copy of the
-        // cookie keeps working until it expires or the password changes.
-        if app.config().section::<Session>().driver == Driver::Cookie {
-            if !settings.cookie_sessions {
-                return Err(laravel::Error::msg(
-                    "The admin needs sessions that signing out can end, and SESSION_DRIVER is `cookie`, the \
-                     framework's default. Set SESSION_DRIVER to `database`, `redis` or `file`. To run on cookie \
-                     sessions anyway, and accept that a copied cookie outlives sign-out, set \
-                     ADMIN_COOKIE_SESSIONS=true.",
-                ));
-            }
+        // cookie keeps working until it expires or the password changes. On such sessions the
+        // admin answers nothing ([`http::stack`]). It can't refuse to start instead: the framework
+        // boots every provider before it knows which command was asked for, so a refusal here
+        // stops `key:generate` and `migrate` too, on the driver a new application starts with.
+        if !sessions_end(app.config()) {
+            tracing::error!(
+                "The admin is switched off: every address under its path answers `503`. It needs sessions that \
+                 signing out can end, and SESSION_DRIVER is `cookie`, the framework's default. Set SESSION_DRIVER \
+                 to `database`, `redis` or `file`. To run on cookie sessions anyway, and accept that a copied \
+                 cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true."
+            );
+        } else if app.config().section::<Session>().driver == Driver::Cookie {
             tracing::warn!(
                 "The admin runs on cookie sessions, as ADMIN_COOKIE_SESSIONS allows: a copied session cookie keeps \
-                 working after sign-out."
+                 working after sign-out, and for what is left of the fifteen minutes it also counts as having \
+                 typed the password that the Users and Roles screens ask for."
             );
         }
         if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
@@ -247,4 +250,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 
         Ok(())
     }
+}
+
+/// Whether the admin may be served on the sessions the application is set up with: any that
+/// signing out can end, or cookie sessions once the application has said it accepts them.
+fn sessions_end(config: &Config) -> bool {
+    config.section::<Session>().driver != Driver::Cookie || config.section::<AdminConfig>().cookie_sessions
 }

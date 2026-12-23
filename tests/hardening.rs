@@ -975,41 +975,6 @@ async fn the_applications_own_middleware_runs_on_every_admin_route(app: Applicat
 }
 
 #[laravel::test]
-async fn the_admin_does_not_start_on_sessions_that_signing_out_cannot_end() {
-    // The framework's default driver outside of tests keeps the session in the cookie alone.
-    let refused = bare()
-        .with_envs([("ADMIN_COOKIE_SESSIONS", "false"), ("SESSION_DRIVER", "cookie")])
-        .create()
-        .boot()
-        .await;
-    let said = refused.err().map(|error| error.to_string()).unwrap_or_default();
-    assert!(
-        said.contains("SESSION_DRIVER") && said.contains("ADMIN_COOKIE_SESSIONS"),
-        "{said}"
-    );
-
-    // A store on the server is fine, and so is an application that says it accepts the cookie.
-    for driver in ["database", "file"] {
-        let booted = bare()
-            .with_envs([("ADMIN_COOKIE_SESSIONS", "false"), ("SESSION_DRIVER", driver)])
-            .create()
-            .boot()
-            .await;
-        assert!(
-            booted.is_ok(),
-            "{driver}: {:?}",
-            booted.err().map(|error| error.to_string())
-        );
-    }
-    let accepted = bare()
-        .with_envs([("ADMIN_COOKIE_SESSIONS", "true"), ("SESSION_DRIVER", "cookie")])
-        .create()
-        .boot()
-        .await;
-    assert!(accepted.is_ok());
-}
-
-#[laravel::test]
 async fn the_admin_does_not_live_where_its_own_files_are_served() {
     for path in ["vendor", "vendor/admin", "vendor/x/y"] {
         let booted = bare().with_env("ADMIN_PATH", path).create().boot().await;
