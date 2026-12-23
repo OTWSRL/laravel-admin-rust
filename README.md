@@ -887,8 +887,9 @@ fields the resource gave for this request and for nothing else: whatever else th
 marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
 of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
-too: it starts with a letter or digit, and its host ends in a name), text holds no character that changes the
-direction it is read in, a select is one of its options, a lookup is a line of plain text that the resource checks
+too: it starts with a letter or digit, and its host ends in a name), text holds none of the characters that
+embed, override or isolate a direction of reading (U+202A to U+202E, U+2066 to U+2069; the marks U+200E, U+200F
+and U+061C, which are part of writing Hebrew and Arabic, are kept), a select is one of its options, a lookup is a line of plain text that the resource checks
 (below), a tick box is `1` or empty. A textarea takes 16,000
 characters unless `.max(..)` says otherwise. An address in another script goes in a text field, and the resource
 judges it. Text that comes back from an edit form exactly as the record holds it is not judged again, so a record
@@ -911,8 +912,9 @@ parent among every page, an owner among every user. A select sends every choice 
 page of them, a hundred at most (`MAX_LOOKUP_OPTIONS`), under a search box, and typing in the box asks the form's
 own address again for its fields, with the field's key and the text in the query string
 (`{admin}/posts/7/edit?lookup=owner&s=ada`). `searched(request, "owner")` gives the resource that text: trimmed,
-a hundred characters at most, with no control character, and `None` on an ordinary visit, for another field's
-search and for anything that couldn't have been typed into the box. What was typed elsewhere in the form stays as
+a hundred characters at most, and a plain line by the rule the field's own value is held to (below). It gives
+`None` on an ordinary visit, for another field's search, where `lookup` or `s` is given twice, and for a text
+the rule refuses. What was typed elsewhere in the form stays as
 it is, the address in the browser doesn't change, and the choice made so far stays on the list whatever is searched
 for next.
 
@@ -941,7 +943,13 @@ Two things are the resource's to do, because the admin can't do them:
   The record's current choice has to be among the choices, first, or the form can't show it by its name.
 - **The value that comes back is not held to the choices that were sent.** They were one page of many, and the
   form may have searched since. The admin holds a lookup's value to a line of plain text within the field's
-  length (255 characters unless `.max(..)` says otherwise), and then asks the resource whether it is a choice,
+  length (255 characters unless `.max(..)` says otherwise). A plain line, for the value and for the search text
+  alike, has no control character (a line feed and a tab are two), no line or paragraph separator (U+2028,
+  U+2029), none of the characters that embed, override or isolate a direction of reading (U+202A to U+202E,
+  U+2066 to U+2069), and no replacement character (U+FFFD), which is also what bytes that are no text arrive
+  as. Everything else is kept, the marks that set a text's direction among them (U+200E, U+200F, U+061C: part
+  of writing Hebrew and Arabic), and characters that show nothing, such as a zero-width space. Then the admin
+  asks the resource whether the value is a choice,
   and one this person may make: `allows_choice`, before `create` and before `update`, for every lookup that is
   read and holds a value. **Its answer is no until the resource writes it**, and a no sends the form back with
   "Choose one of the options for …" and stores nothing. So a resource that gives a lookup and leaves the

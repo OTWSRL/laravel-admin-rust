@@ -659,10 +659,16 @@ const MAX_SEARCHED: usize = 100;
 /// values in the query string: `lookup`, the field's key, and `s`, the text.
 /// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`.
 ///
-/// The text is handed on trimmed, and only when it could have been typed into the box: one to a
-/// hundred characters, none of them a control character. For anything else, for another field's
-/// search, and where `lookup` or `s` is given more than once, the answer is `None`, which is
-/// also what an ordinary visit to the form gives: show the first page of choices.
+/// The text is handed on trimmed, and only when it is one to a hundred characters of a plain
+/// line, by the rule a lookup's own value is held to. That refuses a control character (a line
+/// feed and a tab among them), the line and paragraph separators (U+2028, U+2029), the
+/// characters that embed, override or isolate a direction of reading (U+202A to U+202E, U+2066
+/// to U+2069), and the replacement character (U+FFFD), which is also what bytes that are no
+/// text are read as. Everything else is kept: the marks that set a text's direction (U+200E,
+/// U+200F, U+061C), which are part of writing Hebrew and Arabic, and characters that show
+/// nothing, such as a zero-width space. For a text that is refused, for another field's search,
+/// and where `lookup` or `s` is given more than once, the answer is `None`, which is also what
+/// an ordinary visit to the form gives: show the first page of choices.
 ///
 /// It is still what someone typed. Match it as text (in a `LIKE`, escape `%`, `_` and the escape
 /// character), and search only among what [`fields`](Resource::fields)' request may be shown.
@@ -683,7 +689,7 @@ pub fn searched(request: &Request, key: &str) -> Option<String> {
     }
     let text = text.filter(|_| field.as_deref() == Some(key))?;
     let text = text.trim();
-    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && !text.chars().any(char::is_control);
+    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && crate::form::plain_line(text);
 
     typed.then(|| text.to_owned())
 }

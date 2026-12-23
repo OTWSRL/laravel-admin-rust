@@ -51,6 +51,23 @@ fn breaks_line(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}')
 }
 
+/// Whether `text` is a line of plain text: what a [lookup](Field::lookup)'s value may be, and
+/// what is taken from its search box. One rule for both, here.
+///
+/// Refused: a control character (a line feed and a tab among them), the line and paragraph
+/// separators (U+2028, U+2029), the characters that embed, override or isolate a direction of
+/// reading (U+202A to U+202E, U+2066 to U+2069), and the replacement character (U+FFFD), which
+/// is what bytes that are no text arrive as.
+///
+/// Kept: everything else. The marks that set a text's direction (U+200E, U+200F, U+061C) are
+/// part of writing Hebrew and Arabic. Characters that show nothing, a zero-width space or a
+/// byte-order mark, are kept too: nothing is promised about how a line looks.
+pub(crate) fn plain_line(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() || breaks_line(c) || reorders(c) || c == char::REPLACEMENT_CHARACTER)
+}
+
 /// The longest an email address may be, and the longest part before its `@`, in bytes.
 const MAX_EMAIL: usize = 254;
 const MAX_EMAIL_LOCAL: usize = 64;
@@ -166,9 +183,7 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         // A lookup's choices are one page of many, so its value isn't held to them here: whether
         // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
         // is held to what a choice's value can be, a line of plain text.
-        FieldKind::Lookup(_) if has_control(value, &[]) || value.chars().any(|c| breaks_line(c) || reorders(c)) => {
-            Some(format!("Choose one of the options for {label}."))
-        }
+        FieldKind::Lookup(_) if !plain_line(value) => Some(format!("Choose one of the options for {label}.")),
         _ => None,
     }
 }

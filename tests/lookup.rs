@@ -327,6 +327,24 @@ async fn a_search_asks_the_form_again_and_the_resource_reads_what_was_typed() ->
             "/admin/tasks/new?lookup=owner&s=a%0Ab".to_owned(),
             "/admin/tasks/new?lookup=owner&s=a%09b".to_owned(),
             "/admin/tasks/new?lookup=owner&s=a%C2%9Bb".to_owned(),
+            // What a lookup's own value may not hold, its search text may not either: the line
+            // and paragraph separators, and each character that embeds, overrides or isolates
+            // a direction of reading.
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%A8b".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%A9b".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%AAb".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%ABb".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%ACb".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%ADb".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%80%AEb".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%81%A6b".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%81%A7b".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%81%A8b".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%E2%81%A9b".to_owned(),
+            // Bytes that are no text, and the character they would be read as.
+            "/admin/tasks/new?lookup=owner&s=a%FF%FEb".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=%C3".to_owned(),
+            "/admin/tasks/new?lookup=owner&s=a%EF%BF%BDb".to_owned(),
             format!("/admin/tasks/new?lookup=owner&s={long}"),
             format!("/admin/tasks/new?lookup=owner&s={longer}"),
             // Said twice, it says nothing: which of the two was meant is anyone's guess.
@@ -337,6 +355,18 @@ async fn a_search_asks_the_form_again_and_the_resource_reads_what_was_typed() ->
             answer.assert_ok();
             assert_eq!(heard(&tasks), None, "{}", &nothing[..nothing.len().min(80)]);
             assert_eq!(options(&answer.json(), 1).len(), MAX_LOOKUP_OPTIONS);
+        }
+        // The marks that set a text's direction are part of writing Hebrew and Arabic, and are
+        // kept, in a search as in a value; so is a character that only shows nothing.
+        for (sent, typed) in [
+            ("%D7%A9%E2%80%8F1", "\u{5e9}\u{200f}1"),
+            ("a%E2%80%8Eb", "a\u{200e}b"),
+            ("%D8%B9%D8%9C1", "\u{639}\u{61c}1"),
+            ("a%E2%80%8Bb", "a\u{200b}b"),
+            ("a%EF%BB%BFb", "a\u{feff}b"),
+        ] {
+            search(&app, &session, &format!("/admin/tasks/new?lookup=owner&s={sent}")).await;
+            assert_eq!(heard(&tasks).as_deref(), Some(typed), "{sent}");
         }
         // A hundred characters are still a search.
         let hundred = "é".repeat(100);
@@ -418,6 +448,14 @@ async fn a_lookups_value_is_a_plain_line_that_the_resource_says_is_a_choice() ->
             "1\u{2029}2".to_owned(),
             "1\u{202E}2".to_owned(),
             "1\u{2066}2".to_owned(),
+            "1\u{202a}2".to_owned(),
+            "1\u{202b}2".to_owned(),
+            "1\u{202c}2".to_owned(),
+            "1\u{202d}2".to_owned(),
+            "1\u{2067}2".to_owned(),
+            "1\u{2068}2".to_owned(),
+            "1\u{2069}2".to_owned(),
+            "1\u{fffd}2".to_owned(),
             "1\n2".to_owned(),
             "1\u{0}2".to_owned(),
             "1\u{1b}2".to_owned(),
