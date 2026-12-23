@@ -254,3 +254,74 @@ pub async fn kept(Params(index): Params<String>) -> laravel::Result<Response> {
         .with_header("content-type", kind)
         .with_header("x-content-type-options", "nosniff"))
 }
+
+/// Scans: a box that takes larger files from whoever may enter the admin and keeps nothing of
+/// them. It is here for the browser tests of uploads that find no place: a file large enough
+/// that a browser is still sending it when the answer is given, and three people to send one.
+pub struct Scans;
+
+/// How many scans were handed in.
+static SCANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Resource for Scans {
+    fn slug(&self) -> &str {
+        "scans"
+    }
+
+    fn label(&self) -> &str {
+        "Scans"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("scan", "scans")
+    }
+
+    fn capability(&self, action: Action<'_>) -> &str {
+        match action {
+            Action::Create => otwdesign_admin::capability::ACCESS_ADMIN,
+            _ => "list_accounts",
+        }
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Scan")]
+    }
+
+    fn uploads(&self) -> Option<Uploads> {
+        Some(Uploads::new(4 * 1024 * 1024))
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn upload(&self, _: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
+        let name: String = file
+            .client_name()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let number = SCANNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        Ok(Ok(Row::new(number).cell("name", name)))
+    }
+}
+
+/// `POST {admin}/scans/import`: a page of the application's own that takes a file, made as the
+/// admin's README says. The form has arrived by the time this runs, so who is sending is asked
+/// once more.
+pub async fn import(request: Request) -> laravel::Result<&'static str> {
+    let Some(arrived) = otwdesign_admin::Access::of(&request) else {
+        laravel::abort!(403);
+    };
+    if !arrived
+        .now::<crate::models::Account>()
+        .await?
+        .can(otwdesign_admin::capability::ACCESS_ADMIN)
+        .await?
+    {
+        laravel::abort!(403);
+    }
+
+    Ok("Imported.")
+}

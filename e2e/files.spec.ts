@@ -358,3 +358,34 @@ test('an upload that keeps finding no place is given up after six tries, and say
     await page.clock.runFor(60_000);
     expect(tries).toBe(6);
 });
+
+test('an upload carries the session\'s token, and is taken where the browser says nothing of where it comes from', async ({ page, baseURL }) => {
+    // On this machine's own address a browser says by itself that a request comes from the page's own site
+    // (`Sec-Fetch-Site`), and the server takes that as proof. Over plain HTTP under any other name it says
+    // nothing, and the token the page sends is all the proof there is. So the upload is made there: the same
+    // application, asked for by a name (the browser is told where the name leads, in playwright.config.ts).
+    const named = `http://admin.example.test:${new URL(baseURL ?? '').port}`;
+    await page.goto(`${named}/admin`);
+    expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    await page.goto(`${named}/admin/files/new`);
+    await expect(page.getByText('Drop files to upload')).toBeVisible();
+
+    const sent: Record<string, string>[] = [];
+    page.on('request', (request) => {
+        if (request.method() === 'POST' && request.url().endsWith('/admin/files/upload')) void request.allHeaders().then((headers) => sent.push(headers));
+    });
+    await page.locator('.admin-upload input[type=file]').setInputFiles([
+        { name: `proved-${run}.png`, mimeType: 'image/png', buffer: png(40, 30) },
+    ]);
+    const line = page.locator('.admin-uploads li');
+    await expect(line).toHaveCount(1);
+    await expect(line.locator('progress')).toHaveCount(0);
+    // The browser said nothing of where the upload came from: this is the case the token is for.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.['sec-fetch-site']).toBeUndefined();
+    await expect(line.getByRole('link', { name: 'Edit' })).toBeVisible();
+});

@@ -274,6 +274,9 @@ interface Sending {
  */
 const AGAIN_AFTER = [1000, 2000, 4000, 8000, 16000];
 
+/** How long a request is given to end by itself once a refusal's status has arrived, in milliseconds. */
+const EARLY = 3000;
+
 /**
  * Sends one file. Resolves with the row of the record it became, or rejects with what to tell the person. A file
  * that finds no place among the uploads on their way is sent again after a wait, a few times.
@@ -296,35 +299,61 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             sent.upload.addEventListener('progress', (event) => {
                 if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
             });
-            sent.addEventListener('load', () => {
+            // Whether this try has had its answer, and the status of an answer that came early.
+            let over = false;
+            let early = 0;
+            let unended: ReturnType<typeof setTimeout> | undefined;
+            const answered = (status: number, text: string) => {
+                if (over) return;
+                over = true;
+                clearTimeout(unended);
                 let answer: { row?: Row; error?: string } = {};
                 try {
-                    const read: unknown = JSON.parse(sent.responseText);
+                    const read: unknown = JSON.parse(text);
                     if (read && typeof read === 'object') answer = read as typeof answer;
                 } catch {
                     // Not the upload's own answer: said below by its status.
                 }
-                if (sent.status === 201 && answer.row && typeof answer.row.id === 'string') {
+                if (status === 201 && answer.row && typeof answer.row.id === 'string') {
                     resolve(answer.row);
-                } else if (sent.status === 429 && tries < AGAIN_AFTER.length) {
+                } else if (status === 429 && tries < AGAIN_AFTER.length) {
                     sending.progress(0);
                     waiting = setTimeout(() => attempt(tries + 1), AGAIN_AFTER[tries]);
-                } else if (sent.status === 429) {
+                } else if (status === 429) {
                     reject(new Error('Too many uploads are on their way. Try this file again in a moment.'));
                 } else if (typeof answer.error === 'string' && answer.error) {
                     reject(new Error(answer.error));
-                } else if (sent.status === 413) {
+                } else if (status === 413) {
                     reject(new Error(`${file.name} exceeds the maximum upload size for this site.`));
-                } else if (sent.status === 401 || sent.status === 419) {
+                } else if (status === 401 || status === 419) {
                     reject(new Error('You are signed out. Sign in again, and upload the file again.'));
-                } else if (sent.status === 403) {
+                } else if (status === 403) {
                     reject(new Error('Sorry, you are not allowed to upload files.'));
                 } else {
                     reject(new Error('The file could not be uploaded. Try again.'));
                 }
+            };
+            sent.addEventListener('load', () => answered(sent.status, sent.responseText));
+            // A refusal can come while the file is still being sent: the server reads no upload for someone who
+            // was signed out meanwhile, and answers at once. What a browser then does with the request differs:
+            // one hands the answer on, one reports a lost connection, one never ends the request. So a refusal's
+            // status is noted as it arrives, and said if the request then fails, or has not ended a moment later.
+            sent.addEventListener('readystatechange', () => {
+                if (over || early || sent.readyState < 2 || sent.status < 400) return;
+                early = sent.status;
+                unended = setTimeout(() => {
+                    answered(early, '');
+                    sent.abort();
+                }, EARLY);
             });
-            sent.addEventListener('error', () => reject(new Error('The connection was lost. Try again.')));
-            sent.addEventListener('abort', () => reject(new Error('Stopped.')));
+            sent.addEventListener('error', () => {
+                if (early) answered(early, '');
+                else if (!over) reject(new Error('The connection was lost. Try again.'));
+                over = true;
+            });
+            sent.addEventListener('abort', () => {
+                if (!over) reject(new Error('Stopped.'));
+            });
             const form = new FormData();
             form.append('file', file, file.name);
             sent.send(form);

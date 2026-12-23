@@ -3,7 +3,7 @@ use laravel::{Application, model};
 use otwdesign_admin::RegistersAdmin;
 
 use crate::admin::Accounts;
-use crate::files::{self, Files};
+use crate::files::{self, Files, Scans};
 use crate::models::Account;
 use crate::notes::Notes;
 
@@ -26,6 +26,16 @@ pub fn configure() -> ApplicationBuilder {
             // A library of files kept in memory, which the editor of a note chooses from.
             app.admin().resource(Files).icon("media").order(81);
             app.admin().library("files");
+            // A box for larger files, which keeps nothing: for the tests of uploads without a place.
+            app.admin().resource(Scans).icon("media").order(82);
+            // And a page of the application's own that takes a file, made as the README says.
+            app.admin().routes(|route| {
+                otwdesign_admin::takes_files(
+                    route.post("/scans/import", files::import),
+                    4,
+                    otwdesign_admin::capability::ACCESS_ADMIN,
+                );
+            });
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })
