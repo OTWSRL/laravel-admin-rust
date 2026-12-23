@@ -170,7 +170,8 @@ after adding a package that brings capabilities.
 
 `admin:first-admin` makes the one user a new site needs before anyone can sign in, and gives them the
 Administrator role. On a terminal it asks for their name, their email address and a password, which is typed
-twice; the terminal draws a mark for each character typed and never the character. Where there is no terminal, a
+twice; the terminal draws a mark for each character typed and never the character, and the two rows of marks stay
+on the screen, so the password's length can be read off it afterwards. Where there is no terminal, a
 container's one-off run say, it reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD` from the
 environment, and with one of them missing it makes nobody and says which. The password is the person's own: the
 command makes none up, takes none on its command line, and prints and logs none; the line it leaves in the log
@@ -227,7 +228,8 @@ have every role and permission an install makes. So there is no flag that takes 
 `--adopt-existing` is the one way to use what is there, and it gives each capability to the roles it is registered
 for, as a first install does: look over the Roles screen afterwards. The mark is a row like any other: whoever
 can write to the database, or run the application's console, can make it, and gets from an install with it what
-`--adopt-existing` gives them and no more.
+`--adopt-existing` gives them and no more. `admin:first-admin` goes by the same mark: with one made by hand it
+takes a role named `administrator` for the admin's own, as the installer then does.
 
 After an install, a permission that the Administrator role holds is the admin's. Give that role nothing of the
 application's own that might one day be a capability's name.
