@@ -91,8 +91,25 @@ impl Watch {
     }
 }
 
+/// What a page's handler found in the folder when it was called: the form has been read by
+/// then, files and all, and they are there until the request is answered.
+///
+/// The watch can't be asked that. It looks again and again from a thread of its own, and on a
+/// busy machine it gets a turn while a file is half written and its next turn when the file is
+/// gone: fifteen of forty runs of this file failed that way beside sixty busy loops, each with
+/// "the watch saw" some part of the two megabytes. What the watch must NOT see (more than a
+/// form's worth, anything at all) it can only fail to see, which fails no test; what must have
+/// been there is read here, by the page itself, at a moment that doesn't depend on a turn.
+static AT_THE_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes the last page that was called found in the folder, once.
+fn at_the_page() -> u64 {
+    AT_THE_PAGE.swap(0, Ordering::SeqCst)
+}
+
 /// Reads the form it is sent, as a page that takes a file does.
 async fn taken(mut request: Request) -> laravel::Result<&'static str> {
+    AT_THE_PAGE.store(in_the_folder().1, Ordering::SeqCst);
     request.load_input().await?;
 
     Ok("Taken.")
@@ -101,6 +118,7 @@ async fn taken(mut request: Request) -> laravel::Result<&'static str> {
 /// A page that takes a file as the handler alone would write it: the form is read, files and
 /// all, before the first line that asks who is sending it.
 async fn imported(mut request: Request) -> laravel::Result<&'static str> {
+    AT_THE_PAGE.store(in_the_folder().1, Ordering::SeqCst);
     otwdesign_admin::authorize(&request, "delete_accounts").await?;
     request.load_input().await?;
 
@@ -188,15 +206,17 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
     let _alone = ONE_AT_A_TIME.lock().await;
     account("Ada", true).await?;
     account_as("Sue", "subscriber").await?;
-    // The watch sees what is written: the page that names a limit of its own takes two
-    // megabytes, and they were in the folder while it did.
+    // What is written is there to be seen: the page that names a limit of its own takes two
+    // megabytes, and they were in the folder when it was called.
     let ada = enter(&app, "Ada").await;
-    let (answer, most) = send(&app, "POST", "/admin/reports/import", Some(&ada), 2 * MEGABYTE).await;
+    at_the_page();
+    let (answer, _) = send(&app, "POST", "/admin/reports/import", Some(&ada), 2 * MEGABYTE).await;
     answer.assert_ok();
     assert_eq!(answer.text(), "Taken.");
+    let there = at_the_page();
     assert!(
-        most >= MEGABYTE as u64,
-        "the watch saw {most} bytes of a file of two megabytes"
+        there >= 2 * MEGABYTE as u64,
+        "the page found {there} bytes of a file of two megabytes"
     );
 
     for (who, name) in [
@@ -303,22 +323,26 @@ async fn a_page_that_takes_a_file_asks_who_is_sending_it_before_the_form_is_read
 
     // Asked by the handler alone, the capability comes after the form: Sue is refused, and her
     // two megabytes were in the temporary folder first.
-    let (answer, most) = send(&app, "POST", "/admin/reports/late", Some(&sue), 2 * MEGABYTE).await;
+    at_the_page();
+    let (answer, _) = send(&app, "POST", "/admin/reports/late", Some(&sue), 2 * MEGABYTE).await;
     answer.assert_forbidden();
+    let there = at_the_page();
     assert!(
-        most >= MEGABYTE as u64,
-        "{most} bytes were written before the page asked"
+        there >= 2 * MEGABYTE as u64,
+        "{there} bytes were written before the page asked"
     );
-    // Asked in front of the form, nothing of hers is written.
+    // Asked in front of the form, nothing of hers is written, and the page is never called.
     let (answer, most) = send(&app, "POST", "/admin/reports/sales", Some(&sue), 2 * MEGABYTE).await;
     answer.assert_forbidden();
     assert_eq!(most, 0, "a form from someone the page isn't for was written");
+    assert_eq!(at_the_page(), 0, "the page was called for someone it isn't for");
     // Ada holds the capability: her file is taken, at both.
     for path in ["/admin/reports/late", "/admin/reports/sales"] {
-        let (answer, most) = send(&app, "POST", path, Some(&ada), 2 * MEGABYTE).await;
+        let (answer, _) = send(&app, "POST", path, Some(&ada), 2 * MEGABYTE).await;
         answer.assert_ok();
         assert_eq!(answer.text(), "Imported.");
-        assert!(most >= MEGABYTE as u64, "{path}: the watch saw {most} bytes");
+        let there = at_the_page();
+        assert!(there >= 2 * MEGABYTE as u64, "{path}: the page found {there} bytes");
     }
     // A guest's is refused unread at both, as everywhere under the admin.
     for path in ["/admin/reports/late", "/admin/reports/sales"] {
@@ -329,6 +353,94 @@ async fn a_page_that_takes_a_file_asks_who_is_sending_it_before_the_form_is_read
         );
         assert_eq!(most, 0, "{path}: a guest's form was written");
     }
+    assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
+
+    Ok(())
+}
+
+/// The folder, shut: nothing can be written to it until this is dropped. A form whose files the
+/// framework tries to write is then answered with an error of the server's, and a form it
+/// doesn't read is answered as it would have been: which of the two happened doesn't hang on
+/// anyone looking into the folder at the right moment.
+struct Shut;
+
+impl Shut {
+    /// `None` where shutting the folder doesn't keep this process out of it (a test run as the
+    /// system's administrator): what follows can't be shown there.
+    fn the_folder() -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(folder(), std::fs::Permissions::from_mode(0o555)).expect("the folder is ours");
+        let shut = Self;
+        let probe = folder().join("probe");
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return None;
+        }
+
+        Some(shut)
+    }
+}
+
+impl Drop for Shut {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = std::fs::set_permissions(folder(), std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// The README's page asks its capability in front of the form, and that is in front of the
+/// form only where the check that a change comes from this site needs nothing of the form's
+/// body: the browser's own word (`Sec-Fetch-Site: same-origin`, which a page of this site
+/// sends), or the token in a header. A request with neither has its form read by that check,
+/// to look for a `_token` field after the file, before any middleware of the route is asked:
+/// from someone signed in, up to the route's limit is written and removed again, and the
+/// answer is that check's `403`.
+#[laravel::test(app = with_pages_of_its_own)]
+async fn a_form_whose_token_has_to_be_looked_for_is_read_before_the_page_is_asked(
+    app: Application,
+) -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    account("Ada", true).await?;
+    account_as("Sue", "subscriber").await?;
+    let (ada, sue) = (enter(&app, "Ada").await, enter(&app, "Sue").await);
+    let token = sue
+        .cookie("XSRF-TOKEN")
+        .expect("a signed-in answer carries the token's cookie");
+    let form = |session: &TestResponse| {
+        app.post("/admin/reports/sales")
+            .with_cookies_from(session)
+            .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"))
+    };
+    let elsewhere = "cross-site";
+
+    {
+        let Some(_shut) = Shut::the_folder() else {
+            return Ok(());
+        };
+        // The control: with the folder shut, a file that is written is an error of the server's.
+        let taken = form(&ada).await;
+        assert!(taken.status().is_server_error(), "{}", taken.status());
+        // From this site's own page, and with the token in a header: Sue is refused by the page's
+        // own question, and nothing was written, or the answer would be the server's error.
+        form(&sue).await.assert_forbidden();
+        form(&sue)
+            .header("sec-fetch-site", elsewhere)
+            .header("x-csrf-token", &token)
+            .await
+            .assert_forbidden();
+        // With neither, the form is read to look for its token, before the page's question.
+        let read = form(&sue).header("sec-fetch-site", elsewhere).await;
+        assert!(
+            read.status().is_server_error(),
+            "the form was read before anyone asked who sent it: {}",
+            read.status()
+        );
+    }
+    // The same request with the folder open: read, refused by the check, and gone.
+    form(&sue).header("sec-fetch-site", elsewhere).await.assert_forbidden();
+    assert_eq!(at_the_page(), 0, "the page itself was never called for her");
     assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
 
     Ok(())

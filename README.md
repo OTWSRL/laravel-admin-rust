@@ -281,6 +281,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A user's id is read in its own spelling.** `/admin/users/07/edit` and a bulk action's `07` or `+7` named user 7 to 0.1.0's looser reading; they name nobody now. A value with white space round it is still that value: the framework takes the white space off before the admin reads it.
 - **`confirm::required` is for a route of the admin's.** On a page added with `routes` it works as it did. Called on a route outside the admin, where 0.1.0 read the session alone and let a password typed lately count, it now sends the person to the confirmation every time.
 - **The id a user is signed in under is their key.** A user model whose `#[auth(id)]` is another column than its key, holding another number, worked in 0.1.0 until one user's id was another user's key, and then the admin read the wrong person's row. Such a user is now let in nowhere, and `admin:first-admin` makes none.
+- **A change by a guard of the application's own is held to 64 kB.** Where the middleware an application gives the admin signs requests in by a key or a token, a change with a longer body is answered `413`, as a guest's is; 0.1.0 read it. With a session it is taken as before.
 
 ## Roles and capabilities
 
@@ -619,6 +620,12 @@ doesn't say how long it is, is taken only from someone who is signed in: from an
 whatever they may do in the admin, can still have a body read up to the limit the application set before the
 admin refuses it. Someone whose session ended while they wrote a long text meets that `413` when they save, where 0.1.0 sent them to sign in: the refusal is made in front of everything that could draw the sign-in page for them, the check that reads a body among it, and the text is not read either way.
 
+"Signed in" there means signed in by the session. An application that signs admin requests in by a guard of its
+own, in the middleware it gives the admin (a key or a token in a header, say), has done so behind that refusal,
+which stands in front of the check that a change comes from this site: such a request is nobody yet where a long
+body is refused, and its changes are taken up to 64 kB and answered `413` beyond. Send long changes with a
+session, or keep such a client's changes short.
+
 **Forms with files.** The framework writes the files of a form to the application's temporary folder while the
 form is read, and the check that a change comes from this site reads a form to look for its token: before the
 admin knows who is asking, and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it,
@@ -852,8 +859,15 @@ impl Middleware for MayImport {
 The route's limit is how much of such a form is taken from anyone who may enter the admin: the framework writes
 a form's files to the temporary folder while the form is read, and a handler is handed its request with the form
 already read, so a capability asked in the handler is asked after the files were written. Asked in a middleware
-on the route, as `MayImport` asks, it comes first: someone without it is answered `403` and nothing of theirs is
-written. A guest's is refused unread either way.
+on the route, as `MayImport` asks, it comes before the form is read, and someone without it is answered `403`
+with nothing of theirs written, wherever the check that a change comes from this site needs nothing of the form's
+body. That is so for a form a page of this site sends from a current browser, which says where it comes from
+itself (`Sec-Fetch-Site: same-origin`); for a request that carries the token in a header, `X-XSRF-TOKEN` as the
+admin's own pages and Inertia send it, or `X-CSRF-TOKEN`; and for a form whose `_token` field stands in front of
+its first file. A request that does none of the three has its form read by that check, to look for a `_token`
+after the file, before `MayImport` is asked: from someone signed in, up to the route's limit is written, removed
+again, and answered with that check's `403`. So have the page that sends the file send its token in a header,
+and put a plain form's `_token` field first. A guest's is refused unread either way.
 
 A page that decides something an open session shouldn't can ask for the person's password again, as the Users
 screen does:
