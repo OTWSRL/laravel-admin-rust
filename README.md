@@ -738,8 +738,9 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   framework would read the whole body of whoever sent it, a stranger included.
 - **No more is read than the largest file any resource takes**, and 64 kB for the form around it. The file itself
   is then measured against its own resource's `max_bytes`.
-- An upload may take five minutes to arrive, where a page has thirty seconds. The framework's own limit on how
-  slowly a body may come (`SERVER_BODY_TIMEOUT`) still applies.
+- An upload's handler may take five minutes, where a page's has thirty seconds. The framework's own limit on how
+  long a request's body may take to arrive comes first (`SERVER_BODY_TIMEOUT`, sixty seconds unless set): raise it
+  where large files come over slow lines.
 
 The accept list is a help to the person choosing and no check, and neither is the size the page looks at before it
 sends a file: `upload` judges each file. A site in front of the application (a proxy, a load balancer) has a
