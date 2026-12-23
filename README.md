@@ -453,14 +453,15 @@ class name or a storage key.
 ## Security
 
 **Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, the
-admin is switched off: every address under its path answers `503`, and the start says why in the log. A cookie
+admin is switched off: it answers `503` at every address it serves, and the start says why in the log. A cookie
 session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
 changes. Use `database`, `redis` or `file`. The application itself starts on the default, and the rest of it is
 served: the framework's console commands, `key:generate` and `migrate` among them, have to run in a new
 application before anyone has chosen a driver. `ADMIN_COOKIE_SESSIONS=true` runs the admin on cookie sessions all
 the same. A copy of the cookie made before signing out then stays signed in, and for what is left of the fifteen
 minutes it also counts as having typed the password that the Users and Roles screens ask for: until those run
-out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the session it is done from;
+out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the
+session it is done from;
 a user's other sessions end when their password changes. The framework starts a session for every visitor, so a
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 
@@ -481,7 +482,7 @@ admin reads of a request for the forms of its lists: adding and editing a record
 fields (signing in and out, the password asked for again, a person's own profile) keep a limit of 64 kB each, and
 a list's bulk action one that fits a full page of ticked rows. And a change whose body is longer than 64 kB, or
 doesn't say how long it is, is taken only from someone who is signed in: from anyone else it is refused with a
-`413` before any of it is read, at every address under the admin's path. Someone signed in to the application,
+`413` before any of it is read, at every address the admin serves. Someone signed in to the application,
 whatever they may do in the admin, can still have a body read up to the limit the application set before the
 admin refuses it.
 

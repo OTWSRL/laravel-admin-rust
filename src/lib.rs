@@ -246,7 +246,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // stops `key:generate` and `migrate` too, on the driver a new application starts with.
         if !sessions_end(app.config()) {
             tracing::error!(
-                "The admin is switched off: every address under its path answers `503`. It needs sessions that \
+                "The admin is switched off: it answers `503` at every address it serves. It needs sessions that \
                  signing out can end, and SESSION_DRIVER is `cookie`, the framework's default. Set SESSION_DRIVER \
                  to `database`, `redis` or `file`. To run on cookie sessions anyway, and accept that a copied \
                  cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true."

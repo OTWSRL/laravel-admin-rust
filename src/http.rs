@@ -120,7 +120,7 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, sessions_end: bool) -
         .with(History)
 }
 
-/// Answers every address under the admin's path `503`, on sessions that signing out can't end.
+/// Answers `503` at every address the admin serves, on sessions that signing out can't end.
 /// It is the first thing a request meets after the headers: no cookie is read, no session is
 /// started and nobody is signed in or looked up. The application's start says why, in the log.
 pub(crate) struct SwitchedOff;
