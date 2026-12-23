@@ -153,44 +153,55 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
         app.routing().routes(move |route| {
-            route.prefix(&root).middleware(stack.clone()).group(|route| {
-                if own_sign_in {
-                    route.get("/login", http::show_login);
-                    route.post("/login", http::login::<U>);
-                }
-                route.post("/logout", http::logout::<U>);
-                // An address asked for by a method it isn't served by is the framework's to
-                // answer, with its bare `405`. Routes of the admin's own for every other method
-                // would take those addresses from an application that serves a page of its own
-                // there by another method, and its application would no longer start.
-                route.middleware(http::RequireAdmin).group(|route| {
-                    route.get("/", http::dashboard);
-                    route.get("/confirm", confirm::show);
-                    route.post("/confirm", confirm::confirm::<U>);
-                    route.get("/profile", profile::show::<U>);
-                    route.put("/profile", profile::update::<U>);
-                    // The application's own pages, behind all that the admin's are behind.
-                    pages.register(route);
-                    route.get("/{resource}", list::index);
-                    route.post("/{resource}", form::create);
-                    route.post("/{resource}/bulk", list::bulk);
-                    route.get("/{resource}/pick", list::pick);
-                    // An upload's body is read up to the largest file a resource takes, with
-                    // room for the form around it, and only for someone who may add there. It
-                    // may take longer to arrive than a page takes to answer.
-                    route
-                        .post("/{resource}/upload", form::upload)
-                        .middleware(LimitUploads::bytes(largest.room()))
-                        .middleware(Timeout::after(5.minutes()))
-                        .middleware(form::MayUpload);
-                    route.get("/{resource}/new", form::new);
-                    route.get("/{resource}/{id}/edit", form::edit);
-                    route.put("/{resource}/{id}/edit", form::update);
-                    // A page under the admin that isn't there is answered through the admin's
-                    // middleware too, not by the framework's bare `404`.
-                    route.fallback(http::unknown);
+            // The framework writes a form's files to the temporary folder as they arrive,
+            // before any middleware has run, and takes 16 MB of them unless told otherwise.
+            // No form of the admin's has a file in it, so nothing under the admin's path takes
+            // more of such a form than its text needs: a stranger can't have a copy store
+            // files. The address for uploads names its own limit below, and so does a page of
+            // the application's own that takes a file; the limit closest to a route wins.
+            let form = LimitUploads::bytes(registry::Largest::FORM);
+            route
+                .prefix(&root)
+                .middleware(stack.clone())
+                .middleware(form)
+                .group(|route| {
+                    if own_sign_in {
+                        route.get("/login", http::show_login);
+                        route.post("/login", http::login::<U>);
+                    }
+                    route.post("/logout", http::logout::<U>);
+                    // An address asked for by a method it isn't served by is the framework's to
+                    // answer, with its bare `405`. Routes of the admin's own for every other method
+                    // would take those addresses from an application that serves a page of its own
+                    // there by another method, and its application would no longer start.
+                    route.middleware(http::RequireAdmin).group(|route| {
+                        route.get("/", http::dashboard);
+                        route.get("/confirm", confirm::show);
+                        route.post("/confirm", confirm::confirm::<U>);
+                        route.get("/profile", profile::show::<U>);
+                        route.put("/profile", profile::update::<U>);
+                        // The application's own pages, behind all that the admin's are behind.
+                        pages.register(route);
+                        route.get("/{resource}", list::index);
+                        route.post("/{resource}", form::create);
+                        route.post("/{resource}/bulk", list::bulk);
+                        route.get("/{resource}/pick", list::pick);
+                        // An upload's body is read up to the largest file a resource takes, with
+                        // room for the form around it, and only for someone who may add there. It
+                        // may take longer to arrive than a page takes to answer.
+                        route
+                            .post("/{resource}/upload", form::upload)
+                            .middleware(LimitUploads::bytes(largest.room()))
+                            .middleware(Timeout::after(5.minutes()))
+                            .middleware(form::MayUpload);
+                        route.get("/{resource}/new", form::new);
+                        route.get("/{resource}/{id}/edit", form::edit);
+                        route.put("/{resource}/{id}/edit", form::update);
+                        // A page under the admin that isn't there is answered through the admin's
+                        // middleware too, not by the framework's bare `404`.
+                        route.fallback(http::unknown);
+                    });
                 });
-            });
         });
     }
 

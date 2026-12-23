@@ -653,6 +653,64 @@ async fn an_upload_says_where_it_comes_from_before_anything_of_it_is_read(app: A
     Ok(())
 }
 
+/// A form with a file in it is written to the copy's temporary folder as it arrives, before
+/// anything of the admin's has run. So no address of the admin's takes more of one than a
+/// form's text needs, but the one that takes files.
+#[laravel::test(app = create)]
+async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let kays = enter(&app, "Kay").await;
+    // More than a form's text needs, and less than the upload address takes.
+    let file = || Sent::from_data(vec![b'a'; 70_000], "large-elsewhere.txt");
+
+    // From a stranger whose request says nothing of where it comes from: the check for that
+    // reads a form to look for a token among its fields, and gets no further than the limit.
+    for path in ["/admin/login", "/admin/logout", "/admin/files/bulk", "/admin/nowhere"] {
+        let refused = app
+            .post(path)
+            .header("sec-fetch-site", "cross-site")
+            .attach("file", file())
+            .await;
+        assert_eq!(refused.status(), 413, "{path}: {}", refused.text());
+    }
+    // From a stranger who claims to come from the site itself: the sign-in address, which
+    // everyone may send to, reads the form and stops at the limit. Behind the sign-in the
+    // stranger is turned away before anything reads it.
+    app.post("/admin/login").attach("file", file()).await.assert_status(413);
+    for path in ["/admin/files/bulk", "/admin/nowhere"] {
+        app.post(path)
+            .attach("file", file())
+            .await
+            .assert_redirect_to("/admin/login");
+    }
+    // And from someone signed in, wherever a form is sent to.
+    for (method, path) in [
+        ("POST", "/admin/papers"),
+        ("POST", "/admin/files/bulk"),
+        ("POST", "/admin/confirm"),
+        ("PUT", "/admin/profile"),
+        ("PUT", "/admin/papers/1/edit"),
+        ("POST", "/admin/nowhere"),
+    ] {
+        let request = if method == "PUT" { app.put(path) } else { app.post(path) };
+        let refused = request.with_cookies_from(&kays).attach("file", file()).await;
+        assert_eq!(refused.status(), 413, "{method} {path}: {}", refused.text());
+    }
+    // A form's own text still goes through, sent the same way: a small file is only ignored.
+    let small = app
+        .post("/admin/files/bulk")
+        .with_cookies_from(&kays)
+        .attach("file", Sent::from_data(vec![b'a'; 1_000], "small.txt"))
+        .await;
+    assert_ne!(small.status(), 413);
+    // The address that takes files takes this one.
+    upload(&app, &kays, "large-elsewhere.txt", &vec![b'a'; 70_000])
+        .await
+        .assert_status(201);
+
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn the_add_screen_of_a_resource_that_takes_uploads_is_the_upload_screen(app: Application) -> laravel::Result<()> {
     people().await?;

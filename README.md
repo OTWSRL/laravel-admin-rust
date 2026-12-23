@@ -556,6 +556,13 @@ the capability. Don't put an admin page on a route of the `web` group and check 
 own rules for the admin, such as a second factor, would not be asked. The admin's content security policy applies
 to the page, so its scripts and styles come from this site's own files.
 
+A page that takes a file says how large on its route. Nothing under the admin's path takes more than 64 kB of a
+form with a file in it otherwise (see "Files"):
+
+```rust
+route.post("/reports/import", import).middleware(LimitUploads::megabytes(5));
+```
+
 A page that decides something an open session shouldn't can ask for the person's password again, as the Users
 screen does:
 
@@ -738,6 +745,11 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   framework would read the whole body of whoever sent it, a stranger included.
 - **No more is read than the largest file any resource takes**, and 64 kB for the form around it. The file itself
   is then measured against its own resource's `max_bytes`.
+- **No other address of the admin takes a form with a file in it**, beyond 64 kB: the answer is `413`. The
+  framework writes such a form's files to the copy's temporary folder as they arrive, before anyone has been asked
+  who they are, and takes 16 MB unless a route says otherwise. Up to 0.1 the admin's routes didn't, so a stranger
+  could have a copy store files by sending them to the sign-in address. The admin's own forms are sent as JSON and
+  are not touched by this.
 - An upload's handler may take five minutes, where a page's has thirty seconds. The framework's own limit on how
   long a request's body may take to arrive comes first (`SERVER_BODY_TIMEOUT`, sixty seconds unless set): raise it
   where large files come over slow lines.

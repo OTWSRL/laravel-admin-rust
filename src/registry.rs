@@ -80,8 +80,12 @@ pub struct Admin {
 pub(crate) struct Largest(Arc<AtomicU64>);
 
 impl Largest {
+    /// How much of a form with files in it is read where no file is taken: what such a form's
+    /// text needs, and too little for anyone to fill a copy's temporary folder with.
+    pub(crate) const FORM: usize = 64 * 1024;
+
     /// Room for the form around a file: its boundary lines, its part's headers and a token.
-    const AROUND: u64 = 64 * 1024;
+    const AROUND: u64 = Self::FORM as u64;
 
     /// How many bytes of an upload's request are read: the largest file and the form around it.
     pub(crate) fn room(&self) -> usize {
