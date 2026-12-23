@@ -307,9 +307,10 @@ async fn not_a_choice(
 ) -> laravel::Result<Option<Invalid>> {
     let mut invalid = Invalid::default();
     for field in fields {
-        if field.disabled || !matches!(field.kind, FieldKind::Lookup(_)) {
+        if !matches!(field.kind, FieldKind::Lookup(_)) {
             continue;
         }
+        // A disabled field's value arrives empty, whatever was sent: there is nothing to ask.
         let Some(value) = values.get(&field.key).filter(|value| !value.is_empty()) else {
             continue;
         };
