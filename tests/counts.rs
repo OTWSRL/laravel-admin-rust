@@ -135,26 +135,78 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
     }
 
     // A store kept by a driver of the application's own is one the settings say nothing of. It
-    // is asked itself, as every store is: this one keeps, so the admin is served and nothing
-    // is said.
-    for (name, list) in [
-        ("mine", StoreConfig::from(StoreConfig::custom("vault"))),
-        ("listed", StoreConfig::failover(["database", "mine"])),
+    // is asked itself, as every store is, and this one keeps: the admin is served. Whether every
+    // copy of the application shares it nobody can ask it, so the first request says, once and
+    // by the store's name, what it means if they don't.
+    for (name, list, named) in [
+        (
+            "mine",
+            StoreConfig::from(StoreConfig::custom("vault")),
+            "it is `mine`, which a driver of the application's own keeps",
+        ),
+        (
+            "listed",
+            StoreConfig::failover(["mine", "second"]),
+            "tried in turn, and of them `mine`, `second` a driver of the application's own keeps",
+        ),
+        // With a store in the process's own memory beside it, that line is the one said: it
+        // needs no "unless".
+        (
+            "listed",
+            StoreConfig::failover(["memory", "mine"]),
+            "one of them is a store in the process's own memory",
+        ),
     ] {
         let own = ("mine", StoreConfig::from(StoreConfig::custom("vault")));
-        let app = with_stores(name, [(name, list), own]).create();
+        let second = ("second", StoreConfig::from(StoreConfig::custom("vault")));
+        let app = with_stores(name, [(name, list), own, second]).create();
         app.boot().await?;
-        if name == "mine" {
-            // The list's first store is the tests' database, which has no table for a cache.
-            app.get("/admin/login").await.assert_ok();
-        }
-        let all = logged("");
-        assert!(
-            !all.iter()
-                .any(|line| line.contains("switched off") || line.contains("counts are kept by each copy")),
-            "{name}: {all:?}"
-        );
+        assert!(logged("").is_empty(), "{named}: a start says nothing of it");
+        app.get("/admin/login").await.assert_ok();
+        app.get("/admin/login").await.assert_ok();
+        let all = warned("");
+        let said: Vec<_> = all
+            .iter()
+            .filter(|line| line.contains("counts") && line.contains("for itself"))
+            .collect();
+        assert_eq!(said.len(), 1, "{named}: said once, as a warning: {all:?}");
+        assert!(said[0].contains(named), "{}", said[0]);
+        assert!(said[0].contains("CACHE_STORE"), "{}", said[0]);
+        assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
+        assert!(!all.iter().any(|line| line.contains("503")), "{named}: {all:?}");
     }
+
+    // What the line is for. Two copies of an application, each with a store of that driver,
+    // which keeps in the process's own memory: someone over their five tries at one copy has
+    // five more at the other.
+    let own = ("mine", StoreConfig::from(StoreConfig::custom("vault")));
+    let copies = [
+        with_stores("mine", [own.clone()]).create(),
+        with_stores("mine", [own]).create(),
+    ];
+    let mut looked_at = 0;
+    for copy in &copies {
+        copy.scope(async || {
+            let ada = account("Ada", true).await?;
+            for _ in 0..8 {
+                let answer = copy
+                    .post("/admin/login")
+                    .form([("email", ada.email.as_str()), ("password", "not-the-password")])
+                    .await;
+                let said = answer.session("errors").map(ToString::to_string).unwrap_or_default();
+                if !said.contains("Too many") {
+                    looked_at += 1;
+                }
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        let said = warned("unless this store is one every copy shares");
+        assert_eq!(said.len(), 1, "each copy says so itself, once: {said:?}");
+        assert!(said[0].contains("`mine`"), "{}", said[0]);
+    }
+    assert_eq!(looked_at, 10, "five at each copy");
 
     // A store that keeps nothing would count nothing: any number of wrong passwords would be
     // looked at. On it the admin answers nothing, as on sessions that signing out can't end.

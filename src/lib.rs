@@ -319,6 +319,9 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 enum Kept {
     /// It is kept in a store that outlives a process and that every copy can share.
     Shared,
+    /// It is kept by a driver of the application's own, which the settings say nothing of:
+    /// in a store every copy shares, or in each process's memory.
+    TheDriverKnows,
     /// It is kept in the memory of each process.
     EachCopy,
     /// It is kept nowhere: the store keeps nothing, so every count stays at nothing.
@@ -334,6 +337,8 @@ struct Counts {
     /// The stores behind such a list, however deep a list in a list goes: each may come to
     /// hold the counts while the ones before it are down, so each is asked what it keeps.
     leaves: Vec<String>,
+    /// The stores among them all that a driver of the application's own keeps.
+    own: Vec<String>,
 }
 
 impl Counts {
@@ -353,7 +358,9 @@ impl Counts {
 /// The settings say two things for sure: a store of the kind that keeps nothing keeps nothing,
 /// and a store in a process's memory is that process's own. What a store of any other kind
 /// does they can't say, because an application may put a driver of its own under any name: the
-/// store itself is asked that, when the first request arrives ([`http::Door`]).
+/// store itself is asked that, when the first request arrives ([`http::Door`]). Whether every
+/// copy shares a store no asking can tell, so a store the settings give to a driver of the
+/// application's own is said by name ([`first_lines`]).
 ///
 /// A list of stores tried in turn counts in whichever of them answers, so it is as good as the
 /// worst of them, however deep a list in a list goes: while the stores before a store that
@@ -364,12 +371,22 @@ fn counts(config: &Config) -> Counts {
     let listed = matches!(cache.stores.get(&cache.default), Some(StoreConfig::Failover(_)));
     let mut leaves = Vec::new();
     let kept = judged(cache, &cache.default, &mut Vec::new(), &mut leaves);
+    let own = leaves
+        .iter()
+        .filter(|name| matches!(cache.stores.get(*name), Some(StoreConfig::Custom(_))))
+        .cloned()
+        .collect();
     if !listed {
-        // The default store itself is asked through the limiter: nothing stands behind it.
+        // The default store is asked itself: nothing stands behind it.
         leaves.clear();
     }
 
-    Counts { kept, listed, leaves }
+    Counts {
+        kept,
+        listed,
+        leaves,
+        own,
+    }
 }
 
 /// What the settings say the store `name` does with a count. `above` holds the lists this one
@@ -383,9 +400,13 @@ fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, leaves:
         }
     };
     match cache.stores.get(name) {
-        Some(StoreConfig::Database(_) | StoreConfig::Redis(_) | StoreConfig::Custom(_)) => {
+        Some(StoreConfig::Database(_) | StoreConfig::Redis(_)) => {
             leaf(leaves);
             Kept::Shared
+        }
+        Some(StoreConfig::Custom(_)) => {
+            leaf(leaves);
+            Kept::TheDriverKnows
         }
         Some(StoreConfig::Memory) => {
             leaf(leaves);
@@ -458,14 +479,33 @@ fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<
     });
     // The tries at a password are counted in the application's cache store, and so are the
     // lines the admin holds to a few a minute.
-    if matches!(counts.kept, Kept::EachCopy) {
-        lines.push(Warn(format!(
+    match counts.kept {
+        Kept::EachCopy => lines.push(Warn(format!(
             "The admin's counts are kept by each copy of the application for itself: they live in the store \
              CACHE_STORE names, and {} a store in the process's own memory. Where more than one copy runs, \
              each gives a client its own five tries a minute at a password, and a copy that starts again has \
              forgotten them. Set CACHE_STORE to a store every copy shares, such as `database`.",
             counts.named()
-        )));
+        ))),
+        // Whether a store is shared can't be asked of it: a value read back from a process's
+        // own memory and one read back from a server every copy shares look the same. So the
+        // admin says what it can't know, by the store's name, and serves.
+        Kept::TheDriverKnows => {
+            let own: Vec<String> = counts.own.iter().map(|name| format!("`{name}`")).collect();
+            lines.push(Warn(format!(
+                "The admin can't tell whether every copy of the application shares its counts. They live in the \
+                 store CACHE_STORE names: it is {} a driver of the application's own keeps. Each copy counts for \
+                 itself unless this store is one every copy shares: where the driver keeps what it is given in the \
+                 process's own memory and more than one copy runs, each gives a client its own five tries a minute \
+                 at a password, and a copy that starts again has forgotten them.",
+                if counts.listed {
+                    format!("a list of stores tried in turn, and of them {}", own.join(", "))
+                } else {
+                    format!("{}, which", own.join(", "))
+                }
+            )));
+        }
+        Kept::Shared | Kept::Nowhere => {}
     }
 
     lines

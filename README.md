@@ -268,6 +268,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. 0.1.0 counted nothing there and said nothing.
+- **A cache store that a driver of the application's own keeps gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done.
 - **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
@@ -711,7 +712,9 @@ doesn't take, a person's refused changes). The framework's default store, `CACHE
 own memory. One copy of the application counts as said above. Where several copies run behind a load balancer,
 each counts for itself, so a client has five tries a minute at each copy; and a copy that starts again has
 forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
-says so in the log, as a warning, while the store is a process's own. On a store that keeps nothing no try
+says so in the log, as a warning, while the store is a process's own. Of a store that a driver of the
+application's own keeps it can't tell, and says that instead, by the store's name: each copy counts for itself
+unless that store is one every copy shares. On a store that keeps nothing no try
 would ever be counted, so there the admin answers as it does on cookie sessions: `503` at every address it
 serves, and the reason in the log.
 
@@ -753,7 +756,8 @@ store that kept nothing when it was asked, answered with an error or gave no ans
 the process that asked, once a minute while the admin answers `503` for it. What an
 operator should know about a setup it is served on is said once in the life of a process that serves, as a
 warning, when the first request to the admin arrives: that the admin's own sign-in page is on, that sessions or
-counts are each copy's own, that it runs on cookie sessions by `ADMIN_COOKIE_SESSIONS`, that it can't judge a
+counts are each copy's own, that it can't tell whether a cache store of the application's own driver is shared,
+that it runs on cookie sessions by `ADMIN_COOKIE_SESSIONS`, that it can't judge a
 session driver of the application's own. The framework starts the whole application for every console command
 and has no place that only a server passes, so a line written at start would be written by `migrate` and by a
 scheduler's every run. A site that logs warnings and errors only (`LOG_LEVEL=warn`) gets each of these lines.
