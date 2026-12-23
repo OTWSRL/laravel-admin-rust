@@ -68,6 +68,11 @@ impl Resource for Cards {
         ])
     }
 
+    /// Kept in memory, which holds what it is handed: there is no database to read back.
+    fn checks_what_it_stored(&self) -> bool {
+        true
+    }
+
     fn creatable(&self) -> bool {
         true
     }
@@ -221,6 +226,15 @@ async fn a_choice_the_record_holds_stays_when_its_form_is_saved_untouched() -> l
     .await
 }
 
+/// What a person is told about a change to a text the record holds more of than its field takes.
+fn longer_than(label: &str, limit: usize) -> String {
+    format!(
+        "{label} is already longer than the {limit} characters this field takes. It can be saved shorter than it is \
+         now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more bytes than a \
+         plain letter."
+    )
+}
+
 #[laravel::test]
 async fn a_text_longer_than_its_field_takes_can_be_made_shorter_a_part_at_a_time() -> laravel::Result<()> {
     // A title of thirty characters in a field of twenty, and a body of about 19,000 in one of
@@ -245,8 +259,8 @@ async fn a_text_longer_than_its_field_takes_can_be_made_shorter_a_part_at_a_time
         let longer = changed(&changed(&shorter, "title", &"t".repeat(26)), "body", &paragraphs(560));
         let refused = save(&app, &devs, 0, &longer).await;
         let said = errors(&app, &refused, 0).await;
-        assert_eq!(said["title"], "Title can be at most 20 characters.");
-        assert_eq!(said["body"], "Body can be at most 16000 characters.");
+        assert_eq!(said["title"], longer_than("Title", 20));
+        assert_eq!(said["body"], longer_than("Body", 16_000));
         assert_eq!(cards.card(0), shorter);
 
         // No longer in characters and four times the bytes: refused too. A column that counts
@@ -254,15 +268,9 @@ async fn a_text_longer_than_its_field_takes_can_be_made_shorter_a_part_at_a_time
         let wider = paragraphs(559).replace("A paragraph of a long text.", &"\u{1F600}".repeat(27));
         assert_eq!(wider.chars().count(), shorter["body"].chars().count());
         let refused = save(&app, &devs, 0, &changed(&shorter, "body", &wider)).await;
-        assert_eq!(
-            errors(&app, &refused, 0).await["body"],
-            "Body can be at most 16000 characters."
-        );
+        assert_eq!(errors(&app, &refused, 0).await["body"], longer_than("Body", 16_000));
         let refused = save(&app, &devs, 0, &changed(&shorter, "title", &"\u{e9}".repeat(25))).await;
-        assert_eq!(
-            errors(&app, &refused, 0).await["title"],
-            "Title can be at most 20 characters."
-        );
+        assert_eq!(errors(&app, &refused, 0).await["title"], longer_than("Title", 20));
         assert_eq!(cards.card(0), shorter);
 
         // What a new record may hold is the field's limit and nothing more.

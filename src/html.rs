@@ -247,11 +247,18 @@ enum Piece<'a> {
 struct Pieces<'a> {
     text: &'a str,
     at: usize,
+    /// Whether the text ended inside something a `<` began: a tag, one of its values, a
+    /// comment, or the `<` itself. Known once the last piece has been handed out.
+    unended: bool,
 }
 
 impl<'a> Pieces<'a> {
     fn of(text: &'a str) -> Self {
-        Self { text, at: 0 }
+        Self {
+            text,
+            at: 0,
+            unended: false,
+        }
     }
 
     fn byte(&self, at: usize) -> Option<u8> {
@@ -261,10 +268,13 @@ impl<'a> Pieces<'a> {
     /// Moves to just after the next `>`, or to the end.
     fn past_the_next_close(&mut self) {
         let rest = &self.text.as_bytes()[self.at..];
-        self.at = rest
-            .iter()
-            .position(|byte| *byte == b'>')
-            .map_or(self.text.len(), |found| self.at + found + 1);
+        match rest.iter().position(|byte| *byte == b'>') {
+            Some(found) => self.at += found + 1,
+            None => {
+                self.at = self.text.len();
+                self.unended = true;
+            }
+        }
     }
 
     /// Moves past a comment whose `<!--` has been read, or to the end.
@@ -297,6 +307,7 @@ impl<'a> Pieces<'a> {
             at += 1;
         }
         self.at = bytes.len();
+        self.unended = true;
     }
 
     /// Reads a tag whose name starts at `self.at`. `None` when the text ends inside it: a
@@ -317,6 +328,7 @@ impl<'a> Pieces<'a> {
         while attributes.next().is_some() {}
         self.at = attributes.at;
         if !attributes.ended {
+            self.unended = true;
             return None;
         }
 
@@ -362,6 +374,7 @@ impl<'a> Iterator for Pieces<'a> {
                     // `</` at the very end is shown as it stands.
                     None => {
                         self.at += 1;
+                        self.unended = true;
                         return Some(Piece::Less);
                     }
                     Some(_) => {
@@ -382,8 +395,10 @@ impl<'a> Iterator for Pieces<'a> {
                     self.at += 2;
                     self.past_the_next_close();
                 }
-                _ => {
+                after => {
                     self.at += 1;
+                    // A `<` with nothing after it is one the next text could make a tag of.
+                    self.unended |= after.is_none();
                     return Some(Piece::Less);
                 }
             }
@@ -881,6 +896,29 @@ fn shows_nothing(character: char) -> bool {
     character.is_whitespace() && character != '\u{1680}'
 }
 
+/// Whether `html` ends inside something a `<` began: a tag, one of its attributes or values, a
+/// comment, or a `<` with nothing after it. It is read by the filter's own reader, the one
+/// [`filter_html`] writes from.
+///
+/// It is what a text looks like that a database cut short. MySQL and MariaDB outside strict mode
+/// store the beginning of a text that doesn't fit its column, and a formatted text cut inside a
+/// tag leaves that tag open on the page: whatever the page prints next is read as part of it, and
+/// the same person's next text can finish it with a handler of their own. Whoever stores a
+/// filtered text checks what was stored when it is written
+/// ([`stored_as_written`](crate::stored_as_written)); this is for the texts that were stored
+/// before anything checked, and for a package's own look through its tables. A text that ends
+/// so is not safe to print in front of anything else, whoever wrote it; filtered again, it is
+/// (the filter leaves an unfinished tag out).
+///
+/// One pass over `html`, of any size.
+#[must_use]
+pub fn ends_inside_a_tag(html: &str) -> bool {
+    let mut pieces = Pieces::of(html);
+    while pieces.next().is_some() {}
+
+    pieces.unended
+}
+
 /// Whether `html` says nothing: no text but spaces, and no element that shows something by
 /// itself. One pass, on any HTML, the unfiltered kind too.
 pub(crate) fn blank(html: &str) -> bool {
@@ -955,6 +993,55 @@ mod tests {
             "colgroup",
         ] {
             assert!(!HOLDING.contains(&name) && !ALONE.contains(&name), "{name}");
+        }
+    }
+
+    /// What a cut leaves: the text ends inside a tag, a value or a comment, or on the `<` that
+    /// would have begun one. The next text a page prints is then read as part of it.
+    #[test]
+    fn a_text_that_ends_inside_a_tag_is_told_from_one_that_ends_between_them() {
+        let whole = "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>";
+        assert!(!ends_inside_a_tag(whole));
+        // Cut anywhere, it ends inside a tag exactly where a browser would be inside one.
+        for cut in 0..=whole.len() {
+            let text = &whole[..cut];
+            let inside = match (text.rfind('<'), text.rfind('>')) {
+                (Some(opened), Some(closed)) => opened > closed,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            assert_eq!(ends_inside_a_tag(text), inside, "{text}");
+            // Filtered again, what is left is whole: the unfinished tag is left out.
+            assert!(!ends_inside_a_tag(&filter_html(text)), "{text}");
+        }
+        for (text, inside) in [
+            ("", false),
+            ("plain words", false),
+            ("5 < 6", false),
+            ("a <", true),
+            ("a </", true),
+            ("a <b", true),
+            ("a </b", true),
+            ("a <b>", false),
+            ("<a href=\"/x", true),
+            ("<a href='/x", true),
+            ("<a href=/x", true),
+            ("<a href=\"/x\"", true),
+            ("<a title=\"a > b\">", false),
+            ("<a title=\"a > b", true),
+            ("<!-- a note", true),
+            ("<!-- a note -->", false),
+            ("<!-- a note --", true),
+            ("<!", true),
+            ("<!doctype html", true),
+            ("<?php", true),
+            ("</ a", true),
+            ("</>", false),
+            ("&lt;p", false),
+            ("<p>&#6", false),
+            ("< b", false),
+        ] {
+            assert_eq!(ends_inside_a_tag(text), inside, "{text}");
         }
     }
 

@@ -107,6 +107,11 @@ impl Resource for Notes {
         ])
     }
 
+    /// Kept in memory, which holds what it is handed: there is no database to read back.
+    fn checks_what_it_stored(&self) -> bool {
+        true
+    }
+
     fn creatable(&self) -> bool {
         true
     }
@@ -396,11 +401,19 @@ async fn a_stored_text_longer_than_its_field_takes_opens_and_is_saved_as_it_is()
             .await;
         refused.assert_redirect_to("/admin/notes/0/edit");
         let said = inertia(&app, &refused, "/admin/notes/0/edit").await;
+        // The words name the rule that refused it: the record holds more than the field takes.
         assert_eq!(
             said["props"]["errors"]["body"],
-            "Body can be at most 200000 characters."
+            "Body is already longer than the 200000 characters this field takes. It can be saved shorter than it is \
+             now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more bytes \
+             than a plain letter."
         );
-        assert_eq!(said["props"]["errors"]["title"], "Title can be at most 255 characters.");
+        assert_eq!(
+            said["props"]["errors"]["title"],
+            "Title is already longer than the 255 characters this field takes. It can be saved shorter than it is \
+             now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more bytes \
+             than a plain letter."
+        );
         assert_eq!(stored()["body"], long_body);
         assert_eq!(stored()["at"], "2026-12-24T09:00");
 

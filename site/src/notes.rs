@@ -159,6 +159,11 @@ impl Resource for Notes {
         ])
     }
 
+    /// Kept in memory, which holds what it is handed: there is no database to read back.
+    fn checks_what_it_stored(&self) -> bool {
+        true
+    }
+
     fn creatable(&self) -> bool {
         true
     }

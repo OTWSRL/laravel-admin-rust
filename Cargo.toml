@@ -48,6 +48,9 @@ laravel = { package = "laravel-rust", version = "0.4", default-features = false,
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The checksum of a formatted text, to hold against the one the database makes of what it
+# stored. The framework builds this crate already: nothing is added to an application's build.
+sha2 = "0.11"
 # Held to the exact release the admin was tested with. `access::grants_decide` reads how this
 # release reports its hooks, and a later one may report them differently.
 spatie-laravel-permission = "=0.1.7"

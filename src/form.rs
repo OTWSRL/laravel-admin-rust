@@ -16,12 +16,12 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
 use crate::confirm;
-use crate::html::{bare, blank, filter_html};
+use crate::html::{bare, blank, ends_inside_a_tag, filter_html};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Filtered, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values,
-    default_connection_stores_text_whole, fingerprint, is_key, shown,
+    Action, AnyResource, Field, FieldKind, Filtered, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, fingerprint,
+    is_key, say_unchecked, shown,
 };
 
 /// What a form sends: its fields' values, by field key.
@@ -160,7 +160,7 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
         return needed.then(|| format!("{label} is required."));
     }
     if !room.takes(value) {
-        return Some(format!("{label} can be at most {} characters.", field.max));
+        return Some(room.refusal(label));
     }
     match &field.kind {
         FieldKind::Textarea if has_control(value, &['\n', '\r', '\t']) => {
@@ -205,7 +205,7 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
 fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result<String, String> {
     let label = &field.label;
     if !room.takes(typed) {
-        return Err(format!("{label} can be at most {} characters.", field.max));
+        return Err(room.refusal(label));
     }
     let typed: String = typed
         .chars()
@@ -220,10 +220,14 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result
         return Ok(String::new());
     }
     if !room.takes(&written) {
-        return Err(format!(
-            "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
-            field.max
-        ));
+        return Err(if room.holds_more() {
+            room.refusal(label)
+        } else {
+            format!(
+                "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
+                field.max
+            )
+        });
     }
 
     Ok(written)
@@ -261,6 +265,26 @@ impl Room {
         let characters = text.chars().count();
 
         characters <= self.limit || (characters <= self.held.0 && text.len() <= self.held.1)
+    }
+
+    /// Whether the record holds a longer text than the field takes.
+    fn holds_more(self) -> bool {
+        self.held.0 > self.limit
+    }
+
+    /// What a person is told about a text of `label` that doesn't fit: the field's limit, or,
+    /// where the record already holds more than that, the rule that then decides.
+    fn refusal(self, label: &str) -> String {
+        if self.holds_more() {
+            format!(
+                "{label} is already longer than the {} characters this field takes. It can be saved shorter than \
+                 it is now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes \
+                 more bytes than a plain letter.",
+                self.limit
+            )
+        } else {
+            format!("{label} can be at most {} characters.", self.limit)
+        }
     }
 }
 
@@ -323,10 +347,16 @@ fn clean_noting(
         // filtered, must not take the scripts out of a body someone else was trusted to write.
         // The framework trims what it reads, so the two are compared trimmed, and the record's
         // own is what goes on.
+        //
+        // A stored text that ends inside a tag is the exception, for someone whose own HTML is
+        // filtered: it is what a database that cut a text left behind, and the next text a page
+        // prints after it is read as part of that tag. It is judged again like a typed one, and
+        // the filter leaves the unfinished tag out.
         if field.kind == FieldKind::RichText
             && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
             && !held.trim().is_empty()
             && held.trim() == typed.trim()
+            && (unfiltered || !ends_inside_a_tag(held.trim()))
         {
             values.insert(field.key.clone(), held.clone());
             // Someone who writes any HTML could have typed it: only for someone who couldn't
@@ -401,23 +431,24 @@ fn clean_noting(
     }
 }
 
-/// The formatted texts of this save that would be shortened where they are stored, as the form's
-/// problem with each: the look the admin takes for a resource that doesn't ask the connection it
-/// writes on ([`Resource::asks_its_own_connection`]).
+/// The formatted texts of this save that the filter wrote, as the form's problem with each, for
+/// a resource that doesn't check what its database stored
+/// ([`Resource::checks_what_it_stored`]).
 ///
-/// It is taken only for a save that carries a text the filter wrote, and it remembers nothing:
-/// the mode it asks about is a connection's, and may be another one's a moment later.
+/// A filtered text is safe only as the filter wrote it, and only whoever writes it can read it
+/// back where it was written. So the rule asks nothing of any server and is the same on each: a
+/// formatted text is checked where it is written, or a filtered person can't save it.
 ///
-/// [`Resource::asks_its_own_connection`]: crate::Resource::asks_its_own_connection
-async fn shortened(resource: &dyn AnyResource, filtered: &[(String, String)]) -> laravel::Result<Option<Invalid>> {
-    if filtered.is_empty() || resource.asks_its_own_connection() || default_connection_stores_text_whole().await? {
-        return Ok(None);
+/// [`Resource::checks_what_it_stored`]: crate::Resource::checks_what_it_stored
+fn unchecked(resource: &dyn AnyResource, filtered: &[(String, String)]) -> Option<Invalid> {
+    if filtered.is_empty() || resource.checks_what_it_stored() {
+        return None;
     }
-    let invalid = filtered.iter().fold(Invalid::default(), |invalid, (key, label)| {
-        invalid.and_shortened(key, label)
-    });
+    say_unchecked(resource.slug());
 
-    Ok(Some(invalid))
+    Some(filtered.iter().fold(Invalid::default(), |invalid, (key, label)| {
+        invalid.and_unchecked(key, label)
+    }))
 }
 
 /// A lookup's value that its resource doesn't say is this person's to choose, as the form's
@@ -634,7 +665,7 @@ pub async fn create(Params(slug): Params<String>, mut request: Request) -> larav
     if let Some(invalid) = not_a_choice(&*resource, &request, None, &fields, &values, None).await? {
         return Ok(refuse(form, &invalid));
     }
-    if let Some(invalid) = shortened(&*resource, &filtered).await? {
+    if let Some(invalid) = unchecked(&*resource, &filtered) {
         return Ok(refuse(form, &invalid));
     }
     if !filtered.is_empty() {
@@ -752,7 +783,7 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
         return Ok(refuse(form, &invalid));
     }
-    if let Some(invalid) = shortened(&*resource, &filtered).await? {
+    if let Some(invalid) = unchecked(&*resource, &filtered) {
         return Ok(refuse(form, &invalid));
     }
     if !filtered.is_empty() {
@@ -891,6 +922,77 @@ mod tests {
         assert!(with("bio", Box::leak(most.into_boxed_str())).is_empty());
         let more = "é".repeat(16_001);
         assert_eq!(with("bio", Box::leak(more.into_boxed_str())), ["bio"]);
+    }
+
+    /// Past its field's limit a changed text is held to the stored one by both counts. More
+    /// characters in fewer bytes is a longer text to a column that counts characters; as many
+    /// characters in more bytes is one to a column that counts bytes.
+    #[test]
+    fn a_text_past_its_limit_is_held_to_the_stored_one_in_characters_and_in_bytes() {
+        let field = Field::text("name", "Name").max(20);
+        let stored = Values::from([("name".to_owned(), "é".repeat(30))]);
+        let room = Room::of(&field, Some(&stored));
+        assert!(room.takes(&"é".repeat(30)) && room.takes(&"é".repeat(29)) && room.takes(&"e".repeat(30)));
+        assert!(!room.takes(&"e".repeat(40)), "more characters, in fewer bytes");
+        assert!(
+            !room.takes(&"\u{1F600}".repeat(30)),
+            "as many characters, in more bytes"
+        );
+        // And at the use: the form refuses both, and says the rule that refused them.
+        let saved = |typed: String| {
+            let sent = BTreeMap::from([("name".to_owned(), Some(typed))]);
+            clean(std::slice::from_ref(&field), sent, false, Some(&stored), false).map_err(|invalid| invalid.0)
+        };
+        assert!(saved("é".repeat(29)).is_ok());
+        for longer in ["e".repeat(40), "\u{1F600}".repeat(30)] {
+            let said = saved(longer).expect_err("a longer text");
+            assert_eq!(
+                said["name"],
+                "Name is already longer than the 20 characters this field takes. It can be saved shorter than it is \
+                 now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more \
+                 bytes than a plain letter."
+            );
+        }
+        // A record that holds no more than the field takes is told the field's limit.
+        let said = clean(
+            std::slice::from_ref(&field),
+            BTreeMap::from([("name".to_owned(), Some("e".repeat(21)))]),
+            true,
+            None,
+            false,
+        )
+        .expect_err("a longer text");
+        assert_eq!(said.0["name"], "Name can be at most 20 characters.");
+    }
+
+    /// A stored text that ends inside a tag is what a database that cut a text left behind. Sent
+    /// back as stored by someone whose HTML is filtered, it is judged again, and mended.
+    #[test]
+    fn a_stored_text_that_ends_inside_a_tag_is_judged_again() {
+        let fields = [Field::rich_text("body", "Body")];
+        let whole = "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>";
+        let cut = &whole[..30];
+        assert!(ends_inside_a_tag(cut) && !ends_inside_a_tag(whole));
+        let saved = |held: &str, unfiltered: bool| {
+            let stored = Values::from([("body".to_owned(), held.to_owned())]);
+            let sent = BTreeMap::from([("body".to_owned(), Some(held.to_owned()))]);
+            match clean_noting(&fields, sent, false, Some(&stored), unfiltered) {
+                Ok(cleaned) => (cleaned.values["body"].clone(), cleaned.kept, cleaned.filtered),
+                Err(_) => panic!("{held} is refused"),
+            }
+        };
+        // Whole, it is handed on as the record holds it.
+        let (body, kept, filtered) = saved(whole, false);
+        assert_eq!((body.as_str(), kept.len(), filtered.len()), (whole, 1, 0));
+        // Cut, it goes through the filter, which leaves the unfinished tag out; and it is noted
+        // as a text the filter wrote, for whoever stores it.
+        let (body, kept, filtered) = saved(cut, false);
+        assert_eq!(body, "<p>One</p><p></p>");
+        assert!(!ends_inside_a_tag(&body));
+        assert_eq!((kept.len(), filtered.len()), (0, 1));
+        // Someone who writes any HTML keeps what the record holds: it is theirs to mend.
+        let (body, kept, filtered) = saved(cut, true);
+        assert_eq!((body.as_str(), kept.len(), filtered.len()), (cut, 0, 0));
     }
 
     #[test]

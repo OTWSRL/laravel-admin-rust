@@ -279,9 +279,11 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and a form or any other change the admin serves at the address is answered `404` when it is sent there. Two answers stay the framework's own at such an address, as they are at the address without the slash, because it makes them before anything of the admin's runs: `405` for a method the address isn't served by (`DELETE /admin/users/`), and `200` with the list of methods for `OPTIONS`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
-- **On MySQL and MariaDB outside strict mode, formatted text from someone whose HTML is filtered is not saved.** The save asks the connection for its `sql_mode` (one statement, on that save only) and, without `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`, sends the text back to the form: a server in that mode shortens a text that doesn't fit, and a filtered text cut inside a tag can be finished as a script. Both servers start in strict mode, where nothing changes; Administrators and Editors are never asked about. A resource that writes in a transaction asks its own connection with `stores_text_whole(tx)` and says so in `Resource::asks_its_own_connection`.
+- **A resource with a formatted-text field checks what it stored, or people whose HTML is filtered can't save that field.** One rule on every database: after it has written the row, inside the transaction that wrote it, the resource calls `stored_as_written(tx, table, column, key, id, text)` for a text that `filtered(request, key)` says the filter wrote, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, such a text goes back to the form with "… can't be saved as formatted text on this screen yet …" and a line in the log that names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on that save only; the admin itself runs none. A database can store less of a text than it was sent, or other characters, and a filtered text is safe only as the filter wrote it. Administrators and Editors are not held to it. Nothing changes in how a text is stored, searched or counted.
+- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there. `otwdesign_admin::ends_inside_a_tag(html)` says whether a stored text ends inside a tag: go through your own tables' formatted texts with it once, and open and save, or remove, what it finds. Posts and Pages has a command for its own entries. Saved through a form by someone whose HTML is filtered, such a text is filtered again and mended.
+- **A user who holds several roles keeps them when the form's role is left as it was.** The Users form shows the first role; saved untouched, it took the others away before. Another role chosen is still the one role the user is left with.
 - **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
-- **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A new record takes the field's limit.
+- **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A change that is refused says so: "… is already longer than the … characters this field takes. It can be saved shorter than it is now, in characters and in bytes, and not longer …". A new record takes the field's limit.
 - **`&#133;` and the other numbered references from 128 to 159, and the ogham space mark (U+1680), are text.** A formatted text made only of those was stored as no text; a browser draws each of them, so it is stored and fills a required field.
 - **A user's id is read in its own spelling.** `/admin/users/07/edit` and a bulk action's `07` or `+7` named user 7 to 0.1.0's looser reading; they name nobody now. A value with white space round it is still that value: the framework takes the white space off before the admin reads it.
 - **`confirm::required` is for a route of the admin's.** On a page added with `routes` it works as it did. Called on a route outside the admin, where 0.1.0 read the session alone and let a password typed lately count, it now sends the person to the confirmation every time.
@@ -1152,17 +1154,21 @@ Two things are the resource's to do, because the admin can't do them:
   owner removed, a page this person may no longer see): run with an add that took three seconds and a choice
   taken away one second in, the add stored it. A resource whose choices can be taken away looks again inside its
   change, behind the rows it holds, as it does for `writes_any_html` and `kept_as_stored` below, and answers with
-  the same field's error.
+  the same field's error. The same holds for a select or a lookup whose value came back as the record held it:
+  what is handed on is the value the admin read when the request arrived, and run with a save that took three
+  seconds and someone else's change of that value one second in, the save put the old value back. A resource
+  that holds its row compares it there with what the form was drawn from (`seen`, below) and answers
+  `Invalid::stale()`.
 
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
 
-> **If your package stores a formatted text, read this first.** On MySQL and MariaDB a text the admin filtered is
-> safe only where the database stores it whole. A resource that writes in a transaction must ask the connection
-> that writes, inside that transaction, with `stores_text_whole(tx)`, and say so in `asks_its_own_connection`
-> (the code is a few lines below, under "Who asks"). A resource that leaves this out is asked for by the admin on
-> another connection of the pool, which is right only when every connection of the pool opens the same way. Posts
-> and Pages asks on its own transaction.
+> **If your package stores a formatted text, read this first.** A text the admin filtered is safe only as the
+> filter wrote it, and a database can store something else than it was sent. A resource with a formatted-text
+> field reads back what it wrote, inside the transaction that wrote it, with `stored_as_written(..)`, and says so
+> in `checks_what_it_stored` (the code is a few lines below, under "Checking what was stored"). **Until it does, a
+> formatted text from someone whose HTML is filtered is refused for that resource, on every database.** Posts
+> and Pages checks on its own transaction.
 
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
 headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
@@ -1185,44 +1191,77 @@ and each was run to that script on MySQL 8.4 or MariaDB 11.4:
   set to `utf8mb3` ends a text at its first four-byte character, an emoji for one, whatever the limit and the
   column.
 
-Strict mode closes all three: `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES` in the connection's `sql_mode`, which
-both servers start with. There a text that doesn't fit is an error and nothing is stored. So **a text the filter
-wrote is saved only on a connection in strict mode**. On MySQL and MariaDB the connection is asked for its
-`sql_mode` at the save, and outside strict mode the text goes back to the form with nothing stored: "… can't be
-saved as formatted text on this site yet …", and one line a minute in the log for the site's owner, at `error`.
-PostgreSQL refuses a text that doesn't fit and SQLite keeps all of it, so nothing is asked there. What someone
-who holds `unfiltered_html` writes is theirs and is never asked about, and neither is a text sent back as the
-record holds it.
+Strict mode (`STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES` in the connection's `sql_mode`, which both servers
+start with) makes a plain statement fail for each of those three. It is not an answer about a text, and two
+things were run past it on MySQL 8.4 and MariaDB 11.4 in strict mode:
 
-The mode is a connection's, not a server's: an application or a proxy can set it when a connection opens, and a
-server-wide change reaches only connections opened after it. So nothing is remembered from one save to the next,
-and it is the connection that writes the text that has to answer. That costs **one statement on a save of
-formatted text by someone whose HTML is filtered, on MySQL and MariaDB**, and nothing on any page, on any other
-save or on the other two databases (`tests/queries.rs` pins it). Who asks:
+- a statement with `IGNORE`, which the framework's `insert_or_ignore` is on those servers, stores the text cut
+  all the same;
+- a column in the character set `tis620` stores a character above U+FFFF as the character its low sixteen bits
+  name, without an error or a warning: U+2003C is stored as `<`. One filtered text is then a tag of its
+  writer's own, with no cut and no second text.
 
-- **A resource that writes in a transaction asks there**, with `stores_text_whole(tx)`, for a text that
-  `filtered(request, key)` says the filter wrote, refuses with `Invalid::shortened(key, label)`, and says that it
-  asks in `asks_its_own_connection`:
+So nothing a server says about its settings answers for one text, and the admin asks no server anything. There is
+one rule, the same on every database: **a formatted text is checked where it is written, or someone whose HTML
+is filtered can't save it.** What someone who holds `unfiltered_html` writes is theirs and is never checked, and
+neither is a text sent back as the record holds it, nor an empty one.
+
+**Checking what was stored.**
+
+- **A resource that stores a formatted text reads it back**, after it has written the row and inside the
+  transaction that wrote it, for a text that `filtered(request, key)` says the filter wrote, and says that it
+  checks in `checks_what_it_stored`:
 
   ```rust
-  fn asks_its_own_connection(&self) -> bool {
+  fn checks_what_it_stored(&self) -> bool {
       true
   }
 
-  // In `create` and `update`, inside the transaction that writes:
-  if filtered(request, "body") && !stores_text_whole(tx).await? {
-      return Ok(Err(Invalid::shortened("body", "Body")));
+  // In `create` and `update`, inside the transaction that wrote the row `id`:
+  if filtered(request, "body") && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+      // An error ends the transaction, and the database undoes what it wrote.
+      return Err(Invalid::not_as_written("body", "Body").into());
   }
   ```
-- **For every other resource the admin asks**, before `create` and `update`, on the writer of the application's
-  default connection. That look is worth less: it is taken on a connection of the pool before the resource runs,
-  and the resource may then write on another connection, in another mode. Run with a pool in strict mode and the
-  one connection that wrote outside it, the look passed and the text was stored cut. A resource that stores
-  formatted text through a connection of its own, or in a pool whose connections don't all open the same way,
-  asks itself.
+
+  `stored_as_written(tx, table, column, key, id, text)` asks the server for the SHA-256 of what the row holds,
+  as UTF-8, and the application holds it against the SHA-256 of the text it was handed: sixty-four plain
+  characters come back whatever the text, and no comparison is left to a collation. An `Invalid` handed back as
+  the error of `create` or `update` goes to the form like any other refusal: "… was not saved: the database
+  could not store this text as it was written …". That is **one statement on a save of formatted text by
+  someone whose HTML is filtered, on MySQL, MariaDB and PostgreSQL**, in the resource's own transaction, and
+  nothing on any page or on any other save. PostgreSQL is read back too: in a database whose encoding is one of
+  the Japanese ones it stores some characters as others (U+00A6 comes back as U+FFE4 in `EUC_JP`). SQLite is
+  not: it has one encoding and no length to a column, and `tests/written.rs` hands it each of the cases above.
+  The table, column and key are names written in the program: anything but letters, digits and `_` is an
+  error.
+- **For every other resource the admin refuses the text**, before `create` and `update`, with nothing stored:
+  "… can't be saved as formatted text on this screen yet …", and one line a minute in the log, at `error`, that
+  names the call to add. It runs no statement for that, on any database (`tests/queries.rs` pins it), and looks
+  at no connection: only the resource knows where it writes. A resource that keeps its records somewhere that is
+  no database answers yes in `checks_what_it_stored` once it has made sure, in its own way, that what it keeps is
+  what it was handed.
+
+What reading a row back does not see, and so what a resource does not do with a filtered text:
+
+- **a copy a trigger makes** into another table or column: the row is read, not the copy;
+- **other rows of the same statement**: one call answers for one row;
+- **a table whose engine undoes nothing** (MyISAM): the answer is right, but ending the transaction leaves the
+  row as it was written. The resource deletes it, or writes back what it held, before it ends the transaction.
+
+In strict mode a plain statement with a text that doesn't fit is the server's error before anything is read
+back (MySQL's and MariaDB's 1406 for a text too long, 1366 for a character the column can't hold), and the
+save fails with that error unless the resource answers it.
 
 A text that reaches a table by any other way than a form of the admin's (an import, a page of the application's
-own) is not asked about by anyone: whatever stores a filtered text asks `stores_text_whole` first.
+own) is checked by nobody unless whatever writes it does: filter it with `filter_html`, write it, and call
+`stored_as_written` in the same transaction.
+
+**Texts stored before 0.1.1** were checked by nobody. `otwdesign_admin::ends_inside_a_tag(html)` says whether a
+text ends inside a tag, an attribute or a comment, which is what a cut leaves and what the next text on a page
+would be read into: a package goes through its own tables with it once after the update. Posts and Pages has a
+command for its entries. Such a text, saved through a form by someone whose HTML is filtered, is filtered
+again even when it is sent back as stored, and the unfinished tag is left out.
 
 Who may save what follows WordPress:
 
@@ -1326,7 +1365,9 @@ or written by the filter. Print the title beside it escaped, like any text.
   HTML is filtered can change a title without taking the scripts out of a body an editor wrote. Once they change
   the body, what they save is theirs, and filtered.
 - `otwdesign_admin::filter_html(html)` is the same filter, for HTML a package takes from somewhere it doesn't
-  trust, such as an import or a comment form. It is safe to call on text of any size.
+  trust, such as an import or a comment form. It is safe to call on text of any size. Its answer is safe only
+  as it was written: whatever stores it calls `stored_as_written` after the write, in the same transaction, as
+  a resource does ("Checking what was stored" above).
 - **The editor is a file of its own**, `editor.js` (1.55 MB; 457 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what

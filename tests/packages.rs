@@ -42,6 +42,7 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "percent-encoding",
             "serde",
             "serde_json",
+            "sha2",
             "tempfile",
             "tokio",
             "tracing"

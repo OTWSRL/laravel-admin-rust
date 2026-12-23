@@ -173,8 +173,11 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
 
 /// What Spatie itself says `user` holds in its default guard.
 /// Jottings, kept nowhere: a resource with a formatted text that asks its database nothing, so
-/// that every statement of its save is the admin's own.
-struct Jottings;
+/// that every statement of its save is the admin's own. `checks` is what it answers when asked
+/// whether it checks what it stored.
+struct Jottings {
+    checks: bool,
+}
 
 impl otwdesign_admin::Resource for Jottings {
     fn slug(&self) -> &str {
@@ -201,6 +204,10 @@ impl otwdesign_admin::Resource for Jottings {
         true
     }
 
+    fn checks_what_it_stored(&self) -> bool {
+        self.checks
+    }
+
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
         Ok(Listing {
             total: 0,
@@ -213,10 +220,10 @@ impl otwdesign_admin::Resource for Jottings {
     }
 }
 
-fn with_jottings() -> Application {
+fn with_jottings(checks: bool) -> Application {
     bare()
-        .with_services(|app| {
-            app.admin().resource(Jottings);
+        .with_services(move |app| {
+            app.admin().resource(Jottings { checks });
         })
         .create()
 }
@@ -225,41 +232,59 @@ fn with_jottings() -> Application {
 /// their grants.
 const ADD: usize = 2;
 
-/// A formatted text from someone whose HTML is filtered is safe only whole, and MySQL and
-/// MariaDB shorten a text that doesn't fit when their connection is outside strict mode. So the
-/// save of such a text asks the connection for its mode: ONE statement more, on those two
-/// servers, on that save. It is asked each time, because the mode is a connection's and nothing
-/// of it is kept. No page, no other save and no other database pays it.
-const ASKS_THE_MODE: usize = 1;
+/// A formatted text from someone whose HTML is filtered is safe only as the filter wrote it, and
+/// a database can store something else. Whether one did is for whoever wrote the text to read
+/// back, where it was written (`stored_as_written`: one statement of the RESOURCE's own on
+/// MySQL, MariaDB and PostgreSQL, pinned by `tests/written.rs`). The admin itself asks no server
+/// anything about it, on any save, on any database: for a resource that checks it runs what it
+/// runs for any add, and for one that doesn't it refuses the text with the same two statements.
+/// (Until 0.1.1's last review it asked MySQL and MariaDB for a connection's mode, one statement
+/// on such a save: that statement is gone.)
+#[laravel::test]
+async fn a_save_of_filtered_formatted_text_costs_the_admin_no_statement() -> laravel::Result<()> {
+    for checks in [true, false] {
+        let app = with_jottings(checks);
+        app.scope(async || {
+            account("Ada", true).await?;
+            account_as("Dev", "subscriber").await?;
+            let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
+            let queries = Queries::listen();
+            // Where the resource doesn't check, the filtered text goes back to the form.
+            let filtered = if checks {
+                "/admin/jottings"
+            } else {
+                "/admin/jottings/new"
+            };
+            let saves: [(&str, &TestResponse, &str, &str); 4] = [
+                ("a filtered text", &devs, "<p>Filtered</p>", filtered),
+                ("no formatted text", &devs, "", "/admin/jottings"),
+                ("a text that says nothing", &devs, "<p> </p>", "/admin/jottings"),
+                (
+                    "a text from someone who writes any HTML",
+                    &adas,
+                    "<p>As written</p>",
+                    "/admin/jottings",
+                ),
+            ];
+            for (what, session, body, onward) in saves {
+                queries.take();
+                app.post("/admin/jottings")
+                    .with_cookies_from(session)
+                    .form([("values[title]", "A jotting"), ("values[body]", body)])
+                    .await
+                    .assert_redirect_to(onward);
+                let ran = queries.take();
+                assert_eq!(
+                    ran.len(),
+                    ADD,
+                    "an add with {what} (checks: {checks}) ran:\n  {}",
+                    ran.join("\n  ")
+                );
+            }
 
-#[laravel::test(app = with_jottings)]
-async fn a_save_of_filtered_formatted_text_asks_its_connection_once(app: Application) -> laravel::Result<()> {
-    account("Ada", true).await?;
-    account_as("Dev", "subscriber").await?;
-    let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
-    let queries = Queries::listen();
-    let shortens = matches!(database().0.as_str(), "mysql" | "mariadb");
-    let asked = if shortens { ASKS_THE_MODE } else { 0 };
-    let saves: [(&str, &TestResponse, &str, usize); 4] = [
-        ("a filtered text", &devs, "<p>Filtered</p>", ADD + asked),
-        ("no formatted text", &devs, "", ADD),
-        ("a text that says nothing", &devs, "<p> </p>", ADD),
-        (
-            "a text from someone who writes any HTML",
-            &adas,
-            "<p>As written</p>",
-            ADD,
-        ),
-    ];
-    for (what, session, body, budget) in saves {
-        queries.take();
-        app.post("/admin/jottings")
-            .with_cookies_from(session)
-            .form([("values[title]", "A jotting"), ("values[body]", body)])
-            .await
-            .assert_redirect_to("/admin/jottings");
-        let ran = queries.take();
-        assert_eq!(ran.len(), budget, "an add with {what} ran:\n  {}", ran.join("\n  "));
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
     }
 
     Ok(())
