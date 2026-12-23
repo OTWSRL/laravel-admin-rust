@@ -218,8 +218,8 @@ impl UploadPlace {
     }
 }
 
-/// The other sites the admin's pages may load pictures from, and the content security policy
-/// that says so. The policy is put together once, when the first page is answered: by then
+/// The other sites, or folders of them, the admin's pages may load pictures from, each as the
+/// policy names it, and the content security policy that says so. The policy is put together once, when the first page is answered: by then
 /// every package has started and named its site.
 #[derive(Debug, Default)]
 struct Pictures {
@@ -227,49 +227,112 @@ struct Pictures {
     policy: OnceLock<HeaderValue>,
 }
 
-/// Whether `origin` is the address of a site and nothing more: `https://cdn.example.com` or
-/// `http://127.0.0.1:9000`. It is written into a header, where a space, a `;` or a `,` would
-/// begin something else, so only a scheme, a host of letters, digits, `-` and `.`, and a port
-/// are taken: no path, no user, no wildcard.
-pub(crate) fn is_origin(origin: &str) -> bool {
-    let Some(rest) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-    else {
-        return false;
+/// The longest a source in the policy may be, in bytes, and the longest a host's label.
+const LONGEST_SOURCE: usize = 1024;
+const LONGEST_LABEL: usize = 63;
+
+/// What the admin's content security policy names for the pictures served at `address`: the
+/// site, `https://cdn.example.com`, or the site and a folder on it,
+/// `https://storage.example.com/my-bucket/`. `Err` says why an address can't be named.
+///
+/// The address is read once, by the `url` crate, as a browser reads an address, and the source
+/// is put together from the parts it read and from nothing that was typed: `http` or `https`,
+/// the host in its ASCII form, the port when it isn't the scheme's own, and the path when
+/// there is one, ending in `/`, which is how a policy says "everything under this folder".
+///
+/// A source is written into a header, between other sources. So nothing is taken that could
+/// end one: a host is letters, digits, `-` and `.`, and a path is letters, digits, `.`, `_`,
+/// `~` and `-` between single slashes. And nothing is taken that the reader would have
+/// changed without saying so, since the site named would then not be the one typed: a space
+/// or a line end, which it drops; a `\`, which it reads as `/`; a `%`, which may spell any of
+/// these; a `.` or `..` step, which it follows.
+pub(crate) fn picture_source(address: &str) -> Result<String, &'static str> {
+    if address.len() > LONGEST_SOURCE {
+        return Err("it is too long");
+    }
+    if address
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '%'))
+    {
+        return Err("it has a space, a line end, a `\\` or a `%` in it");
+    }
+    if address.split('/').any(|step| step == "." || step == "..") {
+        return Err("its path has a `.` or `..` step");
+    }
+    // The two slashes are asked for as typed: the reader takes `https:host` and `https:///host`
+    // for addresses too.
+    let begins = |scheme: &str| {
+        address
+            .get(..scheme.len())
+            .is_some_and(|typed| typed.eq_ignore_ascii_case(scheme))
+            && !address[scheme.len()..].starts_with('/')
     };
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (rest, None),
+    if !begins("https://") && !begins("http://") {
+        return Err("it doesn't begin with `http://` or `https://`");
+    }
+    let Ok(read) = url::Url::parse(address) else {
+        return Err("it can't be read as an address");
+    };
+    if !read.username().is_empty() || read.password().is_some() {
+        return Err("it names a user");
+    }
+    if read.query().is_some() || read.fragment().is_some() {
+        return Err("it has a `?` or a `#` in it");
+    }
+    let host = match read.host() {
+        Some(url::Host::Domain(name)) => name.to_owned(),
+        Some(url::Host::Ipv4(address)) => address.to_string(),
+        Some(url::Host::Ipv6(_)) => {
+            return Err("its host is an IPv6 address, which a content security policy can't name");
+        }
+        None => return Err("it names no host"),
     };
     let label = |label: &str| {
         !label.is_empty()
-            && label.len() <= 63
+            && label.len() <= LONGEST_LABEL
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     };
+    if !host.split('.').all(label) {
+        return Err(
+            "its host has something other than letters, digits, `-` and single dots in it, which a content \
+             security policy can't name",
+        );
+    }
+    let path = read.path().trim_end_matches('/');
+    let step = |step: &str| {
+        !step.is_empty()
+            && step
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-'))
+    };
+    if !path.is_empty() && !path[1..].split('/').all(step) {
+        return Err("its path has something other than letters, digits, `.`, `_`, `~` and `-` between single slashes");
+    }
+    let mut source = format!("{}://{host}", read.scheme());
+    if let Some(port) = read.port() {
+        source.push_str(&format!(":{port}"));
+    }
+    if !path.is_empty() {
+        source.push_str(path);
+        source.push('/');
+    }
 
-    origin.len() <= 255
-        && host.split('.').all(label)
-        && port.is_none_or(|port| {
-            !port.is_empty()
-                && port.len() <= 5
-                && port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u16>().is_ok()
-        })
+    Ok(source)
 }
 
 /// What a browser may load and do on an admin page: the admin's own files and nothing else,
-/// but for pictures, which may also come from the sites in `pictures`. Styles set on elements
-/// are allowed, because the interface's components position themselves with them.
+/// but for pictures, which may also come from the sources in `pictures`. Each of those was
+/// made by [`picture_source`], and nothing else puts one there. Styles set on elements are
+/// allowed, because the interface's components position themselves with them.
 fn policy(pictures: &BTreeSet<String>) -> String {
     let mut from = String::new();
-    for origin in pictures.iter().filter(|origin| is_origin(origin)) {
+    for source in pictures {
         from.push(' ');
-        from.push_str(origin);
+        from.push_str(source);
     }
 
     format!(
@@ -433,32 +496,46 @@ impl Admin {
     }
 
     /// Lets the admin's pages load pictures from another site, such as the bucket or the
-    /// content delivery network a library's files are served from: `https://cdn.example.com`.
-    /// The admin's content security policy then names that site for pictures, and for nothing
-    /// else. A site's own files need no naming.
+    /// content delivery network a library's files are served from: `https://cdn.example.com`,
+    /// or `https://storage.example.com/my-bucket` where the files lie under a path of a host
+    /// that others have files on too. The admin's content security policy then names that
+    /// site, or that folder of it, for pictures, and for nothing else. A site's own files need
+    /// no naming.
+    ///
+    /// Name the path where there is one. A bucket that is addressed by a path shares its host
+    /// with every other owner's bucket, and naming the host alone lets a picture from any of
+    /// them load in an admin page. A browser holds a picture to the path only where it was
+    /// asked for: after a redirect it compares the site alone, as the policy's own rules say.
     ///
     /// It can be called while the application registers its services or while it boots, and
     /// not after the first page was answered: the policy is put together once.
     ///
     /// # Errors
     ///
-    /// `origin` is refused unless it is a scheme, a host and at most a port, in lowercase: it
-    /// is written into a header. So is a site named after the policy was put together.
-    pub fn pictures_from(&self, origin: &str) -> Result<(), String> {
-        if !is_origin(origin) {
+    /// The answer says why an address can't be named: it isn't `http` or `https`; it has a
+    /// user, a query or a fragment; its host is one a policy can't name (an IPv6 address, a
+    /// name with an underscore); its path has something in it other than letters, digits,
+    /// `.`, `_`, `~` and `-`; or it is written in a way an address isn't read as it is typed.
+    /// So does a site named after the policy was put together. Whether the application goes
+    /// on without the site is the caller's to choose: pictures from it then don't show in the
+    /// admin's pages, and nothing else changes.
+    pub fn pictures_from(&self, address: &str) -> Result<(), String> {
+        let source = picture_source(address).map_err(|why| {
+            format!(
+                "the admin was told that pictures come from `{}`, which it can't name in its content security \
+                 policy: {why}. Name a site such as `https://cdn.example.com`, or a folder of one such as \
+                 `https://storage.example.com/my-bucket`",
+                address.escape_debug()
+            )
+        })?;
+        let mut sources = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pictures.policy.get().is_some() && !sources.contains(&source) {
             return Err(format!(
-                "the admin was told that pictures come from `{origin}`, which is not the address of a site such as \
-                 `https://cdn.example.com`: a scheme, a host in lowercase and at most a port"
-            ));
-        }
-        let mut origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.pictures.policy.get().is_some() && !origins.contains(origin) {
-            return Err(format!(
-                "the admin was told that pictures come from `{origin}` after its first page was answered: name \
+                "the admin was told that pictures come from `{source}` after its first page was answered: name \
                  the site while the application starts"
             ));
         }
-        origins.insert(origin.to_owned());
+        sources.insert(source);
 
         Ok(())
     }
@@ -468,7 +545,8 @@ impl Admin {
         self.pictures.policy.get_or_init(|| {
             let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
 
-            // Every origin was judged when it was named, and is judged again as it is written.
+            // Every source was made by `picture_source`. Should one not fit a header all the
+            // same, the policy that is sent allows nothing at all.
             HeaderValue::from_str(&policy(&origins)).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
         })
     }
@@ -605,5 +683,271 @@ pub trait RegistersAdmin {
 impl RegistersAdmin for Registrar {
     fn admin(&mut self) -> &mut Admin {
         self.builder()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_site_or_a_folder_of_one_is_named_from_what_the_address_reads_as() {
+        for (address, source) in [
+            ("https://cdn.example.com", "https://cdn.example.com"),
+            ("https://cdn.example.com/", "https://cdn.example.com"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:9000"),
+            ("http://localhost", "http://localhost"),
+            ("https://media.example.co.uk:8443", "https://media.example.co.uk:8443"),
+            ("https://a-b.example", "https://a-b.example"),
+            // A bucket addressed by path is named with its path, as a folder.
+            (
+                "https://s3.eu-west-1.amazonaws.com/my-bucket",
+                "https://s3.eu-west-1.amazonaws.com/my-bucket/",
+            ),
+            (
+                "https://s3.eu-west-1.amazonaws.com/my-bucket/",
+                "https://s3.eu-west-1.amazonaws.com/my-bucket/",
+            ),
+            (
+                "https://storage.googleapis.com/my-bucket/media",
+                "https://storage.googleapis.com/my-bucket/media/",
+            ),
+            ("http://127.0.0.1:9841/media-m1", "http://127.0.0.1:9841/media-m1/"),
+            ("https://h.example/A_b~c.d-e/F", "https://h.example/A_b~c.d-e/F/"),
+            // A host is named as a browser asks for it: in lowercase, and in its ASCII form.
+            ("https://CDN.Example.com", "https://cdn.example.com"),
+            ("HTTPS://cdn.example.com", "https://cdn.example.com"),
+            ("https://xn--bcher-kva.example", "https://xn--bcher-kva.example"),
+            (
+                "https://b\u{fc}cher.example/media",
+                "https://xn--bcher-kva.example/media/",
+            ),
+            // A scheme's own port is not said, as a browser doesn't say it.
+            ("https://cdn.example.com:443", "https://cdn.example.com"),
+            ("http://cdn.example.com:80/x", "http://cdn.example.com/x/"),
+            ("https://cdn.example.com:80", "https://cdn.example.com:80"),
+            ("https://cdn.example.com:", "https://cdn.example.com"),
+        ] {
+            assert_eq!(picture_source(address), Ok(source.to_owned()), "{address}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_could_end_a_source_or_is_not_read_as_typed_is_refused() {
+        let long_label = format!("https://{}.example", "a".repeat(64));
+        let long = format!("https://cdn.example.com/{}", "a".repeat(1024));
+        for address in [
+            "",
+            "cdn.example.com",
+            "//cdn.example.com",
+            "ftp://cdn.example.com",
+            "data:",
+            "blob:",
+            "*",
+            "'self'",
+            "'unsafe-inline'",
+            "https:",
+            "https://",
+            "https:cdn.example.com",
+            "https:/cdn.example.com",
+            "https:///cdn.example.com",
+            // A wildcard, a user, a query, a fragment.
+            "https://*",
+            "https://*.example.com",
+            "https://user@cdn.example.com",
+            "https://user:secret@cdn.example.com",
+            "https://cdn.example.com@evil.example",
+            "https://cdn.example.com:443@evil.example",
+            "https://cdn.example.com?x",
+            "https://cdn.example.com?",
+            "https://cdn.example.com#x",
+            "https://cdn.example.com#",
+            "https://evil.example#@cdn.example.com",
+            // A port that is none.
+            "https://cdn.example.com:x",
+            "https://cdn.example.com:99999",
+            "https://cdn.example.com:80:80",
+            // A host a policy can't name.
+            "https://cdn..example.com",
+            "https://-cdn.example.com",
+            "https://cdn-.example.com",
+            "https://cdn.example.com.",
+            "https://[::1]",
+            "http://[::1]:9841/media-m1",
+            "https://my_bucket.example.com",
+            // What would begin something else in the header.
+            "https://cdn.example.com 'unsafe-inline'",
+            "https://cdn.example.com; script-src *",
+            "https://cdn.example.com,https://evil.example",
+            "https://cdn.example.com\nscript-src *",
+            "https://cdn.example.com\r\nX-Injected: 1",
+            "https://cdn.example.com\u{a0}",
+            "https://cdn.example.com\t",
+            " https://cdn.example.com",
+            "https://cdn.exa\nmple.com",
+            // The same in the path, and what a reader follows or decodes there.
+            "https://cdn.example.com/a;b",
+            "https://cdn.example.com/a; script-src *",
+            "https://cdn.example.com/a,b",
+            "https://cdn.example.com/a b",
+            "https://cdn.example.com/a%20b",
+            "https://cdn.example.com/a%2Fb",
+            "https://cdn.example.com/%2e%2e/b",
+            "https://cdn.example.com/a/../b",
+            "https://cdn.example.com/a/..",
+            "https://cdn.example.com/..",
+            "https://cdn.example.com/./a",
+            "https://cdn.example.com/a/.",
+            "https://cdn.example.com/*",
+            "https://cdn.example.com/a/*",
+            "https://cdn.example.com/a//b",
+            "https://cdn.example.com//a",
+            "https://cdn.example.com/http://evil.example",
+            "https://cdn.example.com/https:evil.example",
+            "https://cdn.example.com/a'b",
+            "https://cdn.example.com/a\"b",
+            "https://cdn.example.com/a\\b",
+            "https://cdn.example.com\\@evil.example",
+            "https:\\\\cdn.example.com",
+            "https://cdn.example.com/b\u{fc}cher",
+            "https://cdn.example.com/a+b",
+            "https://cdn.example.com/a=b",
+            "https://cdn.example.com/a&b",
+            "https://cdn.example.com/a@b",
+            "https://cdn.example.com/a:b",
+            long_label.as_str(),
+            long.as_str(),
+        ] {
+            assert!(
+                picture_source(address).is_err(),
+                "{address:?} was named as {:?}",
+                picture_source(address)
+            );
+        }
+        // And says why.
+        assert!(picture_source("https://[::1]").unwrap_err().contains("IPv6"));
+        assert!(
+            picture_source("https://my_bucket.example.com")
+                .unwrap_err()
+                .contains("its host")
+        );
+        assert!(
+            picture_source("https://cdn.example.com/a/../b")
+                .unwrap_err()
+                .contains("`..`")
+        );
+    }
+
+    /// Addresses nobody chose: pieces that mean something to a reader of addresses or to a
+    /// policy, put together at random. Whatever is named is made of what a source may be made
+    /// of and of nothing else, names the host, port and path the address itself reads as, has
+    /// its path in the address as it was typed, and is named the same again.
+    #[test]
+    fn whatever_is_named_for_a_made_up_address_is_what_the_address_reads_as() {
+        const PIECES: [&str; 40] = [
+            "https://",
+            "http://",
+            "HTTPS://",
+            "https:",
+            "ftp://",
+            "cdn",
+            "example",
+            "com",
+            "s3",
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            ".",
+            "..",
+            "/",
+            "//",
+            "\\",
+            "%2e",
+            "%2F",
+            "%",
+            ":",
+            "8443",
+            "443",
+            "@",
+            "?",
+            "#",
+            ";",
+            ",",
+            " ",
+            "\t",
+            "\n",
+            "'",
+            "*",
+            "_",
+            "-",
+            "~",
+            "\u{e9}",
+            "A",
+            "b",
+            "0",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut named = 0;
+        for _ in 0..300_000 {
+            let mut address = String::from(PIECES[(next() % 3) as usize]);
+            for _ in 0..next() % 9 {
+                address.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            let Ok(source) = picture_source(&address) else {
+                continue;
+            };
+            named += 1;
+            assert!(
+                source
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'/' | b'_' | b'~' | b'-')),
+                "{address:?} was named as {source:?}"
+            );
+            assert!(
+                source.starts_with("https://") || source.starts_with("http://"),
+                "{address:?}: {source}"
+            );
+            let (typed, written) = (url::Url::parse(&address).unwrap(), url::Url::parse(&source).unwrap());
+            assert_eq!(
+                (typed.scheme(), typed.host_str(), typed.port()),
+                (written.scheme(), written.host_str(), written.port()),
+                "{address:?} was named as {source:?}"
+            );
+            let folder = written.path().trim_end_matches('/');
+            assert_eq!(
+                typed.path().trim_end_matches('/'),
+                folder,
+                "{address:?} was named as {source:?}"
+            );
+            assert!(
+                address.contains(folder),
+                "{address:?} doesn't spell the path of {source:?}"
+            );
+            assert_eq!(picture_source(&source), Ok(source.clone()), "{address:?}");
+        }
+        assert!(
+            named > 2_000,
+            "only {named} made-up addresses were named: the pieces don't reach the code"
+        );
+    }
+
+    #[test]
+    fn the_policy_names_each_source_for_pictures_and_for_nothing_else() {
+        let sources = BTreeSet::from([
+            "https://cdn.example.com".to_owned(),
+            "https://storage.example.com/my-bucket/".to_owned(),
+        ]);
+        assert_eq!(
+            policy(&sources),
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: \
+             https://cdn.example.com https://storage.example.com/my-bucket/; font-src 'self' data:; connect-src \
+             'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        );
     }
 }

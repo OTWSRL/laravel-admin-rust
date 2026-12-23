@@ -854,12 +854,29 @@ and from nowhere else. A package whose files are served from a bucket or a conte
 site, while the application starts:
 
 ```rust
-// A scheme, a host in lowercase, at most a port. The answer says what is wrong with any other.
+// A site, or a folder of one. The answer says what is wrong with any other address.
 admin.pictures_from("https://cdn.example.com").map_err(laravel::Error::msg)?;
+admin.pictures_from("https://storage.example.com/my-bucket").map_err(laravel::Error::msg)?;
 ```
 
-It is named in the policy for pictures and for nothing else. Anything that isn't the plain address of a site is
-refused, since it is written into a header, and so is a site named after the first page was answered.
+It is named in the policy for pictures and for nothing else: the site as `https://cdn.example.com`, the folder as
+`https://storage.example.com/my-bucket/`, which lets through what lies under it.
+
+**Name the path where there is one.** A bucket that is addressed by a path (`https://s3.eu-west-1.amazonaws.com/my-bucket`,
+`https://storage.googleapis.com/my-bucket`, a MinIO server) shares its host with every other owner's bucket. Named
+by its host alone, the policy would let a picture from anyone's bucket there load in an admin page, and whoever
+may write a picture's address into a text would learn, from their own bucket's log, when someone opened that text
+in the admin and from which address. With the path, a picture is let through from that bucket. One limit is the
+browser's: after a redirect it holds a picture to the site alone and not to the path, as the policy's own rules say.
+
+The address is read as a browser reads one, and the policy names what it reads as: a host in capitals in
+lowercase, a host in another script in its ASCII form (`xn--…`), a scheme's own port left out. What can't be
+named is refused, and the answer says why: an address that isn't `http` or `https`; one with a user, a `?` or a
+`#`; a host that a policy can't name, which is an IPv6 address or a name with an underscore; a path with
+something other than letters, digits, `.`, `_`, `~` and `-` between single slashes; an address with a space, a
+`\`, a `%` or a `.`/`..` step in it, which is not read as it is typed. So is a site named after the first page
+was answered. A refused site doesn't have to stop the application: `pictures_from` only says no, and what the
+caller does with that is the caller's. Pictures from a site that isn't named don't show in the admin's pages.
 
 ### Add and edit screens
 

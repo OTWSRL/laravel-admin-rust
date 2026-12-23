@@ -1045,8 +1045,57 @@ async fn a_site_named_for_pictures_is_named_for_pictures_and_for_nothing_else(ap
     Ok(())
 }
 
+fn with_a_bucket() -> Application {
+    host(Files::default(), true)
+        .with_services(|app| {
+            let admin = app.admin();
+            // A bucket addressed by path, on a host every other owner's bucket is on too.
+            admin
+                .pictures_from("https://s3.eu-west-1.amazonaws.com/my-bucket")
+                .unwrap();
+            // A host written in another script.
+            admin.pictures_from("https://b\u{fc}cher.example/media").unwrap();
+        })
+        .create()
+}
+
+/// A bucket that is addressed by a path is named with its path: the host alone is every
+/// owner's on it, and a picture from anyone's bucket there would load in an admin page.
+#[laravel::test(app = with_a_bucket)]
+async fn a_bucket_under_a_path_is_named_with_its_path_and_not_as_its_whole_host(
+    app: Application,
+) -> laravel::Result<()> {
+    let policy = policy_of(&app).await;
+    assert!(
+        policy.contains(
+            "img-src 'self' data: https://s3.eu-west-1.amazonaws.com/my-bucket/ https://xn--bcher-kva.example/media/;"
+        ),
+        "{policy}"
+    );
+    // The host is never named without its path.
+    for bare in [
+        "amazonaws.com ",
+        "amazonaws.com;",
+        "bcher-kva.example ",
+        "bcher-kva.example;",
+    ] {
+        assert!(!policy.contains(bare), "{bare:?} in {policy}");
+    }
+    // Named again in any spelling that reads the same, it is the same source.
+    let admin = laravel::resolve::<Admin>().await?;
+    admin
+        .pictures_from("https://S3.eu-west-1.amazonaws.com/my-bucket/")
+        .unwrap();
+    // The host alone was not named, and can't be named now.
+    let late = admin.pictures_from("https://s3.eu-west-1.amazonaws.com").unwrap_err();
+    assert!(late.contains("after its first page was answered"), "{late}");
+    assert_eq!(policy_of(&app).await, policy);
+
+    Ok(())
+}
+
 #[test]
-fn only_the_address_of_a_site_is_named_in_the_policy() {
+fn only_what_a_policy_can_name_is_named_in_the_policy() {
     let admin = Admin::default();
     for site in [
         "https://cdn.example.com",
@@ -1055,6 +1104,11 @@ fn only_the_address_of_a_site_is_named_in_the_policy() {
         "http://localhost",
         "https://xn--bcher-kva.example",
         "https://a-b.example",
+        "https://cdn.example.com/",
+        "https://cdn.example.com/uploads",
+        "https://storage.googleapis.com/my-bucket",
+        "https://CDN.example.com",
+        "https://cdn.ex\u{e4}mple.com",
     ] {
         admin.pictures_from(site).unwrap_or_else(|why| panic!("{site}: {why}"));
     }
@@ -1071,35 +1125,49 @@ fn only_the_address_of_a_site_is_named_in_the_policy() {
         "https://*.example.com",
         "https:",
         "https://",
-        "https://cdn.example.com/",
-        "https://cdn.example.com/uploads",
         "https://cdn.example.com?x",
         "https://cdn.example.com#x",
         "https://user@cdn.example.com",
-        "https://cdn.example.com:",
         "https://cdn.example.com:x",
         "https://cdn.example.com:99999",
         "https://cdn.example.com:80:80",
-        "https://CDN.example.com",
-        "HTTPS://cdn.example.com",
         "https://cdn..example.com",
         "https://-cdn.example.com",
         "https://cdn.example.com.",
         "https://[::1]",
+        "https://my_bucket.example.com",
         "https://cdn.example.com 'unsafe-inline'",
         "https://cdn.example.com; script-src *",
         "https://cdn.example.com,https://evil.example",
         "https://cdn.example.com\nscript-src *",
         "https://cdn.example.com\u{a0}",
-        "https://cdn.exämple.com",
         " https://cdn.example.com",
+        "https://cdn.example.com/a; script-src *",
+        "https://cdn.example.com/a,https://evil.example",
+        "https://cdn.example.com/a b",
+        "https://cdn.example.com/a%20b",
+        "https://cdn.example.com/a/../b",
+        "https://cdn.example.com/*",
+        "https://cdn.example.com/http://evil.example",
         "'self'",
         "'unsafe-inline'",
         long.as_str(),
     ] {
         let refused = admin.pictures_from(other);
         assert!(refused.is_err(), "{other:?} was taken for a site");
+        // The refusal says which address and why, with nothing in it that isn't printed.
+        let why = refused.unwrap_err();
+        assert!(why.contains("can't name in its content security policy: "), "{why}");
+        assert!(!why.chars().any(char::is_control), "{why:?}");
     }
+    // A host a policy can't name is refused with the reason, for the caller to act on.
+    let ipv6 = admin.pictures_from("http://[::1]:9841/media-m1").unwrap_err();
+    assert!(ipv6.contains("IPv6 address"), "{ipv6}");
+    let underscore = admin.pictures_from("https://my_bucket.example.com").unwrap_err();
+    assert!(
+        underscore.contains("its host has something other than letters"),
+        "{underscore}"
+    );
 }
 
 fn misnamed() -> laravel::foundation::ApplicationBuilder {
