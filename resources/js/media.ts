@@ -303,7 +303,9 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             const proof = token();
             if (proof) sent.setRequestHeader('X-XSRF-TOKEN', proof);
             // Whether the whole file has been sent. An engine says so by the upload's end, or, where the
-            // connection is lost before it says that (Firefox), by how far the upload had come.
+            // connection is lost before it says that (Firefox), by how far the upload had come. Where an
+            // engine can't say how long the upload is, it counts as sent whole: the side on which no file is
+            // sent a second time.
             let whole = false;
             sent.upload.addEventListener('progress', (event) => {
                 if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
