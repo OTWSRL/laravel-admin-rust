@@ -159,20 +159,8 @@ impl Uploading {
                 })))
             }
         };
-        // Said with the count and with who holds the places: the ids of the signed-in users
-        // they were taken for, as the application's own sign-in knows them, so that whoever
-        // runs the site can see whose uploads keep the others waiting. Who was turned away,
-        // and what they sent, is theirs to choose, and a line that named it would be theirs
-        // to write.
         if let Some(holders) = say {
-            tracing::warn!(
-                places,
-                holders = ?holders.named,
-                others = holders.others,
-                "Admin: every place for an upload on its way is taken in this copy, and uploads are answered 429 \
-                 until one ends. `holders` are the ids of the users whose uploads hold the places, each with how \
-                 many. ADMIN_UPLOADS_AT_ONCE sets how many places there are."
-            );
+            holders.said(places);
         }
 
         taken
@@ -199,6 +187,40 @@ impl Holders {
                 .map(|(person, held)| (person.clone(), *held))
                 .collect(),
             others: each.len().saturating_sub(NAMED),
+        }
+    }
+
+    /// Says in the log that every one of a copy's `places` is taken, and who holds them: the
+    /// ids of the signed-in users they were taken for, as the application's own sign-in knows
+    /// them, so that whoever runs the site can see whose uploads keep the others waiting.
+    ///
+    /// Who was turned away, and what they sent, is theirs to choose, and a line that named it
+    /// would be theirs to write. The framework's log puts in front of each line the request it
+    /// is written in, with its id, method, path and route, and the spans it is written in. So
+    /// this line is written apart from the request that was turned away, on a thread that is
+    /// in no request and no span and is over when the line is. That is one short-lived thread
+    /// for a line, and the line is written once a minute at most ([`SAID_EVERY`]).
+    fn said(&self, places: usize) {
+        let write = || {
+            tracing::warn!(
+                places,
+                holders = ?self.named,
+                others = self.others,
+                "Admin: every place for an upload on its way is taken in this copy, and uploads are answered 429 \
+                 until one ends. `holders` are the ids of the users whose uploads hold the places, each with how \
+                 many. ADMIN_UPLOADS_AT_ONCE sets how many places there are."
+            );
+        };
+        // The log this thread writes to is the one the line goes to.
+        let log = tracing::dispatcher::get_default(Clone::clone);
+        let apart = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || tracing::dispatcher::with_default(&log, write))
+                .is_ok()
+        });
+        // A machine that has no thread to give still says it, where it is.
+        if !apart {
+            write();
         }
     }
 }

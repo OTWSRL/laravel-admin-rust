@@ -238,10 +238,17 @@ impl Access {
     /// It is a look, and it holds nothing: the user's row is read and not locked. A lock on it,
     /// held to the end of a caller's transaction, would be held for as long as the slowest
     /// thing that transaction does, a file's write to a store included, and every other
-    /// request of that person would wait for it with a database connection of its own. So ask
-    /// as late as you can, behind the rows you change and after anything slow, and know that
-    /// a change made to the person after this look is seen by their next request, not by this
-    /// one.
+    /// request of that person would wait for it with a database connection of its own. So
+    /// whatever follows the look is done for the person as they were at the look: a change
+    /// made to them after it is seen by their next request, not by this one. Where the look
+    /// stands decides how long that is. Ask after anything slow and right before the change
+    /// is kept, not before a file's write: the slow part, then this look, then the change.
+    ///
+    /// Inside a transaction, what the look can see of a change made meanwhile is the
+    /// database's to say. On MySQL and MariaDB, as they come, a transaction goes on reading
+    /// what it first read, so a look that is not the transaction's first read sees the person
+    /// as they were at that first read. There, do the slow part before the transaction begins
+    /// and make this look its first read.
     ///
     /// Whether the session is still stored is asked for the framework's `database` and `file`
     /// session drivers, by reading where the framework's settings say that driver keeps a

@@ -57,10 +57,9 @@ spatie-laravel-permission = "=0.1.7"
 # Compares a token with the session's own without saying where they first differ, as the
 # framework's own check does, with the same crate.
 subtle = "2"
-# The framework's own runtime, named here for two things: counting the changes that are on
-# their way, so that only a few can be waiting at once, and a time limit on letting a refused
-# upload's body go by.
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+# The framework's own runtime, named here for one thing: counting the changes that are on
+# their way, so that only a few can be waiting at once.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
 # Reads the address of a site that pictures come from, as a browser reads it.
 url = "2"

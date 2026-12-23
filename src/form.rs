@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Limited};
+use http_body_util::Limited;
 use laravel::http::middleware::LimitUploads;
 use laravel::http::{HeaderMap, Middleware, Next, UploadedFile, header};
 use laravel::inertia::{self, props};
@@ -721,10 +721,6 @@ const BUSY: &str = "Too many uploads are on their way at the moment. Wait a mome
 /// an upload's body arrives inside that time.
 pub(crate) const UPLOAD_TIME: Duration = Duration::from_secs(5 * 60);
 
-/// How long a page of the application's own that takes files is given to let a refused form go
-/// by: the time the framework gives a page's handler unless its route says otherwise.
-const PAGE_TIME: Duration = Duration::from_secs(30);
-
 /// What an address that takes files asks at its door, in front of the handler and so in front
 /// of the body: the admin's own address for uploads ([`MayUpload`]) and a page of the
 /// application's own made with [`takes_files`] ([`TakesFiles`]) ask it through the one function
@@ -736,8 +732,6 @@ struct Door<'a> {
     room: Option<usize>,
     /// A screen that asks for the password again, with the address of its form.
     confirms: Option<(&'a dyn AnyResource, String)>,
-    /// How long a refused form is given to go by.
-    time: Duration,
 }
 
 impl Door<'_> {
@@ -750,10 +744,11 @@ impl Door<'_> {
     /// for, and whether there is a place among the uploads on their way. Only then is the body
     /// handed on, held to this door's own room.
     ///
-    /// A guest, a person without the capability and a length declared too long are answered at
-    /// once, with none of the body asked for. The two refusals a page acts on, the password and
-    /// the place, are for someone who may add here, and are answered once the body has gone by
-    /// ([`gone_by`]): a browser that is still sending does not read an answer.
+    /// Every refusal is answered at once, with none of the body asked for, and nothing waits
+    /// for a body that is not taken: what waits has to be counted, and a refusal that waited
+    /// was the one thing here that no count held. A browser that is still sending may not show
+    /// an answer given this early, and reports a lost connection in its place. That is the
+    /// page's to deal with, and it does: it sends the file again.
     async fn open(self, request: Request, next: Next) -> laravel::Result<Response> {
         let access = authorize(&request, self.capability).await?;
         let Some(room) = self.room else {
@@ -773,7 +768,7 @@ impl Door<'_> {
         if let Some((resource, form)) = &self.confirms
             && confirm::needed(*resource, &request, form)?.is_some()
         {
-            return Ok(gone_by(request, room, self.time, refused(403, UNCONFIRMED)).await);
+            return Ok(refused(403, UNCONFIRMED));
         }
         // Counted at the door: a place among the uploads on their way is taken before any of
         // the body is kept, and whoever finds none is told to come back. The place is held here
@@ -782,9 +777,7 @@ impl Door<'_> {
         let places = settings().uploads_at_once().unwrap_or(1);
         let admin = laravel::resolve::<Admin>().await?;
         let Some(place) = admin.uploading().take(access.user_id(), places) else {
-            let busy = refused(429, BUSY).with_header(header::RETRY_AFTER, "1");
-
-            return Ok(gone_by(request, room, self.time, busy).await);
+            return Ok(refused(429, BUSY).with_header(header::RETRY_AFTER, "1"));
         };
         let mut request = no_further_than(request, room);
         request.extensions_mut().insert(place.clone());
@@ -792,51 +785,6 @@ impl Door<'_> {
         drop(place);
 
         Ok(response)
-    }
-}
-
-/// Lets a refused upload's body go by, and then answers `answer`.
-///
-/// A browser that is sending a file reads no answer until the file is sent, and when the
-/// connection is closed under it, it reports a lost connection, or nothing at all, and not the
-/// answer. So a refusal that the page is to show or act on waits for the body: each piece is
-/// asked for and dropped. Nothing of it is kept, in memory or on disk, and the request holds
-/// no place meanwhile.
-///
-/// It is let go by no further than `room`, which is what the address would have read of it:
-/// a body longer than that is told so instead, with the rest unread. A piece is waited for as
-/// long as the framework waits for a piece of any body (`SERVER_BODY_TIMEOUT`), and the whole
-/// body for `time`; after either, the answer is given with the rest unread.
-async fn gone_by(request: Request, room: usize, time: Duration, answer: Response) -> Response {
-    let piece = *laravel::config().server.body_timeout;
-    let mut body = request.into_http().into_body();
-    let mut left = room;
-    let pieces = async {
-        loop {
-            let next = body.frame();
-            let frame = if piece.is_zero() {
-                next.await
-            } else {
-                match tokio::time::timeout(piece, next).await {
-                    Ok(frame) => frame,
-                    Err(_) => return None,
-                }
-            };
-            // The end, or a body that can't be read on: the sender has gone.
-            let Some(Ok(frame)) = frame else {
-                return None;
-            };
-            let arrived = frame.data_ref().map_or(0, |data| data.len());
-            if arrived > left {
-                return Some(refused(413, TOO_LARGE));
-            }
-            left -= arrived;
-        }
-    };
-
-    match tokio::time::timeout(time, pieces).await {
-        Ok(Some(too_large)) => too_large,
-        _ => answer,
     }
 }
 
@@ -867,7 +815,6 @@ impl Middleware for MayUpload {
             capability: resource.capability(Action::Create),
             room: resource.uploads().map(|uploads| Largest::room_for(uploads.max_bytes)),
             confirms: Some((&*resource, settings().url(&format!("{slug}/new")))),
-            time: UPLOAD_TIME,
         };
 
         door.open(request, next).await
@@ -887,7 +834,6 @@ impl Middleware for TakesFiles {
             capability: &self.capability,
             room: Some(self.room),
             confirms: None,
-            time: PAGE_TIME,
         };
 
         door.open(request, next).await
@@ -913,9 +859,8 @@ impl Middleware for TakesFiles {
 ///   request proves where it comes from. Everyone else is refused with none of it written;
 /// - a form on its way takes a place among the uploads on their way, the same count as at a
 ///   resource's upload address: two for one person, `ADMIN_UPLOADS_AT_ONCE` for a copy. One
-///   that finds no place is answered `429` with `Retry-After: 1`, once its body has gone by or
-///   after thirty seconds of it. The handler finds the place with
-///   [`UploadPlace::of`](crate::UploadPlace::of).
+///   that finds no place is answered `429` with `Retry-After: 1` at once, with none of it
+///   read. The handler finds the place with [`UploadPlace::of`](crate::UploadPlace::of).
 ///
 /// What the handler still does itself: by the time it runs the body has arrived, which took
 /// as long as its sender made it take, so it asks who is sending once more, of the person as

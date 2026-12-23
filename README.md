@@ -588,7 +588,7 @@ address has in front of it. A form sent there is read for a signed-in person who
 a field alone is refused), and up to the limit. Everyone else is refused with none of it written. A form on its
 way holds one of the places a copy has for uploads on their way, from the same count as a resource's upload
 address: two for one person and `ADMIN_UPLOADS_AT_ONCE` for a copy, and one that finds no place is answered `429`
-with `Retry-After: 1`. The framework reads a request's body, a form's files included, before a handler is called,
+with `Retry-After: 1` at once, with none of it read. The framework reads a request's body, a form's files included, before a handler is called,
 so the handler asks who is sending once more, as above, before it does anything with the file. A route that
 only names a limit (`LimitUploads`) was not made to take files, and takes none.
 
@@ -782,7 +782,13 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 - **Who this refuses.** Up to 0.1 a form sent as `multipart/form-data` to an address under the admin's path was
   read like any other. Now it is refused there with or without a file in it, whoever sends it, since the refusal is
   made before any of the form is read. A page of the application's own that posts such a form without files
-  sends it urlencoded or as JSON instead, or is made with `takes_files`.
+  sends it urlencoded or as JSON instead, and one that takes files is made with `takes_files`. The refusal is
+  given from the headers, while a form's file may still be on its way, and the connection is closed. So a
+  browser that is sending a file of a megabyte or more may show a lost connection and not the `415` or its
+  words (Firefox: a connection that was reset; Safari's engine: that it is offline, or nothing), and over 2 MB
+  Chromium shows the framework's own `413` in its place. The same holds for an upload refused because its
+  sender's role or session ended meanwhile: where only a lost connection reaches the admin's page, it sends the
+  file again as told below, and then says that the connection was lost or the site had no place.
 - **At an address made for files, a form proves where it comes from, in a header**: `Sec-Fetch-Site: same-origin`,
   which a browser sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the
   token's cookie in `X-XSRF-TOKEN`, which the admin's own page sends. A header that is there and isn't the
@@ -814,40 +820,76 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   upload that was on its way when its session was ended is still taken. What is asked is whether the session the
   request came in on is still stored, not whether it is still signed in as this person: the admin's sign-out and
   the framework's take the session away, and an application whose own sign-out keeps the session and forgets
-  the user in it ends the session there as well, or is not noticed here. Your own `upload`, like an `update` or
-  a `bulk` that waits for a lock or works inside a transaction, asks once more there with the same call, behind
-  the rows it holds: `Access::of(request)` is the person as the request arrived, and the admin's second look was
-  for the moment it was made. The look holds nothing, by design: a lock on the person's row, kept to the end of a
-  transaction that also writes a file to a store, made everyone else's requests wait for that write. So what is
-  done after the look, a file's write of some seconds for one, is done for the person as they were at the look.
+  the user in it ends the session there as well, or is not noticed here.
+- **Where your own code asks again.** `Access::of(request)` is the person as the request arrived, and the
+  admin's second look was for the moment it was made. Your own `upload`, like an `update` or a `bulk` that waits
+  for a lock or does something slow, asks once more with the same call. The look holds nothing, by design: a
+  lock on the person's row, kept to the end of a transaction that also writes a file to a store, made that
+  person's other requests wait for the write. So whatever follows the look is done for the person as they were
+  at the look, and where you ask decides how long that is. Ask after anything slow and right before the change
+  is kept, not before a file's write:
+
+  ```rust
+  let stored = store.put(file).await?;                   // 1. the slow part: nothing is decided yet
+  let Some(arrived) = Access::of(request) else {
+      laravel::abort!(403);
+  };
+  if !arrived.now::<User>().await?.can("add_files").await? {   // 2. who is sending, as they are now
+      store.delete(&stored).await?;
+      laravel::abort!(403);
+  }
+  records.insert(&stored).await?;                        // 3. the change, right behind the look
+  ```
+
+  What is left is the time between the look and the change: someone whose right ends in that moment still has
+  this one change kept. Inside a transaction, what the look can see of a change made meanwhile is the
+  database's to say. On MySQL and MariaDB, as they come, a transaction goes on reading what it first read, so a
+  look that is not the transaction's first read sees the person as they were at that first read, however late
+  it is asked: there, do the slow part before the transaction begins and make the look its first read.
 - **A second limit stands behind the refusal.** Every route under the admin's path that was not made for files
   also names 64 kB as the most the framework reads of a form with files, where the framework takes 16 MB unless
   a route says otherwise. With the refusal in front, no such form gets as far as a reader there.
 - **A screen that asks for the password again** (`confirms_password`) asks at both doors: its upload screen sends
-  someone who typed it more than fifteen minutes ago to type it, and its upload address answers them `403` with
-  nothing of the upload kept, and again once the body has arrived when the time ran out meanwhile.
+  someone who typed it more than fifteen minutes ago to type it, and its upload address answers them `403` at
+  once with none of the upload read, and again once the body has arrived when the time ran out meanwhile.
 - **Uploads on their way are counted at the door.** An upload holds its file in the copy's temporary folder for
   as long as its body takes to arrive, so a copy lets only so many be on their way at once: two for one person,
   and `ADMIN_UPLOADS_AT_ONCE` (4 unless set) for everyone together. A place is taken once the person is known to
   be allowed there and before anything of the body is kept, and is given back when the request is over:
   taken, refused, given up by its sender or out of time. An upload that finds no place is answered `429` with
-  `Retry-After: 1`, in the upload's own JSON. A page sends one file at a time, so one page holds one of a
-  person's two places. The count is each copy's own, as the temporary folder is.
-- **A refusal the page acts on is answered once the upload's body has gone by.** A browser that is sending a
-  file reads no answer until the file is sent, and when the connection is closed under it, it reports a lost
-  connection, or nothing at all, and not the answer. So for someone who may add to the resource, an upload that
-  finds no place, and one at a screen whose password was typed too long ago, is let go by first: the copy asks
-  for the body piece by piece and drops each piece. None of it is kept, in memory or in the temporary folder,
-  and it holds no place meanwhile. It is let go by no further than the resource would have read it and for no
-  longer than an upload is given (five minutes), and a piece is waited for as long as the framework waits for a
-  piece of any body. The admin's page then sends a file that found no place again by itself, five more times
-  over half a minute, and after that says so. A guest, a person without the capability and an upload that
-  declares more than the resource takes are answered at once, with none of the body asked for. Such an answer
-  can still come while a file is being sent, to someone who was signed out meanwhile. Chromium hands it to the
-  page, Firefox reports a lost connection, and Safari's engine often never ends the request. The page says what
-  it was told: "You are signed out", or that the connection was lost, and it ends a request that has not ended
-  three seconds after a refusal arrived, so the line and the files behind it don't wait on it. Measured on the
-  example site, a hundred uploads of 3 MB let go by at once took about 0.3 MB of memory each while they went by.
+  `Retry-After: 1`, in the upload's own JSON, at once. A page sends one file at a time, so one page holds one
+  of a person's two places. The count is each copy's own, as the temporary folder is.
+- **A refused upload is answered at once, and nothing waits.** Whatever refuses an upload at its door is said
+  from the request's headers and the session, with none of the body asked for, and the connection is closed: a
+  guest, a person without the capability, a length declared over what the resource takes, a password typed too
+  long ago, and no place. A copy waits for the body of an upload it takes, which has a place, and for no other.
+  (For one round an upload that found no place was read to its end before it was answered. Nothing counted the
+  uploads that were being read that way, and one person's filled a copy's memory.) Measured on the example
+  site: one person who held her two places opened 3,000 more uploads, each declaring 3.9 MB and sending 1 MB;
+  each was answered `429`, the copy's memory grew by 3 MB in all, its temporary folder held her two files and
+  nothing else, and it had two connections open, hers that had places.
+- **What a person sees when no place is free.** An answer given this early comes while the browser is still
+  sending the file, and browsers differ in what they do with it. So the admin's page deals with it: it notes a
+  refusal's status as it arrives, ends a request that has not ended three seconds later, and sends a file again
+  by itself, five more times over half a minute, when it was told that there is no place (`429`), when its
+  connection was lost while the file was still being sent, or when a proxy answered `502`, which is a proxy's
+  word for a copy that hung up on it. Run with every place taken and a file of 3 MB, straight at the
+  application: Chromium hands the `429` to the page; Firefox reports a connection that was reset and no
+  answer; Safari's engine hands the `429` on and at times never ends the request. In all three the line keeps
+  its bar, the file is taken once a place is free, and after the sixth try the line says "Too many uploads are
+  on their way. Try this file again in a moment." (Chromium, Safari's engine) or "The connection was lost, or
+  the site had no place for this upload. Try again." (Firefox, which was told no more than that). Behind nginx
+  1.28 with the lines of "A proxy in front", each of the three gets an answer whole: the copy's `429`, and now
+  and then the proxy's own `502` in its place, which the page takes the same way; the last line is the first
+  sentence after a `429` and the second after a `502`.
+  The page does not send a file again when its connection was lost after the whole file had been sent, or when
+  the answer is `503` or `504`. Such a file may have been taken: the answer to a file that was stored can be
+  lost on the way, a proxy answers `504` for a copy that is still at work, and `503` is also the admin's own
+  answer when an upload's handler runs out of its five minutes, somewhere in its work. The line then says "The
+  connection was lost after this file was sent. Look whether it is there before you send it again.", or that
+  the file could not be uploaded. Someone who was signed out, or whose role was taken away, while a file was on
+  its way is told so where the browser hands the answer on ("You are signed out", "Sorry, you are not
+  allowed"); in Firefox the page knows only of a lost connection, tries again as above, and then says that.
 - **What a copy's temporary folder has to hold** is the number of places times the largest file a resource takes,
   and 64 kB each for the forms: four places and files of up to 10 MB are 40 MB. A resource that writes a file
   once more while it works on it, as a package that rewrites pictures may, adds that much again for each place,
@@ -857,9 +899,11 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 - **Two people can hold all of a copy's places** as it comes: each has two, and a copy has four. For as long as
   their uploads are on their way, everyone else's uploads to that copy are told to come back. They are people who
   may add files there. The log says when every place of a copy is taken, not more than once a minute, with the
-  count and with who holds the places and nothing of any request: `Admin: every place for an upload on its way is
-  taken in this copy`, and `holders`, the ids of the users whose uploads hold them, each with how many. Whoever
-  runs the site then knows whom to ask, or whose role to change. More places need a larger temporary folder;
+  count and with who holds the places: `Admin: every place for an upload on its way is taken in this copy`, and
+  `holders`, the ids of the users whose uploads hold them, each with how many. The line says nothing of any
+  request. It is written apart from the upload that was turned away, so it does not begin, as other lines of
+  the framework's log do, with that request's id, method, path and route. Whoever runs the site then knows
+  whom to ask, or whose role to change. More places need a larger temporary folder;
   another copy has places of its own.
 - **How long an upload may be on its way.** Two limits end one, whichever comes first. An upload has five
   minutes from its first byte to its answer, where a page has thirty seconds: that is the admin's own limit on
@@ -882,11 +926,19 @@ that much with a request to any address, the sign-in included, and a small limit
 for every connection open to it. So have the proxy keep nothing: it hands every body on as it arrives, and the
 application, which answers a form with files from its headers, decides what is read. The proxy's own limit is
 then the application's: what the framework takes of a body that is no upload (2 MB unless set), and more only at
-the address for uploads and at a page made with `takes_files`:
+the address for uploads and at a page made with `takes_files`. For a body that declares no length (a chunked
+one) the proxy has to speak HTTP/1.1 to the application: an nginx that speaks HTTP/1.0 to it, as nginx up to
+1.28 does unless told otherwise, keeps such a body whole before it hands it on, whatever the buffering line
+says. With the lines below, run on nginx 1.28.3 and on 1.29.8, the proxy kept nothing of strangers' unfinished
+bodies, declared or chunked, at the sign-in, at the upload address and at an address nothing serves; without
+the two lines for HTTP/1.1, 1.28.3 kept 64 MB of seven chunked ones, all the room it was given:
 
 ```nginx
 # Everywhere: a body is handed on as it arrives, and nothing of it is written here.
 proxy_request_buffering off;
+# With these two the line above holds for a body that declares no length as well.
+proxy_http_version 1.1;
+proxy_set_header Connection "";
 # What the application itself takes of a body that is no upload.
 client_max_body_size 2m;
 
@@ -902,8 +954,8 @@ location ~ ^/admin/[^/]+/upload$ {
 ```
 
 A page made with `takes_files` gets a `location` of its own in the same way, with its own limit. The admin
-answers an upload it will not read, from a guest or from someone who may not add, before the upload has arrived,
-and closes the connection. A front that counts such a request as a failure of the copy that answered it must be
+answers an upload it will not take, from a guest, from someone who may not add, or when there is no place for
+it, before the upload has arrived, and closes the connection. A front that counts such a request as a failure of the copy that answered it must be
 told not to: with nginx, `max_fails=0` on the copies (`server web:8000 max_fails=0;`). Otherwise anyone can take
 every copy out of use by sending uploads. These lines are the media library's example
 (`otwdesign-laravel-media`, `tests/stack/nginx.conf`), which that package's two-copy test runs as it is and
@@ -1175,14 +1227,22 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
 same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. One file of them,
-`e2e/places.spec.ts`, is about what a browser does with an answer that comes while it is sending a file, and runs
-in Firefox and WebKit too when asked: `E2E_ENGINES=all npx playwright test e2e/places.spec.ts`. It also builds the crate under another brand, and packs
-the crate as it would be published and builds it from the packed files alone.
+`e2e/places.spec.ts`, is about what a browser does with an answer that comes while it is sending a file, and the
+whole script runs it in Firefox and WebKit as well (by hand: `E2E_ENGINES=all npx playwright test
+e2e/places.spec.ts`). It also builds the crate under another brand, and packs the crate as it would be published
+and builds it from the packed files alone.
+
+What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
+three database servers running (below), port 8765 free, and the three browser engines Playwright drives,
+installed with `npx playwright install chromium firefox webkit`. It starts each engine before the long part and
+stops there, with that command, when one does not start: it never runs with an engine left out. `E2E_FIREFOX`
+names a Firefox to start when the installed build isn't the one this version of Playwright looks for.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
 format, lint, the Rust tests on SQLite, the other brand and the packed crate. Run it before a push, and the whole
 script before a release. The three servers are containers from
-`tests/databases.yml`, so Docker has to be running; the script starts them and stops them again.
+`tests/databases.yml`, so Docker has to be running, with the three started as said below: the script itself
+never starts or stops them.
 
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:
 
