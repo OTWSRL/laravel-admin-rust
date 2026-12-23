@@ -1001,8 +1001,12 @@ Who may save what follows WordPress:
   page's block, list or table. It is a run, not a proof, and it is a promise about a filtered text printed as a block:
   in a `div`, a list item or a cell. Printed inside a page's own paragraph, heading or link, a block in the text
   still ends that element, as it would in any HTML.
-- **A text that says nothing is stored as no text**, and doesn't fill a required field: spaces, empty paragraphs
-  and comments, which is what an editor leaves in an empty text. For someone who holds `unfiltered_html`, an empty
+- **A text that says nothing is stored as no text**, and doesn't fill a required field: white space, empty
+  paragraphs and comments, which is what an editor leaves in an empty text. White space is what Unicode calls
+  white space (a space, a no-break space, a line end, an em space and the rest), written as itself, as a numbered
+  reference with its `;` (`&#160;`, `&#x00A0;`) or as `&nbsp;`. That is all that is promised. A character that
+  shows nothing and isn't white space, such as a zero-width space, is text to the admin, and so is any other
+  named reference: a text made of those fills a required field and is stored. For someone who holds `unfiltered_html`, an empty
   element with something written on it is something, and is stored as written: `<div id="map"></div>` for a script
   to fill, `<a name="top"></a>` to link to.
 - `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's

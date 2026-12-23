@@ -840,19 +840,34 @@ fn end_innermost(out: &mut String, open: &mut Vec<usize>, opened: &mut [usize; H
     }
 }
 
-/// Whether `text` is spaces and nothing else, the no-break kind and its references included.
+/// Whether `text` is white space and nothing else: Unicode's white space, written as itself, as
+/// a numbered reference (`&#160;`, `&#x00A0;`: read by the filter's own [`decoded`]) or as
+/// `&nbsp;`, the one name here that is a space.
+///
+/// Nothing more is promised. A character that shows nothing and is not white space, a
+/// zero-width space or a blank braille pattern, is text; so is a named reference the filter
+/// doesn't read, which it writes out as the text it is.
 fn is_spaces(text: &str) -> bool {
     let mut rest = text;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
-        let Some(after) = ["&nbsp;", "&#160;", "&#xa0;", "&#xA0;"]
-            .iter()
-            .find_map(|space| rest.strip_prefix(space))
-        else {
-            return rest.is_empty();
+    while let Some(first) = rest.chars().next() {
+        let length = match reference(rest) {
+            Some(length) if &rest[..length] == "&nbsp;" => length,
+            Some(length) => {
+                // One reference is one character when the decoder reads it, and itself when not.
+                let read = decoded(&rest[..length]);
+                let mut characters = read.chars();
+                if !matches!((characters.next(), characters.next()), (Some(one), None) if one.is_whitespace()) {
+                    return false;
+                }
+                length
+            }
+            None if first.is_whitespace() => first.len_utf8(),
+            None => return false,
         };
-        rest = after;
+        rest = &rest[length..];
     }
+
+    true
 }
 
 /// Whether `html` says nothing: no text but spaces, and no element that shows something by

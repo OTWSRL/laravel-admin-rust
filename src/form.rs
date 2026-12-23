@@ -924,6 +924,39 @@ mod tests {
                 };
                 assert_eq!(invalid.0["body"], "Body is required.", "{empty:?}");
             }
+            // White space is nothing however it is written: as itself, whichever of Unicode's
+            // it is, or as a numbered reference to one, or as `&nbsp;`.
+            for empty in [
+                "&#0160;",
+                "&#x00a0;",
+                "<p>&#160;&#xA0;&#Xa0;</p>",
+                "\u{2003}",
+                "<p>\u{3000}\u{202f}\u{2009}</p>",
+                "&#8195; &#x2003;&#32;&#9;&#10;",
+                "<p>&nbsp;&#160;\u{a0} </p>",
+            ] {
+                let Err(invalid) = saved(empty, unfiltered) else {
+                    panic!("{empty:?} filled a required field");
+                };
+                assert_eq!(invalid.0["body"], "Body is required.", "{empty:?}");
+            }
+            // What is not white space is text, though it shows nothing: nothing is promised
+            // about such characters. So is a name the filter doesn't read as a space, and a
+            // reference to a letter.
+            for text in [
+                "&#8203;",
+                "\u{200b}",
+                "<p>&ZeroWidthSpace;</p>",
+                "\u{2060}",
+                "&#x2800;",
+                "&NonBreakingSpace;",
+                "&amp;nbsp;",
+                "&#x41;",
+                "&nbsp",
+                "&#160",
+            ] {
+                assert!(saved(text, unfiltered).is_ok(), "{text:?} was taken for nothing");
+            }
             // A line across the page is something.
             assert_eq!(saved("<hr>", unfiltered).unwrap()["body"], "<hr>");
         }
