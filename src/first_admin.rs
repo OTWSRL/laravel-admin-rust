@@ -277,13 +277,20 @@ async fn administrators<U: AdminUser>() -> laravel::Result<Option<u64>> {
 /// plain letters. Nothing is read as a pattern.
 ///
 /// The making small is spelled out for each database, because a database's own way with
-/// capitals is its locale's and its column's: under a Turkish locale PostgreSQL's small letter
-/// of `I` is the dotless one, so a match that ignores capitals there doesn't find `INFO@…` for
-/// `info@…`, and a column with a binary collation on MySQL or MariaDB tells every capital
-/// apart. PostgreSQL is told the "C" collation, whose small letters are the plain ones alone;
-/// MySQL and MariaDB are handed the column as utf8mb4 text, whatever it is stored as; SQLite's
-/// own `lower` knows the plain letters only. A database that makes more letters small than the
-/// plain ones hands back a row too many, never one too few, and the comparison here decides.
+/// capitals is its locale's, its column's and its server's: under a Turkish rule the small
+/// letter of `I` is the dotless one, so a match that ignores capitals there doesn't find
+/// `INFO@…` for `info@…`, and a column with a binary collation on MySQL or MariaDB tells every
+/// capital apart. So the rule is named in the statement, and nothing is left to a default.
+/// PostgreSQL is told the "C" collation, whose small letters are the plain ones alone. MySQL
+/// and MariaDB are handed the column as utf8mb4 text, whatever it is stored as, under
+/// `utf8mb4_bin`: naming the character set alone leaves the collation to the server's default
+/// for it, which an operator can set to a Turkish one for a whole MariaDB server
+/// (`character_set_collations`). Under `utf8mb4_bin` the small letter of every plain capital
+/// is the plain small one, and the value asked about is compared under it too, being the
+/// side that names no collation: no column's collation can clash with it. Both servers have
+/// known that collation for as long as they have known utf8mb4. SQLite's own `lower` knows
+/// the plain letters only. A database that makes more letters small than the plain ones hands
+/// back a row too many, never one too few, and the comparison here decides.
 async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> {
     // The name of a column of the application's own model, which nobody typed. It is written
     // into the statement in the database's own quotes, and only a name made of plain letters,
@@ -297,7 +304,7 @@ async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> 
     }
     let small = match db::default_connection()?.driver() {
         Driver::Postgres => format!("lower(\"{column}\"::text collate \"C\")"),
-        Driver::MySql | Driver::MariaDb => format!("lower(convert(`{column}` using utf8mb4))"),
+        Driver::MySql | Driver::MariaDb => format!("lower(convert(`{column}` using utf8mb4) collate utf8mb4_bin)"),
         Driver::Sqlite => format!("lower(\"{column}\")"),
     };
     let like: Vec<String> = db::table(U::META.table)

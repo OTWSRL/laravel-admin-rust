@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use laravel::auth::{Authenticatable, RememberToken};
-use laravel::db::{self, Builder};
+use laravel::db::{self, AssertSqlSafe, Builder};
 use laravel::hash::PasswordHash;
 use laravel::model::{self, create, model, update};
 use laravel::testing::TestResponse;
@@ -566,15 +566,64 @@ fn told_in_small_letters() -> Application {
     given("Ada Admin", "info@example.test", MARKER)
 }
 
-/// Makes the address column one whose own way with capitals would hide an address from a look
-/// that leans on it. On PostgreSQL: a Turkish collation, under which the small letter of `I` is
-/// the dotless one, so `INFO` is not `info` to a match that ignores capitals. On MySQL and
-/// MariaDB: a binary collation, under which no two capitals are alike.
+/// One way a database is set up in which its own rule for capitals hides an address from a look
+/// that leans on that rule.
+struct Way {
+    said: &'static str,
+    /// The collation the address column is given, on MySQL and MariaDB.
+    column: Option<&'static str>,
+    /// The collation the server is told to take for utf8mb4 text that names none, on MariaDB
+    /// (`character_set_collations`, which an operator sets for a whole server): a column made
+    /// afterwards has it, and so has text the look turns into utf8mb4.
+    servers: Option<&'static str>,
+}
+
+/// The ways for the database the tests run on. A Turkish rule makes the small letter of `I`
+/// the dotless one, so `INFO` is not `info` to anything that goes by it; a binary one tells
+/// every capital apart.
+fn ways_with_capitals() -> Vec<Way> {
+    let column = |said, collation| Way {
+        said,
+        column: Some(collation),
+        servers: None,
+    };
+    let servers = |said, collation| Way {
+        said,
+        column: None,
+        servers: Some(collation),
+    };
+    match database().0.as_str() {
+        "mysql" => vec![
+            column("a binary column", "utf8mb4_bin"),
+            column("a Turkish column", "utf8mb4_turkish_ci"),
+        ],
+        "mariadb" => vec![
+            column("a binary column", "utf8mb4_bin"),
+            column("a Turkish column", "utf8mb4_turkish_ci"),
+            servers("a server whose utf8mb4 is Turkish", "utf8mb4_turkish_ci"),
+            servers(
+                "a server whose utf8mb4 is Turkish by Unicode 14",
+                "utf8mb4_uca1400_turkish_ai_ci",
+            ),
+        ],
+        // On PostgreSQL the column is given a Turkish collation by [`set_up`]; SQLite has none
+        // to give.
+        _ => vec![Way {
+            said: "a Turkish column, where the database has one",
+            column: None,
+            servers: None,
+        }],
+    }
+}
+
+/// Sets the database up in that way, and makes sure the way is what it is said to be: a test
+/// on a column that folds as the plain letters do would pass whatever the look did.
 ///
-/// MySQL and MariaDB end a transaction at a change to a table, the tests' own among them, but
-/// not at a temporary table, which stands in front of the table of its name for the one
-/// connection a test runs on, and goes with it.
-async fn the_column_tells_capitals_apart() -> laravel::Result<()> {
+/// On PostgreSQL the column is given a Turkish collation. MySQL and MariaDB end a transaction
+/// at a change to a table, the tests' own among them, but not at a temporary table, which
+/// stands in front of the table of its name for the one connection a test runs on, and goes
+/// with it.
+async fn set_up(way: &Way) -> laravel::Result<()> {
     let connection = db::default_connection()?;
     match database().0.as_str() {
         "postgres" => {
@@ -589,20 +638,43 @@ async fn the_column_tells_capitals_apart() -> laravel::Result<()> {
             assert_eq!(small.as_deref(), Some("\u{131}nfo"), "the Turkish small letter of I");
         }
         "mysql" | "mariadb" => {
+            if let Some(collation) = way.servers {
+                connection
+                    .query(AssertSqlSafe(format!(
+                        "set session character_set_collations = 'utf8mb4={collation}'"
+                    )))
+                    .statement()
+                    .await?;
+                let small: Option<String> = connection
+                    .query("select lower(convert('INFO' using utf8mb4))")
+                    .scalar()
+                    .await?;
+                assert_eq!(
+                    small.as_deref(),
+                    Some("\u{131}nfo"),
+                    "{collation}: text turned into utf8mb4 folds the Turkish way on this server now"
+                );
+            }
+            let collate = way
+                .column
+                .map(|collation| format!("collate {collation}"))
+                .unwrap_or_default();
             connection
-                .query(
+                .query(AssertSqlSafe(format!(
                     "create temporary table accounts (id bigint unsigned not null auto_increment primary key, \
-                     name varchar(255) not null, email varchar(255) collate utf8mb4_bin not null, \
+                     name varchar(255) not null, email varchar(255) character set utf8mb4 {collate} not null, \
                      password varchar(255) not null, remember_token varchar(100) null, \
-                     staff tinyint(1) not null default 0, created_at timestamp null, updated_at timestamp null)",
-                )
+                     staff tinyint(1) not null default 0, created_at timestamp null, updated_at timestamp null)"
+                )))
                 .statement()
                 .await?;
-            let alike: Option<i64> = connection
-                .query("select 'A' collate utf8mb4_bin = 'a'")
-                .scalar()
-                .await?;
-            assert_eq!(alike, Some(0), "a binary collation tells capitals apart");
+            if way.column.is_some_and(|collation| collation.ends_with("_bin")) {
+                let alike: Option<i64> = connection
+                    .query("select 'A' collate utf8mb4_bin = 'a'")
+                    .scalar()
+                    .await?;
+                assert_eq!(alike, Some(0), "a binary collation tells capitals apart");
+            }
         }
         _ => {}
     }
@@ -610,61 +682,112 @@ async fn the_column_tells_capitals_apart() -> laravel::Result<()> {
     Ok(())
 }
 
+/// What the address column makes of capitals, once a row is in it: read off the column, so
+/// that a way that didn't take is seen.
+async fn the_column_is_set_up(way: &Way) -> laravel::Result<()> {
+    if !matches!(database().0.as_str(), "mysql" | "mariadb") {
+        return Ok(());
+    }
+    let connection = db::default_connection()?;
+    let collation: Option<String> = connection
+        .query("select collation(email) from accounts limit 1")
+        .scalar()
+        .await?;
+    let meant = way.column.or(way.servers);
+    assert_eq!(collation.as_deref(), meant, "{}: the column's collation", way.said);
+    let stored: Option<String> = connection.query("select email from accounts limit 1").scalar().await?;
+    if meant.is_some_and(|meant| meant.contains("turkish")) && stored.is_some_and(|stored| stored.starts_with('I')) {
+        let found: Option<i64> = connection
+            .query("select count(*) from accounts where lower(email) = 'info@example.test'")
+            .scalar()
+            .await?;
+        assert_eq!(
+            found,
+            Some(0),
+            "{}: a look that leans on the column's rule doesn't find an address stored with a capital I",
+            way.said
+        );
+    }
+
+    Ok(())
+}
+
+/// Puts back what [`set_up`] changed for the connection, which other tests go on using.
+async fn put_back(way: &Way) -> laravel::Result<()> {
+    if !matches!(database().0.as_str(), "mysql" | "mariadb") {
+        return Ok(());
+    }
+    let connection = db::default_connection()?;
+    connection.query("drop temporary table accounts").statement().await?;
+    if way.servers.is_some() {
+        connection
+            .query("set session character_set_collations = default")
+            .statement()
+            .await?;
+    }
+
+    Ok(())
+}
+
 /// The look for a taken address is the command's own, letter for letter but for the capitals of
-/// plain letters: it leans on no rule of the database's for capitals. Where the database's rule
-/// would hide `INFO@…` from `info@…` (a Turkish locale), or tells every capital apart (a binary
-/// collation), the address is still someone's. Each stored spelling below is refused; the
-/// control at the end is a stored address that is another one, and the administrator is made.
+/// plain letters: it leans on no rule of the database's for capitals, the column's or the
+/// server's. Where the database's rule would hide `INFO@…` from `info@…` (a Turkish one), or
+/// tells every capital apart (a binary one), the address is still someone's. Each stored
+/// spelling below is refused; the control at the end is a stored address that is another one,
+/// and the administrator is made.
 #[laravel::test(app = told_in_small_letters)]
 async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: Application) -> laravel::Result<()> {
     otwdesign_admin::install().await?;
-    the_column_tells_capitals_apart().await?;
-    for stored in ["INFO@EXAMPLE.TEST", "Info@Example.Test", "info@example.test"] {
-        Account::query().delete().await?;
-        laravel::model::create!(Account {
-            name: "Someone",
-            email: stored,
-            password: PASSWORD,
-            staff: false,
-        })
-        .await?;
-
-        let ran = app.command("admin:first-admin").await;
-        let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
-        assert!(
-            said.contains("already exists. Nothing was changed."),
-            "{stored}: {said}"
-        );
-        ran.assert_exit_code(1);
-        assert_eq!(accounts().await, 1, "{stored}");
-        assert_eq!(rows("model_has_roles").await, 0, "{stored}");
-    }
-
-    // The control: an address with a letter that is no plain one is another address, whatever a
-    // database's folding makes of it (the dotted capital I, and the Kelvin sign for a k).
-    Account::query().delete().await?;
-    for other in ["\u{130}NFO@EXAMPLE.TEST", "info@example.test.u\u{212a}"] {
-        laravel::model::create!(Account {
-            name: "Other",
-            email: other,
-            password: PASSWORD,
-            staff: false,
-        })
-        .await?;
-    }
-    app.command("admin:first-admin").await.assert_successful();
-    assert_eq!(
-        Account::query()
-            .filter(Account::email.eq("info@example.test"))
-            .count()
-            .await?,
-        1
-    );
-    if matches!(database().0.as_str(), "mysql" | "mariadb") {
-        db::default_connection()?
-            .query("drop temporary table accounts")
-            .statement()
+    for way in ways_with_capitals() {
+        let said_of = way.said;
+        set_up(&way).await?;
+        for stored in ["INFO@EXAMPLE.TEST", "Info@Example.Test", "info@example.test"] {
+            Account::query().delete().await?;
+            laravel::model::create!(Account {
+                name: "Someone",
+                email: stored,
+                password: PASSWORD,
+                staff: false,
+            })
             .await?;
+            the_column_is_set_up(&way).await?;
+
+            let ran = app.command("admin:first-admin").await;
+            let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+            assert!(
+                said.contains("already exists. Nothing was changed."),
+                "{said_of}, {stored}: {said}"
+            );
+            ran.assert_exit_code(1);
+            assert_eq!(accounts().await, 1, "{said_of}, {stored}");
+            assert_eq!(rows("model_has_roles").await, 0, "{said_of}, {stored}");
+        }
+
+        // The control: an address with a letter that is no plain one is another address, whatever
+        // a database's folding makes of it (the dotted capital I, and the Kelvin sign for a k).
+        Account::query().delete().await?;
+        for other in ["\u{130}NFO@EXAMPLE.TEST", "info@example.test.u\u{212a}"] {
+            laravel::model::create!(Account {
+                name: "Other",
+                email: other,
+                password: PASSWORD,
+                staff: false,
+            })
+            .await?;
+        }
+        app.command("admin:first-admin").await.assert_successful();
+        // Counted here, letter for letter: a Turkish column that ignores capitals reads the
+        // dotted capital I as the capital of `i`, and would count that row as well.
+        let stored: Vec<String> = db::table("accounts").pluck("email").await?;
+        assert_eq!(
+            stored.iter().filter(|stored| *stored == "info@example.test").count(),
+            1,
+            "{said_of}: {stored:?}"
+        );
+        assert_eq!(stored.len(), 3, "{said_of}: {stored:?}");
+        // The next way begins with no administrator, as this one did.
+        db::table("model_has_roles").delete().await?;
+        put_back(&way).await?;
     }
 
     Ok(())

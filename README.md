@@ -194,8 +194,9 @@ so, whatever it is given, and of several runs at the same moment one makes the a
 outcomes exit with 0, so that the command can stay in a deploy; what it prints tells them apart: "The
 administrator was created" or "There is already an administrator". It changes no user who is already there:
 where the address is taken, in whatever capitals of the plain letters the users table has it, it stops, with 1 (the
-look is the command's own and leans on no rule of the database's for capitals: a Turkish locale and a binary column
-find the same user). It stops the same way
+look is the command's own and leans on no rule of the database's for capitals, a column's or a server's: it names
+the rule it folds by in its statement, so a Turkish locale, a Turkish or a binary column, and a MariaDB server
+whose default collation for utf8mb4 is set to a Turkish one all find the same user). It stops the same way
 where `admin:install` has not been run, or stopped on roles of the application's own. And what it makes has to
 be a way in: the new user is read back through the application's `admin_users()` and asked whether they manage
 users and roles, and where the answer is no (an `admin_users()` that leaves out the user `admin_create` makes,
@@ -1430,9 +1431,11 @@ several runs at the same moment one makes the administrator is held on PostgreSQ
 `runs_at_the_same_moment_make_one_administrator` (`site/tests/first_admin.rs`, the real program eight at once), which
 the whole script runs on each server; the quick part holds only that the command sends the lock's statement, in its
 place (`the_command_takes_the_lock_that_changes_to_users_and_roles_take`, `tests/first_admin.rs`). That a taken
-address is found whatever a column's collation is held by
+address is found whatever the database's way with capitals is held by
 `a_taken_address_is_found_whatever_the_databases_way_with_capitals` on the three servers, where there is a collation
-to set; on SQLite the same test only runs the statement.
+to set: a Turkish column on each, under which a look that leaned on the column's own small letters finds nothing;
+a binary column on MySQL and MariaDB; and on MariaDB a Turkish default for utf8mb4, set for the test's connection
+(`character_set_collations`). On SQLite the same test only runs the statement.
 
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:
 
