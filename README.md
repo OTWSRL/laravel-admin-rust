@@ -793,6 +793,24 @@ Who may save what follows WordPress:
   editor to anyone whose HTML is filtered.
 - `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's
   `DISALLOW_UNFILTERED_HTML` does. What is already stored stays as it is.
+- **The admin asks who may save any HTML when a form arrives**, of what the request carries, and hands the
+  resource a finished text. A resource that reads the person again inside its change, once it holds its rows,
+  because a role may have been taken from them while the change waited, asks this again too.
+  `Access::writes_any_html()` is that one question, the capability and the setting together. Where it was yes
+  when the request arrived and is no now, the text came through on a right the person no longer holds, and the
+  change is one to refuse, like a change by someone who has lost the screen's own capability:
+
+  ```rust
+  let Some(arrived) = Access::of(request) else {
+      laravel::abort!(403);
+  };
+  let was = arrived.writes_any_html().await?;
+  // Inside the transaction, once the rows are held and the user is read again:
+  let now = Access::for_user(&user).await?;
+  if was && !now.writes_any_html().await? {
+      laravel::abort!(403);
+  }
+  ```
 - An application installed before this capability existed gets it at its next `admin:install`. Until then nobody
   holds it and everyone's HTML is filtered. A role made to hold everything the Administrator role holds needs it
   too, to go on managing users and roles.

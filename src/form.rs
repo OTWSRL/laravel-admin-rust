@@ -15,7 +15,6 @@ use serde::Serialize;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
-use crate::capability::UNFILTERED_HTML;
 use crate::confirm;
 use crate::html::{blank, filter_html};
 use crate::http::{NOTICE, local, settings};
@@ -332,16 +331,16 @@ fn editor_for(fields: &[Field]) -> Option<String> {
         .then(|| local(&laravel::url::vendor_asset("admin", "editor.js")).to_owned())
 }
 
-/// Whether the person asking may save any HTML they write into a formatted text: they hold
-/// `unfiltered_html`, and the application hasn't switched that off for everyone. Asked only for
-/// a form that has such a field, and answered from what the request already knows of them.
+/// Whether the person asking may save any HTML they write into a formatted text
+/// ([`Access::writes_any_html`], the one place that says). Asked only for a form that has such
+/// a field, and answered from what the request already knows of them.
 async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool> {
-    if !fields.iter().any(|field| field.kind == FieldKind::RichText) || !settings().unfiltered_html {
+    if !fields.iter().any(|field| field.kind == FieldKind::RichText) {
         return Ok(false);
     }
 
     match Access::of(request) {
-        Some(access) => access.can(UNFILTERED_HTML).await,
+        Some(access) => access.writes_any_html().await,
         None => Ok(false),
     }
 }

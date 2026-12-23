@@ -15,7 +15,7 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
-use crate::capability::ADMINISTRATOR;
+use crate::capability::{ADMINISTRATOR, UNFILTERED_HTML};
 use crate::roles::{self, Known};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -246,6 +246,35 @@ impl Access {
             .insert(capability.to_owned(), allowed);
 
         Ok(allowed)
+    }
+
+    /// Whether the user may save any HTML they write into a formatted text, as they wrote it:
+    /// they hold `unfiltered_html`, and the application hasn't switched that off for everyone
+    /// with `ADMIN_UNFILTERED_HTML`. Everyone else's is filtered.
+    ///
+    /// The admin asks this when a form arrives, of what the request carries, and hands the
+    /// resource a finished text. A resource that reads the person again inside its change,
+    /// behind the rows it holds, asks this again of what it read there: where it was yes when
+    /// the request arrived and is no now, the text came through on a right the person no longer
+    /// holds, and the change is one to refuse.
+    ///
+    /// ```ignore
+    /// let Some(arrived) = Access::of(request) else {
+    ///     laravel::abort!(403);
+    /// };
+    /// let was = arrived.writes_any_html().await?;
+    /// // Inside the transaction, once the rows are held and the user is read again:
+    /// let now = Access::for_user(&user).await?;
+    /// if was && !now.writes_any_html().await? {
+    ///     laravel::abort!(403);
+    /// }
+    /// ```
+    pub async fn writes_any_html(&self) -> laravel::Result<bool> {
+        if !crate::http::settings().unfiltered_html {
+            return Ok(false);
+        }
+
+        self.can(UNFILTERED_HTML).await
     }
 
     /// Whether the user holds every one of `capabilities`.

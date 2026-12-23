@@ -25,6 +25,9 @@ struct Notes {
     asked: Arc<Mutex<Vec<ListQuery>>>,
     /// How often the admin asked what there is to filter by.
     offered: Arc<Mutex<usize>>,
+    /// A role that loses `unfiltered_html` while a save of a note waits for its rows, when one
+    /// is named: the save then reads the person again, as a resource over a database does.
+    taken_meanwhile: Arc<Mutex<Option<String>>>,
 }
 
 impl Notes {
@@ -155,6 +158,28 @@ impl Resource for Notes {
         let Some(index) = self.theirs(request, id)? else {
             return Ok(None);
         };
+        let taken = self.taken_meanwhile.lock().unwrap().clone();
+        if let Some(role) = taken {
+            // What the README tells a resource that reads the person again inside its change.
+            let Some(arrived) = Access::of(request) else {
+                laravel::abort!(403);
+            };
+            let was = arrived.writes_any_html().await?;
+            let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+            let role = registrar.find_role(role.as_str(), "web", None).await?;
+            registrar
+                .role(&role)
+                .await?
+                .revoke_permission_to("unfiltered_html")
+                .await?;
+            let Some(user) = Account::query().find(arrived.user_id().parse::<i64>()?).await? else {
+                laravel::abort!(403);
+            };
+            let now = Access::for_user(&user).await?;
+            if was && !now.writes_any_html().await? {
+                laravel::abort!(403);
+            }
+        }
         self.notes.lock().unwrap()[index].1 = values.clone();
 
         Ok(Some(Ok(())))
@@ -590,6 +615,63 @@ async fn what_a_formatted_text_keeps_goes_by_who_saves_it() -> laravel::Result<(
         assert_eq!(notes.notes.lock().unwrap()[0].1["body"], FILTERED);
         let page = inertia(&app, &adas, "/admin/notes/new").await;
         assert_eq!(page["props"]["unfiltered"], false);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Who may save any HTML is one question, asked in one place, and a resource can ask it again
+/// when it reads the person again: of the Editor it is yes, and no once the capability has
+/// been taken or the application has switched unfiltered HTML off.
+#[laravel::test]
+async fn a_resource_can_ask_again_who_writes_any_html() -> laravel::Result<()> {
+    const WRITTEN: &str = "<p>a</p><script>steal()</script>";
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let bob = account_as("Bob", "editor").await?;
+        let amy = account_as("Amy", "author").await?;
+        // The public answer is the one the form gives the page.
+        for (user, name, writes) in [(&ada, "Ada", true), (&bob, "Bob", true), (&amy, "Amy", false)] {
+            assert_eq!(Access::for_user(user).await?.writes_any_html().await?, writes, "{name}");
+            let session = enter(&app, name).await;
+            let page = inertia(&app, &session, "/admin/notes/new").await;
+            assert_eq!(page["props"]["unfiltered"], writes, "{name}");
+        }
+
+        // Bob's save arrives with a script, while he holds the capability. It is taken from his
+        // role while the save waits: read again, he no longer writes any HTML, and the save,
+        // whose text was let through unfiltered, is refused. Nothing of it is stored.
+        let bobs = enter(&app, "Bob").await;
+        add(&app, &bobs, "Bob's", "<p>before</p>", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        *notes.taken_meanwhile.lock().unwrap() = Some("editor".to_owned());
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&bobs)
+            .form(note_form("Bob's", WRITTEN, ""))
+            .await
+            .assert_forbidden();
+        assert_eq!(notes.notes.lock().unwrap()[0].1["body"], "<p>before</p>");
+        // Sent again, it arrives from someone whose HTML is filtered, and is saved filtered.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&bobs)
+            .form(note_form("Bob's", WRITTEN, ""))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(notes.notes.lock().unwrap()[0].1["body"], "<p>a</p>steal()");
+        assert!(!Access::for_user(&bob).await?.writes_any_html().await?);
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // Switched off for everyone, the answer is no for the Administrator too.
+    let app = bare().with_env("ADMIN_UNFILTERED_HTML", "false").create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        assert!(!Access::for_user(&ada).await?.writes_any_html().await?);
 
         Ok(())
     })
