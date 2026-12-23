@@ -876,12 +876,17 @@ sends a file: `upload` judges each file.
 **A proxy in front.** A proxy that buffers request bodies, as nginx does unless told otherwise, writes a body to
 its own disk before it hands the request on, at every address and whoever sent it, before the application has
 said anything: it keeps what it lets in. A size limit raised for the whole site lets anyone have the proxy store
-that much with a request to any address, the sign-in included. So keep the proxy's limit small everywhere, and
-raise it, with request buffering off, only at the address for uploads and at a page made with `takes_files`:
+that much with a request to any address, the sign-in included, and a small limit still lets it store that much
+for every connection open to it. So have the proxy keep nothing: it hands every body on as it arrives, and the
+application, which answers a form with files from its headers, decides what is read. The proxy's own limit is
+then the application's: what the framework takes of a body that is no upload (2 MB unless set), and more only at
+the address for uploads and at a page made with `takes_files`:
 
 ```nginx
-# Everywhere: a form of the admin is a few kilobytes.
-client_max_body_size 64k;
+# Everywhere: a body is handed on as it arrives, and nothing of it is written here.
+proxy_request_buffering off;
+# What the application itself takes of a body that is no upload.
+client_max_body_size 2m;
 
 location / {
     proxy_pass http://web;
@@ -890,16 +895,9 @@ location / {
 # The address for uploads, and no other: the admin's path, one name, and `upload`.
 location ~ ^/admin/[^/]+/upload$ {
     client_max_body_size 11m;        # the largest file a resource takes and the form around it
-    proxy_request_buffering off;     # handed on as it arrives: nothing of it is written here
     proxy_pass http://web;
 }
 ```
-
-What is left with these lines is the small limit itself: a buffering proxy keeps up to that much for every
-connection that is open to it, a stranger's included, so 64 kB and a thousand connections are 64 MB of its
-temporary folder. Give the proxy that room, or fewer connections. A form of the admin's own is JSON of a few
-kilobytes, and a text written in the editor is sent in one: where people save texts longer than the limit, raise
-it to what they write, and count that times the connections.
 
 A page made with `takes_files` gets a `location` of its own in the same way, with its own limit. The admin
 answers an upload it will not read, from a guest or from someone who may not add, before the upload has arrived,
