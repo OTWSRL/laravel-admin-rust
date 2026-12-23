@@ -475,7 +475,10 @@ mod tests {
         assert!(!settings("vendor/admin", None).has_plain_path());
         assert!(settings("my/vendor", None).has_plain_path());
         assert!(settings("vendors", None).has_plain_path());
-        for reserved in RESERVED {
+        // Spelled out here, and not read from the list: a name that falls out of the list fails.
+        let reserved = ["vendor", "_workflow", "_laravel", "_inertia", "broadcasting", "storage"];
+        assert_eq!(RESERVED, reserved);
+        for reserved in reserved {
             assert!(!settings(reserved, None).has_plain_path(), "{reserved}");
             assert!(
                 !settings(&format!("{reserved}/admin"), None).has_plain_path(),
