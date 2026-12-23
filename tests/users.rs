@@ -517,7 +517,7 @@ async fn only_a_keys_own_spelling_names_a_user_in_a_bulk_action(app: Application
         let json = app
             .post("/admin/users/bulk")
             .with_cookies_from(&session)
-            .json(&serde_json::json!({"action": "delete", "ids": [spelled]}))
+            .json(json!({"action": "delete", "ids": [spelled]}))
             .await;
         json.assert_redirect_to("/admin/users");
         assert_eq!(Account::query().count().await?, before, "{spelled}");
@@ -528,7 +528,7 @@ async fn only_a_keys_own_spelling_names_a_user_in_a_bulk_action(app: Application
     for (spelled, gone) in [(format!(" {eve}\t"), eve), (bob.to_string(), bob)] {
         app.post("/admin/users/bulk")
             .with_cookies_from(&session)
-            .json(&serde_json::json!({"action": "delete", "ids": [spelled]}))
+            .json(json!({"action": "delete", "ids": [spelled]}))
             .await
             .assert_redirect_to("/admin/users");
         assert_eq!(
