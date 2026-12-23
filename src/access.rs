@@ -188,7 +188,16 @@ impl Access {
     /// ```ignore
     /// let enters = Access::for_user(&user).await?.can(capability::ACCESS_ADMIN).await?;
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails for a user whose id (the one a session carries, `auth_id`) is not their key in the
+    /// users table, and when Spatie's tables can't be read.
     pub async fn for_user<U: AdminUser>(user: &U) -> laravel::Result<Self> {
+        // Everything the admin reads of a person afterwards, it reads by key from their id.
+        if !crate::user::carries_own_key(user) {
+            return Err(laravel::Error::msg(crate::user::NOT_KEYED));
+        }
         let registrar = registrar().await?;
         let subject = registrar.for_model(user)?.subject().clone();
         let grants = if grants_decide(&registrar) {

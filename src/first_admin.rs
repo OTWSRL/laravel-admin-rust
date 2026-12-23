@@ -78,6 +78,11 @@ const NOT_SHOWN: &str = "Nothing was created. The application made the user, and
                          administrator has to be among the users the admin shows: see what the application's \
                          `admin_create` and `admin_users` do.";
 
+/// Said when the user the application made is signed in under an id that isn't their key.
+const NOT_KEYED: &str = "Nothing was created. The application made the user, and the id they would be signed in \
+                         under is not their key in the users table: the admin reads a person's row by that id, and \
+                         would read someone else's. The user model's `#[auth(id)]` has to be its key.";
+
 /// Said when the user the command made holds the Administrator role and still doesn't manage.
 const NOT_A_MANAGER: &str = "Nothing was created. With the Administrator role the new user would still not manage \
                              users and roles here: the role doesn't hold what the admin's own does, or the \
@@ -167,6 +172,10 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
                 return Ok(Made::Taken);
             }
             let user = U::admin_create(new).await?;
+            // The row read back below is read by key from the new user's id: it has to be theirs.
+            if !crate::user::carries_own_key(&user) {
+                return Err(TakenBack(NOT_KEYED).into());
+            }
             // As the Users screen adds a user: with the role given here and nothing else.
             forget_grants(&user).await?;
             registrar()

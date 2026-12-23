@@ -81,6 +81,21 @@ macro_rules! integer_keys {
 
 integer_keys!(i16, i32, i64, u16, u32, u64);
 
+/// Whether the id a session carries for `user` is the user's own key.
+///
+/// The admin reads a person's row by key from the id they are signed in under, and Spatie keeps
+/// what they hold under that id. A user model may name another column as that id
+/// (`#[auth(id)]`), and where it holds another number, one user's id is another user's key: the
+/// row read for them would be somebody else's. Nothing in a type says the two are one column,
+/// so it is asked of each user, where the admin first learns who someone is.
+pub(crate) fn carries_own_key<U: AdminUser>(user: &U) -> bool {
+    user.auth_id().to_string() == U::META.key.get(user).to_string()
+}
+
+/// What is said of a user whose id is not their key.
+pub(crate) const NOT_KEYED: &str = "the admin needs the id a user is signed in under to be the user model's key, and \
+                                    this user's is another number: `#[auth(id)]` names a column that isn't the key";
+
 /// The application's user model, as the admin sees it.
 ///
 /// What a user may do is not asked here: it comes from the roles and permissions Spatie holds

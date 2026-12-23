@@ -115,6 +115,10 @@ The user model must be a Laravel model (`#[model]`) that derives `Authenticatabl
 `i32`, `i64`, `u16`, `u32` or `u64`): Spatie's own tables keep a user's key as a number. A model whose key is text,
 a UUID or a ULID is refused when the application is compiled ("the admin needs a user model whose key is an
 integer"): a text key that reads as another user's number, `07` for `7`, would hold that user's roles.
+The id a user is signed in under has to be that key. A model may name another column for it (`#[auth(id)]`), and
+where that column holds another number, one user's id is another user's key: the admin lets such a user in
+nowhere (the sign-in page refuses them as it refuses a wrong password, every admin page answers an error and says
+why in the log), and `admin:first-admin` makes none.
 At the admin's own doors a user is named by the key's own spelling and by nothing else: `/admin/users/07/edit` is
 nobody's page, and `07`, `+7` or `7.0` in a bulk action name nobody. White space is no spelling of a key: the
 framework takes it off the ends of every value in a form or a JSON body before the admin reads one, so ` 7` there
@@ -276,6 +280,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **`&#133;` and the other numbered references from 128 to 159, and the ogham space mark (U+1680), are text.** A formatted text made only of those was stored as no text; a browser draws each of them, so it is stored and fills a required field.
 - **A user's id is read in its own spelling.** `/admin/users/07/edit` and a bulk action's `07` or `+7` named user 7 to 0.1.0's looser reading; they name nobody now. A value with white space round it is still that value: the framework takes the white space off before the admin reads it.
 - **`confirm::required` is for a route of the admin's.** On a page added with `routes` it works as it did. Called on a route outside the admin, where 0.1.0 read the session alone and let a password typed lately count, it now sends the person to the confirmation every time.
+- **The id a user is signed in under is their key.** A user model whose `#[auth(id)]` is another column than its key, holding another number, worked in 0.1.0 until one user's id was another user's key, and then the admin read the wrong person's row. Such a user is now let in nowhere, and `admin:first-admin` makes none.
 
 ## Roles and capabilities
 
