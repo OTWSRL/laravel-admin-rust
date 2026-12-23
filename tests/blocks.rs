@@ -683,7 +683,7 @@ async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Applicati
     people().await?;
     let kays = enter(&app, "Kay").await;
     // More than a form's text needs, and less than the upload address takes.
-    let file = || Sent::from_data(vec![b'a'; 70_000], "large-elsewhere.txt");
+    let file = || Sent::from_data(vec![b'a'; 70_000], "elsewhere-big.txt");
 
     // From a stranger whose request doesn't prove where it comes from: refused before the
     // limit is ever met, since nothing of such a form is read (tests/uploads.rs counts it).
@@ -726,7 +726,7 @@ async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Applicati
         .await;
     assert_ne!(small.status(), 413);
     // The address that takes files takes this one.
-    upload(&app, &kays, "large-elsewhere.txt", &vec![b'a'; 70_000])
+    upload(&app, &kays, "elsewhere-big.txt", &vec![b'a'; 70_000])
         .await
         .assert_status(201);
 
