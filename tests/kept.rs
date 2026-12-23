@@ -181,6 +181,11 @@ async fn a_choice_the_record_holds_stays_when_its_form_is_saved_untouched() -> l
             errors(&app, &refused, 0).await["owner"],
             "Choose one of the options for Owner."
         );
+        // A value that only begins with the stored one is another value.
+        let refused = save(&app, &devs, 0, &changed(&held, "kind", "gone-too")).await;
+        assert_eq!(errors(&app, &refused, 0).await["kind"], "Choose one of the options for Kind.");
+        let refused = save(&app, &devs, 0, &changed(&held, "owner", "n\t56")).await;
+        assert_eq!(errors(&app, &refused, 0).await["owner"], "Choose one of the options for Owner.");
         let refused = save(&app, &devs, 0, &changed(&held, "owner", "n7")).await;
         assert_eq!(
             errors(&app, &refused, 0).await["owner"],
