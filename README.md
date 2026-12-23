@@ -379,9 +379,24 @@ dependencies, not providers.
 | `ADMIN_COLOR` | the brand's | The colour of buttons, links and the current menu item, as `#rrggbb`. In a `.env` file put it in quotes: `"#0a7d5c"`. |
 | `ADMIN_FOOTER` | the brand's | The line at the foot of every screen, in place of "Thank you for creating with …". |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
-| `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
+| `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin run on cookie sessions, which signing out can't end. Without it the admin answers `503` on them. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
+
+The last three are switches: `true`, `1`, `on` and `yes` switch one on, `false`, `0`, `off` and `no` switch it off,
+and any other word stops the application from starting. A switch that is set to nothing (`ADMIN_UNFILTERED_HTML=`,
+or a word the framework reads as no value, such as `null`) is not read as its default, as the framework's own
+settings are: it is read as the side that asks more of people, which is `false` for `ADMIN_COOKIE_SESSIONS` and
+`ADMIN_UNFILTERED_HTML` and `true` for `ADMIN_CONFIRM_PASSWORD`, and the start says so in the log. A line that is
+taken out gives the default. What an application sets in its own code, with `config.section_mut::<AdminConfig>()`
+in `with_config`, comes after the environment and stands.
+
+The first segment of `ADMIN_PATH` can't be one the framework serves addresses of its own under: `vendor`,
+`_workflow`, `_laravel`, `_inertia`, `broadcasting` or `storage`. The application doesn't start on one. The admin
+can't see the application's own routes when it starts, so a path that nothing else in the application uses is the
+application's to choose. Where the application serves an address of its own under the admin's path, the
+framework's router decides: an address spelled out, such as `/panel/logo.svg` beside an admin at `panel`, is the
+application's, and a route of a shape the admin serves by the same method stops the application from starting.
 
 The brand is the folder `brand/` the crate was built with: see "Under another name". This crate's brand has a name,
 "OTW Admin", a sign-in picture and a tab icon.

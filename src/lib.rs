@@ -105,6 +105,9 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+        // Before anything the application's own code sets, which comes after this and stands.
+        let nothing = config.section_mut::<AdminConfig>().close_what_is_set_to_nothing(env);
+        config.set(nothing);
         // What the site set stays; the rest is the brand's. A brand that can't be read is
         // reported by `boot`, which can refuse to start.
         if let Ok(brand) = brand::Brand::shipped() {
@@ -185,11 +188,20 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         brand::Brand::shipped()?;
         let settings = app.config().section::<AdminConfig>();
+        // A switch the environment set to nothing was read as its closed side: said here, where
+        // there is a log to say it in.
+        if let Some(nothing) = app.config().get::<config::SetToNothing>() {
+            for said in settings.said_of(nothing) {
+                tracing::warn!("{said}");
+            }
+        }
         if !settings.has_plain_path() {
             return Err(laravel::Error::msg(format!(
-                "ADMIN_PATH is `{}`, but it must be a plain path such as `admin` or `site/admin`, and not under \
-                 `vendor`, where the admin's own files are served",
-                settings.path
+                "ADMIN_PATH is `{}`, but it must be a plain path such as `admin` or `site/admin`, and its first \
+                 segment none that the framework serves addresses of its own under: {}. The admin's own files \
+                 are served under `vendor`.",
+                settings.path,
+                config::RESERVED.map(|reserved| format!("`{reserved}`")).join(", ")
             )));
         }
         if !settings.has_plain_login() {

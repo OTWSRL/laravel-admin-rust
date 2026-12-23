@@ -984,3 +984,61 @@ async fn the_admin_does_not_live_where_its_own_files_are_served() {
     let app = bare().with_env("ADMIN_PATH", "my/vendor").create();
     app.get("/my/vendor/login").await.assert_ok();
 }
+
+/// The framework serves addresses of its own under these first segments. An admin under one of
+/// them would hide what the framework serves there, or be hidden by it.
+#[laravel::test]
+async fn the_admin_does_not_live_under_a_first_segment_the_framework_serves() {
+    for path in [
+        "vendor",
+        "_workflow",
+        "_laravel",
+        "_inertia",
+        "broadcasting",
+        "storage",
+        "_workflow/admin",
+        "storage/admin",
+    ] {
+        let booted = bare().with_env("ADMIN_PATH", path).create().boot().await;
+        let said = booted.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            said.contains("ADMIN_PATH") && said.contains("the framework serves"),
+            "`{path}` was accepted: {said}"
+        );
+    }
+    // Only the first segment is the framework's, and only those names.
+    for path in [
+        "site/storage",
+        "my/_workflow",
+        "storages",
+        "workflow",
+        "_admin",
+        "broadcast",
+    ] {
+        let app = bare().with_env("ADMIN_PATH", path).create();
+        app.get(format!("/{path}/login")).await.assert_ok();
+    }
+}
+
+/// The admin can't see the application's own routes when it starts. Where the application
+/// serves an address of its own under the admin's path, the framework's router decides: an
+/// address spelled out is the application's, and one of a shape the admin serves by the same
+/// method stops the application from starting.
+#[laravel::test]
+async fn an_address_of_the_applications_own_under_the_admins_path_is_the_routers_to_decide() -> laravel::Result<()> {
+    let with_a_page = |shape: &'static str| {
+        bare().with_env("ADMIN_PATH", "panel").with_routing(move |routing, _| {
+            routing.web(move |route| {
+                route.get(shape, async || "the application's own");
+            });
+        })
+    };
+    let app = with_a_page("/panel/logo.svg").create();
+    assert_eq!(app.get("/panel/logo.svg").await.text(), "the application's own");
+    app.get("/panel/login").await.assert_ok();
+
+    let refused = with_a_page("/panel/{thing}").try_create();
+    assert!(refused.is_err(), "two routes of one shape and method were taken");
+
+    Ok(())
+}
