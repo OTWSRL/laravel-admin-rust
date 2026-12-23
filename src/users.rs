@@ -47,8 +47,9 @@ const COLUMNS: [(UserColumn, &str, &str); 2] = [
 ];
 
 /// The key that the text `id` is the spelling of, when it is one. A user's key is an integer, and
-/// only the digits it is written with stand for it: `07`, `+7` and ` 7` are nobody's key, where a
-/// looser reading would make each of them user `7`'s.
+/// only the digits it is written with stand for it: `07`, `+7` and `7.0` are nobody's key, where
+/// a looser reading would make each of them user `7`'s. (White space round a value never gets
+/// here from a request: the framework takes it off first, and ` 7` arrives as `7`.)
 pub(crate) fn key<U: AdminUser>(id: &str) -> Option<U::Key> {
     <U::Key as crate::user::IntegerKey>::spelled(id)
 }

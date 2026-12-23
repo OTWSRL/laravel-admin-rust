@@ -57,7 +57,13 @@ mod sealed {
 )]
 pub trait IntegerKey: sealed::Sealed + ToString + std::str::FromStr + Send + Sync + 'static {
     /// The key that `text` is the spelling of: the digits the number is written with, and
-    /// nothing else. `7` is one; `07`, `+7`, ` 7` and `7.0` are nobody's key.
+    /// nothing else. `7` is one; `07`, `+7`, `0x7` and `7.0` are nobody's key, and so is ` 7`
+    /// handed to this function as it is.
+    ///
+    /// White space is not something a door gets to hand it, though: the framework takes white
+    /// space off the ends of every value of a request before the admin reads one, so ` 7` in a
+    /// form or in a JSON body arrives as `7` and is user `7`'s key. With an integer key that
+    /// names nobody else.
     #[must_use]
     fn spelled(text: &str) -> Option<Self> {
         let key: Self = text.parse().ok()?;
