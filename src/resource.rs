@@ -444,6 +444,9 @@ impl Field {
     }
 
     /// One of a few choices, as `(value, label)` pairs.
+    ///
+    /// A value the record holds that is none of them is shown as itself and kept while the form
+    /// sends it back unchanged; another value has to be one of the choices.
     pub fn select<V: Into<String>, L: Into<String>>(
         key: impl Into<String>,
         label: impl Into<String>,
@@ -533,6 +536,10 @@ impl Field {
     /// someone's script on the page, which is why a filtered text is not saved on a connection
     /// that cuts ([`stores_text_whole`]). In strict mode a text past its column is the server's
     /// error, and the person's save fails.
+    ///
+    /// A record may hold a longer text than this, from before the limit or from outside the
+    /// admin. Sent back as it is, it is kept; changed, it may be as long as the stored one, in
+    /// characters and in bytes, and no longer, so that it can be cut down a part at a time.
     #[must_use]
     pub const fn max(mut self, characters: usize) -> Self {
         self.max = characters;
