@@ -549,8 +549,12 @@ one address, on IPv6 as on IPv4. There is no limit for a range of addresses, non
 addresses it types, and none for one account across all clients: each would be a count shared by people who have
 nothing to do with each other, neighbours on a network or everyone who knows an address, and would let any of them
 shut the others out. So one client can try a password on many accounts, many clients can try many passwords on
-one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. Where that
-matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
+one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. That is a
+decision, and it stands in this version: the admin's limit is Laravel's own and no more, and it adds no count that
+would cost a query on every try and shut honest people out. What slows guessing across accounts or across clients
+is the operator's to put in front of the admin: a rate limit on `POST {admin}/login` at the proxy or the load
+balancer, which sees every client and every copy of the application; more than a password, asked in the
+middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
 that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
 path, for ten refusals a minute from one person and not for more. A request that the forgery check or the
