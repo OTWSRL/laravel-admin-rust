@@ -53,5 +53,18 @@ async fn the_start_says_where_people_sign_in() -> laravel::Result<()> {
     }
     assert!(!said[0].contains("a password and nothing else"), "{}", said[0]);
 
+    // Sessions each process keeps in its own memory: said once, as the counts are. Sessions
+    // every copy shares need no word.
+    for (driver, lines) in [("memory", 1), ("database", 0), ("file", 0)] {
+        let app = bare().with_env("SESSION_DRIVER", driver).create();
+        app.boot().await?;
+        let said = logged("sessions are kept by each copy of the application for itself");
+        assert_eq!(said.len(), lines, "{driver}: {said:?}");
+        for line in said {
+            assert!(line.contains("SESSION_DRIVER"), "{line}");
+            assert!(!line.contains("  "), "one line, with single spaces: {line}");
+        }
+    }
+
     Ok(())
 }

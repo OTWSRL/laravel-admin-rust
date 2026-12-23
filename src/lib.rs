@@ -291,6 +291,16 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                  typed the password that the Users and Roles screens ask for."
             );
         }
+        // Sessions in a process's own memory end sign-out as they should, and are each copy's
+        // own, as the counts are on such a store: said the same way.
+        if app.config().section::<Session>().driver == Driver::Memory {
+            tracing::warn!(
+                "The admin's sessions are kept by each copy of the application for itself: SESSION_DRIVER is \
+                 `memory`. Where more than one copy runs, someone signed in at one copy is a guest at the next, \
+                 and a copy that starts again has signed everyone out. Set SESSION_DRIVER to a store every copy \
+                 shares, such as `database`."
+            );
+        }
         // Which sign-in is on, said at every start with the setting as it was read. The admin's
         // own page signs people in to the whole site on a password alone, and nothing an
         // application gives the admin as middleware stands in front of that: an application

@@ -373,32 +373,9 @@ where
             if !access.manages().await? {
                 laravel::abort!(403);
             }
-            let Ok(place) = Arc::clone(&rooms.managers).try_acquire_owned() else {
-                laravel::abort!(503);
-            };
-
-            Held {
-                _place: place,
-                _turn: None,
-            }
+            a_managers_place(rooms)?
         }
-        Room::Own(person) => {
-            let waited = laravel::task::timeout(OWN_WAIT.seconds(), async {
-                let turn = rooms.turns.take(&person).await;
-                let place = Arc::clone(&rooms.own).acquire_owned().await;
-
-                (turn, place)
-            })
-            .await;
-            let Ok((Some(turn), Ok(place))) = waited else {
-                laravel::abort!(503);
-            };
-
-            Held {
-                _place: place,
-                _turn: Some(turn),
-            }
-        }
+        Room::Own(person) => a_place_of_ones_own(rooms, &person).await?,
     };
     // What is held goes with the task, and is given back when the change has ended, not when
     // the request that asked for it has.
@@ -412,6 +389,41 @@ where
             "a change in the admin stopped before its end: {stopped}"
         ))),
     }
+}
+
+/// One of the places for a change to users or roles, or `503` at once when all are taken: these
+/// changes go one after another behind one lock, so one more of them waiting is a longer queue
+/// for that lock, with a database connection held by each, and nothing else.
+fn a_managers_place(rooms: &crate::registry::Rooms) -> laravel::Result<Held> {
+    let Ok(place) = Arc::clone(&rooms.managers).try_acquire_owned() else {
+        laravel::abort!(503);
+    };
+
+    Ok(Held {
+        _place: place,
+        _turn: None,
+    })
+}
+
+/// `person`'s turn among their own saves of their profile, and then one of the places for such
+/// saves, each waited for in the order of arrival, for [`OWN_WAIT`] seconds in all; `503` when
+/// that runs out. Nothing of the database is held while it waits.
+async fn a_place_of_ones_own(rooms: &crate::registry::Rooms, person: &str) -> laravel::Result<Held> {
+    let waited = laravel::task::timeout(OWN_WAIT.seconds(), async {
+        let turn = rooms.turns.take(person).await;
+        let place = Arc::clone(&rooms.own).acquire_owned().await;
+
+        (turn, place)
+    })
+    .await;
+    let Ok((Some(turn), Ok(place))) = waited else {
+        laravel::abort!(503);
+    };
+
+    Ok(Held {
+        _place: place,
+        _turn: Some(turn),
+    })
 }
 
 /// How long a save of someone's own profile waits for its turn and for a place, in seconds,
@@ -666,6 +678,55 @@ mod tests {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Whether a place of `person`'s own is had within a moment.
+    async fn own_in_a_moment(rooms: &crate::registry::Rooms, person: &str) -> Option<Held> {
+        laravel::task::timeout(50.milliseconds(), a_place_of_ones_own(rooms, person))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    /// What a save of someone's own profile is given, by the function the save calls: one
+    /// person's second save waits for their first, and takes no place while it waits, so two
+    /// other people's saves both find one.
+    #[laravel::test]
+    async fn a_save_of_ones_own_stands_in_its_persons_line_before_it_takes_a_place() {
+        let rooms = crate::registry::Rooms::default();
+        let first = own_in_a_moment(&rooms, "7").await.expect("nobody was before it");
+        assert!(
+            own_in_a_moment(&rooms, "7").await.is_none(),
+            "the same person's next save waits for its turn"
+        );
+        // It took none of the two places while it waited: one is the first save's, and the
+        // other is there for someone else.
+        assert_eq!(rooms.own.available_permits(), 1);
+        let other = own_in_a_moment(&rooms, "8").await.expect("a place for another person");
+        // Both places are taken now, and a third person waits for one.
+        assert!(own_in_a_moment(&rooms, "9").await.is_none());
+        drop(first);
+        let next = own_in_a_moment(&rooms, "7")
+            .await
+            .expect("the turn and the place were given back");
+        drop((next, other));
+        assert_eq!(rooms.own.available_permits(), 2);
+        assert_eq!(rooms.turns.lines(), 0, "no line is kept for nobody");
+    }
+
+    /// A change to users or roles that finds the three places taken is refused at once: it
+    /// does not wait for one.
+    #[laravel::test]
+    async fn a_change_to_users_or_roles_that_finds_no_place_is_refused_at_once() {
+        let rooms = crate::registry::Rooms::default();
+        let taken: Vec<Held> = (0..3)
+            .map(|_| a_managers_place(&rooms).expect("one of the three places"))
+            .collect();
+        let fourth = a_managers_place(&rooms);
+        let refused = fourth.err().expect("no fourth place");
+        assert_eq!(refused.status().as_u16(), 503);
+        drop(taken);
+        assert!(a_managers_place(&rooms).is_ok(), "a place given back is there again");
     }
 
     #[laravel::test]

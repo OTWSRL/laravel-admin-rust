@@ -551,7 +551,8 @@ class name or a storage key.
 admin is switched off: it answers `503` at every address it serves, with a line that says the admin is off, and
 the start says why in the log, once: a request leaves no line there. A cookie
 session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
-changes. Use `database`, `redis` or `file`. The application itself starts on the default, and the rest of it is
+changes. Use `database`, `redis` or `file`. On `memory` signing out ends a session too, and each copy of the
+application keeps its sessions for itself, gone when it starts again: the start says so in the log. The application itself starts on the default, and the rest of it is
 served: the framework's console commands, `key:generate` and `migrate` among them, have to run in a new
 application before anyone has chosen a driver. `ADMIN_COOKIE_SESSIONS=true` runs the admin on cookie sessions all
 the same. A copy of the cookie made before signing out then stays signed in, and for what is left of the fifteen
