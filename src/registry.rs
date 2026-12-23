@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use laravel::container::Registrar;
@@ -280,24 +280,7 @@ impl UploadPlace {
 struct Pictures {
     origins: Mutex<BTreeSet<String>>,
     policy: OnceLock<HeaderValue>,
-    /// The sources named while the application runs, with [`Admin::pictures_also_from`], and
-    /// the policy with them in it.
-    later: RwLock<Later>,
-    /// How many sources were named while the application runs. Nothing more than this number
-    /// is read for an answer while it is zero.
-    learned: AtomicU64,
 }
-
-#[derive(Debug, Default)]
-struct Later {
-    sources: BTreeSet<String>,
-    policy: Option<HeaderValue>,
-}
-
-/// How many sources may be named while the application runs. Each is written into a header of
-/// every answer, and whoever may save one somewhere must not be able to make that header too
-/// long for what stands in front of the application.
-const MOST_LATER: usize = 16;
 
 /// The longest a source in the policy may be, in bytes, and the longest a host's label.
 const LONGEST_SOURCE: usize = 1024;
@@ -412,12 +395,6 @@ fn policy(pictures: &BTreeSet<String>) -> String {
          font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
          frame-ancestors 'none'"
     )
-}
-
-/// The policy as a header. Every source was made by `picture_source`. Should one not fit a
-/// header all the same, the policy that is sent allows nothing at all.
-fn written(pictures: &BTreeSet<String>) -> HeaderValue {
-    HeaderValue::from_str(&policy(pictures)).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
 }
 
 /// How many changes may be on their way at once, in this application: see
@@ -618,86 +595,15 @@ impl Admin {
         Ok(())
     }
 
-    /// Lets the admin's pages load pictures from a site, or a folder of one, that became known
-    /// while the application runs: the bucket an administrator saved on a settings screen. It
-    /// is named as [`pictures_from`](Self::pictures_from) names one, for pictures and for
-    /// nothing else, in every answer from then on.
-    ///
-    /// A page a browser has already loaded keeps the policy it was loaded with. So the request
-    /// in which a source is first named is answered, where it is a visit of the admin's own
-    /// page, with a full load of the page it leads to: that browser then has the source. Any
-    /// other open page shows pictures from the new source once it is loaded again.
-    ///
-    /// At most sixteen sources are named this way in one process: what is named stays named
-    /// until the application starts again, and the policy is a header of every answer.
-    ///
-    /// # Errors
-    ///
-    /// As [`pictures_from`](Self::pictures_from) for an address that can't be named, and when
-    /// sixteen are named already.
-    pub fn pictures_also_from(&self, address: &str) -> Result<(), String> {
-        let source = picture_source(address).map_err(|why| {
-            format!(
-                "the admin was told that pictures come from `{}`, which it can't name in its content security \
-                 policy: {why}",
-                address.escape_debug()
-            )
-        })?;
-        let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
-        if origins.contains(&source) {
-            return Ok(());
-        }
-        if self
-            .pictures
-            .later
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sources
-            .contains(&source)
-        {
-            return Ok(());
-        }
-        let mut later = self.pictures.later.write().unwrap_or_else(PoisonError::into_inner);
-        if later.sources.contains(&source) {
-            return Ok(());
-        }
-        if later.sources.len() >= MOST_LATER {
-            return Err(format!(
-                "the admin was told that pictures come from `{source}`, and {MOST_LATER} sources were named \
-                 already since the application started"
-            ));
-        }
-        later.sources.insert(source);
-        let all: BTreeSet<String> = origins.union(&later.sources).cloned().collect();
-        later.policy = Some(written(&all));
-        self.pictures.learned.fetch_add(1, Ordering::SeqCst);
-
-        Ok(())
-    }
-
-    /// How many picture sources were named while the application runs: an answer whose request
-    /// saw this number change is the one that named a source.
-    pub(crate) fn pictures_learned(&self) -> u64 {
-        self.pictures.learned.load(Ordering::SeqCst)
-    }
-
     /// The content security policy of every answer from the admin.
-    pub(crate) fn policy(&self) -> HeaderValue {
-        if self.pictures_learned() > 0
-            && let Some(policy) = &self
-                .pictures
-                .later
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .policy
-        {
-            return policy.clone();
-        }
+    pub(crate) fn policy(&self) -> &HeaderValue {
+        self.pictures.policy.get_or_init(|| {
+            let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
 
-        self.pictures
-            .policy
-            .get_or_init(|| written(&self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner)))
-            .clone()
+            // Every source was made by `picture_source`. Should one not fit a header all the
+            // same, the policy that is sent allows nothing at all.
+            HeaderValue::from_str(&policy(&origins)).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
+        })
     }
 
     /// Gives the Packages screen the application's dependencies, as
