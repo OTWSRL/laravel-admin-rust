@@ -10,7 +10,7 @@ use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
 use laravel::http::header::{self, HeaderValue};
-use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::middleware::{LimitBody, PreventRequestForgery};
 use laravel::http::{Middleware, MiddlewareGroup, Next};
 use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
@@ -107,6 +107,8 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, sessions_end: bool) -
     let mut stack = stack
         .with(EncryptCookies::default())
         .with(StartSession)
+        // In front of the forgery check, which reads a request's body to look for a token in it.
+        .with(LongBodies::<U>(PhantomData))
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
 
@@ -179,6 +181,59 @@ impl Middleware for Headers {
         }
 
         Ok(response)
+    }
+}
+
+/// The most the admin reads of a request to one of its own forms of a few fields: signing in and
+/// out, the password asked for again, a person's own profile, and a list's bulk action with the
+/// rows ticked on one page.
+///
+/// An application whose lists take long texts raises the framework's limit for the admin, with
+/// a `LimitBody` among the middleware it gives it. That limit is for the forms of those lists.
+/// These routes each carry this one, and the framework goes by the limit nearest the route: so
+/// the sign-in form, which anyone can post to, is held to this whatever the application raised.
+/// A longer body is refused by its length, before it is read.
+pub(crate) const SMALL_FORM: LimitBody = LimitBody::bytes(SMALL_FORM_BYTES);
+
+/// [`SMALL_FORM`] in bytes.
+const SMALL_FORM_BYTES: usize = 64 * 1024;
+
+/// Refuses a change with a long body from anyone who isn't signed in, before any of it is read.
+///
+/// The forgery check reads the whole body of a change to look for a token in it, up to the
+/// route's limit, and it runs before the admin knows who is asking: it has to, since it guards
+/// the sign-in form too. At the framework's own limit that is what any page of the application
+/// costs. But an application whose lists take long texts raises that limit for the admin, and
+/// then megabytes from anyone at all, sent to any address under the admin's path, would be
+/// read into memory before they were refused. Nobody who isn't signed in has a long form to
+/// send here, so a body over [`SMALL_FORM`], or one that doesn't say its length, is taken only
+/// from someone who is.
+///
+/// It costs a request with a long body nothing more: the framework keeps who is signed in for
+/// the rest of the request, so the admin's own look, further on, is answered from this one. A
+/// guest costs no query. Every other request passes without a look.
+pub(crate) struct LongBodies<U>(PhantomData<fn() -> U>);
+
+impl<U: AdminUser> Middleware for LongBodies<U> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let reads = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
+        );
+        // Short only when it says so, in a length that reads as one number and nothing beside it.
+        let short = request.header("transfer-encoding").is_none()
+            && request
+                .header("content-length")
+                .and_then(|length| length.parse::<usize>().ok())
+                .is_some_and(|length| length <= SMALL_FORM_BYTES);
+        if !reads && !short {
+            let user: Option<U> = request.user().await?;
+            if user.is_none() {
+                laravel::abort!(413);
+            }
+        }
+
+        Ok(next.run(request).await)
     }
 }
 

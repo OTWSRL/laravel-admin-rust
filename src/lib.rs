@@ -156,9 +156,9 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             route.prefix(&root).middleware(stack.clone()).group(|route| {
                 if own_sign_in {
                     route.get("/login", http::show_login);
-                    route.post("/login", http::login::<U>);
+                    route.post("/login", http::login::<U>).middleware(http::SMALL_FORM);
                 }
-                route.post("/logout", http::logout::<U>);
+                route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
                 // An address asked for by a method it isn't served by is the framework's to
                 // answer, with its bare `405`. Routes of the admin's own for every other method
                 // would take those addresses from an application that serves a page of its own
@@ -166,14 +166,16 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 route.middleware(http::RequireAdmin).group(|route| {
                     route.get("/", http::dashboard);
                     route.get("/confirm", confirm::show);
-                    route.post("/confirm", confirm::confirm::<U>);
+                    route
+                        .post("/confirm", confirm::confirm::<U>)
+                        .middleware(http::SMALL_FORM);
                     route.get("/profile", profile::show::<U>);
-                    route.put("/profile", profile::update::<U>);
+                    route.put("/profile", profile::update::<U>).middleware(http::SMALL_FORM);
                     // The application's own pages, behind all that the admin's are behind.
                     pages.register(route);
                     route.get("/{resource}", list::index);
                     route.post("/{resource}", form::create);
-                    route.post("/{resource}/bulk", list::bulk);
+                    route.post("/{resource}/bulk", list::bulk).middleware(http::SMALL_FORM);
                     route.get("/{resource}/new", form::new);
                     route.get("/{resource}/{id}/edit", form::edit);
                     route.put("/{resource}/{id}/edit", form::update);

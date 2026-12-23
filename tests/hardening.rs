@@ -1064,3 +1064,144 @@ async fn an_address_of_the_applications_own_under_the_admins_path_is_the_routers
 
     Ok(())
 }
+
+fn with_a_raised_limit() -> Application {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(
+                otwdesign_admin::service_provider::<Account>()
+                    .middleware(laravel::http::middleware::LimitBody::megabytes(8)),
+            );
+        })
+        .create()
+}
+
+/// An application whose lists take long texts raises the limit on a request's body for the
+/// admin, and that limit is for the forms of those lists. The admin's own small forms keep a
+/// small one, each on its own route, where the framework looks first: a sign-in form with
+/// megabytes in it is refused by its length, before anything of it is read, by anyone.
+#[laravel::test(app = with_a_raised_limit)]
+async fn the_admins_own_forms_keep_a_small_limit_whatever_the_application_raises(
+    app: Application,
+) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let megabytes = "x".repeat(7 * 1024 * 1024);
+    let long = megabytes.as_str();
+
+    // A stranger's sign-in: refused for its size, and not looked at. All five of this client's
+    // tries are still there afterwards, four wrong passwords and the right one, so none of the
+    // long ones was counted as a try.
+    for _ in 0..8 {
+        let posted = app
+            .post("/admin/login")
+            .form([("email", ada.email.as_str()), ("password", long)])
+            .await;
+        assert_eq!(posted.status().as_u16(), 413);
+        assert!(
+            posted.headers().get("set-cookie").is_none(),
+            "no session was started for it"
+        );
+    }
+    // Nor is a stranger's long body read at any other address under the admin's path, where the
+    // limit is the one the application raised: it is refused before the forgery check looks
+    // into it. A short one is answered as it was: a guest is sent to sign in.
+    for (method, path) in [
+        ("POST", "/admin/users"),
+        ("POST", "/admin/accounts"),
+        ("POST", "/admin/no-such-list"),
+        ("PUT", "/admin/users/1/edit"),
+        ("PUT", "/admin/accounts/1/edit"),
+    ] {
+        let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+        let refused = app.request(asked, path).form([("values[name]", long)]).await;
+        assert_eq!(refused.status().as_u16(), 413, "{method} {path}");
+    }
+    app.post("/admin/users")
+        .form([("values[name]", "short")])
+        .await
+        .assert_redirect_to("/admin/login");
+    // A body that doesn't say how long it is may be any length: a guest's is refused as a long
+    // one is, whatever is in it.
+    let unsized_body = app
+        .post("/admin/users")
+        .header("transfer-encoding", "chunked")
+        .form([("values[name]", "short")])
+        .await;
+    assert_eq!(unsized_body.status().as_u16(), 413);
+    for _ in 0..4 {
+        let wrong = app.post("/admin/login").form(login_form(&ada.email, "wrong")).await;
+        assert!(refusal(&wrong).contains("do not match"), "{}", refusal(&wrong));
+    }
+    let session = enter(&app, "Ada").await;
+    session.assert_redirect_to("/admin").assert_authenticated_as(&ada);
+    // The same for the admin's other forms of a few fields, from someone signed in: a megabyte
+    // in each of three fields, well inside what the application raised the limit to.
+    let megabyte = &long[..1024 * 1024];
+    for (method, path) in [
+        ("POST", "/admin/confirm"),
+        ("PUT", "/admin/profile"),
+        ("POST", "/admin/logout"),
+        ("POST", "/admin/users/bulk"),
+        ("POST", "/admin/roles/bulk"),
+    ] {
+        let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+        let answer = app
+            .request(asked, path)
+            .with_cookies_from(&session)
+            .form([("password", megabyte), ("values[name]", megabyte), ("action", megabyte)])
+            .await;
+        assert_eq!(answer.status().as_u16(), 413, "{method} {path}");
+    }
+    app.get("/admin").with_cookies_from(&session).await.assert_ok();
+    // A list's own form is what the application raised the limit for: seven megabytes are
+    // read there, and answered by the field's own rule.
+    let added = app
+        .post("/admin/users")
+        .with_cookies_from(&session)
+        .form([("values[name]", long), ("values[email]", "long@example.test")])
+        .await;
+    assert!(matches!(added.status().as_u16(), 302 | 303), "{}", added.status());
+    // Someone signed in who may do nothing on that list is refused by the list, after the long
+    // body was taken: only a guest's is refused unread.
+    let sue = account_as("Sue", SUBSCRIBER).await?;
+    let refused = app
+        .post("/admin/users")
+        .acting_as(&sue)
+        .form([("values[name]", long)])
+        .await;
+    refused.assert_forbidden();
+    // And it costs that person's request no query more than a short one does: who is signed in
+    // is looked up once, wherever it is first asked.
+    let queries = std::sync::Arc::new(std::sync::Mutex::new(0_usize));
+    let counted = queries.clone();
+    laravel::db::listen(move |_| *counted.lock().unwrap() += 1);
+    let mut ran = Vec::new();
+    for name in ["y".repeat(300), "y".repeat(100 * 1024)] {
+        *queries.lock().unwrap() = 0;
+        let refused = app
+            .post("/admin/users")
+            .with_cookies_from(&session)
+            .form([("values[name]", name.as_str()), ("values[email]", "long@example.test")])
+            .await;
+        assert!(matches!(refused.status().as_u16(), 302 | 303), "{}", refused.status());
+        ran.push(*queries.lock().unwrap());
+    }
+    assert!(
+        ran[0] > 0 && ran[0] == ran[1],
+        "a short body ran {} queries and a long one {}",
+        ran[0],
+        ran[1]
+    );
+    // Each of those forms still takes what it is for.
+    app.put("/admin/profile")
+        .with_cookies_from(&session)
+        .form([("values[name]", "Ada L"), ("values[password]", "")])
+        .await
+        .assert_redirect_to("/admin/profile");
+    assert_eq!(named("Ada L").await?.id, ada.id);
+
+    Ok(())
+}

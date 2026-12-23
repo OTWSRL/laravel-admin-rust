@@ -476,6 +476,14 @@ It runs on every admin route, the sign-in page included, once the session has st
 to send guests to the application's own sign-in page; the admin then has none. The page is outside the admin's
 path.
 
+A limit given the same way, such as `LimitBody::megabytes(8)` for lists that take long texts, raises what the
+admin reads of a request for the forms of its lists: adding and editing a record. The admin's own forms of a few
+fields (signing in and out, the password asked for again, a person's own profile, a list's bulk action) keep a
+limit of 64 kB each. And a change whose body is longer than that, or doesn't say how long it is, is taken only
+from someone who is signed in: from anyone else it is refused with a `413` before any of it is read, at every
+address under the admin's path. Someone signed in to the application, whatever they may do in the admin, can still
+have a body read up to the limit the application set before the admin refuses it.
+
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
 answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
