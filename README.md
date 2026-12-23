@@ -170,6 +170,15 @@ administrator of a user the application already has, Spatie's own command gives 
 lost, nothing here gives it back: set a new hash on their row in the database by hand, or give another user the
 role with Spatie's command.
 
+**Where people sign in.** Unless `ADMIN_LOGIN` is set, the admin has a sign-in page of its own, at
+`{admin}/login`, and it is a sign-in to the whole site: it takes an email address and a password, asks for nothing
+else, and opens the session the application's own pages share. An application that already has a sign-in, and
+asks more there than a password (a second factor, a confirmed address) or turns some accounts away (suspended
+ones), must set `ADMIN_LOGIN` to that page, such as `ADMIN_LOGIN=/login`. The admin then has no sign-in page and
+sends guests to the application's. Left unset on such a site, the admin's page is a second way in that asks
+none of it: anyone with the password of an account that may enter the admin, every role the installer makes
+among them, is signed in to the site. The application's start says which of the two is on, in its log.
+
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`
 stops and names them. Installing would make them the admin's own: whoever holds such a role would get the admin's
@@ -498,7 +507,8 @@ class name or a storage key.
 ## Security
 
 **Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, the
-admin is switched off: it answers `503` at every address it serves, and the start says why in the log. A cookie
+admin is switched off: it answers `503` at every address it serves, with a line that says the admin is off, and
+the start says why in the log, once: a request leaves no line there. A cookie
 session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
 changes. Use `database`, `redis` or `file`. The application itself starts on the default, and the rest of it is
 served: the framework's console commands, `key:generate` and `migrate` among them, have to run in a new
@@ -511,16 +521,23 @@ a user's other sessions end when their password changes. The framework starts a 
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 
 **The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
-to `web` runs for them. Give the admin what it should ask of everyone, such as a second factor, a list of allowed
-addresses or a check for suspended accounts:
+to `web` runs for them. Give the admin what every request to it must pass, such as a list of allowed addresses,
+or a second factor that is asked again inside the admin:
 
 ```rust
 providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSecondFactor));
 ```
 
-It runs on every admin route, the sign-in page included, once the session has started. Or set `ADMIN_LOGIN=/login`
-to send guests to the application's own sign-in page; the admin then has none. The page is outside the admin's
-path.
+It runs on every admin route, the sign-in page included, once the session has started, and it guards the
+admin's pages and nothing else. It is not a rule about who may sign in. The admin's own sign-in page opens the
+session of the whole site once the password is right: a middleware that then refuses the account every admin
+page does so in a session that is already open, and the application's own pages take that session. So an
+application that has a sign-in of its own, a second factor, or accounts that must not sign in sets
+`ADMIN_LOGIN=/login`, its own page, which is outside the admin's path: the admin then has no sign-in page, and
+no address of the admin opens a session. One thing in the admin still takes a password then: the page that asks
+a signed-in person for theirs again (`{admin}/confirm`), which signs nobody in and counts its tries as the
+sign-in page would, five a minute for an account from one client; see "Roles and capabilities" for switching it
+off.
 
 A limit given the same way, such as `LimitBody::megabytes(8)` for lists that take long texts, raises what the
 admin reads of a request for the forms of its lists: adding and editing a record. The admin's own forms of a few

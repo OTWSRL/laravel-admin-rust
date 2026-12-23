@@ -385,9 +385,12 @@ impl tracing::field::Visit for Line<'_> {
     }
 }
 
+/// How many lines anything but the admin logged: the framework's own report of an error, say.
+static ELSEWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl tracing::Subscriber for Kept {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target().starts_with("otwdesign_admin")
+        metadata.is_event()
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -399,6 +402,14 @@ impl tracing::Subscriber for Kept {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
+        if !event.metadata().target().starts_with("otwdesign_admin") {
+            // The framework's own lines are counted when they say something went wrong, and
+            // never kept: the tests read the admin's.
+            if *event.metadata().level() <= tracing::Level::WARN {
+                ELSEWHERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
+        }
         let mut line = String::new();
         event.record(&mut Line(&mut line));
         LINES.lock().unwrap().push(line);
@@ -412,6 +423,11 @@ impl tracing::Subscriber for Kept {
 pub fn keep_the_log() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
+}
+
+/// How many warnings and errors anything but the admin has logged since the last call.
+pub fn logged_elsewhere() -> usize {
+    ELSEWHERE.swap(0, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The lines logged since the last call that say `what`.

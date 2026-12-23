@@ -125,12 +125,19 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, served: bool) -> Midd
 /// Answers `503` at every address the admin serves, on sessions that signing out can't end and
 /// on a cache store that keeps no count.
 /// It is the first thing a request meets after the headers: no cookie is read, no session is
-/// started and nobody is signed in or looked up. The application's start says why, in the log.
+/// started and nobody is signed in or looked up. The application's start says why, in the log,
+/// once. A request says nothing: the answer is made here and is no error for the framework to
+/// report, so nobody fills the log by asking.
 pub(crate) struct SwitchedOff;
+
+/// What a browser is shown while the admin is switched off.
+const SWITCHED_OFF: &str = "The admin is switched off on this site. The application's log says why.";
 
 impl Middleware for SwitchedOff {
     async fn handle(&self, _: Request, _: Next) -> laravel::Result<Response> {
-        laravel::abort!(503)
+        Ok(SWITCHED_OFF
+            .into_response()
+            .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE))
     }
 }
 

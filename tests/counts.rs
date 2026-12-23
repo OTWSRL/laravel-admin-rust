@@ -41,6 +41,7 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
     let said = each_for_itself();
     assert_eq!(said.len(), 1, "the start says so, once: {said:?}");
     assert!(said[0].contains("CACHE_STORE"), "{}", said[0]);
+    assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
     app.get("/admin/login").await.assert_ok();
 
     // A store every copy shares needs no word, and nor does one the admin can't judge.
@@ -58,6 +59,7 @@ async fn the_start_says_where_the_counts_are_kept() -> laravel::Result<()> {
     let said = switched_off();
     assert_eq!(said.len(), 1, "the start says so, once: {said:?}");
     assert!(said[0].contains("CACHE_STORE"), "{}", said[0]);
+    assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
     app.scope(async || {
         // Why: on that store the framework's limiter lets every try through, however many.
         for _ in 0..20 {

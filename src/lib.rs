@@ -278,14 +278,37 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                  typed the password that the Users and Roles screens ask for."
             );
         }
+        // Which sign-in is on, said at every start with the setting as it was read. The admin's
+        // own page signs people in to the whole site on a password alone, and nothing an
+        // application gives the admin as middleware stands in front of that: an application
+        // with a sign-in of its own has to know that this is a second one.
+        match &settings.login {
+            None => tracing::info!(
+                "Admin: people sign in at the admin's own page, `{}`, with a password and nothing else, and that \
+                 opens the session of the whole site. An application that has a sign-in of its own, a second \
+                 factor, or accounts that must not sign in names its sign-in page in ADMIN_LOGIN; the admin then \
+                 has none.",
+                settings.sign_in()
+            ),
+            Some(login) => tracing::info!(
+                "Admin: people sign in at the application's own page, `{login}`, as ADMIN_LOGIN says. The admin \
+                 has no sign-in page of its own."
+            ),
+        }
         // The tries at a password are counted in the application's cache store, and so are the
         // lines the admin holds to a few a minute.
         match counts(app.config()) {
             Counts::Nowhere => tracing::error!(
-                "The admin is switched off: it answers `503` at every address it serves. It counts the tries at a                  password in the application's cache store, and CACHE_STORE names one that keeps nothing: any                  number of wrong passwords would be looked at. Set CACHE_STORE to a store that keeps what it is                  given, such as `database`."
+                "The admin is switched off: it answers `503` at every address it serves. It counts the tries at a \
+                 password in the application's cache store, and CACHE_STORE names one that keeps nothing: any \
+                 number of wrong passwords would be looked at. Set CACHE_STORE to a store that keeps what it is \
+                 given, such as `database`."
             ),
             Counts::EachCopy => tracing::warn!(
-                "The admin's counts are kept by each copy of the application for itself: CACHE_STORE is a store                  in the process's own memory, the framework's default. Where more than one copy runs, each gives                  a client its own five tries a minute at a password, and a copy that starts again has forgotten                  them. Set CACHE_STORE to a store every copy shares, such as `database`."
+                "The admin's counts are kept by each copy of the application for itself: CACHE_STORE is a store \
+                 in the process's own memory, the framework's default. Where more than one copy runs, each gives \
+                 a client its own five tries a minute at a password, and a copy that starts again has forgotten \
+                 them. Set CACHE_STORE to a store every copy shares, such as `database`."
             ),
             Counts::Kept => {}
         }

@@ -78,6 +78,15 @@ async fn the_admin_answers_nothing_on_sessions_that_signing_out_cannot_end() -> 
         assert_eq!(app.post("/admin/logout").acting_as(&ada).await.status().as_u16(), 503);
         assert_eq!(app.put("/admin/profile").acting_as(&ada).await.status().as_u16(), 503);
         assert_eq!(Account::query().count().await?, 1, "nothing was added");
+        // The start said why, once. A request says nothing: fifty of them, from anyone, leave
+        // no line of the admin's and no report of an error by the framework.
+        logged("");
+        logged_elsewhere();
+        for _ in 0..50 {
+            assert_eq!(app.get("/admin/login").await.status().as_u16(), 503);
+        }
+        assert_eq!(logged("").len(), 0, "the admin said nothing more");
+        assert_eq!(logged_elsewhere(), 0, "and nothing reported an error for it");
         // The rest of the application is served.
         app.get("/").await.assert_ok();
 

@@ -866,6 +866,36 @@ async fn an_application_can_keep_its_own_sign_in_as_the_one_way_in(app: Applicat
         .await
         .assert_redirect_to("/login");
 
+    // No address of the admin opens a session on a password: the right one, sent as each form
+    // that takes one would send it, leaves a guest a guest.
+    for (method, path) in [
+        ("POST", "/admin/login"),
+        ("POST", "/admin/confirm"),
+        ("PUT", "/admin/profile"),
+        ("POST", "/admin/users"),
+        ("POST", "/admin"),
+        ("POST", "/admin/logout"),
+    ] {
+        let form = [
+            ("email", ada.email.clone()),
+            ("password", PASSWORD.to_owned()),
+            ("values[current_password]", format!("\"{PASSWORD}\"")),
+            ("values[password]", format!("\"{PASSWORD}\"")),
+        ];
+        let sent = match method {
+            "PUT" => app.put(path).form(form).await,
+            _ => app.post(path).form(form).await,
+        };
+        assert!(!sent.status().is_success(), "{method} {path}: {}", sent.status());
+        // An address the admin doesn't serve by that method is the framework's to answer, with
+        // no session at all.
+        if sent.status().as_u16() == 405 {
+            assert!(sent.headers().get("set-cookie").is_none(), "{method} {path}");
+        } else {
+            sent.assert_guest();
+        }
+    }
+
     // Signed in by the application, the administrator is let in, finds no page at that address,
     // and is sent to the application's page on signing out.
     app.get("/admin").acting_as(&ada).await.assert_ok();
@@ -1342,6 +1372,100 @@ async fn a_form_that_cannot_be_read_never_leads_out_of_the_admin(app: Applicatio
     // Ada is still signed in, and still herself.
     let session = enter(&app, "Ada").await;
     app.get("/admin/users").with_cookies_from(&session).await.assert_ok();
+
+    Ok(())
+}
+
+/// A rule of the application's about accounts: nobody who is signed in and not staff passes. It
+/// stands for a second factor not yet passed, or a suspended account.
+#[derive(Clone)]
+struct StaffOnly;
+
+impl Middleware for StaffOnly {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let user: Option<Account> = request.user().await?;
+        if user.is_some_and(|user| !user.staff) {
+            laravel::abort!(451);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// `GET /account`: a page of the site's own, for whoever is signed in to the site.
+async fn own_page(request: Request) -> laravel::Result<String> {
+    let user: Option<Account> = request.user().await?;
+
+    Ok(user.map_or_else(|| "nobody".to_owned(), |user| user.name))
+}
+
+fn with_a_rule_about_accounts(login: Option<&str>) -> Application {
+    let mut host = base()
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>().middleware(StaffOnly));
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/account", own_page);
+            });
+        });
+    if let Some(login) = login {
+        host = host.with_env("ADMIN_LOGIN", login);
+    }
+
+    host.create()
+}
+
+fn with_the_rule_and_the_admins_sign_in() -> Application {
+    with_a_rule_about_accounts(None)
+}
+
+fn with_the_rule_and_its_own_sign_in() -> Application {
+    with_a_rule_about_accounts(Some("/login"))
+}
+
+/// What the README says of a rule given as middleware: it guards the admin's pages, and is no
+/// rule about who signs in. The admin's own sign-in opens the site's session on the password
+/// alone, and the application's pages take that session.
+#[laravel::test(app = with_the_rule_and_the_admins_sign_in)]
+async fn a_rule_given_as_middleware_guards_the_admins_pages_and_not_its_sign_in(
+    app: Application,
+) -> laravel::Result<()> {
+    // Not staff: the application's rule turns the account away.
+    let sub = account_as("Sub", SUBSCRIBER).await?;
+
+    let signed_in = app.post("/admin/login").form(login_form(&sub.email, PASSWORD)).await;
+    signed_in.assert_redirect_to("/admin").assert_authenticated_as(&sub);
+    // Every page of the admin is refused by the rule.
+    for path in ["/admin", "/admin/profile"] {
+        assert_eq!(
+            app.get(path).with_cookies_from(&signed_in).await.status().as_u16(),
+            451,
+            "{path}"
+        );
+    }
+    // The site's own page is not: the session is open.
+    let own = app.get("/account").with_cookies_from(&signed_in).await;
+    assert_eq!(own.text(), "Sub");
+
+    Ok(())
+}
+
+/// And what it says to do about it: with the application's own sign-in page named, the admin has
+/// none, and the right password sent to the admin signs nobody in to anything.
+#[laravel::test(app = with_the_rule_and_its_own_sign_in)]
+async fn with_the_applications_own_sign_in_named_a_password_sent_to_the_admin_opens_nothing(
+    app: Application,
+) -> laravel::Result<()> {
+    let sub = account_as("Sub", SUBSCRIBER).await?;
+
+    let sent = app.post("/admin/login").form(login_form(&sub.email, PASSWORD)).await;
+    sent.assert_redirect_to("/login").assert_guest();
+    let own = app.get("/account").with_cookies_from(&sent).await;
+    assert_eq!(own.text(), "nobody");
 
     Ok(())
 }
