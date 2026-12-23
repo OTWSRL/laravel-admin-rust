@@ -343,7 +343,7 @@ pub(crate) fn leave(address: &str) -> laravel::Result<Response> {
 
 /// Whether what follows this site's origin in an address is a path on this site and nothing
 /// else, once the origin is taken off. `//host` and `/\host` are other sites to a browser.
-fn plain_path(path: &str) -> bool {
+pub(crate) fn plain_path(path: &str) -> bool {
     // A browser drops tabs and line ends from an address before it reads it, so `/<tab>/host`
     // is `//host` to it. Nothing that isn't written as it will be read is taken for a path.
     let as_read = !path.chars().any(|c| c.is_control() || c.is_whitespace());
@@ -351,8 +351,13 @@ fn plain_path(path: &str) -> bool {
     path.is_empty() || (as_read && path.starts_with('/') && !path[1..].starts_with(['/', '\\']))
 }
 
-/// The part of an address after its scheme and host: `/vendor/admin/app.js?id=…`.
+/// The part of an address after its scheme and host: `/vendor/admin/app.js?id=…`. An address
+/// that is a path already is left as it is: what looks like a scheme and a host further in,
+/// such as an address in its query, is part of the path.
 pub(crate) fn local(address: &str) -> &str {
+    if address.starts_with('/') {
+        return address;
+    }
     let after_scheme = address.find("://").map_or(0, |at| at + 3);
 
     address[after_scheme..]
@@ -734,6 +739,18 @@ mod tests {
         );
         assert_eq!(local("/vendor/admin/app.js?id=abc"), "/vendor/admin/app.js?id=abc");
         assert_eq!(local("http://host.example"), "/");
+        // What is a path already stays what it is, whatever its query spells.
+        for path in [
+            "/admin/files?s=https://other.example//other.example/x",
+            "/admin/files?next=//other.example/x",
+            "/admin/a://b/c",
+        ] {
+            assert_eq!(local(path), path);
+        }
+        assert_eq!(
+            local("http://host.example/admin/files?s=https://other.example//other.example/x"),
+            "/admin/files?s=https://other.example//other.example/x"
+        );
     }
 
     #[test]

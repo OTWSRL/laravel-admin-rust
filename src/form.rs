@@ -27,7 +27,7 @@ use crate::capability::UNFILTERED_HTML;
 use crate::confirm;
 use crate::html::{blank, filter_html};
 use crate::http::{NOTICE, local, settings};
-use crate::list::{blocks, pictures, resource};
+use crate::list::{as_a_document, blocks, pictures, resource};
 use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Uploads, Values,
@@ -361,14 +361,44 @@ struct Library {
     uploads: Option<Uploads>,
 }
 
-/// Whether a form of these fields shows files of the admin's library, whoever is given it: an
-/// attachment field shows the file it holds, and a formatted text the pictures that were put
-/// into it, by this person or by someone before them. It does not ask what the person may do in
-/// the library: a text holds its pictures for everyone who may open it.
+/// Whether a form of these fields shows files of the admin's library: an attachment field
+/// shows the file it holds, and a formatted text the pictures that were put into it, by this
+/// person or by someone before them.
 fn shows_library(fields: &[Field]) -> bool {
     fields
         .iter()
         .any(|field| matches!(field.kind, FieldKind::Attachment | FieldKind::RichText))
+}
+
+/// The admin's library, when the form of `resource` shows its files and the person asking may
+/// be told where those are served from: the form has an attachment field or formatted text,
+/// the library is another resource than the form's own, and the person may see the library's
+/// list. Where the library's files are served from is something the library's own pages tell,
+/// and they refuse everyone else, so a form tells nobody else either: for someone who may open
+/// the form and may not see the library, the library is not asked, and the pictures of the
+/// library in a text they open are not shown. Whether they may see it is answered from what
+/// the request already knows of them.
+async fn library_shown(
+    request: &Request,
+    resource: &dyn AnyResource,
+    fields: &[Field],
+) -> laravel::Result<Option<std::sync::Arc<dyn AnyResource>>> {
+    if !shows_library(fields) {
+        return Ok(None);
+    }
+    let admin = laravel::resolve::<Admin>().await?;
+    let Some(library) = admin
+        .library_slug()
+        .and_then(|slug| admin.find(slug))
+        .filter(|library| library.slug() != resource.slug())
+    else {
+        return Ok(None);
+    };
+
+    Ok(match Access::of(request) {
+        Some(access) if access.can(library.capability(Action::List)).await? => Some(library),
+        _ => None,
+    })
 }
 
 /// The library as this form may use it: for a form with formatted text or an attachment field,
@@ -492,6 +522,9 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
             return Ok(confirm.into_response());
         }
+        if let Some(document) = as_a_document(&request, &*resource).await? {
+            return Ok(document);
+        }
         let lists = access.can(resource.capability(Action::List)).await?;
         let edits = resource.editable() && access.can(resource.capability(Action::Edit)).await?;
 
@@ -507,7 +540,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         )
         .into_response();
 
-        return pictures(page, &request, &*resource, false).await;
+        return pictures(page, &request, &*resource, None).await;
     }
     if !resource.creatable() {
         laravel::abort!(404);
@@ -515,7 +548,18 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
         return Ok(confirm.into_response());
     }
+    if let Some(document) = as_a_document(&request, &*resource).await? {
+        return Ok(document);
+    }
     let fields = fields_of(&*resource, &request, None).await?;
+    // Only the fields say whether the form shows the library's files, so the library is asked
+    // once they are known.
+    let librarys = library_shown(&request, &*resource, &fields).await?;
+    if let Some(library) = &librarys
+        && let Some(document) = as_a_document(&request, &**library).await?
+    {
+        return Ok(document);
+    }
     let values: Values = fields
         .iter()
         .map(|field| {
@@ -528,7 +572,6 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         .collect();
 
     let library = library_for(&request, &fields).await?;
-    let shows = shows_library(&fields);
     let page = inertia::render(
         "Edit",
         props! {
@@ -543,7 +586,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     )
     .into_response();
 
-    pictures(page, &request, &*resource, shows).await
+    pictures(page, &request, &*resource, librarys.as_deref()).await
 }
 
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened.
@@ -596,10 +639,21 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
         return Ok(confirm.into_response());
     }
+    if let Some(document) = as_a_document(&request, &*resource).await? {
+        return Ok(document);
+    }
     let Some(found) = resource.find(&request, &id).await? else {
         laravel::abort!(404);
     };
     let fields = fields_of(&*resource, &request, Some(&id)).await?;
+    // Only the fields say whether the form shows the library's files, and they are the fields
+    // of a record that is there: so the library is asked once both are known.
+    let librarys = library_shown(&request, &*resource, &fields).await?;
+    if let Some(library) = &librarys
+        && let Some(document) = as_a_document(&request, &**library).await?
+    {
+        return Ok(document);
+    }
     // Only the resource's fields reach the browser, and never a password's value.
     let values = shown(&fields, &found);
     // What the form shows, for the save to say what it was looking at: made of the values
@@ -607,7 +661,6 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     let seen = fingerprint(&values);
 
     let library = library_for(&request, &fields).await?;
-    let shows = shows_library(&fields);
     let page = inertia::render(
         "Edit",
         props! {
@@ -624,7 +677,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     )
     .into_response();
 
-    pictures(page, &request, &*resource, shows).await
+    pictures(page, &request, &*resource, librarys.as_deref()).await
 }
 
 /// Sends the person back to the form, drawn again from the record as it is now, with word that

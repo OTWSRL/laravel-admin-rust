@@ -978,22 +978,28 @@ pub trait Resource: Send + Sync + 'static {
     /// `https://storage.example.com/my-bucket`. The admin's content security policy names them
     /// for pictures, in the one answer that was asked for and in no other. Each address is
     /// judged as [`Admin::pictures_from`](crate::Admin::pictures_from) judges one. One that
-    /// can't be named is left out, as is one that no longer fits beside the others, and the log
-    /// says so ([`Admin::pictures_fit`](crate::Admin::pictures_fit) says beforehand whether a
-    /// set fits). Name a handful: every address given is read.
+    /// can't be named is left out, as is one that no longer fits beside those named before it,
+    /// and nothing is written for either at a level a log keeps:
+    /// [`Admin::pictures_fit`](crate::Admin::pictures_fit) says beforehand whether a set
+    /// fits, and which address can't be named. Name a handful: every address given is read.
     ///
-    /// It is asked when the admin is about to answer with a whole document, which is when a
-    /// browser takes a policy, and not for a visit inside the open page, which keeps the
-    /// policy its document came with, nor for the chooser's rows. It is asked for this
-    /// resource's own pages (its list as a grid or a table, its upload screen, its add and edit
-    /// screens), once the admin has checked the page's capability. The resource named with
+    /// It is asked for this resource's own pages (its list as a grid or a table, its upload
+    /// screen, its add and edit screens), once the admin has checked the page's capability,
+    /// and not for the chooser's rows. The resource named with
     /// [`Admin::library`](crate::Admin::library) is asked for another resource's add and edit
-    /// screens as well, when their form has an attachment field or formatted text: such a
-    /// form shows the library's files to whoever is given it. There the person asking holds the
-    /// form's capability and not always the library's, so name what a file's own address would
-    /// tell them anyway, and keep everything else out of the answer. It may ask the database:
-    /// nothing is kept between requests, here or in the admin. When it fails, the page is
-    /// answered without these sources, and the failure is logged.
+    /// screens as well, when their form has an attachment field or formatted text and the
+    /// person asking may see the library's list: nobody else is told where the library's
+    /// files are served from. One answer names the application's own sources first, then the
+    /// library's, then those of the page's own resource.
+    ///
+    /// A browser takes a policy with a document. So when the page is loaded as a document,
+    /// what is said here goes into that answer's policy. And when the page is asked for from
+    /// inside the open page, the method is asked before anything of the page is done: when it
+    /// names a source, the visit is answered with a load of the page as a document, and
+    /// nothing of the page is run for it. So the method runs for every coming to such a page,
+    /// and it may ask the database: nothing is kept between requests, here or in the admin.
+    /// When it fails, the page is answered without these sources, and the failure is an error
+    /// line of that request.
     fn picture_sources(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<String>>> + Send {
         let _ = request;
         async { Ok(Vec::new()) }

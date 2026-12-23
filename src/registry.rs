@@ -276,7 +276,9 @@ impl UploadPlace {
 /// The other sites, or folders of them, that every page of the admin may load pictures from,
 /// each as the policy names it, and the content security policy that says so. The policy is put
 /// together once, when the first page is answered: by then every package has started and named
-/// its site. What a page names for its own answer ([`Named`]) is kept nowhere.
+/// its site. The sites are read and added to, and the policy is put together, under the one
+/// lock on the sites: a site named in the moment the policy is put together is in it, or is
+/// refused. What a page names for its own answer ([`Named`]) is kept nowhere.
 #[derive(Debug, Default)]
 struct Pictures {
     origins: Mutex<BTreeSet<String>>,
@@ -292,11 +294,18 @@ const LONGEST_LABEL: usize = 63;
 ///
 /// The policy is a header, and a proxy in front of the application reads an answer's headers
 /// into one buffer. The smallest such buffer a proxy has by default is nginx's: one memory
-/// page, 4,096 bytes on most machines, for the status line and every header together. An
-/// answer of the admin's with no source named is about 1,370 bytes of that with the framework's
-/// two cookies (measured on the example site: 1,368 for a list's page). With this much for
-/// sources an answer is 2,392 at the most there, which leaves 1,700 for what an application
-/// adds: a cookie that remembers a sign-in, headers of its own middleware. It is room for
+/// page, 4,096 bytes on most machines, for the status line and every header together. What an
+/// answer of the admin's takes of that was measured on the example site, with the framework's
+/// two cookies, and depends on where the application keeps its sessions:
+///
+/// | sessions kept | no source named | every byte of this room used | left of 4,096 |
+/// |---|---|---|---|
+/// | in the database (or a file, or redis) | HEAD_DB_PLAIN | HEAD_DB_FULL | LEFT_DB |
+/// | in the cookie itself (`SESSION_DRIVER=cookie`) | HEAD_COOKIE_PLAIN | HEAD_COOKIE_FULL | LEFT_COOKIE |
+///
+/// What is left is for what an application adds: a cookie that remembers a sign-in, headers of
+/// its own middleware. A session kept in the cookie grows with what the application and the
+/// framework put into the session, so there the sum is the least it can be. This is room for
 /// twelve sources of 84 bytes each, a bucket's address with a folder.
 pub(crate) const ROOM_FOR_SOURCES: usize = 1024;
 
@@ -481,23 +490,6 @@ fn fitting<'a>(sources: impl IntoIterator<Item = &'a String>, room: &mut usize) 
     (named, left_out)
 }
 
-/// Whether the log already has, from the last minute, the line of this `kind` about what
-/// `resource` named. Such a line is written while a page is answered, and whoever may load the
-/// page may load it as often as they like: without this, the log would be theirs to fill.
-///
-/// The minute is counted where the application counts its other limits, in its cache, so
-/// nothing is kept in a process for it: one key for a kind of line and a resource, which the
-/// cache forgets when the minute is over. It is asked only when there is a line to write. A
-/// minute that can't be read silences nothing.
-async fn said_lately(kind: &str, resource: &str) -> bool {
-    let key = format!("admin-pictures:{kind}:{resource}:said");
-
-    matches!(
-        laravel::rate_limit::attempt(&key, laravel::rate_limit::Limit::per_minute(1)).await,
-        Ok(Err(_))
-    )
-}
-
 /// How many changes may be on their way at once, in this application: see
 /// [`to_the_end`](crate::access::to_the_end). It is the application's and not the process's, so
 /// that two applications in one process, as tests are, don't take each other's places.
@@ -672,9 +664,13 @@ impl Admin {
     /// user, a query or a fragment; its host is one a policy can't name (an IPv6 address, a
     /// name with an underscore); its path has something in it other than letters, digits,
     /// `.`, `_`, `~` and `-`; or it is written in a way an address isn't read as it is typed.
-    /// So does a site named after the policy was put together. Whether the application goes
-    /// on without the site is the caller's to choose: pictures from it then don't show in the
-    /// admin's pages, and nothing else changes.
+    /// So does a site that does not fit beside those already named: one answer names 1,024
+    /// bytes of picture sources, each counted with the space in front of it, and the answer
+    /// says how many of them are taken and how many this site needs. So does a site named
+    /// after the policy was put together. A site that is already named is taken again,
+    /// whenever it is named. Whether the application goes on without a site that was refused
+    /// is the caller's to choose: pictures from it then don't show in the admin's pages, and
+    /// nothing else changes.
     pub fn pictures_from(&self, address: &str) -> Result<(), String> {
         let source = picture_source(address).map_err(|why| {
             format!(
@@ -685,10 +681,25 @@ impl Admin {
             )
         })?;
         let mut sources = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.pictures.policy.get().is_some() && !sources.contains(&source) {
+        if sources.contains(&source) {
+            return Ok(());
+        }
+        if self.pictures.policy.get().is_some() {
             return Err(format!(
                 "the admin was told that pictures come from `{source}` after its first page was answered: name \
                  the site while the application starts"
+            ));
+        }
+        // Each with the space that stands in front of it, as an answer counts them.
+        let taken: usize = sources.iter().map(|named| named.len() + 1).sum();
+        if taken + source.len() + 1 > ROOM_FOR_SOURCES {
+            return Err(format!(
+                "the admin was told that pictures come from `{source}`, which does not fit beside the sites \
+                 already named: one answer names {ROOM_FOR_SOURCES} bytes of picture sources, each counted with \
+                 the space in front of it. The {} already named take {taken}, and this one needs {}. Name fewer \
+                 sites, or shorter ones",
+                sources.len(),
+                source.len() + 1
             ));
         }
         sources.insert(source);
@@ -696,34 +707,30 @@ impl Admin {
         Ok(())
     }
 
-    /// The application's own picture sources as an answer names them, and the room they leave
-    /// for a page's: the ones named with [`pictures_from`](Self::pictures_from), as far as they
-    /// fit [`ROOM_FOR_SOURCES`], with how many don't.
-    fn own_pictures(&self) -> (Vec<String>, usize, usize) {
+    /// The application's own picture sources as every answer names them, and the room they
+    /// leave for a page's. Each of them fits: [`pictures_from`](Self::pictures_from) takes no
+    /// site that would not.
+    fn own_pictures(&self) -> (Vec<String>, usize) {
         let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut room = ROOM_FOR_SOURCES;
-        let (named, left_out) = fitting(origins.iter(), &mut room);
+        let taken: usize = origins.iter().map(|named| named.len() + 1).sum();
 
-        (named, room, left_out)
+        (
+            origins.iter().cloned().collect(),
+            ROOM_FOR_SOURCES.saturating_sub(taken),
+        )
     }
 
     /// The content security policy of every answer from the admin whose page names no picture
-    /// source of its own.
+    /// source of its own. It is put together at the first asking, under the lock that
+    /// [`pictures_from`](Self::pictures_from) takes: a site is named before that moment and is
+    /// in the policy, or after it and is refused.
     pub(crate) fn policy(&self) -> &HeaderValue {
-        self.pictures.policy.get_or_init(|| {
-            let (named, _, left_out) = self.own_pictures();
-            if left_out > 0 {
-                tracing::warn!(
-                    left_out,
-                    room = ROOM_FOR_SOURCES,
-                    "Admin: the sites named with `pictures_from` are longer together than the picture sources one \
-                     answer names, so `left_out` of them are in no policy, and their pictures don't show in the \
-                     admin's pages. Name fewer, or shorter ones."
-                );
-            }
+        if let Some(policy) = self.pictures.policy.get() {
+            return policy;
+        }
+        let origins = self.pictures.origins.lock().unwrap_or_else(PoisonError::into_inner);
 
-            written(&named)
-        })
+        self.pictures.policy.get_or_init(|| written(origins.iter()))
     }
 
     /// The content security policy of one answer: the one every answer has, with the picture
@@ -738,90 +745,131 @@ impl Admin {
         }
     }
 
-    /// Asks each of `resources` which sites the pictures of its pages come from, for the one
-    /// answer `request` is about to get, and judges every address as
-    /// [`pictures_from`](Self::pictures_from) does. `None` when nothing is named.
+    /// What `resource` says when it is asked which sites the pictures of its pages come from,
+    /// for the one answer `request` is about to get: each address judged as
+    /// [`pictures_from`](Self::pictures_from) judges one, and the ones that can be named as a
+    /// policy names them, in the order of their spelling.
     ///
-    /// An address that can't be named is left out, and so is one that no longer fits beside
-    /// the others ([`ROOM_FOR_SOURCES`]): the same ones every time, whatever order they were
-    /// given in. The log says so in one line for each case, with the resource's name and with
-    /// nothing of an address in it, since an address may carry a user and a password. A
-    /// resource that fails names nothing: its failure is logged, and the page is answered.
-    /// Each of these lines is written once a minute for a resource ([`said_lately`]).
+    /// An address that can't be named is left out. Whoever may load the page may load it as
+    /// often as they like, and the addresses are the resource's to choose, so nothing is
+    /// written for one at a level a log keeps, and nothing is counted anywhere to hold a line
+    /// back: a developer's log (`debug`) is told the resource's name, how many, and why the
+    /// first of them, in the admin's own words, with nothing of an address in it, since an
+    /// address may carry a user and a password. What can't be named is said where it is
+    /// decided: [`pictures_from`](Self::pictures_from) refuses it while the application
+    /// starts, and [`pictures_fit`](Self::pictures_fit) says it to a package before it saves.
+    ///
+    /// A resource that fails names nothing, and the page is answered. Its failure is an error
+    /// line of the request that met it, as any failing request writes one.
+    async fn said_by(&self, request: &laravel::prelude::Request, resource: &dyn AnyResource) -> BTreeSet<String> {
+        let addresses = match resource.picture_sources(request).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                tracing::error!(
+                    resource = resource.slug(),
+                    %error,
+                    "Admin: a resource failed when it was asked where its pictures come from. The page is \
+                     answered without them."
+                );
+                return BTreeSet::new();
+            }
+        };
+        let mut sources = BTreeSet::new();
+        let (mut refused, mut first) = (0_usize, "");
+        for address in &addresses {
+            match picture_source(address) {
+                Ok(source) => {
+                    sources.insert(source);
+                }
+                Err(why) => {
+                    if refused == 0 {
+                        first = why;
+                    }
+                    refused += 1;
+                }
+            }
+        }
+        if refused > 0 {
+            tracing::debug!(
+                resource = resource.slug(),
+                left_out = refused,
+                why = first,
+                "Admin: a resource named picture sources that a content security policy can't name. `left_out` \
+                 of its addresses are in no policy, and pictures from them don't show in the admin's pages. \
+                 `why` is what is wrong with the first of them."
+            );
+        }
+
+        sources
+    }
+
+    /// The picture sources the answer `request` is about to get names beside the application's
+    /// own: what `library` says, when the page shows the library's files and its resource is
+    /// not the library itself, and then what the page's own `resource` says. `None` when
+    /// nothing is named.
+    ///
+    /// The order is fixed: the application's own, the library's, the page's own resource's.
+    /// Each source in turn is named when it still fits ([`ROOM_FOR_SOURCES`]), and left out
+    /// when it doesn't: the same ones every time, whatever order they were given in. So the
+    /// library's sources are named on every page that names them as long as they fit beside
+    /// the application's own, which is what [`pictures_fit`](Self::pictures_fit) says
+    /// beforehand, and no other resource's sources can take their room. A source left out for
+    /// room is told to a developer's log as one that can't be named is ([`said_by`](Self::said_by)).
     pub(crate) async fn pictures_named(
         &self,
         request: &laravel::prelude::Request,
-        resources: &[&dyn AnyResource],
+        library: Option<&dyn AnyResource>,
+        resource: &dyn AnyResource,
     ) -> Option<Named> {
-        let mut sources = BTreeSet::new();
-        for resource in resources {
-            let addresses = match resource.picture_sources(request).await {
-                Ok(addresses) => addresses,
-                Err(error) => {
-                    if said_lately("failed", resource.slug()).await {
-                        continue;
-                    }
-                    tracing::error!(
-                        resource = resource.slug(),
-                        %error,
-                        "Admin: a resource failed when it was asked where its pictures come from. The page is \
-                         answered without them."
-                    );
-                    continue;
-                }
-            };
-            let (mut refused, mut first) = (0_usize, "");
-            for address in &addresses {
-                match picture_source(address) {
-                    Ok(source) => {
-                        sources.insert(source);
-                    }
-                    Err(why) => {
-                        if refused == 0 {
-                            first = why;
-                        }
-                        refused += 1;
-                    }
-                }
-            }
-            if refused > 0 && !said_lately("refused", resource.slug()).await {
-                tracing::warn!(
-                    resource = resource.slug(),
-                    left_out = refused,
-                    why = first,
-                    "Admin: a resource named picture sources that a content security policy can't name. \
-                     `left_out` of its addresses are in no policy, and pictures from them don't show in the \
-                     admin's pages. `why` is what is wrong with the first of them."
+        let (own, mut room) = self.own_pictures();
+        let mut named: Vec<String> = Vec::new();
+        for asked in library.into_iter().chain([resource]) {
+            let sources = self.said_by(request, asked).await;
+            let new = sources
+                .iter()
+                .filter(|source| !own.contains(source) && !named.contains(source));
+            let (fit, left_out) = fitting(new, &mut room);
+            if left_out > 0 {
+                tracing::debug!(
+                    resource = asked.slug(),
+                    left_out,
+                    room = ROOM_FOR_SOURCES,
+                    "Admin: the picture sources a page named are longer, together with those named before them, \
+                     than what one answer names. `left_out` of them are not in this answer's policy, and pictures \
+                     from them don't show."
                 );
             }
-        }
-        let (own, mut room, _) = self.own_pictures();
-        let (named, left_out) = fitting(sources.iter().filter(|source| !own.contains(source)), &mut room);
-        let asked: Vec<&str> = resources.iter().map(|resource| resource.slug()).collect();
-        if left_out > 0 && !said_lately("long", asked.first().copied().unwrap_or_default()).await {
-            tracing::warn!(
-                resources = ?asked,
-                left_out,
-                room = ROOM_FOR_SOURCES,
-                "Admin: the picture sources a page named are longer, together with the application's own, than \
-                 what one answer names. `left_out` of them are not in this answer's policy, and pictures from \
-                 them don't show. A package that saves such addresses asks `Admin::pictures_fit` first."
-            );
+            named.extend(fit);
         }
 
         (!named.is_empty()).then_some(Named(named))
     }
 
-    /// Whether one answer can name every one of `addresses` as a picture source, beside the
-    /// sites the application named with [`pictures_from`](Self::pictures_from): each can be
-    /// named in a policy, and all of them together fit what one answer names. It judges them
-    /// as an answer does, so a package that saves addresses for
+    /// Whether `addresses` can be named as picture sources beside the sites the application
+    /// named with [`pictures_from`](Self::pictures_from): each can be named in a policy, and
+    /// all of them together fit what one answer names beside those sites. It judges them as an
+    /// answer does, so a package that saves addresses for
     /// [`Resource::picture_sources`](crate::Resource::picture_sources) asks here before it
     /// saves, and refuses what would not fit.
     ///
-    /// Ask about all the addresses a page would name together, the ones saved before
+    /// What `Ok` promises depends on whose addresses they are, since one answer names its
+    /// sources in a fixed order: the application's own, then the library's, then those of the
+    /// page's own resource.
+    ///
+    /// - For the addresses of the resource named with [`library`](Self::library): every page
+    ///   that names the library's sources names every one of them, another resource's form
+    ///   included.
+    /// - For the addresses of any other resource: its own pages name every one of them where
+    ///   they don't also show the library's files, which is its list, and its forms for
+    ///   someone who may not see the library. On a form that shows the library's files they
+    ///   come after the library's, and are named as far as they still fit. This function
+    ///   can't say more: what the library names is asked of it for each answer, with that
+    ///   answer's request.
+    ///
+    /// Ask about all the addresses the resource would name together, the ones saved before
     /// included: what fits is a matter of all of them. The same site named twice, in any
-    /// spelling that reads the same, counts once.
+    /// spelling that reads the same, counts once. Until the first page is answered the
+    /// application's own may still grow, and the answer is for those named so far.
     ///
     /// # Errors
     ///
@@ -832,7 +880,7 @@ impl Admin {
         for (at, address) in addresses.into_iter().enumerate() {
             sources.insert(picture_source(address).map_err(|why| Unfit::Unnamed { at, why })?);
         }
-        let (own, mut room, _) = self.own_pictures();
+        let (own, mut room) = self.own_pictures();
         let (_, left_out) = fitting(sources.iter().filter(|source| !own.contains(source)), &mut room);
 
         if left_out == 0 { Ok(()) } else { Err(Unfit::TooLong) }
@@ -1222,6 +1270,49 @@ mod tests {
             named > 2_000,
             "only {named} made-up addresses were named: the pieces don't reach the code"
         );
+    }
+
+    /// A site named in the moment the first answer puts the policy together is in the policy,
+    /// or its naming is refused: never taken and then in no policy that names no page's own.
+    #[test]
+    fn a_site_named_while_the_policy_is_put_together_is_in_it_or_is_refused() {
+        for round in 0..400 {
+            let admin = Admin::default();
+            let start = std::sync::Barrier::new(9);
+            let answers: Vec<(String, bool)> = std::thread::scope(|scope| {
+                let naming: Vec<_> = (0..8)
+                    .map(|number| {
+                        let (admin, start) = (&admin, &start);
+                        scope.spawn(move || {
+                            let site = format!("https://site-{number}.example");
+                            start.wait();
+                            // Some name theirs a moment later, into the putting together.
+                            for _ in 0..number * 40 {
+                                std::hint::spin_loop();
+                            }
+                            let taken = admin.pictures_from(&site).is_ok();
+
+                            (site, taken)
+                        })
+                    })
+                    .collect();
+                start.wait();
+                for _ in 0..round % 7 * 40 {
+                    std::hint::spin_loop();
+                }
+                admin.policy();
+
+                naming.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            let policy = admin.policy().to_str().unwrap().to_owned();
+            for (site, taken) in answers {
+                assert_eq!(
+                    policy.contains(&format!(" {site}")),
+                    taken,
+                    "round {round}: {site} was answered {taken}, and the policy is {policy}"
+                );
+            }
+        }
     }
 
     #[test]

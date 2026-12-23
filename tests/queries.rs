@@ -333,8 +333,12 @@ async fn a_name_in_other_capitals_is_answered_as_spatie_answers_it(_app: Applica
     Ok(())
 }
 
+/// Whether the library names a place when it is asked.
+static NAMES_A_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// A library that reads the database to say where its pictures come from, as a package does
-/// that keeps its places in a table: one query each time it is asked.
+/// that keeps its places in a table: one query each time it is asked. Its list reads the
+/// database once too, with a query of its own.
 struct Shelves;
 
 impl Resource for Shelves {
@@ -347,7 +351,7 @@ impl Resource for Shelves {
     }
 
     fn capability(&self, _: Action<'_>) -> &str {
-        "list_accounts"
+        "see_shelves"
     }
 
     fn columns(&self) -> Vec<Column> {
@@ -359,12 +363,18 @@ impl Resource for Shelves {
     }
 
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        // A count no page of the admin makes: the page's own work, which the test can tell.
+        db::table("roles").count().await?;
+
         Ok(Listing::default())
     }
 
     async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
-        // A count no page of the admin makes, so the test can tell this read from the page's own.
+        // Another such count, so the test can tell this read from the page's own.
         let places = db::table("permissions").count().await?;
+        if !NAMES_A_PLACE.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
 
         Ok(vec![format!("https://storage.example.com/shelf-{places}")])
     }
@@ -406,6 +416,7 @@ impl Resource for Leaflets {
 fn with_a_library_that_reads() -> Application {
     bare()
         .with_services(|app| {
+            app.admin().capability("see_shelves", "See shelves");
             app.admin().resource(Shelves);
             app.admin().resource(Leaflets);
             app.admin().library("shelves");
@@ -414,57 +425,113 @@ fn with_a_library_that_reads() -> Application {
 }
 
 /// What naming a page's picture sources costs, and where: the resource's own read, once, on a
-/// document of a page that shows its pictures, and nothing anywhere else.
+/// document of a page that shows its pictures and on a visit to one, and nothing anywhere else.
+/// A visit that is answered with a load as a document runs nothing of the page.
 #[laravel::test(app = with_a_library_that_reads)]
-async fn only_a_document_that_shows_a_resources_pictures_pays_for_naming_them(app: Application) -> laravel::Result<()> {
+async fn naming_a_pages_pictures_costs_the_resources_own_read_and_only_where_they_are_shown(
+    app: Application,
+) -> laravel::Result<()> {
     account("Ada", true).await?;
-    let session = enter(&app, "Ada").await;
+    role_with("leafleteer", &["access_admin", "list_accounts"]).await?;
+    account_as("Lee", "leafleteer").await?;
+    let (session, lees) = (enter(&app, "Ada").await, enter(&app, "Lee").await);
+    let version = admin_version(&app).await;
     let queries = Queries::listen();
+    // The library's read of its places, and the read its list makes for its page.
     let reads = |ran: &[String]| {
-        ran.iter()
-            .filter(|sql| sql.contains("count(") && sql.contains("permissions"))
-            .count()
+        let of = |table: &str| {
+            ran.iter()
+                .filter(|sql| sql.contains("count(") && sql.contains(table))
+                .count()
+        };
+
+        (
+            ran.len(),
+            of("\"permissions\"") + of("`permissions`"),
+            of("\"roles\"") + of("`roles`"),
+        )
+    };
+    // The queries a visit to `path` runs, and the status it is answered with.
+    let inside = async |session: &TestResponse, path: &str| {
+        queries.take();
+        let answer = app
+            .get(path)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .with_cookies_from(session)
+            .await;
+
+        (answer.status().as_u16(), reads(&queries.take()))
     };
 
-    // The library's own list, in either shape, and a form that shows its pictures: the signed-in
-    // user, their grants, and the library's one read. From inside the open page: the two.
-    for path in ["/admin/shelves", "/admin/shelves?mode=list", "/admin/leaflets/new"] {
+    // The library's own list, in either shape, and a form that shows its pictures, loaded as a
+    // document: the signed-in user, their grants, the library's one read, and what the page
+    // itself reads.
+    NAMES_A_PLACE.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (path, pages_own) in [
+        ("/admin/shelves", 1),
+        ("/admin/shelves?mode=list", 1),
+        ("/admin/leaflets/new", 0),
+    ] {
         let ran = document(&app, &session, &queries, path).await;
-        assert_eq!((ran.len(), reads(&ran)), (3, 1), "{path} ran:\n  {}", ran.join("\n  "));
-        let ran = visit(&app, &session, &queries, path).await;
         assert_eq!(
-            (ran.len(), reads(&ran)),
-            (2, 0),
-            "a visit of {path} ran:\n  {}",
+            reads(&ran),
+            (3 + pages_own, 1, pages_own),
+            "{path} ran:\n  {}",
+            ran.join("\n  ")
+        );
+        // A visit to such a page is answered with a load of it as a document: the admin's own
+        // two and the library's read, and nothing of the page.
+        assert_eq!(inside(&session, path).await, (409, (3, 1, 0)), "a visit of {path}");
+    }
+    // While the library names nothing, a visit is drawn inside the open page: what it ran
+    // before, and the library's one read, since nobody can say "nothing" without being asked.
+    NAMES_A_PLACE.store(false, std::sync::atomic::Ordering::SeqCst);
+    for (path, pages_own) in [
+        ("/admin/shelves", 1),
+        ("/admin/shelves?mode=list", 1),
+        ("/admin/leaflets/new", 0),
+    ] {
+        assert_eq!(
+            inside(&session, path).await,
+            (200, (3 + pages_own, 1, pages_own)),
+            "a visit of {path}"
+        );
+        let ran = document(&app, &session, &queries, path).await;
+        assert_eq!(
+            reads(&ran),
+            (3 + pages_own, 1, pages_own),
+            "{path} ran:\n  {}",
             ran.join("\n  ")
         );
     }
-    // The chooser's rows are no document.
+    NAMES_A_PLACE.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Someone who may open the form and may not see the library: the library is not asked, as a
+    // document or from inside the page, and whether they may see it is no query.
+    let ran = document(&app, &lees, &queries, "/admin/leaflets/new").await;
+    assert_eq!(reads(&ran), (2, 0, 0), "the form ran:\n  {}", ran.join("\n  "));
+    assert_eq!(inside(&lees, "/admin/leaflets/new").await, (200, (2, 0, 0)));
+    // The chooser's rows are no document and no visit.
     queries.take();
     app.get("/admin/shelves/pick")
         .with_cookies_from(&session)
         .await
         .assert_ok();
     let ran = queries.take();
-    assert_eq!(
-        (ran.len(), reads(&ran)),
-        (2, 0),
-        "the chooser ran:\n  {}",
-        ran.join("\n  ")
-    );
+    assert_eq!(reads(&ran), (3, 0, 1), "the chooser ran:\n  {}", ran.join("\n  "));
     // A list that shows nothing of the library, the dashboard and the sign-in page: nothing more
     // than without a library, as a document or from inside the page.
     for (path, budget) in [("/admin/leaflets", 2), ("/admin", 2), ("/admin/users", 10)] {
         let ran = document(&app, &session, &queries, path).await;
         assert_eq!(
-            (ran.len(), reads(&ran)),
+            (ran.len(), reads(&ran).1),
             (budget, 0),
             "{path} ran:\n  {}",
             ran.join("\n  ")
         );
         let ran = visit(&app, &session, &queries, path).await;
         assert_eq!(
-            (ran.len(), reads(&ran)),
+            (ran.len(), reads(&ran).1),
             (budget, 0),
             "a visit of {path} ran:\n  {}",
             ran.join("\n  ")

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
-use crate::http::{NOTICE, settings};
+use crate::http::{NOTICE, leave, plain_path, settings};
 use crate::registry::Admin;
 use crate::resource::{
     Action, AnyResource, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View, is_key,
@@ -220,6 +220,9 @@ pub async fn index(
 ) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     let access = authorize(&request, resource.capability(Action::List)).await?;
+    if let Some(document) = as_a_document(&request, &*resource).await? {
+        return Ok(document);
+    }
     let views = resource.views(&request).await?;
     let filters = filters_of(&*resource, &request).await?;
     let mut query = list_query(&*resource, &views, &filters, &params);
@@ -287,39 +290,121 @@ pub async fn index(
     )
     .into_response();
 
-    pictures(page, &request, &*resource, false).await
+    pictures(page, &request, &*resource, None).await
 }
 
-/// Puts onto `page`, a page of `resource`'s own that is about to be answered, the picture
-/// sources it names for this one answer: see
-/// [`Resource::picture_sources`](crate::Resource::picture_sources). `library` says that the
-/// page shows files of the admin's library as well, as a form with an attachment field or
-/// formatted text does: the resource that is the library is then asked too, once if it is the
-/// page's own.
+/// Puts onto `page`, a page of `resource`'s own that is about to be answered as a document,
+/// the picture sources it names for this one answer: see
+/// [`Resource::picture_sources`](crate::Resource::picture_sources). `library` is the admin's
+/// library, when the page shows its files to this person as well, as a form with an attachment
+/// field or formatted text does, and the library is not the page's own resource: it is then
+/// asked too.
 ///
-/// Nobody is asked for a visit inside the open page: a browser takes a policy with a document,
-/// and such a visit brings none. A visit is told as the page's own script tells one, by its
-/// header being there.
+/// Nobody is asked here for a visit inside the open page: a browser takes a policy with a
+/// document, and such a visit brings none. Whoever would name a source for it was asked
+/// before the page was made, and said nothing: see [`as_a_document`]. A visit is told as the
+/// page's own script tells one, by its header being there.
 pub(crate) async fn pictures(
     mut page: Response,
     request: &Request,
     resource: &dyn AnyResource,
-    library: bool,
+    library: Option<&dyn AnyResource>,
 ) -> laravel::Result<Response> {
     if request.headers().contains_key("x-inertia") {
         return Ok(page);
     }
     let admin = laravel::resolve::<Admin>().await?;
-    let shown = library
-        .then(|| admin.library_slug().and_then(|slug| admin.find(slug)))
-        .flatten()
-        .filter(|shown| shown.slug() != resource.slug());
-    let asked: Vec<&dyn AnyResource> = std::iter::once(resource).chain(shown.as_deref()).collect();
-    if let Some(named) = admin.pictures_named(request, &asked).await {
+    if let Some(named) = admin.pictures_named(request, library, resource).await {
         page.extensions_mut().insert(named);
     }
 
     Ok(page)
+}
+
+/// The longest address the admin tells an open page to load as a document, in bytes: its path
+/// and its query. A longer one is drawn inside the open page, as every visit once was.
+///
+/// The address goes back in a header of the answer, beside the answer's others, and a proxy in
+/// front reads all of an answer's headers into one buffer, 4,096 bytes in nginx as it comes
+/// (see [`ROOM_FOR_SOURCES`](crate::registry::ROOM_FOR_SOURCES)). With an address of this
+/// length the answer was 1,867 bytes on the example site, and it is 1,024 more at the most,
+/// when the application's own picture sources fill their room. What decides the length is the
+/// document that follows, where the application keeps its sessions in the cookie itself: the
+/// framework notes the address of the last document in the session, so that cookie grows by
+/// about 1.8 bytes for each byte of the address. With every byte of the room for sources used
+/// and an address of this length, that document was 3,848 bytes; at twice the length it was
+/// 4,760, and nginx as it comes answered `502` for it. (With sessions kept in the database the
+/// document is 2,394 bytes whatever its address.) It is the length the admin keeps of a path
+/// for after sign-in, too. A list's address with a search of two hundred letters and a handful
+/// of filters is under four hundred bytes.
+const LONGEST_AFRESH: usize = 512;
+
+/// Whether `address`, a request's own path and query, can be named in the header that tells
+/// the open page what to load as a document: it is no longer than [`LONGEST_AFRESH`], and it
+/// is a path on this site written as a browser will read it. The router and the server's own
+/// reading of a request stand in front of the last two: no request for a page of the admin
+/// arrives with an address that begins with two slashes or holds a space. So only the length
+/// is reached by a test through the server, and the rest is held by this function's own test.
+fn names_itself(address: &str) -> bool {
+    address.starts_with('/')
+        && address.len() <= LONGEST_AFRESH
+        && plain_path(address)
+        && address.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The address of `request`, when it is a visit made inside the open page that may be answered
+/// with a load of that address as a document: the path and the query, as they were asked for.
+///
+/// A browser takes a content security policy with a document. A visit made inside the open
+/// page (told as the page's own script and the framework tell one, by Inertia's header being
+/// there) keeps the policy its document came with, so the pictures of a page that names their
+/// source would be refused there. Two visits are left to be drawn inside the open page all the
+/// same, because answering them otherwise would lose more than a picture:
+///
+/// - one that follows a save which was refused for what was typed. The form is then drawn
+///   again where it stands, with what was typed and what was wrong with it, and both live in
+///   the open page alone: the admin keeps nothing of what was typed. What says that such a
+///   refusal waits is the session of the request itself: the errors the redirect left there
+///   for the next page.
+/// - one whose address can't be named in the answer's header ([`names_itself`]).
+///
+/// A change is never answered so, since only the handlers that draw a page ask this: a save
+/// answers with its redirect, and the visit that follows the redirect is the one this is about.
+fn visit_inside(request: &Request) -> Option<&str> {
+    if !request.headers().contains_key("x-inertia") {
+        return None;
+    }
+    let address = request.uri().path_and_query()?.as_str();
+    let refused = request.session().is_ok_and(|session| session.has("errors"));
+
+    (names_itself(address) && !refused).then_some(address)
+}
+
+/// Answers a visit made inside the open page with a load of the page as a document, when
+/// `resource` names a picture source for it: the framework's own answer for "load this
+/// address afresh", `409` with the address in `X-Inertia-Location`, which the page's script
+/// follows before it draws anything. The document that follows names the source in its
+/// policy, so no page is ever drawn and then loaded again, and nothing typed, ticked or said
+/// in a page can be lost to that. `None` when the page is to be made as it was asked for.
+///
+/// It is asked once who is asking may see the page, and before anything of the page is done:
+/// a visit that is answered so has run nothing of the page's own. What waits in the session
+/// for the next page, such as the word of a save, is kept for the document. Nothing is kept
+/// anywhere for this, in the application or in the browser: the resource is asked, and the
+/// answer is made of what it says now.
+pub(crate) async fn as_a_document(request: &Request, resource: &dyn AnyResource) -> laravel::Result<Option<Response>> {
+    let Some(address) = visit_inside(request) else {
+        return Ok(None);
+    };
+    let admin = laravel::resolve::<Admin>().await?;
+    if admin.pictures_named(request, None, resource).await.is_none() {
+        return Ok(None);
+    }
+    // The framework keeps what waits for the next page across its own such answer, for a page
+    // whose script is out of date, and not across this one.
+    request.session()?.reflash();
+
+    leave(address).map(Some)
 }
 
 /// One page of a library's rows, as a chooser reads them.
@@ -473,6 +558,40 @@ mod tests {
             filter: BTreeMap::new(),
             mode: String::new(),
             paged,
+        }
+    }
+
+    #[test]
+    fn only_a_short_plain_address_is_named_to_load_as_a_document() {
+        let at_the_length = format!(
+            "/admin/files?s={}",
+            "a".repeat(LONGEST_AFRESH - "/admin/files?s=".len())
+        );
+        for named in [
+            "/admin/files",
+            "/admin/files?",
+            "/admin/files?mode=list&filter%5Bkind%5D=picture&s=a%20b&paged=2",
+            "/admin/files?s=https://other.example//other.example/x",
+            "/admin/notes/7/edit",
+            at_the_length.as_str(),
+        ] {
+            assert!(names_itself(named), "{named}");
+        }
+        let too_long = format!("{at_the_length}a");
+        for other in [
+            too_long.as_str(),
+            "",
+            "admin/files",
+            "//other.example/admin/files",
+            "/\\other.example/admin/files",
+            "https://other.example/admin/files",
+            "/admin/files?s=a b",
+            "/admin/files?s=a\tb",
+            "/admin/files?s=a\r\nX-Injected: 1",
+            "/admin/files?s=\u{e9}",
+            "/admin/files?s=a\u{7f}",
+        ] {
+            assert!(!names_itself(other), "{other:?}");
         }
     }
 

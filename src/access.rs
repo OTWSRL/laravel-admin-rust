@@ -586,6 +586,17 @@ mod tests {
 
     use super::*;
 
+    /// This reads the function and nothing else, and it is the one test that holds the guard:
+    /// taken out of `still_stored`, where it is used, the guard fails no test. No test through
+    /// the server can hold it, because nothing a client sends or an operator sets gets that
+    /// far. In the framework release this crate is held to (`laravel-rust-http` 0.4.0,
+    /// `session/middleware.rs` and `session/mod.rs`) a session's id is made in three places and
+    /// no other: the cookie's value, taken only when it is forty letters and digits; the
+    /// framework's own random letters and digits when it is not; and the same again when a
+    /// session is regenerated or invalidated. No public call sets an id, no setting names one,
+    /// and for a store of the application's own `still_stored` answers before it builds a path.
+    /// So the guard is a second layer, for the day the framework's rule changes, and this test
+    /// says what it has to refuse then.
     #[test]
     fn only_letters_and_digits_name_a_session() {
         assert!(names_a_session(&"aZ9".repeat(13)));

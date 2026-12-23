@@ -1,6 +1,7 @@
 //! The picture sources a page names for its own answer: who is asked and when, what is named
-//! and what is left out, how long the header may get, and that nothing of it is kept for the
-//! next answer.
+//! and what is left out, how long the header may get, that a visit made inside the open page to
+//! such a page is answered with a load of it as a document, and that nothing of any of it is
+//! kept for the next answer.
 
 mod common;
 
@@ -13,9 +14,9 @@ use laravel::model;
 use laravel::prelude::{Request, Response};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use laravel::time::ToSpan;
 use otwdesign_admin::{
-    Action, Admin, Attachment, Column, Field, ListQuery, Listing, RegistersAdmin, Resource, Row, Unfit, Uploads, Values,
+    Action, Admin, Attachment, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, Unfit,
+    Uploads, Values,
 };
 use tracing::field::{Field as Named, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -41,11 +42,12 @@ async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
     let guard = ONE.lock().await;
     keep_the_log();
     logged("");
-    for counter in [&ASKED, &MAPS_ASKED] {
+    for counter in [&ASKED, &MAPS_ASKED, &LISTED, &FOUND] {
         counter.store(0, Ordering::SeqCst);
     }
     FAILS.store(false, Ordering::SeqCst);
     *told() = Vec::new();
+    *essay() = "On maps".to_owned();
 
     guard
 }
@@ -116,11 +118,19 @@ fn tell(addresses: &[&str]) {
 /// How often each resource was asked where its pictures come from.
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 static MAPS_ASKED: AtomicUsize = AtomicUsize::new(0);
+/// How often a page's own handler got as far as its resource's rows, and as its record.
+static LISTED: AtomicUsize = AtomicUsize::new(0);
+static FOUND: AtomicUsize = AtomicUsize::new(0);
 /// Whether the library fails when it is asked.
 static FAILS: AtomicBool = AtomicBool::new(false);
 
 fn asked() -> usize {
     ASKED.load(Ordering::SeqCst)
+}
+
+/// How often the pages' own handlers ran: rows read and records looked for, of any resource.
+fn ran() -> usize {
+    LISTED.load(Ordering::SeqCst) + FOUND.load(Ordering::SeqCst)
 }
 
 /// A library whose pictures are served from other sites: a grid, an upload screen, a record's
@@ -171,10 +181,13 @@ impl Resource for Prints {
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        FOUND.fetch_add(1, Ordering::SeqCst);
+
         Ok((id == "0").then(|| Values::from([("name".to_owned(), "a.png".to_owned())])))
     }
 
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        LISTED.fetch_add(1, Ordering::SeqCst);
         let file = Attachment::new("https://storage.example.com/prints/a.png", "a.png", "image/png").picture(4, 3);
 
         Ok(Listing {
@@ -202,7 +215,15 @@ impl Resource for Prints {
     }
 }
 
-/// A screen whose form shows the library's files: an attachment field and formatted text.
+/// The one essay there is, as it is kept: its title.
+fn essay() -> std::sync::MutexGuard<'static, String> {
+    static ESSAY: Mutex<String> = Mutex::new(String::new());
+
+    ESSAY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A screen whose form shows the library's files: an attachment field and formatted text. It
+/// has one record, `7`, which can be saved.
 struct Essays;
 
 impl Resource for Essays {
@@ -226,15 +247,36 @@ impl Resource for Essays {
         true
     }
 
+    fn editable(&self) -> bool {
+        true
+    }
+
     async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
         Ok(vec![
-            Field::text("title", "Title"),
+            Field::text("title", "Title").required(),
             Field::attachment("cover", "Cover"),
             Field::rich_text("body", "Body"),
         ])
     }
 
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        FOUND.fetch_add(1, Ordering::SeqCst);
+
+        Ok((id == "7").then(|| Values::from([("title".to_owned(), essay().clone())])))
+    }
+
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        if id != "7" {
+            return Ok(None);
+        }
+        *essay() = values.get("title").cloned().unwrap_or_default();
+
+        Ok(Some(Ok(())))
+    }
+
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        LISTED.fetch_add(1, Ordering::SeqCst);
+
         Ok(Listing::default())
     }
 }
@@ -302,6 +344,8 @@ impl Resource for Maps {
     }
 
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        LISTED.fetch_add(1, Ordering::SeqCst);
+
         Ok(Listing::default())
     }
 
@@ -414,6 +458,27 @@ async fn visit(app: &Application, session: &TestResponse, path: &str) -> TestRes
         .await
 }
 
+/// That `answer` tells the open page to load `address` as a document: the framework's own answer
+/// for that, with the address as it was asked for and nothing of a page in it.
+#[track_caller]
+fn assert_loads_as_a_document(answer: &TestResponse, address: &str) {
+    answer.assert_status(409);
+    assert_eq!(answer.header("x-inertia-location"), Some(address), "{address}");
+    assert!(
+        !answer.text().contains("\"component\""),
+        "{address}: a page came with it: {}",
+        answer.text()
+    );
+}
+
+/// That `answer` is the page itself, drawn inside the open page.
+#[track_caller]
+fn assert_drawn_inside(answer: &TestResponse, component: &str, path: &str) {
+    answer.assert_ok();
+    assert!(answer.header("x-inertia-location").is_none(), "{path}");
+    assert_eq!(answer.json()["component"], component, "{path}");
+}
+
 /// How many bytes an answer's status line and headers are on the wire.
 fn head_bytes(answer: &TestResponse) -> usize {
     let lines: usize = answer
@@ -468,48 +533,42 @@ async fn a_page_names_the_picture_sources_of_its_own_answer_and_of_no_other(app:
     }
     let so_far = asked();
 
-    // A visit inside the open page keeps the policy its document came with: nothing is named,
-    // and nobody is asked.
-    for path in [
-        "/admin/prints",
-        "/admin/prints?mode=list",
-        "/admin/prints/new",
-        "/admin/prints/0/edit",
-    ] {
-        let page = visit(&app, &kays, path).await;
-        page.assert_ok();
-        assert_eq!(policy(&page), every, "a visit of {path}");
-    }
-    // Nor for the chooser's rows, which are no document.
+    // Nobody is asked for the chooser's rows, which are no document and no visit.
     let rows = app.get("/admin/prints/pick").with_cookies_from(&kays).await;
     rows.assert_ok();
     assert_eq!(policy(&rows), every);
     // Nor for a page past the end, which is answered with a redirect.
     document(&app, &kays, "/admin/prints?paged=9").await.assert_redirect();
-    // Nor on any other page: the dashboard, another resource's list, the profile, the sign-in
-    // page. What the answers before named is in none of them: nothing was kept.
+    // Nor on any other page, as a document or from inside the open page: the dashboard, another
+    // resource's list, the profile, the sign-in page. What the answers before named is in none
+    // of them: nothing was kept.
     for path in ["/admin", "/admin/accounts", "/admin/profile"] {
         let page = document(&app, &kays, path).await;
         page.assert_ok();
         assert_eq!(policy(&page), every, "{path}");
+        let inside = visit(&app, &kays, path).await;
+        inside.assert_ok();
+        assert_eq!(policy(&inside), every, "a visit of {path}");
     }
     assert_eq!(policy(&app.get("/admin/login").await), every);
     assert_eq!(
         asked(),
         so_far,
-        "a visit, the chooser, a redirect or another page asked the resource"
+        "the chooser, a redirect or another page asked the resource"
     );
 
-    // Nobody is asked for someone who may not see the page: a guest, and someone signed in
-    // without the resource's capability.
+    // Nobody is asked for someone who may not see the page, as a document or from inside the
+    // open page: a guest, and someone signed in without the resource's capability.
     let guests = app.get("/admin/prints").await;
     guests.assert_redirect();
     assert_eq!(policy(&guests), every);
+    assert_eq!(policy(&visit(&app, &guests, "/admin/prints").await), every);
     let sues = enter(&app, "Sue").await;
     for path in ["/admin/prints", "/admin/prints/new", "/admin/prints/0/edit"] {
         let refused = document(&app, &sues, path).await;
         refused.assert_status(403);
         assert_eq!(policy(&refused), every, "{path}");
+        assert_eq!(policy(&visit(&app, &sues, path).await), every, "a visit of {path}");
     }
     assert_eq!(
         asked(),
@@ -527,11 +586,305 @@ async fn a_page_names_the_picture_sources_of_its_own_answer_and_of_no_other(app:
     tell(&[]);
     assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), every);
 
+    // A site the application named itself is in every document already. A page that names
+    // that one and no other is drawn inside the open page, as a page that names nothing is.
+    tell(&["https://cdn.example.com"]);
+    assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), every);
+    assert_drawn_inside(&visit(&app, &kays, "/admin/prints").await, "List", "/admin/prints");
+
+    Ok(())
+}
+
+/// A partial reload of the open page, as Inertia's script asks for one.
+async fn partly(app: &Application, session: &TestResponse, path: &str, component: &str) -> TestResponse {
+    let version = admin_version(app).await;
+
+    app.get(path)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("x-inertia-partial-component", component)
+        .header("x-inertia-partial-data", "rows")
+        .with_cookies_from(session)
+        .await
+}
+
+/// A browser takes a content security policy with a document, and a visit made inside the open
+/// page brings none. So a visit to a page that would name a picture source is answered with a
+/// load of that page as a document, before anything of the page is done.
+#[laravel::test(app = create)]
+async fn a_visit_to_a_page_that_names_a_source_is_answered_with_a_load_of_it_as_a_document(
+    app: Application,
+) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    tell(&["https://storage.example.com/prints"]);
+    let (kays, pias, wes) = (
+        enter(&app, "Kay").await,
+        enter(&app, "Pia").await,
+        enter(&app, "Wes").await,
+    );
+
+    // Each kind of page, for every role that may open it. The address is the one that was asked
+    // for, to the character. The resource is asked once for each, and the page's own handler
+    // does not run: no rows are read and no record is looked for.
+    let own_pages = [
+        (&kays, "/admin/prints"),
+        (&kays, "/admin/prints?mode=list"),
+        (&kays, "/admin/prints?s=a%20b&paged=2&filter%5Bkind%5D=x"),
+        (&kays, "/admin/prints?"),
+        // An address inside the address: the open page is sent to the one that was asked for,
+        // and nowhere that its query spells.
+        (&kays, "/admin/prints?s=https://other.example//other.example/x"),
+        (&kays, "/admin/prints?s=//other.example/x&next=http://other.example/"),
+        (&kays, "/admin/prints/new"),
+        (&kays, "/admin/prints/0/edit"),
+        // A record that is not there: the document that follows says so.
+        (&kays, "/admin/prints/5/edit"),
+        (&pias, "/admin/prints"),
+        (&pias, "/admin/prints/0/edit"),
+    ];
+    for (number, (session, path)) in own_pages.into_iter().enumerate() {
+        let answer = visit(&app, session, path).await;
+        assert_loads_as_a_document(&answer, path);
+        // The answer itself names nothing: it is no document.
+        assert_eq!(policy(&answer), PLAIN, "{path}");
+        assert_eq!((asked(), ran()), (number + 1, 0), "{path}");
+    }
+    // A partial reload is a visit like any other.
+    assert_loads_as_a_document(&partly(&app, &kays, "/admin/prints", "List").await, "/admin/prints");
+    let so_far = asked();
+    assert_eq!(so_far, own_pages.len() + 1);
+
+    // A form of another resource that shows the library's files, for someone who may see the
+    // library: the library is asked once the form's fields say so.
+    for (number, path) in ["/admin/essays/new", "/admin/essays/7/edit", "/admin/letters/new"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_loads_as_a_document(&visit(&app, &pias, path).await, path);
+        assert_eq!(asked(), so_far + number + 1, "{path}");
+    }
+    let so_far = asked();
+    // A resource that names a source of its own: its list and its form, for someone who may not
+    // see the library too. The library is not asked for them.
+    for path in ["/admin/maps", "/admin/maps/new"] {
+        assert_loads_as_a_document(&visit(&app, &wes, path).await, path);
+        assert_loads_as_a_document(&visit(&app, &pias, path).await, path);
+    }
+    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (so_far, 4));
+    assert_eq!(
+        ran(),
+        1,
+        "one essay was looked for, and nothing else of any page was done"
+    );
+
+    // What is no visit is never answered so: a change answers with its redirect, and the visit
+    // that follows the redirect is the one this is about.
+    let version = admin_version(&app).await;
+    let changes = [
+        app.post("/admin/prints/bulk")
+            .with_cookies_from(&kays)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .form([("action", "none"), ("ids[]", "0")])
+            .await,
+        app.put("/admin/essays/7/edit")
+            .with_cookies_from(&pias)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .form([("values[title]", "On maps")])
+            .await,
+        // (By someone else: a save refused for what was typed leaves its words for that
+        // person's next page, which is another test's.)
+        app.post("/admin/essays")
+            .with_cookies_from(&wes)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .form([("values[title]", "")])
+            .await,
+    ];
+    for change in &changes {
+        assert_ne!(change.status().as_u16(), 409);
+        assert!(change.header("x-inertia-location").is_none());
+    }
+    assert_eq!(asked(), so_far, "a change asked the resource");
+
+    // Nobody is asked, and nothing is answered so, for someone who may not open the page.
+    for path in ["/admin/prints", "/admin/prints/new", "/admin/prints/0/edit"] {
+        let refused = visit(&app, &wes, path).await;
+        refused.assert_status(403);
+        assert!(refused.header("x-inertia-location").is_none(), "{path}");
+    }
+    // Someone who may open a form and may not see the library is drawn the form inside the
+    // open page: the library is not asked for them, so there is nothing to name.
+    for path in ["/admin/essays/new", "/admin/essays/7/edit", "/admin/letters/new"] {
+        assert_drawn_inside(&visit(&app, &wes, path).await, "Edit", path);
+    }
+    assert_eq!(asked(), so_far, "the library was asked for someone who may not see it");
+
+    // The same header has always answered a visit by someone who is signed in to the site and
+    // may not enter the admin: they are sent to the address they asked for, and nowhere that
+    // its path spells.
+    let nan = account("Nan", false).await?;
+    let outside = "/admin/a://other.example//other.example/x";
+    let refused = app
+        .get(outside)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .acting_as(&nan)
+        .await;
+    assert_loads_as_a_document(&refused, outside);
+
+    // An address too long to be named in a header beside the answer's others is drawn inside
+    // the open page, as before: nothing is lost by that, and nothing in front refuses it.
+    let long = format!("/admin/prints?s={}", "a".repeat(512 - "/admin/prints?s=".len()));
+    assert_eq!(long.len(), 512);
+    assert_loads_as_a_document(&visit(&app, &kays, &long).await, &long);
+    let longer = format!("{long}a");
+    assert_drawn_inside(&visit(&app, &kays, &longer).await, "List", "an address of 513 bytes");
+
+    // A page that names no source is a visit as it was, and nobody is asked twice for it.
+    tell(&[]);
+    let so_far = asked();
+    for (number, (session, path, component)) in [
+        (&kays, "/admin/prints", "List"),
+        (&kays, "/admin/prints?mode=list", "List"),
+        (&kays, "/admin/prints/new", "Upload"),
+        (&kays, "/admin/prints/0/edit", "Edit"),
+        (&pias, "/admin/essays/new", "Edit"),
+        (&pias, "/admin/essays/7/edit", "Edit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_drawn_inside(&visit(&app, session, path).await, component, path);
+        assert_eq!(asked(), so_far + number + 1, "{path}");
+    }
+    // And a page for which nobody would be asked asks nobody.
+    let so_far = asked();
+    for (path, component) in [
+        ("/admin", "Dashboard"),
+        ("/admin/essays", "List"),
+        ("/admin/profile", "Edit"),
+    ] {
+        assert_drawn_inside(&visit(&app, &pias, path).await, component, path);
+    }
+    assert_eq!(asked(), so_far);
+
+    Ok(())
+}
+
+/// The essay's form as a browser sends it.
+fn essay_form(title: &str, seen: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut form = vec![("values[title]", title.to_owned())];
+    if let Some(seen) = seen {
+        form.push(("seen", seen.to_owned()));
+    }
+
+    form
+}
+
+/// What waits for a page (the word of a save, or of a refusal) waits for the document that the
+/// visit is answered with. And a save that was refused for what was typed is drawn again where
+/// it stands, inside the open page: loaded as a document, the form would come back as it was
+/// saved, without what the person typed and without what was wrong with it.
+#[laravel::test(app = create)]
+async fn what_waits_for_a_page_waits_for_its_document_and_a_refused_form_is_drawn_where_it_stands(
+    app: Application,
+) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    tell(&["https://storage.example.com/prints"]);
+    let pias = enter(&app, "Pia").await;
+    let form = "/admin/essays/7/edit";
+    let opened = document(&app, &pias, form).await;
+    opened.assert_ok();
+    assert_eq!(policy(&opened), naming("https://storage.example.com/prints/"));
+    let seen = {
+        let html = opened.text();
+        let start = html.find("\"seen\":\"").expect("the form says what it shows") + 8;
+
+        html[start..start + html[start..].find('"').unwrap()].to_owned()
+    };
+
+    // A save. Its word is on the document the visit is answered with, once.
+    let saved = app
+        .put(form)
+        .with_cookies_from(&pias)
+        .form(essay_form("On charts", None))
+        .await;
+    saved.assert_redirect_to(form);
+    let answer = visit(&app, &saved, form).await;
+    assert_loads_as_a_document(&answer, form);
+    let after = document(&app, &answer, form).await;
+    after.assert_ok();
+    assert!(after.text().contains("Item updated."), "the save's word was lost");
+    assert!(after.text().contains("On charts"));
+    assert!(!document(&app, &after, form).await.text().contains("Item updated."));
+
+    // A save refused because the record was changed since the form was drawn: the same.
+    let stale = app
+        .put(form)
+        .with_cookies_from(&pias)
+        .form(essay_form("On globes", Some(&seen)))
+        .await;
+    stale.assert_redirect_to(form);
+    let answer = visit(&app, &stale, form).await;
+    assert_loads_as_a_document(&answer, form);
+    let after = document(&app, &answer, form).await;
+    assert!(
+        after.text().contains("was changed after this form was opened"),
+        "the refusal's word was lost"
+    );
+    assert_eq!(*essay(), "On charts");
+
+    // A save refused for what was typed: the visit that follows it is the form again, inside
+    // the open page, with what was wrong. Nobody is asked for it.
+    let so_far = asked();
+    let refused = app.put(form).with_cookies_from(&pias).form(essay_form("", None)).await;
+    refused.assert_redirect_to(form);
+    let again = visit(&app, &refused, form).await;
+    assert_drawn_inside(&again, "Edit", form);
+    assert_eq!(
+        again.json()["props"]["errors"]["title"],
+        "Title is required.",
+        "{}",
+        again.json()["props"]["errors"]
+    );
+    assert_eq!(asked(), so_far);
+    // The same for a new record's form.
+    let refused = app
+        .post("/admin/essays")
+        .with_cookies_from(&pias)
+        .form(essay_form("", None))
+        .await;
+    refused.assert_redirect_to("/admin/essays/new");
+    assert_drawn_inside(
+        &visit(&app, &refused, "/admin/essays/new").await,
+        "Edit",
+        "/admin/essays/new",
+    );
+    // Only that one visit: the next is answered as any other.
+    assert_loads_as_a_document(&visit(&app, &again, form).await, form);
+
+    // Where the page names nothing, the word is on the visit, as it always was.
+    tell(&[]);
+    let saved = app
+        .put(form)
+        .with_cookies_from(&pias)
+        .form(essay_form("On atlases", None))
+        .await;
+    let drawn = visit(&app, &saved, form).await;
+    assert_drawn_inside(&drawn, "Edit", form);
+    assert_eq!(drawn.json()["props"]["admin"]["notice"]["message"], "Item updated.");
+
     Ok(())
 }
 
 #[laravel::test(app = create)]
-async fn a_form_that_shows_the_librarys_files_names_the_librarys_sources(app: Application) -> laravel::Result<()> {
+async fn a_form_names_the_librarys_sources_for_someone_who_may_see_the_library_and_for_nobody_else(
+    app: Application,
+) -> laravel::Result<()> {
     let _alone = alone().await;
     people().await?;
     tell(&["https://storage.example.com/prints"]);
@@ -542,58 +895,72 @@ async fn a_form_that_shows_the_librarys_files_names_the_librarys_sources(app: Ap
         enter(&app, "Kay").await,
     );
 
-    // An attachment field shows a file of the library to whoever is given the form.
-    let form = document(&app, &wes, "/admin/essays/new").await;
-    form.assert_ok();
-    assert_eq!(policy(&form), librarys);
-    assert_eq!(asked(), 1);
-    // So does formatted text, which holds the pictures that were put into it: to someone who
-    // may not see the library, and so has no "Add Media" button, as to someone who has it.
-    let without = document(&app, &wes, "/admin/letters/new").await;
-    without.assert_ok();
-    assert_eq!(policy(&without), librarys);
-    assert_eq!(asked(), 2);
-    assert_eq!(policy(&document(&app, &pia, "/admin/letters/new").await), librarys);
-    assert_eq!(asked(), 3);
-    // (That the two differ in what they are offered: the chooser's address is Pia's alone.)
+    // A form with an attachment field or formatted text shows files of the library. For someone
+    // who may see the library's list, its add screen and its edit screen name the library's
+    // sources, and the library is asked once for each.
+    for (number, path) in ["/admin/essays/new", "/admin/essays/7/edit", "/admin/letters/new"]
+        .into_iter()
+        .enumerate()
+    {
+        let form = document(&app, &pia, path).await;
+        form.assert_ok();
+        assert_eq!(policy(&form), librarys, "{path}");
+        assert_eq!(asked(), number + 1, "{path}");
+    }
+    // Someone who may open the form and may not see the library is told nothing of where the
+    // library's files are served from: the library's own pages refuse them, and so does this.
+    // The library is not asked.
+    document(&app, &wes, "/admin/prints").await.assert_status(403);
+    for path in ["/admin/essays/new", "/admin/essays/7/edit", "/admin/letters/new"] {
+        let form = document(&app, &wes, path).await;
+        form.assert_ok();
+        assert_eq!(policy(&form), PLAIN, "{path}");
+    }
+    assert_eq!(asked(), 3, "the library was asked for someone who may not see it");
+    // (That the two differ in what they are offered too: the chooser's address is Pia's alone.)
+    tell(&[]);
     let offered =
         async |session| inertia(&app, session, "/admin/letters/new").await["props"]["library"]["pick"].clone();
     assert_eq!(offered(&wes).await, serde_json::Value::Null);
     assert_eq!(offered(&pia).await, "/admin/prints");
-    // A visit inside the open page asks nobody.
-    assert_eq!(policy(&visit(&app, &pia, "/admin/letters/new").await), PLAIN);
-    assert_eq!(policy(&visit(&app, &wes, "/admin/essays/new").await), PLAIN);
-    assert_eq!(asked(), 3);
+    tell(&["https://storage.example.com/prints"]);
+    let so_far = asked();
     // A list is no form: the list of a resource that names nothing names nothing.
     assert_eq!(policy(&document(&app, &pia, "/admin/essays").await), PLAIN);
-    assert_eq!(asked(), 3);
+    assert_eq!(asked(), so_far);
     // Nor is a form without such a field one that shows the library's files.
     account("Ada", true).await?;
     let plain = document(&app, &enter(&app, "Ada").await, "/admin/users/new").await;
     plain.assert_ok();
     assert_eq!(policy(&plain), PLAIN);
-    assert_eq!(asked(), 3);
+    assert_eq!(asked(), so_far);
 
     // The library's own record has an attachment field too: the library is asked once, not
     // once as the page's resource and once more as the library.
     assert_eq!(policy(&document(&app, &kay, "/admin/prints/0/edit").await), librarys);
-    assert_eq!(asked(), 4);
+    assert_eq!(asked(), so_far + 1);
 
     // A resource with sources of its own, whose form shows the library's files as well: both
-    // are asked, each once, and both are named.
-    let maps = document(&app, &wes, "/admin/maps/new").await;
+    // are asked, each once, and both are named, the library's first.
+    let maps = document(&app, &pia, "/admin/maps/new").await;
     maps.assert_ok();
     assert_eq!(
         policy(&maps),
-        naming("https://maps.example.com/tiles/ https://storage.example.com/prints/")
+        naming("https://storage.example.com/prints/ https://maps.example.com/tiles/")
     );
-    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (5, 1));
-    // Its list shows nothing of the library: the resource alone is asked.
+    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (so_far + 2, 1));
+    // For someone who may not see the library: the resource's own, and the library not asked.
     assert_eq!(
-        policy(&document(&app, &wes, "/admin/maps").await),
+        policy(&document(&app, &wes, "/admin/maps/new").await),
         naming("https://maps.example.com/tiles/")
     );
-    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (5, 2));
+    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (so_far + 2, 2));
+    // Its list shows nothing of the library: the resource alone is asked.
+    assert_eq!(
+        policy(&document(&app, &pia, "/admin/maps").await),
+        naming("https://maps.example.com/tiles/")
+    );
+    assert_eq!((asked(), MAPS_ASKED.load(Ordering::SeqCst)), (so_far + 2, 3));
 
     Ok(())
 }
@@ -607,18 +974,32 @@ async fn without_a_library_named_no_form_asks_a_resource_it_is_not(app: Applicat
     let _alone = alone().await;
     people().await?;
     tell(&["https://storage.example.com/prints"]);
-    let wes = enter(&app, "Wes").await;
+    let pia = enter(&app, "Pia").await;
 
-    let form = document(&app, &wes, "/admin/essays/new").await;
+    let form = document(&app, &pia, "/admin/essays/new").await;
     form.assert_ok();
     assert_eq!(policy(&form), PLAIN);
+    assert_drawn_inside(
+        &visit(&app, &pia, "/admin/essays/new").await,
+        "Edit",
+        "/admin/essays/new",
+    );
     assert_eq!(asked(), 0);
 
     Ok(())
 }
 
+/// The lines of the log that anyone reading it at its usual level would see: everything above
+/// the level of a developer's own notes.
+fn said_aloud() -> Vec<String> {
+    logged("")
+        .into_iter()
+        .filter(|line| !line.starts_with("DEBUG ") && !line.starts_with("TRACE "))
+        .collect()
+}
+
 #[laravel::test(app = create)]
-async fn an_address_a_policy_cant_name_is_left_out_and_the_log_says_so_without_it(
+async fn an_address_a_policy_cant_name_is_left_out_and_nothing_of_it_is_written_anywhere(
     app: Application,
 ) -> laravel::Result<()> {
     let _alone = alone().await;
@@ -646,125 +1027,98 @@ async fn an_address_a_policy_cant_name_is_left_out_and_the_log_says_so_without_i
     let kays = enter(&app, "Kay").await;
     logged("");
 
-    let page = document(&app, &kays, "/admin/prints").await;
-    page.assert_ok();
-    // The one that can be named is, and nothing of the others is anywhere in the answer's headers.
-    assert_eq!(policy(&page), naming("https://fine.example.com/kept/"));
-    assert!(page.header("x-injected").is_none());
-    for (name, value) in page.headers() {
-        let value = value.to_str().unwrap_or_default();
-        assert!(
-            !value.contains("marked") && !value.contains("x.example"),
-            "{name}: {value}"
-        );
-    }
-    // One line says so, with the resource's name and how many, and with nothing of an address.
-    let said = logged("can't name");
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].starts_with("WARN "), "{}", said[0]);
-    assert!(
-        said[0].contains("resource=\"prints\"") && said[0].contains("left_out=16"),
-        "{}",
-        said[0]
-    );
-    for part in [
-        "marked",
-        "example",
-        "Amz",
-        "javascript",
-        "::1",
-        "my_bucket",
-        "unsafe",
-        "Injected",
-    ] {
-        assert!(!said[0].contains(part), "{part} in: {}", said[0]);
-    }
-    // Loaded again and again, the page is answered the same, and the log is not filled: the
-    // line is written once a minute for a resource.
+    // The one that can be named is, and nothing of the others is anywhere in the answer's
+    // headers: as a document, and in the answer to a visit.
     for _ in 0..5 {
-        let again = document(&app, &kays, "/admin/prints").await;
-        assert_eq!(policy(&again), naming("https://fine.example.com/kept/"));
-    }
-    assert_eq!(logged("can't name"), Vec::<String>::new());
-    // The minute over, it is written again: once.
-    app.travel(61.seconds());
-    for _ in 0..3 {
-        document(&app, &kays, "/admin/prints").await.assert_ok();
-    }
-    assert_eq!(logged("can't name").len(), 1);
-
-    Ok(())
-}
-
-#[laravel::test(app = create)]
-async fn a_line_that_was_written_keeps_no_other_line_from_the_log(app: Application) -> laravel::Result<()> {
-    let _alone = alone().await;
-    people().await?;
-    let (kays, wes) = (enter(&app, "Kay").await, enter(&app, "Wes").await);
-    logged("");
-
-    // Three things to say about one resource in one minute: each is said, once.
-    tell(&["https://user:secret@storage.example.com/x"]);
-    for _ in 0..3 {
-        document(&app, &kays, "/admin/prints").await.assert_ok();
-    }
-    let long = eleven_long();
-    tell(&long.iter().map(String::as_str).collect::<Vec<_>>());
-    for _ in 0..3 {
-        document(&app, &kays, "/admin/prints").await.assert_ok();
-    }
-    FAILS.store(true, Ordering::SeqCst);
-    for _ in 0..3 {
-        document(&app, &kays, "/admin/prints").await.assert_ok();
-    }
-    FAILS.store(false, Ordering::SeqCst);
-    let said = logged("Admin:");
-    assert_eq!(said.len(), 3, "{said:?}");
-    assert!(said[0].contains("can't name"), "{}", said[0]);
-    assert!(said[1].contains("longer"), "{}", said[1]);
-    assert!(said[2].contains("failed when it was asked"), "{}", said[2]);
-    // And what was said of the library's own page keeps nothing of another resource's page
-    // from the log: the form of a resource whose page is too long with the library's sources.
-    document(&app, &wes, "/admin/maps/new").await.assert_ok();
-    let said = logged("longer");
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("maps"), "{}", said[0]);
-
-    Ok(())
-}
-
-/// Where the framework's limiter keeps the minute of the line "can't name" about `prints`: the
-/// first sixteen bytes of the SHA-256 of the admin's key `admin-pictures:refused:prints:said`.
-const MINUTE_OF_THE_LINE: &str = "rate_limit:a681e87fd87ed36c04eefc26b494f7bf";
-
-#[laravel::test(app = create)]
-async fn a_minute_that_cant_be_read_silences_no_line_and_fails_no_page(app: Application) -> laravel::Result<()> {
-    let _alone = alone().await;
-    people().await?;
-    // The cache holds, where the minute is kept, something that is no time: reading it fails.
-    laravel::cache::put(MINUTE_OF_THE_LINE, "not a time", 1.hours()).await?;
-    assert!(
-        laravel::rate_limit::check(
-            "admin-pictures:refused:prints:said",
-            laravel::rate_limit::Limit::per_minute(1)
-        )
-        .await
-        .is_err(),
-        "the minute of this test can be read"
-    );
-    tell(&[
-        "https://fine.example.com/kept",
-        "https://user:secret@storage.example.com/x",
-    ]);
-    let kays = enter(&app, "Kay").await;
-    logged("");
-
-    for _ in 0..3 {
         let page = document(&app, &kays, "/admin/prints").await;
         page.assert_ok();
         assert_eq!(policy(&page), naming("https://fine.example.com/kept/"));
+        let inside = visit(&app, &kays, "/admin/prints").await;
+        assert_loads_as_a_document(&inside, "/admin/prints");
+        for answer in [&page, &inside] {
+            assert!(answer.header("x-injected").is_none());
+            for (name, value) in answer.headers() {
+                let value = value.to_str().unwrap_or_default();
+                assert!(
+                    !value.contains("marked") && !value.contains("x.example"),
+                    "{name}: {value}"
+                );
+            }
+        }
     }
-    assert_eq!(logged("can't name").len(), 3);
+    // Whoever may load the page may load it as often as they like, and the addresses are the
+    // resource's to choose: so no line is written for them at a level a log keeps, and what a
+    // developer's log is told has the resource's name and a number in it, and nothing of an address.
+    let every = logged("");
+    let aloud: Vec<&String> = every
+        .iter()
+        .filter(|line| !line.starts_with("DEBUG ") && !line.starts_with("TRACE "))
+        .collect();
+    assert_eq!(aloud, Vec::<&String>::new());
+    let notes: Vec<&String> = every.iter().filter(|line| line.contains("can't name")).collect();
+    assert_eq!(notes.len(), 10, "{every:?}");
+    for note in notes {
+        assert!(
+            note.starts_with("DEBUG ") && note.contains("resource=\"prints\"") && note.contains("left_out=16"),
+            "{note}"
+        );
+        for part in [
+            "marked",
+            "example",
+            "Amz",
+            "javascript",
+            "::1",
+            "my_bucket",
+            "unsafe",
+            "Injected",
+        ] {
+            assert!(!note.contains(part), "{part} in: {note}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Where the framework's limiter would keep a minute for each of the three lines the admin once
+/// limited through it, about `prints`: the first sixteen bytes of the SHA-256 of
+/// `admin-pictures:refused:prints:said`, of `…:long:…` and of `…:failed:…`.
+const MINUTES_OF_THE_LINES: [&str; 3] = [
+    "rate_limit:a681e87fd87ed36c04eefc26b494f7bf",
+    "rate_limit:a35b06980bf5f119aaacbeb50ed7716b",
+    "rate_limit:13092ecd9c6fe021af6eafe51914c710",
+];
+
+/// A count kept in the application's cache for a line of the log put that store on the path of
+/// the page: with the store away, the page waited for it. Nothing is counted now, so answering
+/// a page that has something to leave out reads and writes nothing in the cache.
+#[laravel::test(app = create)]
+async fn nothing_is_kept_in_the_cache_for_a_page_that_leaves_a_source_out(app: Application) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    let kays = enter(&app, "Kay").await;
+    // (That the keys are the limiter's own: one it has counted is there.)
+    let counted = laravel::rate_limit::attempt(
+        "admin-pictures:refused:prints:said",
+        laravel::rate_limit::Limit::per_minute(1),
+    )
+    .await?;
+    assert!(counted.is_ok());
+    assert!(laravel::cache::has(MINUTES_OF_THE_LINES[0]).await?);
+    laravel::cache::flush().await?;
+
+    // An address that can't be named, more than fit, and a resource that fails.
+    tell(&["https://user:secret@storage.example.com/x"]);
+    document(&app, &kays, "/admin/prints").await.assert_ok();
+    let long = eleven_long();
+    tell(&long.iter().map(String::as_str).collect::<Vec<_>>());
+    document(&app, &kays, "/admin/prints").await.assert_ok();
+    assert_loads_as_a_document(&visit(&app, &kays, "/admin/prints").await, "/admin/prints");
+    FAILS.store(true, Ordering::SeqCst);
+    document(&app, &kays, "/admin/prints").await.assert_ok();
+    FAILS.store(false, Ordering::SeqCst);
+    for minute in MINUTES_OF_THE_LINES {
+        assert!(!laravel::cache::has(minute).await?, "{minute} was counted in the cache");
+    }
 
     Ok(())
 }
@@ -778,7 +1132,8 @@ async fn a_page_that_names_only_what_can_be_named_writes_no_line(app: Applicatio
     logged("");
 
     document(&app, &kays, "/admin/prints").await.assert_ok();
-    assert_eq!(logged("Admin:"), Vec::<String>::new());
+    assert_loads_as_a_document(&visit(&app, &kays, "/admin/prints").await, "/admin/prints");
+    assert_eq!(logged(""), Vec::<String>::new());
 
     Ok(())
 }
@@ -821,23 +1176,29 @@ async fn the_picture_sources_of_one_answer_are_held_to_a_length(app: Application
         "{} bytes",
         head_bytes(&page)
     );
-    // The log says how many were left out, and for which resource, and nothing of an address.
-    let said = logged("longer");
-    assert_eq!(said.len(), 1, "{said:?}");
+    // Nothing is written for it at a level a log keeps. What a developer's log is told says how
+    // many were left out, and for which resource, and nothing of an address.
+    let every = logged("");
+    let notes: Vec<&String> = every.iter().filter(|line| line.contains("longer")).collect();
+    assert_eq!(notes.len(), 1, "{every:?}");
     assert!(
-        said[0].starts_with("WARN ") && said[0].contains("prints") && said[0].contains("left_out=9"),
+        notes[0].starts_with("DEBUG ") && notes[0].contains("prints") && notes[0].contains("left_out=9"),
         "{}",
-        said[0]
+        notes[0]
     );
-    assert!(!said[0].contains("9894") && !said[0].contains("xxxx"), "{}", said[0]);
+    assert!(!notes[0].contains("9894") && !notes[0].contains("xxxx"), "{}", notes[0]);
+    assert_eq!(
+        every.iter().filter(|line| !line.starts_with("DEBUG ")).count(),
+        0,
+        "{every:?}"
+    );
 
     // The same two every time, in whatever order the resource gives its addresses: which
-    // pictures show doesn't change from one load to the next. And the line is not written
-    // again within its minute.
+    // pictures show doesn't change from one load to the next.
     for _ in 0..12 {
         assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), named);
     }
-    assert_eq!(logged("longer"), Vec::<String>::new());
+    assert_eq!(said_aloud(), Vec::<String>::new());
     // A short one among them is named too: what is left out is what doesn't fit.
     let mut with_a_short_one = long.clone();
     with_a_short_one.push("https://z.example".to_owned());
@@ -880,16 +1241,11 @@ async fn the_picture_sources_of_one_answer_are_held_to_a_length(app: Application
     );
     tell(&[&format!("{exactly}b")]);
     assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), PLAIN);
+    // Such a page names nothing, so a visit to it is drawn inside the open page.
+    assert_drawn_inside(&visit(&app, &kays, "/admin/prints").await, "List", "/admin/prints");
     // Room for twelve sources of 84 bytes each, a bucket's address with a folder, and for no
     // thirteenth.
-    let buckets: Vec<String> = (10..23)
-        .map(|number| {
-            format!(
-                "https://bucket-{number}.s3.eu-central-1.amazonaws.com/{}",
-                "f".repeat(35)
-            )
-        })
-        .collect();
+    let buckets = buckets();
     assert!(
         buckets
             .iter()
@@ -924,32 +1280,139 @@ async fn the_picture_sources_of_one_answer_are_held_to_a_length(app: Application
     Ok(())
 }
 
+/// Thirteen places as a library keeps them: a bucket's address with a folder, 83 bytes each as
+/// typed and 84 as a policy names them.
+fn buckets() -> Vec<String> {
+    (10..23)
+        .map(|number| {
+            format!(
+                "https://bucket-{number}.s3.eu-central-1.amazonaws.com/{}",
+                "f".repeat(35)
+            )
+        })
+        .collect()
+}
+
+/// One answer names its sources in a fixed order: the application's own, then the library's,
+/// then those of the page's own resource. So what `pictures_fit` says of the library's
+/// addresses holds on every page that names them, another resource's form included.
+#[laravel::test(app = create)]
+async fn the_librarys_sources_are_named_before_a_pages_own_on_every_page_that_names_them(
+    app: Application,
+) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    let admin = laravel::resolve::<Admin>().await?;
+    let (kay, pia, wes) = (
+        enter(&app, "Kay").await,
+        enter(&app, "Pia").await,
+        enter(&app, "Wes").await,
+    );
+    let buckets = buckets();
+    let twelve: Vec<&str> = buckets[..12].iter().map(String::as_str).collect();
+    let all_twelve = naming(
+        &twelve
+            .iter()
+            .map(|bucket| format!("{bucket}/"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+
+    // The library's twelve places fit, the admin says.
+    assert_eq!(admin.pictures_fit(twelve.iter().copied()), Ok(()));
+    tell(&twelve);
+    // So the library's own list names twelve of twelve, and so does the form of a resource
+    // that names a source of its own beside them: its own is the one that is left out.
+    assert_eq!(policy(&document(&app, &kay, "/admin/prints").await), all_twelve);
+    assert_eq!(policy(&document(&app, &kay, "/admin/prints/0/edit").await), all_twelve);
+    assert_eq!(policy(&document(&app, &pia, "/admin/essays/new").await), all_twelve);
+    assert_eq!(policy(&document(&app, &pia, "/admin/maps/new").await), all_twelve);
+    // What the admin says of another resource's addresses is that they fit beside the
+    // application's own. That holds where the library's files are not shown: on the resource's
+    // list, and on its form for someone who may not see the library.
+    let maps_own = naming("https://maps.example.com/tiles/");
+    assert_eq!(admin.pictures_fit(["https://maps.example.com/tiles"]), Ok(()));
+    assert_eq!(policy(&document(&app, &pia, "/admin/maps").await), maps_own);
+    assert_eq!(policy(&document(&app, &wes, "/admin/maps/new").await), maps_own);
+    // With one place fewer in the library there is room for both.
+    tell(&twelve[..11]);
+    assert_eq!(
+        policy(&document(&app, &pia, "/admin/maps/new").await),
+        naming(&format!(
+            "{} https://maps.example.com/tiles/",
+            twelve[..11]
+                .iter()
+                .map(|bucket| format!("{bucket}/"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ))
+    );
+    // A source that both name is named once, where the library's stands.
+    tell(&["https://maps.example.com/tiles", "https://storage.example.com/prints"]);
+    assert_eq!(
+        policy(&document(&app, &pia, "/admin/maps/new").await),
+        naming("https://maps.example.com/tiles/ https://storage.example.com/prints/")
+    );
+
+    Ok(())
+}
+
 /// A site of 300 bytes, of which an application names five at start: more than one answer names.
 fn own(number: usize) -> String {
     format!("https://own-{number}.example.com/{}", "o".repeat(300 - 26))
 }
 
+/// What the application was answered when it named its sites at start.
+fn answered_at_start() -> std::sync::MutexGuard<'static, Vec<Result<(), String>>> {
+    static ANSWERED: Mutex<Vec<Result<(), String>>> = Mutex::new(Vec::new());
+
+    ANSWERED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn with_too_many_of_its_own() -> Application {
     host(true, false)
         .with_services(|app| {
+            let mut answered = answered_at_start();
+            answered.clear();
             for number in 0..5 {
-                app.admin().pictures_from(&own(number)).unwrap();
+                answered.push(app.admin().pictures_from(&own(number)));
             }
+            // A shorter one after them, and one of those that were taken, named again.
+            answered.push(app.admin().pictures_from("https://short.example"));
+            answered.push(app.admin().pictures_from(&own(1)));
         })
         .create()
 }
 
+/// A source named at start that does not fit beside those already named is refused there and
+/// then, with the room and what is taken: whoever names it knows at start, and no answer ever
+/// has a source of the application's own to leave out.
 #[laravel::test(app = with_too_many_of_its_own)]
-async fn the_applications_own_sources_are_held_to_the_same_length(app: Application) -> laravel::Result<()> {
+async fn a_source_named_at_start_that_does_not_fit_is_refused_at_start(app: Application) -> laravel::Result<()> {
     let _alone = alone().await;
     people().await?;
     assert_eq!(own(0).len(), 300);
+    let answered = answered_at_start().clone();
+    // Three of 300 bytes fit (each is 301 as a policy names it, and 302 with its space); the
+    // fourth and the fifth do not, and are told so; a short one after them fits still, and one
+    // that is already named is taken again.
+    assert_eq!(answered[..3], [Ok(()), Ok(()), Ok(())], "{answered:?}");
+    for (number, refused) in answered[3..5].iter().enumerate() {
+        let said = refused.as_ref().expect_err("a site that does not fit was taken");
+        assert!(
+            said.contains("1024 bytes") && said.contains("take 906") && said.contains("needs 302"),
+            "{said}"
+        );
+        assert!(said.contains(&format!("own-{}", number + 3)), "{said}");
+    }
+    assert_eq!(answered[5..], [Ok(()), Ok(())], "{answered:?}");
     let kays = enter(&app, "Kay").await;
+    logged("");
 
-    // Three of the five fit, on every answer, the sign-in page's included.
-    let three = naming(&format!("{}/ {}/ {}/", own(0), own(1), own(2)));
+    // What was taken is in every answer, the sign-in page's included, and nothing else is.
+    let four = naming(&format!("{}/ {}/ {}/ https://short.example", own(0), own(1), own(2)));
     let sign_in = app.get("/admin/login").await;
-    assert_eq!(policy(&sign_in), three);
+    assert_eq!(policy(&sign_in), four);
     assert!(policy(&sign_in).len() <= PLAIN.len() + ROOM);
     assert!(
         head_bytes(&sign_in) < SMALLEST_BUFFER - SPARE,
@@ -961,9 +1424,9 @@ async fn the_applications_own_sources_are_held_to_the_same_length(app: Applicati
     let page = document(&app, &kays, "/admin/prints").await;
     assert_eq!(
         policy(&page),
-        three.replace(
-            &format!("{}/;", own(2)),
-            &format!("{}/ https://storage.example.com/prints/;", own(2))
+        four.replace(
+            "https://short.example;",
+            "https://short.example https://storage.example.com/prints/;"
         )
     );
     assert!(policy(&page).len() <= PLAIN.len() + ROOM);
@@ -974,14 +1437,17 @@ async fn the_applications_own_sources_are_held_to_the_same_length(app: Applicati
     assert_eq!(admin.pictures_fit([own(0).as_str(), own(1).as_str()]), Ok(()));
     assert_eq!(admin.pictures_fit(["https://storage.example.com/prints"]), Ok(()));
     assert_eq!(admin.pictures_fit([own(7).as_str()]), Err(Unfit::TooLong));
-    // The log said once that two of the application's own are in no policy.
-    let said = logged("pictures_from");
-    assert_eq!(said.len(), 1, "{said:?}");
+    // Once a page was answered, a site that is not yet named is refused, and one that is named
+    // is taken, as before.
     assert!(
-        said[0].starts_with("WARN ") && said[0].contains("left_out=2"),
-        "{}",
-        said[0]
+        admin
+            .pictures_from("https://late.example")
+            .is_err_and(|said| said.contains("after its first page was answered"))
     );
+    assert_eq!(admin.pictures_from(&own(2)), Ok(()));
+    assert_eq!(policy(&app.get("/admin/login").await), four);
+    // Nothing of this was left for the log to say while pages were answered.
+    assert_eq!(said_aloud(), Vec::<String>::new());
 
     Ok(())
 }
@@ -1020,36 +1486,48 @@ async fn the_policy_has_one_author_whatever_a_layer_inside_writes(app: Applicati
         one(&document(&app, &kays, "/admin/prints").await),
         naming("https://storage.example.com/prints/")
     );
-    assert_eq!(one(&visit(&app, &kays, "/admin/prints").await), PLAIN);
+    let inside = visit(&app, &kays, "/admin/prints").await;
+    assert_loads_as_a_document(&inside, "/admin/prints");
+    assert_eq!(one(&inside), PLAIN);
     assert_eq!(one(&app.get("/admin/prints").await), PLAIN);
 
     Ok(())
 }
 
+/// A resource that fails when it is asked names nothing, and its page is answered: as a
+/// document without its sources, and inside the open page for a visit. The failure is an error
+/// line of the request that met it, each time, as any failing request writes one.
 #[laravel::test(app = create)]
 async fn a_resource_that_fails_names_nothing_and_its_page_is_answered(app: Application) -> laravel::Result<()> {
     let _alone = alone().await;
     people().await?;
     tell(&["https://storage.example.com/prints"]);
     FAILS.store(true, Ordering::SeqCst);
-    let (kays, wes) = (enter(&app, "Kay").await, enter(&app, "Wes").await);
+    let (kays, pias) = (enter(&app, "Kay").await, enter(&app, "Pia").await);
     logged("");
 
     // Its own page, and a form of another resource that shows its files.
-    for (session, path) in [(&kays, "/admin/prints"), (&wes, "/admin/essays/new")] {
+    for (session, path) in [(&kays, "/admin/prints"), (&pias, "/admin/essays/new")] {
         let page = document(&app, session, path).await;
         page.assert_ok();
         assert_eq!(policy(&page), PLAIN, "{path}");
     }
-    assert_eq!(asked(), 2);
-    // Said once for the resource, not once for every page that asked it.
-    let said = logged("failed when it was asked");
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(
-        said[0].starts_with("ERROR ") && said[0].contains("resource=\"prints\""),
-        "{}",
-        said[0]
+    assert_drawn_inside(&visit(&app, &kays, "/admin/prints").await, "List", "/admin/prints");
+    assert_drawn_inside(
+        &visit(&app, &pias, "/admin/essays/new").await,
+        "Edit",
+        "/admin/essays/new",
     );
+    assert_eq!(asked(), 4);
+    // One line for each request that met it.
+    let said = logged("failed when it was asked");
+    assert_eq!(said.len(), 4, "{said:?}");
+    for line in &said {
+        assert!(
+            line.starts_with("ERROR ") && line.contains("resource=\"prints\""),
+            "{line}"
+        );
+    }
 
     Ok(())
 }
