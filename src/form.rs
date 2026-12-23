@@ -7,10 +7,14 @@
 
 use std::collections::BTreeMap;
 
-use http_body_util::Limited;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Limited};
+use laravel::http::middleware::LimitUploads;
 use laravel::http::{HeaderMap, Middleware, Next, UploadedFile, header};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
+use laravel::routing::Route;
 use laravel::validation::{InvalidInput, Validate};
 use laravel_http::axum::body::Body;
 use serde::Serialize;
@@ -713,13 +717,136 @@ const UNCONFIRMED: &str = "Type your password again first: reload the page and y
 /// What an upload is told when there is no place for it among the uploads on their way.
 const BUSY: &str = "Too many uploads are on their way at the moment. Wait a moment and send this one again.";
 
+/// How long an upload's handler may take, where a page's has the framework's thirty seconds:
+/// an upload's body arrives inside that time.
+pub(crate) const UPLOAD_TIME: Duration = Duration::from_secs(5 * 60);
+
+/// How long a page of the application's own that takes files is given to let a refused form go
+/// by: the time the framework gives a page's handler unless its route says otherwise.
+const PAGE_TIME: Duration = Duration::from_secs(30);
+
+/// What an address that takes files asks at its door, in front of the handler and so in front
+/// of the body: the admin's own address for uploads ([`MayUpload`]) and a page of the
+/// application's own made with [`takes_files`] ([`TakesFiles`]) ask it through the one function
+/// below, so neither can ask less than the other.
+struct Door<'a> {
+    /// The capability a sender holds.
+    capability: &'a str,
+    /// How many bytes of a request are read here. `None` where no file is taken at all.
+    room: Option<usize>,
+    /// A screen that asks for the password again, with the address of its form.
+    confirms: Option<(&'a dyn AnyResource, String)>,
+    /// How long a refused form is given to go by.
+    time: Duration,
+}
+
+impl Door<'_> {
+    /// Authorised, then a place, then the body.
+    ///
+    /// The framework reads a request's body, files included, before a handler is called. So
+    /// everything that can refuse is asked here, from the headers and the session, in this
+    /// order: who is asking, whether a file is taken here, whether the length the request
+    /// declares is already too long, whether the password was typed lately where it is asked
+    /// for, and whether there is a place among the uploads on their way. Only then is the body
+    /// handed on, held to this door's own room.
+    ///
+    /// A guest, a person without the capability and a length declared too long are answered at
+    /// once, with none of the body asked for. The two refusals a page acts on, the password and
+    /// the place, are for someone who may add here, and are answered once the body has gone by
+    /// ([`gone_by`]): a browser that is still sending does not read an answer.
+    async fn open(self, request: Request, next: Next) -> laravel::Result<Response> {
+        let access = authorize(&request, self.capability).await?;
+        let Some(room) = self.room else {
+            laravel::abort!(404);
+        };
+        // A length that is declared is believed when it is already too long. One that isn't
+        // declared, or can't be read, is counted as the body is read.
+        let declared = request
+            .header(header::CONTENT_LENGTH)
+            .and_then(|length| length.parse::<u64>().ok());
+        if declared.is_some_and(|length| usize::try_from(length).map_or(true, |length| length > room)) {
+            return Ok(refused(413, TOO_LARGE));
+        }
+        // A screen that asks for the password again takes no upload from someone who typed it
+        // too long ago: said here, in front of the handler, and asked again by the handler, since
+        // the time may run out while the body arrives.
+        if let Some((resource, form)) = &self.confirms
+            && confirm::needed(*resource, &request, form)?.is_some()
+        {
+            return Ok(gone_by(request, room, self.time, refused(403, UNCONFIRMED)).await);
+        }
+        // Counted at the door: a place among the uploads on their way is taken before any of
+        // the body is kept, and whoever finds none is told to come back. The place is held here
+        // until the request is over, however it ends, and goes with the request for whatever
+        // keeps the file longer than that (`UploadPlace::of`).
+        let places = settings().uploads_at_once().unwrap_or(1);
+        let admin = laravel::resolve::<Admin>().await?;
+        let Some(place) = admin.uploading().take(access.user_id(), places) else {
+            let busy = refused(429, BUSY).with_header(header::RETRY_AFTER, "1");
+
+            return Ok(gone_by(request, room, self.time, busy).await);
+        };
+        let mut request = no_further_than(request, room);
+        request.extensions_mut().insert(place.clone());
+        let response = next.run(request).await;
+        drop(place);
+
+        Ok(response)
+    }
+}
+
+/// Lets a refused upload's body go by, and then answers `answer`.
+///
+/// A browser that is sending a file reads no answer until the file is sent, and when the
+/// connection is closed under it, it reports a lost connection, or nothing at all, and not the
+/// answer. So a refusal that the page is to show or act on waits for the body: each piece is
+/// asked for and dropped. Nothing of it is kept, in memory or on disk, and the request holds
+/// no place meanwhile.
+///
+/// It is let go by no further than `room`, which is what the address would have read of it:
+/// a body longer than that is told so instead, with the rest unread. A piece is waited for as
+/// long as the framework waits for a piece of any body (`SERVER_BODY_TIMEOUT`), and the whole
+/// body for `time`; after either, the answer is given with the rest unread.
+async fn gone_by(request: Request, room: usize, time: Duration, answer: Response) -> Response {
+    let piece = *laravel::config().server.body_timeout;
+    let mut body = request.into_http().into_body();
+    let mut left = room;
+    let pieces = async {
+        loop {
+            let next = body.frame();
+            let frame = if piece.is_zero() {
+                next.await
+            } else {
+                match tokio::time::timeout(piece, next).await {
+                    Ok(frame) => frame,
+                    Err(_) => return None,
+                }
+            };
+            // The end, or a body that can't be read on: the sender has gone.
+            let Some(Ok(frame)) = frame else {
+                return None;
+            };
+            let arrived = frame.data_ref().map_or(0, |data| data.len());
+            if arrived > left {
+                return Some(refused(413, TOO_LARGE));
+            }
+            left -= arrived;
+        }
+    };
+
+    match tokio::time::timeout(time, pieces).await {
+        Ok(Some(too_large)) => too_large,
+        _ => answer,
+    }
+}
+
 /// Lets an upload's body be read only for someone who may add to the resource it is sent to,
 /// and then only as far as that resource takes.
 ///
 /// The framework reads a request's body, files included, before the route's handler is
 /// called, and an upload's body is the largest a site takes. So who is asking is settled here,
-/// in front of the handler: a person without the capability, and an address that names no
-/// resource that takes uploads, are refused with nothing of the body asked for.
+/// in front of the handler ([`Door::open`]): a person without the capability, and an address
+/// that names no resource that takes uploads, are refused with nothing of the body asked for.
 ///
 /// One route serves every resource's uploads, and its limit is the largest any of them takes.
 /// So the body is also held, here, to what this resource takes: a length declared over it is
@@ -736,41 +863,75 @@ impl Middleware for MayUpload {
             laravel::abort!(404);
         };
         let resource = resource(&request, &slug).await?;
-        let access = authorize(&request, resource.capability(Action::Create)).await?;
-        let Some(uploads) = resource.uploads() else {
-            laravel::abort!(404);
+        let door = Door {
+            capability: resource.capability(Action::Create),
+            room: resource.uploads().map(|uploads| Largest::room_for(uploads.max_bytes)),
+            confirms: Some((&*resource, settings().url(&format!("{slug}/new")))),
+            time: UPLOAD_TIME,
         };
-        // A screen that asks for the password again takes no upload from someone who typed it
-        // too long ago: said here, in front of the body, and asked again by the handler, since
-        // the time may run out while the body arrives.
-        if confirm::needed(&*resource, &request, &settings().url(&format!("{slug}/new")))?.is_some() {
-            return Ok(refused(403, UNCONFIRMED));
-        }
-        let room = Largest::room_for(uploads.max_bytes);
-        // A length that is declared is believed when it is already too long. One that isn't
-        // declared, or can't be read, is counted as the body is read.
-        let declared = request
-            .header(header::CONTENT_LENGTH)
-            .and_then(|length| length.parse::<u64>().ok());
-        if declared.is_some_and(|length| usize::try_from(length).map_or(true, |length| length > room)) {
-            return Ok(refused(413, TOO_LARGE));
-        }
-        // Counted at the door: a place among the uploads on their way is taken before any of
-        // the body is asked for, and whoever finds none is told to come back. The place is
-        // held here until the request is over, however it ends, and goes with the request for
-        // a resource that keeps the file longer than that (`UploadPlace::of`).
-        let places = settings().uploads_at_once().unwrap_or(1);
-        let admin = laravel::resolve::<Admin>().await?;
-        let Some(place) = admin.uploading().take(access.user_id(), places) else {
-            return Ok(refused(429, BUSY).with_header(header::RETRY_AFTER, "1"));
-        };
-        let mut request = no_further_than(request, room);
-        request.extensions_mut().insert(place.clone());
-        let response = next.run(request).await;
-        drop(place);
 
-        Ok(response)
+        door.open(request, next).await
     }
+}
+
+/// What stands in front of a page of the application's own that takes files: see
+/// [`takes_files`].
+pub(crate) struct TakesFiles {
+    capability: String,
+    room: usize,
+}
+
+impl Middleware for TakesFiles {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let door = Door {
+            capability: &self.capability,
+            room: Some(self.room),
+            confirms: None,
+            time: PAGE_TIME,
+        };
+
+        door.open(request, next).await
+    }
+}
+
+/// Makes a route of the application's own, inside [`Admin::routes`](crate::Admin::routes),
+/// one that takes files: forms of up to `megabytes`, from whoever holds `capability`.
+///
+/// ```ignore
+/// app.admin().routes(|route| {
+///     otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports");
+/// });
+/// ```
+///
+/// No other address under the admin's path takes a form with a file in it: one sent anywhere
+/// else is answered `415` from its headers. This one call does the three things such a page
+/// needs, in front of the handler, since the framework has read a request's body by the time
+/// a handler's first line runs:
+///
+/// - the route says how large a form it takes (the framework's `LimitUploads`);
+/// - a form is read only for a signed-in person who holds `capability`, when a header of the
+///   request proves where it comes from. Everyone else is refused with none of it written;
+/// - a form on its way takes a place among the uploads on their way, the same count as at a
+///   resource's upload address: two for one person, `ADMIN_UPLOADS_AT_ONCE` for a copy. One
+///   that finds no place is answered `429` with `Retry-After: 1`, once its body has gone by or
+///   after thirty seconds of it. The handler finds the place with
+///   [`UploadPlace::of`](crate::UploadPlace::of).
+///
+/// What the handler still does itself: by the time it runs the body has arrived, which took
+/// as long as its sender made it take, so it asks who is sending once more, of the person as
+/// they are then ([`Access::now`](crate::Access::now)), before it does anything with the file.
+///
+/// The route is returned, for whatever else it is to carry, such as a `Timeout` of its own.
+pub fn takes_files(route: &mut Route, megabytes: usize, capability: impl Into<String>) -> &mut Route {
+    let room = megabytes.saturating_mul(1024 * 1024);
+
+    route
+        .without_middleware::<NoFormsWithFiles>()
+        .middleware(LimitUploads::bytes(room))
+        .middleware(TakesFiles {
+            capability: capability.into(),
+            room,
+        })
 }
 
 /// The request, with a body that ends in an error once more than `room` bytes of it were asked
@@ -781,6 +942,36 @@ fn no_further_than(request: Request, room: usize) -> Request {
     let body = Body::new(Limited::new(body, room));
 
     Request::from_http(laravel_http::axum::http::Request::from_parts(parts, body))
+}
+
+/// What a form with a file in it is told at an address that takes none.
+const NO_FILES_HERE: &str = "This address takes no form with a file in it.";
+
+/// Refuses a form with files in it at every address under the admin's path that was not made
+/// to take files, from the request's headers alone and whoever sends it.
+///
+/// The framework writes such a form's files to this machine's temporary folder as it reads
+/// them, for any handler that takes the request and before the handler's first line. A limit
+/// on how much of one form is read bounds each form and not how many are on their way, and at
+/// the sign-in anyone may send them. So an address that takes no file takes no such form: it
+/// is answered `415` here, in front of the session and of everything else, with nothing of it
+/// read and nothing stored for it.
+///
+/// A route that takes files says so in code, by taking this middleware off itself: the
+/// admin's own upload route, and a page made with [`takes_files`]. The type is the crate's
+/// own, so nothing else can.
+pub(crate) struct NoFormsWithFiles;
+
+impl Middleware for NoFormsWithFiles {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        // Whatever the method: the framework reads the body of any request whose handler takes
+        // the request, one that only reads included, and no visit of a browser's carries a form.
+        if says_multipart(request.headers()) {
+            return Ok(refused(415, NO_FILES_HERE));
+        }
+
+        Ok(next.run(request).await)
+    }
 }
 
 /// What a form with a file in it is told when it doesn't prove where it comes from.

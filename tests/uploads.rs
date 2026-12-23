@@ -30,7 +30,7 @@ use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use laravel_http::axum::http;
 use otwdesign_admin::{
-    Action, Column, Holds, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace, Uploads,
+    Action, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace, Uploads,
 };
 use spatie_permission::{HasRoles, PermissionRegistrar};
 use tower::ServiceExt;
@@ -161,6 +161,8 @@ struct Kept {
     places: Arc<Mutex<Vec<UploadPlace>>>,
     /// Told when a resource has begun to take its time over a file.
     slow: Arc<tokio::sync::Notify>,
+    /// Set when the attic has stopped taking uploads.
+    shut: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Handed {
@@ -212,6 +214,10 @@ impl Resource for Shelf {
     }
 
     fn uploads(&self) -> Option<Uploads> {
+        // The attic takes uploads until it is shut, which a test does while one is on its way.
+        if self.slug == "attic" && self.handed.1.shut.load(Ordering::SeqCst) {
+            return None;
+        }
         self.largest.map(Uploads::new)
     }
 
@@ -233,6 +239,12 @@ impl Resource for Shelf {
             self.handed.1.slow.notify_one();
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         }
+        // A file the resource takes forty seconds over: longer than a page's handler is given,
+        // and well inside what an upload's is.
+        if sent.starts_with("unhurried-") {
+            self.handed.1.slow.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+        }
         // A file the resource goes on holding after the request: it keeps the upload's place.
         if sent.starts_with("keep-") {
             let place = UploadPlace::of(request).expect("an upload has a place");
@@ -248,9 +260,14 @@ impl Resource for Shelf {
 }
 
 /// The page of the application's own that takes a file, as the README writes it. By the time
-/// its first line runs, the framework has read the form.
+/// its first line runs, the framework has read the form, so it asks who is sending once more.
 async fn import(request: Request) -> laravel::Result<&'static str> {
-    otwdesign_admin::authorize(&request, "import_reports").await?;
+    let Some(arrived) = otwdesign_admin::Access::of(&request) else {
+        laravel::abort!(403);
+    };
+    if !arrived.now::<Account>().await?.can("import_reports").await? {
+        laravel::abort!(403);
+    }
 
     Ok("Imported.")
 }
@@ -290,14 +307,22 @@ fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
             admin.resource(shelf("papers", "write_papers", None));
             // A screen that takes uploads and asks for the password again.
             admin.resource(shelf("deeds", "add_deeds", Some(FILM)));
+            // A screen that can stop taking uploads while one is on its way.
+            admin.resource(shelf("attic", "add_films", Some(FILM)));
             admin.routes(|route| {
                 // As the README writes it, line for line.
-                route
-                    .post("/reports/import", import)
-                    .middleware(LimitUploads::megabytes(5))
-                    .middleware(Holds("import_reports"));
+                otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports");
                 // A page of the application's own at an address shaped like an upload's.
                 route.post("/reports/upload", own_page);
+                // A page that names a limit for forms with files and was not made to take them.
+                route
+                    .post("/reports/bare", own_page)
+                    .middleware(LimitUploads::megabytes(5));
+                // Pages that name no limit, one for each method.
+                route.get("/reports", own_page);
+                route.put("/reports/kept", own_page);
+                route.patch("/reports/kept", own_page);
+                route.delete("/reports/kept", own_page);
             });
         })
 }
@@ -764,7 +789,9 @@ async fn a_strangers_form_with_a_made_up_token_is_refused_with_nothing_read(app:
                     .header(token, "x"),
             )
             .await;
-            assert_eq!(refused.status, 403, "{path}: {}", refused.body);
+            // The sign-in takes no form of this kind at all; the address for uploads asks for proof.
+            let expected = if path == "/admin/login" { 415 } else { 403 };
+            assert_eq!(refused.status, expected, "{path}: {}", refused.body);
             assert!(
                 refused.pulled <= PEEKED + refused.first && refused.kept.is_none(),
                 "{path}: {} bytes of a form that is all text were pulled",
@@ -802,9 +829,10 @@ async fn nothing_but_the_frameworks_look_before_routing_takes_the_first_piece(ap
                 wire = wire.header(token, "x");
             }
             let refused = send(&app, wire).await;
+            let expected = if path == "/admin/login" { 415 } else { 403 };
             assert_eq!(
                 (refused.status, refused.pulled, refused.kept),
-                (403, 0, None),
+                (expected, 0, None),
                 "{path} with {token:?}: {}",
                 refused.body
             );
@@ -814,9 +842,9 @@ async fn nothing_but_the_frameworks_look_before_routing_takes_the_first_piece(ap
     Ok(())
 }
 
-/// The same at the addresses that take a form from anyone or from an application's own page:
-/// the sign-in, where a form's length is not declared so that the framework's own limit can't
-/// answer first, and the page the README teaches.
+/// The same at the page the README teaches, which asks for proof as the address for uploads
+/// does, and at the addresses that take no form with a file at all, where a form's length is
+/// not declared so that the framework's own limit can't answer first.
 #[laravel::test(app = create)]
 async fn a_strangers_form_is_not_read_at_the_sign_in_or_at_an_applications_own_page(
     app: Application,
@@ -852,7 +880,7 @@ async fn a_strangers_form_is_not_read_at_the_sign_in_or_at_an_applications_own_p
             ] {
                 let refused = send(&app, dress(Wire::post(path, nine_megabytes()).undeclared())).await;
                 refused.assert_unread(&format!("{path} with {what}"));
-                assert_eq!(refused.status, 403, "{path} with {what}: {}", refused.body);
+                assert_eq!(refused.status, 415, "{path} with {what}: {}", refused.body);
             }
             // A change sent to an address nothing serves is the framework's to answer, before
             // any route's middleware: it reads nothing either.
@@ -908,7 +936,7 @@ async fn a_form_with_a_file_is_held_to_the_rule_under_every_method_that_changes(
             outright.assert_unread(&what);
             // An address this method isn't served at is the framework's to answer.
             let served = path != "/admin/films/upload";
-            assert_eq!(outright.status, if served { 403 } else { 405 }, "{what}");
+            assert_eq!(outright.status, if served { 415 } else { 405 }, "{what}");
             // Named in a header, and named in a field in front of the file.
             let by_header = send(
                 &app,
@@ -917,7 +945,7 @@ async fn a_form_with_a_file_is_held_to_the_rule_under_every_method_that_changes(
             .await;
             assert_eq!(
                 (by_header.status, by_header.pulled, by_header.kept),
-                (if served { 403 } else { 405 }, 0, None),
+                (if served { 415 } else { 405 }, 0, None),
                 "{what}, named in a header"
             );
             let by_field = send(
@@ -928,7 +956,7 @@ async fn a_form_with_a_file_is_held_to_the_rule_under_every_method_that_changes(
             by_field.assert_unread(&format!("{what}, named in a field"));
             assert_eq!(
                 by_field.status,
-                if served { 403 } else { 405 },
+                if served { 415 } else { 405 },
                 "{what}, named in a field"
             );
         }
@@ -981,21 +1009,39 @@ async fn a_form_with_files_is_known_by_any_spelling_of_its_kind(app: Application
         ),
         ("a list in one header", false, vec![format!("text/plain, {form_data}")]),
     ];
+    let guest = app.get("/admin/login").await;
     for (what, a_form, kinds) in &kinds {
         for declared in [true, false] {
-            let mut wire = Wire::post("/admin/films/upload", nine_megabytes())
-                .without("content-type")
-                .header("x-xsrf-token", "x");
-            for kind in kinds {
-                wire = wire.header("content-type", kind);
+            // Where files are taken, with a made-up token; and where none is, with a visitor's
+            // own session and token, which is proof of where a request comes from.
+            for (path, refusal) in [("/admin/films/upload", 403), ("/admin/login", 415)] {
+                let mut wire = Wire::post(path, nine_megabytes()).without("content-type");
+                wire = if refusal == 403 {
+                    wire.header("x-xsrf-token", "x")
+                } else {
+                    as_the_page(wire, &guest)
+                };
+                for kind in kinds {
+                    wire = wire.header("content-type", kind);
+                }
+                if !declared {
+                    wire = wire.undeclared();
+                }
+                let refused = send(&app, wire).await;
+                refused.assert_unread(&format!("{what} at {path}, length declared: {declared}"));
+                // A length declared over the framework's own limits is the framework's to answer,
+                // before any route's middleware: where no file is taken that is 64 kB for a form
+                // with files, and 2 MB for any other body.
+                let expected = if declared && (!a_form || refusal == 415) {
+                    413
+                } else {
+                    refusal
+                };
+                assert_eq!(
+                    refused.status, expected,
+                    "{what} at {path}, length declared: {declared}"
+                );
             }
-            if !declared {
-                wire = wire.undeclared();
-            }
-            let refused = send(&app, wire).await;
-            refused.assert_unread(&format!("{what}, length declared: {declared}"));
-            let expected = if declared && !a_form { 413 } else { 403 };
-            assert_eq!(refused.status, expected, "{what}, length declared: {declared}");
         }
     }
     // A kind that is not text at all still names itself. The framework reads it as no form,
@@ -1161,8 +1207,7 @@ async fn a_form_the_admin_lets_through_is_not_read_by_the_check_behind_it(app: A
         assert_eq!(let_through.kept, None, "{what}: the form's end was asked for");
         assert_eq!(on_disk(), (0, 0), "{what}");
 
-        // The sign-in address takes a form from anyone who proves where it comes from, and reads
-        // it: no further than the 64 kB every address but an upload's takes of a form with files.
+        // The sign-in address takes no form with a file from anyone, proof or none.
         let sign_in = send(
             &app,
             Wire::post("/admin/login", nine_megabytes())
@@ -1178,13 +1223,8 @@ async fn a_form_the_admin_lets_through_is_not_read_by_the_check_behind_it(app: A
                 ),
         )
         .await;
-        assert_eq!(sign_in.status, 413, "{what}: {}", sign_in.body);
-        assert!(
-            sign_in.pulled <= 64 * 1024 + 2 * PIECE,
-            "{what}: the sign-in pulled {} bytes",
-            sign_in.pulled
-        );
-        assert_eq!(sign_in.kept, None, "{what}");
+        assert_eq!(sign_in.status, 415, "{what}: {}", sign_in.body);
+        sign_in.assert_unread(&format!("{what} at the sign-in"));
         assert_eq!(on_disk(), (0, 0), "{what}: nothing is left of it");
     }
 
@@ -1274,10 +1314,10 @@ async fn a_form_without_files_is_not_held_to_the_rule(app: Application) -> larav
     Ok(())
 }
 
-/// A request that only reads is held to the rule as well when it says it carries a form with
-/// files: the framework reads the body of any request whose handler takes the request, a `GET`
-/// too, and the sign-in page is such a handler that anyone reaches. No page of the admin's, and
-/// no browser's visit, sends such a body with a `GET`.
+/// A request that only reads is refused as well when it says it carries a form with files: the
+/// framework reads the body of any request whose handler takes the request, a `GET` too, and
+/// the sign-in page is such a handler that anyone reaches. No page of the admin's, and no
+/// browser's visit, sends such a body with a `GET`.
 #[laravel::test(app = create)]
 async fn a_request_that_reads_and_carries_a_form_with_files_is_held_to_the_rule_too(
     app: Application,
@@ -1307,14 +1347,14 @@ async fn a_request_that_reads_and_carries_a_form_with_files_is_held_to_the_rule_
                 let refused = send(&app, wire).await;
                 assert_eq!(
                     (refused.status, refused.pulled, refused.kept),
-                    (403, 0, None),
+                    (415, 0, None),
                     "{method} {path}, a guest's cookie: {with_cookie}"
                 );
             }
         }
     }
-    // With the browser's word, or the session's token, the page is a page, and reads what a
-    // form's text needs and no more.
+    // The browser's word and the session's token open nothing there: a page takes no form with
+    // a file, however short and whoever sends it.
     let page = send(
         &app,
         Wire {
@@ -1324,7 +1364,7 @@ async fn a_request_that_reads_and_carries_a_form_with_files_is_held_to_the_rule_
         .header("sec-fetch-site", "same-origin"),
     )
     .await;
-    assert_eq!(page.status, 200, "{}", page.body);
+    assert_eq!(page.status, 415, "{}", page.body);
     let long = send(
         &app,
         Wire {
@@ -1336,8 +1376,8 @@ async fn a_request_that_reads_and_carries_a_form_with_files_is_held_to_the_rule_
         .header("x-csrf-token", csrf_of(&guest)),
     )
     .await;
-    assert_eq!(long.status, 413, "{}", long.body);
-    assert!(long.pulled <= 64 * 1024 + 2 * PIECE, "{} pulled", long.pulled);
+    assert_eq!(long.status, 415, "{}", long.body);
+    long.assert_unread("a visit with a form in it and a visitor's own token");
     // A visit without any body is a visit.
     app.get("/admin/login")
         .header("sec-fetch-site", "cross-site")
@@ -1840,7 +1880,8 @@ fn stamp(name: &str, session: &TestResponse) -> Wire {
 }
 
 /// What an upload without a place is answered: told to come back in a second, in the upload's
-/// own format, with nothing of it read.
+/// own format. Its body has gone by then, for a browser to read the answer at all; what was
+/// kept of it, nothing, is each test's to look at in the temporary folder.
 #[track_caller]
 fn assert_told_to_come_back(answered: &Answered, what: &str) {
     assert_eq!(answered.status, 429, "{what}: {}", answered.body);
@@ -1854,7 +1895,6 @@ fn assert_told_to_come_back(answered: &Answered, what: &str) {
         "{what}: {}",
         answered.body
     );
-    answered.assert_unread(what);
 }
 
 /// Uploads on their way are counted at the door. One person with one session who sends forty
@@ -1871,22 +1911,21 @@ async fn one_person_has_two_uploads_on_their_way_and_no_more(app: Application) -
     let mut flights: Vec<Flight> = (0..40)
         .map(|number| Flight::launch(&app, film(&format!("many-{number}.bin"), &dees), true))
         .collect();
+    // Each is carried to its last piece: two with their files written so far, and thirty-eight
+    // whose bodies were let go by with nothing kept.
     let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
-    let let_in = held.iter().filter(|held| **held).count();
-    assert_eq!(let_in, 2, "{let_in} of forty uploads at once were let in");
+    assert!(held.iter().all(|held| *held), "{held:?}");
     let (files, bytes) = on_disk();
     assert!(
-        files <= 2 && bytes <= 700_000,
-        "{files} files, {bytes} bytes wait in the temporary folder"
+        files == 2 && bytes <= 700_000,
+        "{files} files, {bytes} bytes wait in the temporary folder for forty uploads of one person"
     );
-    // The two go through when their senders let them, and the rest were answered long before.
+    // The two go through when their senders let them, and the rest are told to come back.
     let answers = futures_util::future::join_all(flights.into_iter().map(Flight::finish)).await;
-    for (answered, held) in answers.iter().zip(&held) {
-        if *held {
-            assert_eq!(answered.status, 201, "{}", answered.body);
-        } else {
-            assert_told_to_come_back(answered, "one of the thirty-eight");
-        }
+    let let_in = answers.iter().filter(|answered| answered.status == 201).count();
+    assert_eq!(let_in, 2, "{let_in} of forty uploads at once were let in");
+    for answered in answers.iter().filter(|answered| answered.status != 201) {
+        assert_told_to_come_back(answered, "one of the thirty-eight");
     }
     assert_eq!(handed().names().len(), 2);
     // Both places are theirs again.
@@ -1894,9 +1933,8 @@ async fn one_person_has_two_uploads_on_their_way_and_no_more(app: Application) -
         let after = send(&app, film(name, &dees)).await;
         assert_eq!(after.status, 201, "{}", after.body);
     }
-    // With the method named in a header the framework's own look before routing steps aside,
-    // and with the browser's word in place of a token so does its look for a token field: then
-    // nothing at all is pulled of an upload that finds no place.
+    // A third while two wait is let go by with nothing kept: when its last piece is asked for,
+    // the folder holds the two that have places and nothing else.
     let mut two: Vec<Flight> = (0..2)
         .map(|number| Flight::launch(&app, film(&format!("two-{number}.bin"), &dees), true))
         .collect();
@@ -1904,19 +1942,13 @@ async fn one_person_has_two_uploads_on_their_way_and_no_more(app: Application) -
         futures_util::future::join_all(two.iter_mut().map(Flight::until_held)).await,
         [true, true]
     );
-    let third = send(
-        &app,
-        Wire::post("/admin/films/upload", form_with(&[], "third.bin", 300_000))
-            .cookies(&dees)
-            .header("sec-fetch-site", "same-origin")
-            .header("x-http-method-override", "POST"),
-    )
-    .await;
+    let waiting = on_disk();
+    let third = send(&app, film("third.bin", &dees)).await;
+    assert_told_to_come_back(&third, "a third while two wait");
     assert_eq!(
-        (third.status, third.pulled, third.kept),
-        (429, 0, None),
-        "{}",
-        third.body
+        third.kept,
+        Some(waiting),
+        "the folder when the third's last piece was asked for"
     );
     for flight in two {
         assert_eq!(flight.finish().await.status, 201);
@@ -1948,11 +1980,17 @@ async fn a_copy_has_four_uploads_on_their_way_for_everyone_together(app: Applica
         .map(|(number, session)| Flight::launch(&app, film(&format!("crowd-{number}.bin"), session), true))
         .collect();
     let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
-    assert_eq!(held.iter().filter(|held| **held).count(), 4, "{held:?}");
-    // A sixth person, a moment later, is told the same, and so is the fifth again.
+    assert!(held.iter().all(|held| *held), "{held:?}");
+    assert_eq!(
+        on_disk().0,
+        4,
+        "files in the temporary folder for five people's uploads"
+    );
+    // A sixth person, a moment later, is told to come back, and so is the fifth again.
     for session in [&sessions[5], &sessions[4]] {
         let late = send(&app, film("late-<script>.bin", session)).await;
         assert_told_to_come_back(&late, "someone who comes while every place is taken");
+        assert_eq!(late.kept.map(|(files, _)| files), Some(4));
     }
     let said = logged("every place for an upload on its way is taken");
     assert_eq!(said.len(), 1, "the log said it {} times: {said:?}", said.len());
@@ -1961,19 +1999,16 @@ async fn a_copy_has_four_uploads_on_their_way_for_everyone_together(app: Applica
         assert!(!said[0].contains(chosen), "the line names {chosen}: {}", said[0]);
     }
     let answers = futures_util::future::join_all(flights.into_iter().map(Flight::finish)).await;
-    for (answered, held) in answers.iter().zip(&held) {
-        if *held {
-            assert_eq!(answered.status, 201, "{}", answered.body);
-        } else {
-            assert_told_to_come_back(answered, "the fifth");
-        }
+    assert_eq!(answers.iter().filter(|answered| answered.status == 201).count(), 4);
+    for answered in answers.iter().filter(|answered| answered.status != 201) {
+        assert_told_to_come_back(answered, "the fifth");
     }
     // One person's own limit comes first: at their two, they are turned away with room left.
     let mut two: Vec<Flight> = (0..3)
         .map(|number| Flight::launch(&app, film(&format!("own-{number}.bin"), &sessions[0]), true))
         .collect();
-    let held = futures_util::future::join_all(two.iter_mut().map(Flight::until_held)).await;
-    assert_eq!(held.iter().filter(|held| **held).count(), 2);
+    futures_util::future::join_all(two.iter_mut().map(Flight::until_held)).await;
+    assert_eq!(on_disk().0, 2, "files of one person's three uploads at once");
     let other = send(&app, film("room-left.bin", &sessions[1])).await;
     assert_eq!(other.status, 201, "someone else, with two places left: {}", other.body);
     drop(two);
@@ -2133,7 +2168,7 @@ async fn a_screen_that_asks_for_the_password_again_takes_no_upload_without_it(ap
     // Sixteen minutes on, the screen sends the person to type it, and comes back afterwards.
     let asked = app.get("/admin/deeds/new").with_cookies_from(&noras).await;
     asked.assert_redirect_to("/admin/confirm");
-    // And the upload address takes nothing, with none of the body asked for.
+    // And the upload address takes nothing: the body is let go by, and none of it is kept.
     let refused = send(&app, deed("aged.bin", 9_000_000)).await;
     assert_eq!(refused.status, 403, "{}", refused.body);
     assert!(
@@ -2141,10 +2176,10 @@ async fn a_screen_that_asks_for_the_password_again_takes_no_upload_without_it(ap
         "{}",
         refused.body
     );
-    assert!(
-        refused.pulled <= PEEKED && refused.kept.is_none(),
-        "{} bytes of an upload that needed the password first were pulled",
-        refused.pulled
+    assert_eq!(
+        refused.kept,
+        Some((0, 0)),
+        "the temporary folder when the last piece of an upload that needed the password first was asked for"
     );
     assert_eq!(handed().names(), ["deeds/fresh.bin"]);
     // A screen that doesn't ask is not held to it.
@@ -2207,23 +2242,701 @@ async fn a_form_that_declares_too_much_is_answered_by_the_framework_without_the_
             }
         }
     }
+    // A body of another kind that declares more than the framework's 2 MB is answered the same
+    // way, by the framework: JSON and a plain form.
+    for kind in ["application/json", "application/x-www-form-urlencoded"] {
+        for path in ["/admin/login", "/admin/papers", "/admin/films/upload"] {
+            let wire = Wire::post(path, form(3_000_000))
+                .without("content-type")
+                .header("content-type", kind);
+            let answered = send(&app, wire).await;
+            answered.assert_unread(&format!("{kind} at {path}"));
+            assert_eq!(answered.status, 413, "{kind} at {path}");
+            for header in THE_ADMINS {
+                assert!(
+                    !carries(&answered, header),
+                    "{kind} at {path}: {} is {:?}",
+                    header.0,
+                    answered.header(header.0)
+                );
+            }
+        }
+    }
     // A form without a declared length, and one that declares less than the framework's 2 MB,
-    // get as far as the admin, and its headers.
+    // get as far as the admin, and its headers: all but a cookie, since the admin refuses such a
+    // form in front of the session.
     for wire in [
         Wire::post("/admin/login", form(3_000_000)).undeclared(),
         Wire::post("/admin/login", form(70_000)),
     ] {
         let answered = send(&app, wire).await;
-        assert_eq!(answered.status, 403);
+        assert_eq!(answered.status, 415);
         for header in THE_ADMINS {
-            assert!(
+            assert_eq!(
                 carries(&answered, header),
+                header.0 != "set-cookie",
                 "{}: {:?}",
                 header.0,
                 answered.header(header.0)
             );
         }
     }
+
+    Ok(())
+}
+
+/// What a form with files is told at an address that takes none.
+#[track_caller]
+fn assert_takes_no_files(answered: &Answered, what: &str) {
+    assert_eq!(answered.status, 415, "{what}: {}", answered.body);
+    let said: serde_json::Value = serde_json::from_str(&answered.body).expect("the upload's own format");
+    assert_eq!(said["error"], "This address takes no form with a file in it.", "{what}");
+    answered.assert_unread(what);
+}
+
+/// An address of the admin that takes no file takes no form with a file, whoever sends it and
+/// whatever proves where it comes from. A visitor has such proof: the session and token a
+/// visit to the sign-in page gives anyone, or a line a browser sets and a script can type. A
+/// bound on each such form is not a bound on how many are on their way, so none is read at all.
+#[laravel::test(app = create)]
+async fn an_address_that_takes_no_file_takes_no_form_with_a_file_whoever_sends_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+    let dees = enter(&app, "Dee").await;
+    // Each address with methods it is surely served by. Any other method there is served by
+    // another route of the same shape, or is the framework's to answer before a route's
+    // middleware: nothing is read either way.
+    let addresses: [(&str, &[&str]); 16] = [
+        ("/admin/login", &["GET", "POST"]),
+        ("/admin/logout", &["POST"]),
+        ("/admin/confirm", &["GET", "POST"]),
+        ("/admin/profile", &["GET", "PUT"]),
+        ("/admin", &["GET"]),
+        ("/admin/papers", &["GET", "POST"]),
+        ("/admin/films", &["GET", "POST"]),
+        ("/admin/films/bulk", &["POST"]),
+        ("/admin/films/pick", &["GET"]),
+        ("/admin/films/new", &["GET"]),
+        ("/admin/papers/1/edit", &["GET", "PUT"]),
+        // Pages of the application's own that name no limit, one that names a bare limit
+        // without having been made to take files, and a page nothing serves.
+        ("/admin/reports/upload", &["POST"]),
+        ("/admin/reports/kept", &["PUT", "PATCH", "DELETE"]),
+        ("/admin/reports/bare", &["POST"]),
+        ("/admin/reports", &["GET", "POST"]),
+        ("/admin/nowhere/at/all", &["GET"]),
+    ];
+    let senders: [(&str, &dyn Fn(Wire) -> Wire); 4] = [
+        ("a visitor's own session and token", &|wire| as_the_page(wire, &guest)),
+        ("the browser's word, typed by hand", &|wire| {
+            wire.header("sec-fetch-site", "same-origin")
+        }),
+        ("someone signed in who may add films", &|wire| as_the_page(wire, &dees)),
+        ("nothing at all", &|wire| wire),
+    ];
+    for (path, served) in addresses {
+        for method in ["POST", "PUT", "PATCH", "DELETE", "GET", "HEAD", "OPTIONS"] {
+            for (who, dress) in &senders {
+                // As large as the forms that filled a copy's folder: just under 64 kB.
+                let wire = dress(Wire {
+                    method,
+                    ..Wire::post(path, form(63_000))
+                });
+                let answered = send(&app, wire).await;
+                let what = format!("{method} {path} with {who}");
+                answered.assert_unread(&what);
+                if served.contains(&method) {
+                    assert_takes_no_files(&answered, &what);
+                } else {
+                    // The router's to say: another route of that shape, no route at all, or the
+                    // framework's own answer to a question about methods.
+                    assert!(
+                        [415, 404, 405, 200, 204].contains(&answered.status) && answered.status != 201,
+                        "{what}: answered {}",
+                        answered.status
+                    );
+                }
+                assert_eq!(on_disk(), (0, 0), "{what}");
+            }
+        }
+    }
+
+    // The refusal goes by what the request says its body is, and what it says is what the
+    // framework reads it by: a form's bytes that say nothing of their kind, or say another, are
+    // no form with files to the reader either, and nothing of them is written to the folder.
+    for kind in [None, Some("text/plain"), Some("application/octet-stream")] {
+        let mut wire = as_the_page(Wire::post("/admin/login", nine_megabytes()), &guest)
+            .without("content-type")
+            .undeclared();
+        if let Some(kind) = kind {
+            wire = wire.header("content-type", kind);
+        }
+        let unnamed = send(&app, wire).await;
+        assert!(
+            unnamed.kept.is_none_or(|kept| kept == (0, 0)),
+            "a body that says it is {kind:?}: {:?} in the temporary folder",
+            unnamed.kept
+        );
+        assert_ne!(unnamed.status, 201, "{kind:?}");
+        assert_eq!(on_disk(), (0, 0), "{kind:?}");
+    }
+
+    // Many at once, each with its end held back, as whoever wants a copy to keep them sends
+    // them: none is waited for, and the folder stays empty.
+    started(&app).await;
+    for (who, dress) in &senders[..2] {
+        let mut flights: Vec<Flight> = (0..300)
+            .map(|_| Flight::launch(&app, dress(Wire::post("/admin/login", form(63_000))), true))
+            .collect();
+        let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
+        assert_eq!(
+            held.iter().filter(|held| **held).count(),
+            0,
+            "{who}: forms the copy waits for the end of"
+        );
+        assert_eq!(on_disk(), (0, 0), "{who}: three hundred forms on their way");
+        for flight in flights {
+            assert_takes_no_files(&flight.finish().await, who);
+        }
+    }
+    assert_eq!(handed().names(), Vec::<String>::new());
+
+    Ok(())
+}
+
+/// A form refused at an address that takes none is refused in front of the session: nothing is
+/// stored for whoever sent it, and the answer sets no cookie. It still carries the admin's
+/// headers.
+#[laravel::test(app = create_on_database_sessions)]
+async fn a_form_refused_where_no_file_is_taken_starts_no_session(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let sessions = async || laravel::db::table("sessions").count().await;
+    let before = sessions().await?;
+
+    for path in [
+        "/admin/login",
+        "/admin/confirm",
+        "/admin/papers",
+        "/admin/reports/upload",
+    ] {
+        for typed in [false, true] {
+            let mut wire = Wire::post(path, form(63_000));
+            if typed {
+                wire = wire.header("sec-fetch-site", "same-origin");
+            }
+            let refused = send(&app, wire).await;
+            assert_takes_no_files(&refused, path);
+            assert_eq!(refused.header("set-cookie"), None, "{path}");
+            assert_eq!(refused.header("cache-control"), Some("no-store, private"), "{path}");
+            assert!(refused.header("content-security-policy").is_some(), "{path}");
+        }
+    }
+    assert_eq!(sessions().await?, before, "sessions stored for refused forms");
+    // The count sees a session when one is started: a visit to the sign-in page is one.
+    app.get("/admin/login").await.assert_ok();
+    assert_eq!(sessions().await?, before + 1);
+
+    Ok(())
+}
+
+/// The admin's own forms are JSON, and a form without files is a form: both are taken at these
+/// addresses as before, and so is an upload at the address made for uploads.
+#[laravel::test(app = create)]
+async fn the_admins_own_forms_and_an_honest_upload_are_taken_as_before(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+
+    // Signing in, as the admin's page sends it and as a plain form sends it.
+    let by_page = app
+        .post("/admin/login")
+        .json(serde_json::json!({ "email": "dee@example.test", "password": PASSWORD }))
+        .await;
+    by_page.assert_redirect_to("/admin");
+    let dees = enter(&app, "Dee").await;
+    dees.assert_redirect_to("/admin");
+    // A save, sent as a plain form and as the admin's page sends it.
+    for (number, json) in [false, true].into_iter().enumerate() {
+        let name = format!("Dee {number}");
+        let save = app.put("/admin/profile").with_cookies_from(&dees);
+        let saved = if json {
+            save.json(serde_json::json!({ "values": {
+                "name": name, "email": "dee@example.test", "current_password": "", "password": ""
+            } }))
+            .await
+        } else {
+            save.form([
+                ("values[name]", name.as_str()),
+                ("values[email]", "dee@example.test"),
+                ("values[current_password]", ""),
+                ("values[password]", ""),
+            ])
+            .await
+        };
+        assert_eq!(saved.status().as_u16(), 302, "as JSON: {json}: {}", saved.text());
+        saved.assert_redirect_to("/admin/profile");
+        assert_eq!(named(&name).await?.email, "dee@example.test", "as JSON: {json}");
+    }
+    // A plain form without files, with its token as a field.
+    let bulk = app
+        .post("/admin/films/bulk")
+        .with_cookies_from(&dees)
+        .form([("action", "delete"), ("_token", csrf_of(&dees).as_str())])
+        .await;
+    // It reaches the list's own handler, which has no such action for films: not the admin's
+    // refusal of a form with files, and not the framework's of a forged one.
+    assert!(![413, 415].contains(&bulk.status().as_u16()), "{}", bulk.status());
+    assert_eq!(bulk.header("x-csrf-error"), None);
+    // And an upload.
+    let taken = send(&app, film("honest.bin", &dees)).await;
+    assert_eq!(taken.status, 201, "{}", taken.body);
+    assert_eq!(handed().names(), ["films/honest.bin"]);
+
+    Ok(())
+}
+
+/// A page of the application's own made with `takes_files` is counted as a resource's upload
+/// address is, from the same count: one person who holds its capability and opens forty
+/// unfinished forms there has two let in, and the rest are told to come back with nothing of
+/// theirs written. A route that only names a limit was not made to take files, and takes none.
+#[laravel::test(app = create)]
+async fn a_page_made_to_take_files_is_counted_among_the_uploads_on_their_way(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("importer", &["access_admin", "import_reports", "add_films"]).await?;
+    account_as("Ines", "importer").await?;
+    let (ines, dees) = (enter(&app, "Ines").await, enter(&app, "Dee").await);
+    started(&app).await;
+    let report = |session: &TestResponse| as_the_page(Wire::post("/admin/reports/import", form(4_900_000)), session);
+
+    let mut flights: Vec<Flight> = (0..40).map(|_| Flight::launch(&app, report(&ines), true)).collect();
+    let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
+    // Every one of them is at its last piece: two with their file written so far, the others
+    // with their body let go by.
+    assert!(held.iter().all(|held| *held), "{held:?}");
+    let (files, bytes) = on_disk();
+    assert!(
+        files <= 2 && bytes <= 2 * 4_900_000,
+        "{files} files, {bytes} bytes wait in the temporary folder for forty forms of one person"
+    );
+    // The count is the one the upload address has: with two forms on their way at the page,
+    // the same person's upload finds no place, and someone else's does.
+    assert_eq!(send(&app, film("while-importing.bin", &ines)).await.status, 429);
+    assert_eq!(send(&app, film("someone-else.bin", &dees)).await.status, 201);
+    let answers = futures_util::future::join_all(flights.into_iter().map(Flight::finish)).await;
+    let taken = answers.iter().filter(|answered| answered.status == 200).count();
+    assert_eq!(taken, 2, "forms taken of forty sent at once");
+    for answered in answers.iter().filter(|answered| answered.status != 200) {
+        assert_eq!(answered.status, 429, "{}", answered.body);
+        assert_eq!(answered.header("retry-after"), Some("1"));
+    }
+    assert_eq!(on_disk(), (0, 0));
+    // The places are theirs again.
+    assert_eq!(send(&app, report(&ines)).await.status, 200);
+
+    // A route that names a limit and nothing else was not made to take files: the safe side.
+    for session in [&ines, &dees] {
+        let bare = send(
+            &app,
+            as_the_page(Wire::post("/admin/reports/bare", form(4_900_000)), session),
+        )
+        .await;
+        assert_takes_no_files(&bare, "a route with a bare limit");
+    }
+    // Without a file in it, the same page is a page.
+    let plain = app
+        .post("/admin/reports/bare")
+        .with_cookies_from(&dees)
+        .form([("_token", csrf_of(&dees).as_str())])
+        .await;
+    plain.assert_ok();
+
+    Ok(())
+}
+
+/// A film of `bytes`, sent as the admin's page sends it.
+fn film_of(name: &str, bytes: usize, session: &TestResponse) -> Wire {
+    as_the_page(Wire::post("/admin/films/upload", form_with(&[], name, bytes)), session)
+}
+
+/// A refusal the page is to act on reaches it: an upload that finds no place, sent by someone
+/// who may add there, is answered once its body has gone by, since a browser that is still
+/// sending reads no answer. Nothing of that body is kept and it holds no place meanwhile.
+/// Whoever may not add there is answered at once, as before, with nothing read.
+#[laravel::test(app = create_with_one_place)]
+async fn an_upload_that_finds_no_place_is_answered_once_its_body_has_gone_by(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    for name in ["Fay", "Gil"] {
+        account_as(name, "filmer").await?;
+    }
+    let (dees, fays, gils) = (
+        enter(&app, "Dee").await,
+        enter(&app, "Fay").await,
+        enter(&app, "Gil").await,
+    );
+    let (coles, sues) = (enter(&app, "Cole").await, enter(&app, "Sue").await);
+    started(&app).await;
+
+    // The copy's one place is taken.
+    let mut holder = Flight::launch(&app, film("holds-the-place.bin", &dees), true);
+    assert!(holder.until_held().await);
+    let held = on_disk();
+    assert_eq!(held.0, 1, "the upload that holds the place has its file in the folder");
+
+    // Three megabytes from someone who may add films: every byte is asked for, none is kept.
+    let sent = form_with(&[], "no-place.bin", 3_000_000);
+    let length = sent.length;
+    let mut late = Flight::launch(&app, as_the_page(Wire::post("/admin/films/upload", sent), &fays), true);
+    assert!(
+        late.until_held().await,
+        "an upload without a place was answered before its body had gone by"
+    );
+    assert_eq!(on_disk(), held, "something of an upload without a place was written");
+    // It holds no place while it goes by: the holder ends, and someone else is taken at once.
+    assert_eq!(holder.finish().await.status, 201);
+    assert_eq!(send(&app, film("meanwhile.bin", &gils)).await.status, 201);
+    let late = late.finish().await;
+    assert_told_to_come_back_after(&late, length, "an upload that found no place");
+    assert_eq!(late.kept, Some((0, 0)), "the folder when its last piece was asked for");
+    assert!(!handed().names().contains(&"films/no-place.bin".to_owned()));
+
+    // A hundred of them at once cost no file and no place.
+    let mut holder = Flight::launch(&app, film("holds-again.bin", &dees), true);
+    assert!(holder.until_held().await);
+    let mut crowd: Vec<Flight> = (0..100)
+        .map(|number| Flight::launch(&app, film_of(&format!("crowd-{number}.bin"), 3_000_000, &fays), true))
+        .collect();
+    let all = futures_util::future::join_all(crowd.iter_mut().map(Flight::until_held)).await;
+    assert!(all.iter().all(|held| *held));
+    assert_eq!(on_disk().0, 1, "files in the folder beside the holder's");
+    assert_eq!(holder.finish().await.status, 201);
+    assert_eq!(send(&app, film("beside-the-crowd.bin", &gils)).await.status, 201);
+    for flight in crowd {
+        assert_eq!(flight.finish().await.status, 429);
+    }
+
+    // Whoever may not add there is answered at once, with nothing read: someone who may only
+    // enter, someone who adds elsewhere, and a guest.
+    let mut holder = Flight::launch(&app, film("holds-once-more.bin", &dees), true);
+    assert!(holder.until_held().await);
+    for (who, session) in [("a subscriber", &sues), ("someone who adds stamps", &coles)] {
+        let refused = send(&app, film_of("not-theirs.bin", 3_000_000, session)).await;
+        refused.assert_unread(who);
+        assert_eq!(refused.status, 403, "{who}");
+    }
+    let guest = send(
+        &app,
+        Wire::post("/admin/films/upload", form(3_000_000))
+            .header("sec-fetch-site", "same-origin")
+            .header("accept", "application/json"),
+    )
+    .await;
+    guest.assert_unread("a guest");
+    assert_eq!(guest.status, 401);
+    // A length declared over the resource's room can't be let go by: told so at once.
+    let over = send(
+        &app,
+        as_the_page(Wire::post("/admin/stamps/upload", form(3_000_000)), &coles),
+    )
+    .await;
+    over.assert_unread("an upload that declares too much, with no place free");
+    assert_eq!(over.status, 413);
+    // One that declares none is let go by as far as the resource would have read it, and told
+    // that it is too large: sending it again would not help.
+    let undeclared = send(
+        &app,
+        as_the_page(Wire::post("/admin/stamps/upload", form(3_000_000)).undeclared(), &coles),
+    )
+    .await;
+    assert_eq!(undeclared.status, 413, "{}", undeclared.body);
+    assert!(
+        undeclared.pulled <= STAMP as usize + 64 * 1024 + 2 * PIECE && undeclared.kept.is_none(),
+        "{} bytes of an upload without a place were let go by where {STAMP} are taken",
+        undeclared.pulled
+    );
+    assert_eq!(holder.finish().await.status, 201);
+    assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// Told to come back, in the upload's own format, after `length` bytes of the body were asked
+/// for: all of it.
+#[track_caller]
+fn assert_told_to_come_back_after(answered: &Answered, length: usize, what: &str) {
+    assert_eq!(answered.status, 429, "{what}: {}", answered.body);
+    assert_eq!(answered.header("retry-after"), Some("1"), "{what}");
+    assert!(answered.body.contains("Too many uploads are on their way"), "{what}");
+    assert_eq!(answered.pulled, length, "{what}: bytes of the body asked for");
+}
+
+/// The same for the other refusal the page is to show: at a screen that asks for the password
+/// again, an upload from someone who typed it too long ago is told so once its body has gone
+/// by, with nothing of it kept.
+#[laravel::test(app = create)]
+async fn an_upload_that_needs_the_password_first_is_answered_once_its_body_has_gone_by(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    let _one = alone().await;
+    people().await?;
+    role_with("notary", &["access_admin", "add_deeds"]).await?;
+    account_as("Nora", "notary").await?;
+    let noras = enter(&app, "Nora").await;
+    started(&app).await;
+    app.travel(16.minutes());
+
+    let sent = form_with(&[], "aged.bin", 3_000_000);
+    let length = sent.length;
+    let mut aged = Flight::launch(&app, as_the_page(Wire::post("/admin/deeds/upload", sent), &noras), true);
+    assert!(
+        aged.until_held().await,
+        "the upload was answered before its body had gone by"
+    );
+    assert_eq!(on_disk(), (0, 0), "something of it was written");
+    let aged = aged.finish().await;
+    assert_eq!(aged.status, 403, "{}", aged.body);
+    assert!(aged.body.contains("Type your password again first"), "{}", aged.body);
+    assert_eq!(aged.pulled, length);
+    assert_eq!(handed().names(), Vec::<String>::new());
+
+    Ok(())
+}
+
+/// The same application with one place, and no limit of the framework's on the wait for a
+/// piece of a body: what then ends the wait is the admin's own limit on the whole.
+fn create_with_one_place_and_no_wait_per_piece() -> Application {
+    temporary();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+
+    host(handed)
+        .with_env("ADMIN_UPLOADS_AT_ONCE", "1")
+        .with_env("SERVER_BODY_TIMEOUT", "0")
+        .create()
+}
+
+/// A refused upload is waited for as a body is: a piece that doesn't come within the
+/// framework's time for a piece ends the wait, and the answer is given with the rest unread.
+#[laravel::test(app = create_with_one_place)]
+async fn a_refused_upload_whose_body_stops_coming_is_not_waited_for(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    account_as("Fay", "filmer").await?;
+    let (dees, fays) = (enter(&app, "Dee").await, enter(&app, "Fay").await);
+    started(&app).await;
+    let mut holder = Flight::launch(&app, film("holds-the-place.bin", &dees), true);
+    assert!(holder.until_held().await);
+
+    let mut stalled = Flight::launch(&app, film_of("stalled.bin", 3_000_000, &fays), true);
+    assert!(stalled.until_held().await);
+    tokio::time::pause();
+    // Not yet: the framework waits sixty seconds for a piece unless told otherwise.
+    tokio::time::advance(std::time::Duration::from_secs(55)).await;
+    let waiting = futures_util::future::poll_immediate(&mut stalled.answer).await;
+    assert!(waiting.is_none(), "answered after 55 s without its piece");
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(1), &mut stalled.answer).await;
+    tokio::time::resume();
+    let (parts, _) = answered.expect("answered once the piece had not come for sixty seconds");
+    assert_eq!(parts.status.as_u16(), 429);
+    assert_eq!(*stalled.kept.lock().unwrap_or_else(PoisonError::into_inner), None);
+    assert_eq!(holder.finish().await.status, 201);
+
+    Ok(())
+}
+
+/// And the whole of it for no longer than an upload is given: five minutes.
+#[laravel::test(app = create_with_one_place_and_no_wait_per_piece)]
+async fn a_refused_upload_is_let_go_by_for_no_longer_than_an_upload_is_given(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    account_as("Fay", "filmer").await?;
+    let (dees, fays) = (enter(&app, "Dee").await, enter(&app, "Fay").await);
+    started(&app).await;
+    let mut holder = Flight::launch(&app, film("holds-the-place.bin", &dees), true);
+    assert!(holder.until_held().await);
+
+    let mut stalled = Flight::launch(&app, film_of("stalled.bin", 3_000_000, &fays), true);
+    assert!(stalled.until_held().await);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(295)).await;
+    let waiting = futures_util::future::poll_immediate(&mut stalled.answer).await;
+    assert!(waiting.is_none(), "answered after 295 s");
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(1), &mut stalled.answer).await;
+    tokio::time::resume();
+    let (parts, _) = answered.expect("answered once five minutes were over");
+    assert_eq!(parts.status.as_u16(), 429);
+    drop(holder);
+    assert_eq!(on_disk(), (0, 0));
+
+    Ok(())
+}
+
+/// The log line that says a copy's places are all taken names who holds them: the ids of the
+/// signed-in users, each with how many. It names nobody else, and nothing of any request.
+#[laravel::test(app = create)]
+async fn the_log_names_who_holds_a_copys_places_and_nothing_of_a_request(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    let mut sessions = Vec::new();
+    let mut ids = Vec::new();
+    for name in ["Hal", "Ivy", "Jon"] {
+        ids.push(account_as(name, "filmer").await?.id.to_string());
+        sessions.push(enter(&app, name).await);
+    }
+    started(&app).await;
+    logged("");
+
+    // Two people hold two places each: all four of the copy's.
+    let mut flights: Vec<Flight> = [0, 0, 1, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(number, who)| Flight::launch(&app, film(&format!("held-{number}.bin"), &sessions[who]), true))
+        .collect();
+    let held = futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
+    assert_eq!(held, [true; 4]);
+    // A third person is turned away, twice, with a name of their own choosing on the file.
+    for _ in 0..2 {
+        let late = send(&app, film("late-<script>.bin", &sessions[2])).await;
+        assert_eq!(late.status, 429, "{}", late.body);
+    }
+    let said = logged("every place for an upload on its way is taken");
+    assert_eq!(said.len(), 1, "the log said it {} times: {said:?}", said.len());
+    let both: std::collections::BTreeMap<&str, usize> = [(ids[0].as_str(), 2), (ids[1].as_str(), 2)].into();
+    let holders = format!("holders={both:?} others=0");
+    assert!(said[0].contains(&holders), "{} is not in: {}", holders, said[0]);
+    assert!(said[0].contains("places=4"), "{}", said[0]);
+    for chosen in [
+        "Hal",
+        "Ivy",
+        "Jon",
+        "example.test",
+        "films",
+        "late",
+        "script",
+        "held-",
+        &format!("{:?}", ids[2]),
+    ] {
+        assert!(!said[0].contains(chosen), "the line names {chosen}: {}", said[0]);
+    }
+    for flight in flights {
+        assert_eq!(flight.finish().await.status, 201);
+    }
+
+    Ok(())
+}
+
+/// An upload's handler is given five minutes where a page's has thirty seconds: a file its
+/// resource takes forty seconds over is taken.
+#[laravel::test(app = create)]
+async fn an_upload_is_given_longer_than_a_page_is(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    started(&app).await;
+
+    let mut slow = Flight::launch(&app, film("unhurried-film.bin", &dees), false);
+    let resource_began = handed().1.slow.clone();
+    match futures_util::future::select(Box::pin(resource_began.notified()), &mut slow.answer).await {
+        futures_util::future::Either::Left(_) => {}
+        futures_util::future::Either::Right(_) => panic!("answered before the resource had the file"),
+    }
+    tokio::time::pause();
+    // Past a page's thirty seconds, with the resource still at work: no answer yet. (Moved in
+    // two steps: in one, the resource would be done at the moment the time is looked at.)
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    let early = futures_util::future::poll_immediate(&mut slow.answer).await;
+    assert_eq!(
+        early.map(|(parts, _)| parts.status.as_u16()),
+        None,
+        "answered at a page's thirty seconds"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::time::resume();
+    let taken = slow.finish().await;
+    assert_eq!(taken.status, 201, "{}", taken.body);
+    assert_eq!(handed().names(), ["films/unhurried-film.bin"]);
+
+    Ok(())
+}
+
+/// A resource that stops taking uploads while one is on its way is handed nothing: the
+/// handler asks again whether uploads are taken, once the body has arrived.
+#[laravel::test(app = create)]
+async fn a_resource_that_stops_taking_uploads_meanwhile_is_handed_nothing(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let dees = enter(&app, "Dee").await;
+    let attic = |name: &str| as_the_page(Wire::post("/admin/attic/upload", form_with(&[], name, 300_000)), &dees);
+
+    assert_eq!(send(&app, attic("while-open.bin")).await.status, 201);
+    let shut = handed().1.shut.clone();
+    let late = send_while(&app, attic("while-shutting.bin"), async || {
+        shut.store(true, Ordering::SeqCst);
+        Ok(())
+    })
+    .await;
+    assert_eq!(late.status, 404, "{}", late.body);
+    assert_eq!(handed().names(), ["attic/while-open.bin"]);
+
+    Ok(())
+}
+
+/// The same application with seventeen places.
+fn create_with_seventeen_places() -> Application {
+    temporary();
+    keep_the_log();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+
+    host(handed).with_env("ADMIN_UPLOADS_AT_ONCE", "17").create()
+}
+
+/// A copy told to have many places names sixteen holders in a line and says how many more
+/// there are: the line's length is not the number of places.
+#[laravel::test(app = create_with_seventeen_places)]
+async fn the_log_names_sixteen_holders_at_most_and_counts_the_rest(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    role_with("filmer", &["access_admin", "add_films"]).await?;
+    let mut sessions = Vec::new();
+    for number in 0..18 {
+        account_as(&format!("Kit{number}"), "filmer").await?;
+        sessions.push(enter(&app, &format!("Kit{number}")).await);
+    }
+    started(&app).await;
+    logged("");
+
+    let mut flights: Vec<Flight> = sessions[..17]
+        .iter()
+        .map(|session| Flight::launch(&app, film("one-of-many.bin", session), true))
+        .collect();
+    futures_util::future::join_all(flights.iter_mut().map(Flight::until_held)).await;
+    assert_eq!(on_disk().0, 17);
+    assert_eq!(send(&app, film("the-eighteenth.bin", &sessions[17])).await.status, 429);
+    let said = logged("every place for an upload on its way is taken");
+    assert_eq!(said.len(), 1, "{said:?}");
+    let named = said[0]
+        .split("holders={")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("the line names holders");
+    assert_eq!(named.matches(": 1").count(), 16, "{}", said[0]);
+    assert!(said[0].contains("others=1 "), "{}", said[0]);
+    assert!(said[0].contains("places=17"), "{}", said[0]);
+    drop(flights);
+    assert_eq!(on_disk(), (0, 0));
 
     Ok(())
 }

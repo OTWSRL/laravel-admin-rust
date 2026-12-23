@@ -655,19 +655,26 @@ async fn a_form_with_a_file_proves_where_it_comes_from_before_anything_of_it_is_
         .await
         .assert_status(400);
 
-    // Every address under the admin is held to this, since the rule is for a kind of body and
-    // not for an address.
-    for path in [
-        "/admin/files/bulk",
-        "/admin/login",
-        "/admin/papers",
-        "/admin/nothing/upload",
-    ] {
-        let elsewhere = unreadable(&app, path)
-            .with_cookies_from(&kays)
-            .header("sec-fetch-site", "cross-site")
-            .await;
-        unproven(&elsewhere, path);
+    // An address shaped like an upload's is held to this whatever resource it names. Every
+    // other address of the admin takes no form with a file at all, proof or none.
+    let elsewhere = unreadable(&app, "/admin/nothing/upload")
+        .with_cookies_from(&kays)
+        .header("sec-fetch-site", "cross-site")
+        .await;
+    unproven(&elsewhere, "/admin/nothing/upload");
+    for path in ["/admin/files/bulk", "/admin/login", "/admin/papers"] {
+        for site in ["cross-site", "same-origin"] {
+            let elsewhere = unreadable(&app, path)
+                .with_cookies_from(&kays)
+                .header("sec-fetch-site", site)
+                .await;
+            elsewhere.assert_status(415);
+            assert_eq!(
+                elsewhere.json()["error"],
+                "This address takes no form with a file in it.",
+                "{path}"
+            );
+        }
     }
 
     assert_eq!(kept_as("sent-"), ["sent-first.txt"]);
@@ -676,34 +683,24 @@ async fn a_form_with_a_file_proves_where_it_comes_from_before_anything_of_it_is_
 }
 
 /// A form with a file in it is written to the copy's temporary folder as it arrives, before
-/// anything of the admin's has run. So no address of the admin's takes more of one than a
-/// form's text needs, but the one that takes files.
+/// a handler's first line. So no address of the admin's takes one at all but the one that
+/// takes files, whoever sends it (tests/uploads.rs counts what is read of it: nothing).
 #[laravel::test(app = create)]
 async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Application) -> laravel::Result<()> {
     people().await?;
     let kays = enter(&app, "Kay").await;
-    // More than a form's text needs, and less than the upload address takes.
     let file = || Sent::from_data(vec![b'a'; 70_000], "elsewhere-big.txt");
 
-    // From a stranger whose request doesn't prove where it comes from: refused before the
-    // limit is ever met, since nothing of such a form is read (tests/uploads.rs counts it).
+    // From a stranger, with and without the browser's word that the form comes from this site.
     for path in ["/admin/login", "/admin/logout", "/admin/files/bulk", "/admin/nowhere"] {
-        let refused = app
-            .post(path)
-            .header("sec-fetch-site", "cross-site")
-            .attach("file", file())
-            .await;
-        assert_eq!(refused.status(), 403, "{path}: {}", refused.text());
-    }
-    // From a stranger who claims to come from the site itself: the sign-in address, which
-    // everyone may send to, reads the form and stops at the limit. Behind the sign-in the
-    // stranger is turned away before anything reads it.
-    app.post("/admin/login").attach("file", file()).await.assert_status(413);
-    for path in ["/admin/files/bulk", "/admin/nowhere"] {
-        app.post(path)
-            .attach("file", file())
-            .await
-            .assert_redirect_to("/admin/login");
+        for site in ["cross-site", "same-origin"] {
+            let refused = app
+                .post(path)
+                .header("sec-fetch-site", site)
+                .attach("file", file())
+                .await;
+            assert_eq!(refused.status(), 415, "{path} from {site}: {}", refused.text());
+        }
     }
     // And from someone signed in, wherever a form is sent to.
     for (method, path) in [
@@ -716,15 +713,22 @@ async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Applicati
     ] {
         let request = if method == "PUT" { app.put(path) } else { app.post(path) };
         let refused = request.with_cookies_from(&kays).attach("file", file()).await;
-        assert_eq!(refused.status(), 413, "{method} {path}: {}", refused.text());
+        assert_eq!(refused.status(), 415, "{method} {path}: {}", refused.text());
     }
-    // A form's own text still goes through, sent the same way: a small file is only ignored.
+    // However small the file: the refusal is of the kind of form, since it is made before any
+    // of the form is read. A form sent without files, as a plain form is, goes through.
     let small = app
         .post("/admin/files/bulk")
         .with_cookies_from(&kays)
         .attach("file", Sent::from_data(vec![b'a'; 1_000], "small.txt"))
         .await;
-    assert_ne!(small.status(), 413);
+    assert_eq!(small.status(), 415);
+    let plain = app
+        .post("/admin/files/bulk")
+        .with_cookies_from(&kays)
+        .form([("action", "nothing")])
+        .await;
+    assert_ne!(plain.status(), 415);
     // The address that takes files takes this one.
     upload(&app, &kays, "elsewhere-big.txt", &vec![b'a'; 70_000])
         .await
@@ -1057,6 +1061,39 @@ fn with_a_bucket() -> Application {
             admin.pictures_from("https://b\u{fc}cher.example/media").unwrap();
         })
         .create()
+}
+
+fn with_sites_not_read_as_typed() -> Application {
+    host(Files::default(), true)
+        .with_services(|app| {
+            let admin = app.admin();
+            // Addresses a reader of addresses changes without saying so: it drops a tab and a
+            // line end, reads `\\` as `/`, and decodes `%`. The caller here goes on without the
+            // site, whatever it was answered, as a caller may.
+            for address in [
+                "https://cdn.exa\tmple.com",
+                "https://cdn.exa\nmple.com",
+                "https://cdn.example.com\\evil",
+                "https://cdn.ex%61mple.com",
+                "https://cdn.example.com/a\rb",
+            ] {
+                let _ = admin.pictures_from(address);
+            }
+        })
+        .create()
+}
+
+/// An address that is not read as it is typed is named nowhere: the policy a page is served
+/// with names this site and nothing else for pictures.
+#[laravel::test(app = with_sites_not_read_as_typed)]
+async fn a_site_that_is_not_read_as_it_is_typed_is_not_in_the_policy_a_page_carries(
+    app: Application,
+) -> laravel::Result<()> {
+    let policy = policy_of(&app).await;
+    assert!(policy.contains("img-src 'self' data:;"), "{policy}");
+    assert!(!policy.contains("example.com"), "{policy}");
+
+    Ok(())
 }
 
 /// A bucket that is addressed by a path is named with its path: the host alone is every

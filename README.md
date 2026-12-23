@@ -504,9 +504,10 @@ plain HTTP.
 files and nothing else, but for pictures from a site a package named (`pictures_from`, under "Files"). The framework answers three things itself, with a bare status and none of these headers: a
 change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
 a page an application added with `routes`), and so tells a guest that an address exists under some other method.
-A fourth is a form with files that declares a length over its route's limit and over the framework's limit for a
-body (2 MB unless set): the framework answers `413` before the admin's middleware has run, with its own headers
-and not these, without starting a session, and with nothing of the form read.
+A fourth is a body that declares a length over its limit, whatever its kind: a form with files over its route's
+limit and over the framework's limit for a body (2 MB unless set), and a JSON or urlencoded body over that 2 MB.
+The framework answers `413` before the admin's middleware has run, with its own headers and not these, without
+starting a session, and with nothing of the body read.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
@@ -560,25 +561,36 @@ the capability. Don't put an admin page on a route of the `web` group and check 
 own rules for the admin, such as a second factor, would not be asked. The admin's content security policy applies
 to the page, so its scripts and styles come from this site's own files.
 
-A page that takes a file says on its route how large, and who may send one. Nothing under the admin's path takes
-more than 64 kB of a form with a file in it otherwise (see "Files"). And the framework reads a request's body, a
-form's files included, before a handler is called: a capability asked inside the handler is asked after the file
-was written to the temporary folder. `Holds` asks in front of the handler:
+A page that takes a file is made to take one. No address under the admin's path takes a form with a file in it
+(`multipart/form-data`) unless its route was made for files: anywhere else such a form is answered `415` from its
+headers, whoever sends it (see "Files"). One call on the route makes it one that takes files:
 
 ```rust
-use otwdesign_admin::Holds;
+app.admin().routes(|route| {
+    otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports");
+});
 
-route
-    .post("/reports/import", import)
-    .middleware(LimitUploads::megabytes(5))
-    .middleware(Holds("import_reports"));
+async fn import(request: Request) -> laravel::Result<Response> {
+    // The form has arrived by now, and that took as long as its sender made it take.
+    let Some(arrived) = otwdesign_admin::Access::of(&request) else {
+        laravel::abort!(403);
+    };
+    if !arrived.now::<User>().await?.can("import_reports").await? {
+        laravel::abort!(403);
+    }
+    // …
+}
 ```
 
-A form sent there is then read for a signed-in person who may enter the admin and holds `import_reports`, when
-the request proves where it comes from in a header (see "Files": a form with its token in a field alone is
-refused), and up to 5 MB. Everyone else is refused with none of it written. The admin does not count how many
-such forms one person has on the way at once, as it does at a resource's upload address: each can hold the
-route's limit in the temporary folder while it arrives.
+`takes_files` names the route's limit, 5 MB here, and puts in front of the handler what a resource's upload
+address has in front of it. A form sent there is read for a signed-in person who may enter the admin and holds
+`import_reports`, when the request proves where it comes from in a header (see "Files": a form with its token in
+a field alone is refused), and up to the limit. Everyone else is refused with none of it written. A form on its
+way holds one of the places a copy has for uploads on their way, from the same count as a resource's upload
+address: two for one person and `ADMIN_UPLOADS_AT_ONCE` for a copy, and one that finds no place is answered `429`
+with `Retry-After: 1`. The framework reads a request's body, a form's files included, before a handler is called,
+so the handler asks who is sending once more, as above, before it does anything with the file. A route that
+only names a limit (`LimitUploads`) was not made to take files, and takes none.
 
 A page that decides something an open session shouldn't can ask for the person's password again, as the Users
 screen does:
@@ -757,76 +769,145 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   included, before a handler is called, so the admin settles who is asking in front of the handler: a guest, a person
   without the capability and an address that names no resource with uploads are refused with none of the body
   asked for. Which resource an upload is for is the router's answer, not something read out of the address.
-- **A form with a file in it proves where it comes from, in a header**, at whatever address under the admin's
-  path it is sent to and by whatever method, a `GET` too: `Sec-Fetch-Site: same-origin`, which a browser
-  sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the token's cookie in
-  `X-XSRF-TOKEN`, which the admin's own page sends. A header that is there and isn't the session's token proves
-  nothing. The admin judges this from the headers, in front of everything else, and answers `403` to a form that
-  proves nothing, with none of it written to the temporary folder. The rule goes by the body's kind (a
-  `Content-Type` that says `multipart`, in any spelling) and not by the address, because the framework's own check
-  for where a request comes from reads a whole form to look for a token among its fields when no header carries
-  one it can read, a stranger's included.
+- **No address takes a form with a file in it but one made for files.** The framework writes such a form's files
+  to the copy's temporary folder as it reads them, for any handler that takes the request and before the handler's
+  first line. So under the admin's path a request whose `Content-Type` says `multipart`, in any spelling and by
+  whatever method, a `GET` too, is answered `415` from its headers at every address that was not made to take
+  files: the sign-in, the admin's own screens and forms, a page an application added, a page that isn't there. It
+  is refused in front of the session and of the middleware the application gave the admin, with nothing stored
+  for whoever sent it, and whoever sends it. What proves where a request comes from is something a visitor has
+  too, since a session and its token are given to anyone who opens the sign-in page, and a limit on how much of
+  one form is read bounds each form and not how many are on their way. The addresses made for files are a resource's upload address and a page made with `takes_files` (see
+  "Adding to the menu"). The admin's own forms are sent as JSON and are not touched by this.
+- **Who this refuses.** Up to 0.1 a form sent as `multipart/form-data` to an address under the admin's path was
+  read like any other. Now it is refused there with or without a file in it, whoever sends it, since the refusal is
+  made before any of the form is read. A page of the application's own that posts such a form without files
+  sends it urlencoded or as JSON instead, or is made with `takes_files`.
+- **At an address made for files, a form proves where it comes from, in a header**: `Sec-Fetch-Site: same-origin`,
+  which a browser sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the
+  token's cookie in `X-XSRF-TOKEN`, which the admin's own page sends. A header that is there and isn't the
+  session's token proves nothing. The admin judges this from the headers, in front of the framework's own check
+  for where a request comes from, which reads a whole form to look for a token among its fields when no header
+  carries one it can read, a stranger's included. A form that proves nothing is answered `403` with none of it
+  written to the temporary folder. A plain HTML form with `enctype="multipart/form-data"` and its token in a
+  field, on a site served over plain HTTP under a name that isn't `localhost`, where browsers send no
+  `Sec-Fetch-Site`, is refused by this: send it from a script with one of the token headers, or serve the site
+  over HTTPS.
 - **What is still looked at.** Before it has chosen a route, and so before anything of the admin's runs, the
   framework looks at the fields in front of a form's first file for the method a form may name (`_method`), in
-  memory and no further than 64 kB. Once a header has proved where the form comes from, the framework looks there
-  again for a `_token` field, and a wrong token in that field refuses the request. A right one in a field opens
-  nothing without the header.
-- **Who this refuses.** A plain HTML form with `enctype="multipart/form-data"` and its token in a field, on a site
-  served over plain HTTP under a name that isn't `localhost`, where browsers send no `Sec-Fetch-Site`: under the
-  admin's path it is answered `403`. Send it from a script with one of the token headers, or serve the site over
-  HTTPS. A form without files is not held to this.
+  memory and no further than 64 kB. At an address made for files, once a header has proved where the form comes
+  from, the framework looks there again for a `_token` field, and a wrong token in that field refuses the request.
+  A right one in a field opens nothing without the header.
 - **No more of an upload is read than its own resource takes**, and 64 kB for the form around it, whatever another
   resource takes. An upload that declares a greater length is answered `413` before any of it is read, and one
   that declares none is read that far and no further. The file itself is then measured against `max_bytes`. The
   limit on the route itself, by which the framework answers a declared length before the admin has run, is the
-  largest any resource takes, the same at every address of that shape: it tells nobody which resources take uploads.
+  largest any resource takes, the same at every address of that shape: it tells nobody which resources take
+  uploads. It does tell anyone how large the largest file is that some resource takes: a length declared just
+  over it is answered `413` and one just under it is not. The upload screen says that size to whoever may add.
 - **Who is sending is asked again once the body has arrived**, of the person as they are then. A body takes as
   long as its sender makes it take, so the admin reads the user, their grants and their session again
   (`Access::now`) and hands the file to `upload` only for someone who may still enter the admin and still holds
   the capability: a role or a capability taken away meanwhile, a new password, a deleted account and an ended
   session each end the upload with `403`. An ended session is noticed with `SESSION_DRIVER=database` and `file`.
-  With `redis`, `memory` or a driver of your own the framework gives the admin no way to ask, and an upload that
-  was on its way when its session was ended is still taken. Your own `upload`, like an `update` or a `bulk` that
-  waits for a lock or works inside a transaction, asks once more there with the same call, right before it
-  writes: `Access::of(request)` is the person as the request arrived, and the admin's second look was for the
+  With `redis`, `memory`, `cookie` or a driver of your own the framework gives the admin no way to ask, and an
+  upload that was on its way when its session was ended is still taken. What is asked is whether the session the
+  request came in on is still stored, not whether it is still signed in as this person: the admin's sign-out and
+  the framework's take the session away, and an application whose own sign-out keeps the session and forgets
+  the user in it ends the session there as well, or is not noticed here. Your own `upload`, like an `update` or
+  a `bulk` that waits for a lock or works inside a transaction, asks once more there with the same call, right
+  before it writes: `Access::of(request)` is the person as the request arrived, and the admin's second look was for the
   moment it was made.
-- **No other address of the admin's own takes more than 64 kB of a form with a file in it**: the answer is `413`.
-  The framework writes such a form's files to the copy's temporary folder as it reads them, and takes 16 MB unless
-  a route says otherwise. Up to 0.1 the admin's routes didn't, so a stranger could have a copy store files by
-  sending them to the sign-in address. The sign-in address still takes a form from anyone who proves where it
-  comes from, as a visitor with a session of their own can: 64 kB of such a form is what a visitor can have a copy
-  read there. A page an application adds takes what its route says (see "Adding to the menu"). The admin's own
-  forms are sent as JSON and are not touched by this.
+- **A second limit stands behind the refusal.** Every route under the admin's path that was not made for files
+  also names 64 kB as the most the framework reads of a form with files, where the framework takes 16 MB unless
+  a route says otherwise. With the refusal in front, no such form gets as far as a reader there.
 - **A screen that asks for the password again** (`confirms_password`) asks at both doors: its upload screen sends
-  someone who typed it more than fifteen minutes ago to type it, and its upload address answers them `403` in
-  front of the body, and again once the body has arrived.
+  someone who typed it more than fifteen minutes ago to type it, and its upload address answers them `403` with
+  nothing of the upload kept, and again once the body has arrived when the time ran out meanwhile.
 - **Uploads on their way are counted at the door.** An upload holds its file in the copy's temporary folder for
   as long as its body takes to arrive, so a copy lets only so many be on their way at once: two for one person,
   and `ADMIN_UPLOADS_AT_ONCE` (4 unless set) for everyone together. A place is taken once the person is known to
-  be allowed there and before anything of the body is asked for, and is given back when the request is over:
+  be allowed there and before anything of the body is kept, and is given back when the request is over:
   taken, refused, given up by its sender or out of time. An upload that finds no place is answered `429` with
-  `Retry-After: 1`, in the upload's own JSON; the admin's page sends such a file again by itself, five more times
-  over half a minute, and then says so. A page sends one file at a time, so one page holds one of a person's two
-  places. The count is each copy's own, as the temporary folder is.
+  `Retry-After: 1`, in the upload's own JSON. A page sends one file at a time, so one page holds one of a
+  person's two places. The count is each copy's own, as the temporary folder is.
+- **A refusal the page acts on is answered once the upload's body has gone by.** A browser that is sending a
+  file reads no answer until the file is sent, and when the connection is closed under it, it reports a lost
+  connection, or nothing at all, and not the answer. So for someone who may add to the resource, an upload that
+  finds no place, and one at a screen whose password was typed too long ago, is let go by first: the copy asks
+  for the body piece by piece and drops each piece. None of it is kept, in memory or in the temporary folder,
+  and it holds no place meanwhile. It is let go by no further than the resource would have read it and for no
+  longer than an upload is given (five minutes), and a piece is waited for as long as the framework waits for a
+  piece of any body. The admin's page then sends a file that found no place again by itself, five more times
+  over half a minute, and after that says so. A guest, a person without the capability and an upload that
+  declares more than the resource takes are answered at once, with none of the body asked for. Such an answer
+  can still come while a file is being sent, to someone who was signed out meanwhile. Chromium hands it to the
+  page, Firefox reports a lost connection, and Safari's engine often never ends the request. The page says what
+  it was told: "You are signed out", or that the connection was lost, and it ends a request that has not ended
+  three seconds after a refusal arrived, so the line and the files behind it don't wait on it. Measured on the
+  example site, a hundred uploads of 3 MB let go by at once took about 0.3 MB of memory each while they went by.
 - **What a copy's temporary folder has to hold** is the number of places times the largest file a resource takes,
   and 64 kB each for the forms: four places and files of up to 10 MB are 40 MB. A resource that writes a file
   once more while it works on it, as a package that rewrites pictures may, adds that much again for each place,
   and says so in its own README. A resource whose work on a file outlives the request carries the upload's place
-  with it (`UploadPlace::of(request)`), so the file it still holds is still counted. A page of the application's
-  own that takes files is not counted (see "Adding to the menu").
+  with it (`UploadPlace::of(request)`), so the file it still holds is still counted. A page made with
+  `takes_files` is counted with the uploads, and what it takes is part of the sum where it is the largest.
 - **Two people can hold all of a copy's places** as it comes: each has two, and a copy has four. For as long as
-  their bodies take to arrive, which the framework bounds (`SERVER_BODY_TIMEOUT`), and their files take to be dealt
-  with, which is five minutes at most, everyone else's uploads to that copy are told to come back. They are people who may add files there. The log says when every place of a copy is
-  taken, with the count and nothing of the request, and not again within the minute: `Admin: every place for an
-  upload on its way is taken in this copy`. More places need a larger temporary folder; another copy has places
-  of its own.
-- An upload's handler may take five minutes, where a page's has thirty seconds. The framework's own limit on how
-  long a request's body may take to arrive comes first (`SERVER_BODY_TIMEOUT`, sixty seconds unless set): raise it
-  where large files come over slow lines.
+  their uploads are on their way, everyone else's uploads to that copy are told to come back. They are people who
+  may add files there. The log says when every place of a copy is taken, not more than once a minute, with the
+  count and with who holds the places and nothing of any request: `Admin: every place for an upload on its way is
+  taken in this copy`, and `holders`, the ids of the users whose uploads hold them, each with how many. Whoever
+  runs the site then knows whom to ask, or whose role to change. More places need a larger temporary folder;
+  another copy has places of its own.
+- **How long an upload may be on its way.** Two limits end one, whichever comes first. An upload has five
+  minutes from its first byte to its answer, where a page has thirty seconds: that is the admin's own limit on
+  the route, and the longest a place is held. And the framework ends a body that stops coming
+  (`SERVER_BODY_TIMEOUT`, sixty seconds unless set). That second limit is a pace and not a time for the whole
+  body: it is what the framework allows, on average, for each 16 kB. So an upload that sends nothing more is
+  ended a minute later, and one that has sent most of itself and then sends a byte now and then is not ended by
+  it, and keeps its place until the five minutes are over. A slow line needs no setting raised for it: what a
+  file needs is to arrive within the five minutes, which for 10 MB is about 270 kbit/s. Measured on the example
+  site with a file of 3.9 MB: sent evenly over 280 seconds it was taken, and over 330 seconds it was ended at
+  300 with `503`; a file of 3 MB sent evenly over 75 seconds was taken.
 
 The accept list is a help to the person choosing and no check, and neither is the size the page looks at before it
-sends a file: `upload` judges each file. A site in front of the application (a proxy, a load balancer) has a
-limit of its own on a request's size, to be raised to the same.
+sends a file: `upload` judges each file.
+
+**A proxy in front.** A proxy that buffers request bodies, as nginx does unless told otherwise, writes a body to
+its own disk before it hands the request on, at every address and whoever sent it, before the application has
+said anything: it keeps what it lets in. A size limit raised for the whole site lets anyone have the proxy store
+that much with a request to any address, the sign-in included. So keep the proxy's limit small everywhere, and
+raise it, with request buffering off, only at the address for uploads and at a page made with `takes_files`:
+
+```nginx
+# Everywhere: a form of the admin is a few kilobytes.
+client_max_body_size 64k;
+
+location / {
+    proxy_pass http://web;
+}
+
+# The address for uploads, and no other: the admin's path, one name, and `upload`.
+location ~ ^/admin/[^/]+/upload$ {
+    client_max_body_size 11m;        # the largest file a resource takes and the form around it
+    proxy_request_buffering off;     # handed on as it arrives: nothing of it is written here
+    proxy_pass http://web;
+}
+```
+
+What is left with these lines is the small limit itself: a buffering proxy keeps up to that much for every
+connection that is open to it, a stranger's included, so 64 kB and a thousand connections are 64 MB of its
+temporary folder. Give the proxy that room, or fewer connections. A form of the admin's own is JSON of a few
+kilobytes, and a text written in the editor is sent in one: where people save texts longer than the limit, raise
+it to what they write, and count that times the connections.
+
+A page made with `takes_files` gets a `location` of its own in the same way, with its own limit. The admin
+answers an upload it will not read, from a guest or from someone who may not add, before the upload has arrived,
+and closes the connection. A front that counts such a request as a failure of the copy that answered it must be
+told not to: with nginx, `max_fails=0` on the copies (`server web:8000 max_fails=0;`). Otherwise anyone can take
+every copy out of use by sending uploads. These lines are the media library's example
+(`otwdesign-laravel-media`, `tests/stack/nginx.conf`), which that package's two-copy test runs as it is and
+attacks; that package's README says what nginx still does with an answer given while a body arrives.
 
 **An action for one record.** `BulkAction::new("delete", "Delete permanently").confirm("…").on_row()` is also
 offered under each row of the table and beside the button that saves on the record's own screen. It runs through
@@ -874,6 +955,11 @@ by its host alone, the policy would let a picture from anyone's bucket there loa
 may write a picture's address into a text would learn, from their own bucket's log, when someone opened that text
 in the admin and from which address. With the path, a picture is let through from that bucket. One limit is the
 browser's: after a redirect it holds a picture to the site alone and not to the path, as the policy's own rules say.
+A second is the host's. A browser matches the folder against the address as it is written, and a host may read
+the same address another way: `…/my-bucket/..%2fother-bucket/x.png` is under `my-bucket/` to a browser, and a
+host that reads `%2f` as a slash and follows `..` answers it from the other folder. A plain nginx file server did
+so when it was tried; MinIO refused such spellings with `400`. So name a folder only on a host that reads an
+address as it is written, or give the library a host of its own and name the host.
 
 The address is read as a browser reads one, and the policy names what it reads as: a host in capitals in
 lowercase, a host in another script in its ASCII form (`xn--…`), a scheme's own port left out. What can't be
@@ -1070,7 +1156,9 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. It also builds the crate under another brand, and packs
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. One file of them,
+`e2e/places.spec.ts`, is about what a browser does with an answer that comes while it is sending a file, and runs
+in Firefox and WebKit too when asked: `E2E_ENGINES=all npx playwright test e2e/places.spec.ts`. It also builds the crate under another brand, and packs
 the crate as it would be published and builds it from the packed files alone.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,

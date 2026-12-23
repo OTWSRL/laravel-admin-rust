@@ -98,10 +98,15 @@ fn look(settings: &AdminConfig) -> String {
 pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
     let mut stack = MiddlewareGroup::new()
         .with(Headers)
+        // In front of the session: a form with files sent where none is taken is refused from
+        // its headers, and nothing is stored for whoever sent it. A route that takes files
+        // takes this one off itself.
+        .with(crate::form::NoFormsWithFiles)
         .with(EncryptCookies::default())
         .with(StartSession)
         // In front of the check below, which would read a whole form with files in it to look
-        // for its token.
+        // for its token. It is asked at the routes that take files; nothing else gets this far
+        // with such a form.
         .with(crate::form::FormsWithFilesProveOrigin)
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());

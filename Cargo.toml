@@ -44,7 +44,10 @@ laravel = { package = "laravel-rust", version = "0.4", default-features = false,
 # The part of the framework that holds its request-forgery check, named here for one function:
 # `cookie::decrypt_value`, which reads the token a page sends in `X-XSRF-TOKEN` exactly as that
 # check reads it. The framework does not hand it on under its own name.
-laravel_http = { package = "laravel-rust-http", version = "0.4", default-features = false }
+# Held to the exact release, as the Spatie crate below is: `form::proves_origin` asks the
+# headers what that release's own check asks them, so that whatever the admin lets through
+# that check lets through without reading the form. A later release may take other proof.
+laravel_http = { package = "laravel-rust-http", version = "=0.4.0", default-features = false }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,9 +57,10 @@ spatie-laravel-permission = "=0.1.7"
 # Compares a token with the session's own without saying where they first differ, as the
 # framework's own check does, with the same crate.
 subtle = "2"
-# The framework's own runtime, named here for one thing: counting the changes that are on
-# their way, so that only a few can be waiting at once.
-tokio = { version = "1", default-features = false, features = ["sync"] }
+# The framework's own runtime, named here for two things: counting the changes that are on
+# their way, so that only a few can be waiting at once, and a time limit on letting a refused
+# upload's body go by.
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 tracing = "0.1"
 # Reads the address of a site that pictures come from, as a browser reads it.
 url = "2"

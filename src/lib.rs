@@ -37,12 +37,12 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
 use laravel::http::middleware::{LimitUploads, Timeout};
 use laravel::http::{IntoMiddleware, MiddlewareGroup};
-use laravel::time::ToSpan;
 use spatie_permission::Role;
 
-pub use access::{Access, Holds, authorize};
+pub use access::{Access, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
+pub use form::takes_files;
 pub use html::filter_html;
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
@@ -153,12 +153,14 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
         app.routing().routes(move |route| {
-            // The framework writes a form's files to the temporary folder as it reads them,
-            // and takes 16 MB of them unless told otherwise. No form of the admin's has a file
-            // in it, so nothing under the admin's path takes more of such a form than its text
-            // needs. The address for uploads names its own limit below, and so does a page of
-            // the application's own that takes a file; the limit closest to a route wins. Who
-            // gets a form with a file read at all is `form::FormsWithFilesProveOrigin`'s to say.
+            // No form of the admin's own has a file in it, and `form::NoFormsWithFiles`, in the
+            // stack, refuses a form with files from its headers at every address that was not
+            // made to take one. So nothing gets as far as this limit with such a form: the two
+            // kinds of route that take files, the address for uploads below and a page made
+            // with `takes_files`, each name a limit of their own, and the limit closest to a
+            // route wins. It stays as a second layer: should a form with files ever reach a
+            // handler here, the framework, which takes 16 MB of one unless told otherwise,
+            // reads no more of it than a form's text needs.
             let form = LimitUploads::bytes(registry::Largest::FORM);
             route
                 .prefix(&root)
@@ -193,11 +195,13 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         // uploads and how large. What is read is another matter: `MayUpload`
                         // lets a body be read only for someone who may add to the resource, and
                         // then only up to what that resource takes. An upload may take longer
-                        // to arrive than a page takes to answer.
+                        // to arrive than a page takes to answer. It is the one route of the
+                        // admin's own that takes a form with files, and says so.
                         route
                             .post("/{resource}/upload", form::upload::<U>)
+                            .without_middleware::<form::NoFormsWithFiles>()
                             .middleware(LimitUploads::bytes(largest.room()))
-                            .middleware(Timeout::after(5.minutes()))
+                            .middleware(Timeout::after(form::UPLOAD_TIME))
                             .middleware(form::MayUpload);
                         route.get("/{resource}/new", form::new);
                         route.get("/{resource}/{id}/edit", form::edit);

@@ -134,7 +134,7 @@ impl Uploading {
     ///
     /// The place is given back when the last copy of what is returned is dropped.
     pub(crate) fn take(&self, person: &str, places: usize) -> Option<UploadPlace> {
-        let mut say = false;
+        let mut say = None;
         let taken = {
             let mut on_their_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let theirs = on_their_way.each.get(person).copied().unwrap_or(0);
@@ -142,11 +142,12 @@ impl Uploading {
                 None
             } else if on_their_way.all >= places {
                 let now = Instant::now();
-                say = on_their_way
+                if on_their_way
                     .said
-                    .is_none_or(|said| now.duration_since(said) >= SAID_EVERY);
-                if say {
+                    .is_none_or(|said| now.duration_since(said) >= SAID_EVERY)
+                {
                     on_their_way.said = Some(now);
+                    say = Some(Holders::of(&on_their_way.each));
                 }
                 None
             } else {
@@ -158,17 +159,47 @@ impl Uploading {
                 })))
             }
         };
-        // Said with the count alone: who was turned away, and what they sent, is theirs to
-        // choose, and a line that named it would be theirs to write.
-        if say {
+        // Said with the count and with who holds the places: the ids of the signed-in users
+        // they were taken for, as the application's own sign-in knows them, so that whoever
+        // runs the site can see whose uploads keep the others waiting. Who was turned away,
+        // and what they sent, is theirs to choose, and a line that named it would be theirs
+        // to write.
+        if let Some(holders) = say {
             tracing::warn!(
                 places,
+                holders = ?holders.named,
+                others = holders.others,
                 "Admin: every place for an upload on its way is taken in this copy, and uploads are answered 429 \
-                 until one ends. ADMIN_UPLOADS_AT_ONCE sets how many there are."
+                 until one ends. `holders` are the ids of the users whose uploads hold the places, each with how \
+                 many. ADMIN_UPLOADS_AT_ONCE sets how many places there are."
             );
         }
 
         taken
+    }
+}
+
+/// How many holders of places a log line names. A copy told to have thousands of places would
+/// otherwise write a line of thousands of ids.
+const NAMED: usize = 16;
+
+/// Who holds the places, for the log: user ids with how many each holds, [`NAMED`] at most,
+/// and how many more people hold one.
+struct Holders {
+    named: BTreeMap<String, usize>,
+    others: usize,
+}
+
+impl Holders {
+    fn of(each: &BTreeMap<String, usize>) -> Self {
+        Self {
+            named: each
+                .iter()
+                .take(NAMED)
+                .map(|(person, held)| (person.clone(), *held))
+                .collect(),
+            others: each.len().saturating_sub(NAMED),
+        }
     }
 }
 
@@ -193,8 +224,9 @@ impl Drop for Taken {
 }
 
 /// The place an upload holds among the uploads that are on their way: see "Uploads" in the
-/// README. The admin takes one before it reads anything of an upload and gives it back when the
-/// request is over, however it ends.
+/// README. The admin takes one before anything of an upload is kept and gives it back when the
+/// request is over, however it ends. A form sent to a page made with
+/// [`takes_files`](crate::takes_files) holds one of the same places.
 ///
 /// A resource whose [`upload`](crate::Resource::upload) carries the file into work that
 /// outlives the request, such as a task of its own that a sender who hangs up can't stop,
@@ -211,7 +243,8 @@ impl Drop for Taken {
 pub struct UploadPlace(#[allow(dead_code)] Arc<Taken>);
 
 impl UploadPlace {
-    /// The place the upload `request` holds. `None` on any request but an upload.
+    /// The place the upload `request` holds. `None` on any request but an upload, or a form
+    /// sent to a page made with [`takes_files`](crate::takes_files).
     #[must_use]
     pub fn of(request: &laravel::prelude::Request) -> Option<Self> {
         request.extension::<Self>().cloned()
@@ -433,8 +466,8 @@ impl Admin {
     /// ([`AdminServiceProvider::middleware`](crate::AdminServiceProvider::middleware)), the
     /// sign-in, the capability to enter, and the admin's headers. What more a page asks, such
     /// as a capability of its own, it asks itself with [`authorize`](crate::authorize). A page
-    /// that takes a file asks in front of its handler, with [`Holds`](crate::Holds) on its
-    /// route: by the time a handler runs, the framework has read the request's body.
+    /// that takes a file is made with [`takes_files`](crate::takes_files): no other address
+    /// under the admin's path takes a form with a file in it.
     ///
     /// ```ignore
     /// app.admin().menu("Reports", "reports").capability("see_reports");

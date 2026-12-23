@@ -239,8 +239,14 @@ impl Access {
     /// Whether the session is still stored is asked for the framework's `database` and `file`
     /// session drivers, by reading where the framework's settings say that driver keeps a
     /// session. The framework gives no way to ask a session store itself, so with `redis`,
-    /// `memory` or a driver of the application's own, a session that was ended while the
-    /// request was on its way is not noticed here.
+    /// `memory`, `cookie` or a driver of the application's own, a session that was ended while
+    /// the request was on its way is not noticed here.
+    ///
+    /// What is asked is whether the session the request came in on is still stored: its row or
+    /// its file. It is not asked whether that session is still signed in as this person. The
+    /// admin's sign-out and the framework's take the session away, and that is noticed. A
+    /// sign-out of the application's own that keeps the session and forgets the user in it is
+    /// not: an application with such a sign-out ends the session there as well.
     ///
     /// # Errors
     ///
@@ -378,11 +384,8 @@ async fn still_stored(id: &str) -> laravel::Result<bool> {
     use laravel::config::session::Driver;
 
     let config = laravel::config();
-    // A session's id is forty letters and digits. Anything else names no session, and is
-    // never made part of a file's path.
-    let plain = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
     match &config.session.driver {
-        Driver::Database | Driver::File if !plain => Ok(false),
+        Driver::Database | Driver::File if !names_a_session(id) => Ok(false),
         Driver::Database => {
             let connection = match &config.session.connection {
                 Some(name) => db::connection(name)?,
@@ -399,6 +402,14 @@ async fn still_stored(id: &str) -> laravel::Result<bool> {
         Driver::File => Ok(config.app.base_path.join(&config.session.files).join(id).is_file()),
         _ => Ok(true),
     }
+}
+
+/// Whether `id` can be a session's id: the framework makes one of forty letters and digits,
+/// and takes no other from a cookie. Anything else names no session, and is never made part
+/// of a file's path. The framework's own rule stands in front of this one, so no request
+/// arrives with another kind of id: this is the second look, for the day that rule changes.
+fn names_a_session(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// Runs a change to its end, whatever becomes of the request that asked for it.
@@ -532,29 +543,6 @@ pub async fn authorize(request: &Request, capability: &str) -> laravel::Result<A
     Ok(access)
 }
 
-/// Lets a request through only for a signed-in person who holds a capability, and answers `403`
-/// to anyone else, in front of the route's handler. It is for a route added with
-/// [`Admin::routes`](crate::Admin::routes) whose handler would otherwise ask too late: the
-/// framework reads a request's body, a form's files included, before a handler is called, so a
-/// capability asked inside the handler is asked after the body was read.
-///
-/// ```ignore
-/// route
-///     .post("/reports/import", import)
-///     .middleware(LimitUploads::megabytes(5))
-///     .middleware(Holds("import_reports"));
-/// ```
-#[derive(Debug, Clone, Copy)]
-pub struct Holds(pub &'static str);
-
-impl Middleware for Holds {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        authorize(&request, self.0).await?;
-
-        Ok(next.run(request).await)
-    }
-}
-
 /// Reads the signed-in user's access for every admin route, before anything asks about it.
 pub(crate) struct LoadAccess<U>(PhantomData<fn() -> U>);
 
@@ -582,6 +570,29 @@ mod tests {
     use spatie_permission::PermissionConfig;
 
     use super::*;
+
+    #[test]
+    fn only_letters_and_digits_name_a_session() {
+        assert!(names_a_session(&"aZ9".repeat(13)));
+        assert!(names_a_session("a"));
+        for other in [
+            "",
+            ".",
+            "..",
+            "../sessions/x",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\0b",
+            "a\nb",
+            "a%2fb",
+            "\u{e4}",
+            "a-b",
+            "a.b",
+        ] {
+            assert!(!names_a_session(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn a_registrar_without_a_callback_is_answered_from_grants() {
