@@ -1374,6 +1374,15 @@ before it becomes the application, the browser tests hold the port's listener ag
 look). The check of two administrators (`tests/concurrency.py`) gives nothing a head start by the clock: the session
 that holds a lock says when it has it, and the server is asked whether the request has come to wait for it.
 
+SQLite lets one writer in at a time, so the quick part can't show what a lock does. Of `admin:first-admin`: that of
+several runs at the same moment one makes the administrator is held on PostgreSQL, MySQL and MariaDB by
+`runs_at_the_same_moment_make_one_administrator` (`site/tests/first_admin.rs`, the real program eight at once), which
+the whole script runs on each server; the quick part holds only that the command sends the lock's statement, in its
+place (`the_command_takes_the_lock_that_changes_to_users_and_roles_take`, `tests/first_admin.rs`). That a taken
+address is found whatever a column's collation is held by
+`a_taken_address_is_found_whatever_the_databases_way_with_capitals` on the three servers, where there is a collation
+to set; on SQLite the same test only runs the statement.
+
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:
 
 ```sh

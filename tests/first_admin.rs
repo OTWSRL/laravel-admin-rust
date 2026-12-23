@@ -670,6 +670,49 @@ async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: 
     Ok(())
 }
 
+/// The command stands behind the lock every change to users and roles takes: a read of the
+/// Administrator role's row, held until the command's own change is kept.
+///
+/// What the lock does shows only where two runs can meet, on a database server
+/// (`runs_at_the_same_moment_make_one_administrator`, in the site's tests, runs the real
+/// program eight at once there). SQLite lets one writer in at a time, and its tests are the
+/// check before a push; so this test holds the one thing that can be seen everywhere: that the
+/// statement is sent, after the transaction is begun and before the new user is written. The
+/// command reads the role's row three times: to count the holders before anyone is asked
+/// anything, for the lock, and to count again behind it. On a server the lock's read says so.
+#[laravel::test(app = told)]
+async fn the_command_takes_the_lock_that_changes_to_users_and_roles_take(app: Application) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&seen);
+    db::listen(move |query| kept.lock().unwrap().push(query.sql.to_lowercase()));
+
+    app.command("admin:first-admin").await.assert_successful();
+
+    let statements = std::mem::take(&mut *seen.lock().unwrap());
+    let the_role =
+        |sql: &&String| sql.starts_with("select") && (sql.contains("from \"roles\"") || sql.contains("from `roles`"));
+    let written = statements
+        .iter()
+        .position(|sql| sql.starts_with("insert into") && sql.contains("accounts"))
+        .expect("the user was written");
+    let reads_before: Vec<&String> = statements[..written].iter().filter(the_role).collect();
+    assert_eq!(
+        reads_before.len(),
+        3,
+        "the count, the lock and the count behind it: {reads_before:#?}"
+    );
+    if on_a_server() {
+        assert!(
+            reads_before[1].contains("for update"),
+            "the second read holds the row: {}",
+            reads_before[1]
+        );
+    }
+
+    Ok(())
+}
+
 /// A role named `administrator` that the installer didn't make or adopt is the application's
 /// own: where `admin:install` stopped on it, this stops too.
 #[laravel::test(app = told)]
