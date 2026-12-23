@@ -501,7 +501,7 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else, but for pictures from a site a package named (`pictures_from`, under "Files"). The framework answers three things itself, with a bare status and none of these headers: a
+files and nothing else, but for pictures from a site that was named for them ("Pictures from another site", under "Files"). The framework answers three things itself, with a bare status and none of these headers: a
 change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
 a page an application added with `routes`), and so tells a guest that an address exists under some other method.
 A fourth is a body that declares a length over its limit, whatever its kind: a form with files over its route's
@@ -989,8 +989,8 @@ from `GET {admin}/{slug}/pick`, which is the list under another address: the sam
 filters, the same rows, as JSON. Someone who may not see the library has no button, and that address refuses them.
 
 **Pictures from another site.** The admin's content security policy lets pictures load from the application itself
-and from nowhere else. A package whose files are served from a bucket or a content delivery network names that
-site, while the application starts:
+and from nowhere else. A site that is known when the application starts, such as the bucket or the content
+delivery network of the disk its environment names, is named then:
 
 ```rust
 // A site, or a folder of one. The answer says what is wrong with any other address.
@@ -999,7 +999,81 @@ admin.pictures_from("https://storage.example.com/my-bucket").map_err(laravel::Er
 ```
 
 It is named in the policy for pictures and for nothing else: the site as `https://cdn.example.com`, the folder as
-`https://storage.example.com/my-bucket/`, which lets through what lies under it.
+`https://storage.example.com/my-bucket/`, which lets through what lies under it. It is in the policy of every
+answer from the admin, the sign-in page's included.
+
+**A site that becomes known while the application runs**, such as a bucket an administrator saves on a settings
+screen, is named by the resource whose pages show its pictures, for the one answer that is asked for:
+
+```rust
+impl Resource for Files {
+    // …
+    async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
+        // Where the files are served from now: a library with places of its own reads them here.
+        Ok(vec!["https://storage.example.com/my-bucket".to_owned()])
+    }
+}
+```
+
+The admin asks when it is about to answer with a whole document, since a browser takes a policy with a document:
+for the resource's own pages (its list as a grid or as a table, its upload screen, its add and edit screens), and
+it asks the library (`Admin::library`) for any resource's add and edit screens whose form has an attachment field
+or formatted text, since such a form shows the library's files to whoever is given it, with or without the "Add
+Media" button. It does not ask for a visit inside the open page, for the chooser's rows, for a page the person may
+not see or for any other page: the dashboard, another resource's list and the sign-in page name what
+`pictures_from` named and nothing more. The sources are written into that answer's policy for pictures, after the
+application's own, and nothing of them is kept, in the process or anywhere else: every copy of an application
+names what the resource says at that moment, and what it no longer says is no longer named. Asking costs what the
+method does. A library that reads its places from the database reads them once for such a document, and a page of
+a resource that names nothing reads nothing more than it did. The header has one author: a policy that a page of
+the application's own under the admin, or the middleware the application gave the admin, writes under the same
+name is replaced by the admin's.
+
+Each address is judged as `pictures_from` judges one (below). One that can't be named is left out, and the log
+says so in a line that names the resource and how many, and nothing of an address, which may carry a user and a
+password. When the method fails, the page is answered without its sources and the failure is logged. Each of
+these lines is written once a minute for a resource, however often its pages are loaded.
+
+**One answer names 1,024 bytes of picture sources at the most**: the application's own and a page's together, each
+counted with the space in front of it. The policy is a header, and a proxy in front of the application reads an
+answer's headers into one buffer: in nginx one memory page unless it is told otherwise, which is 4,096 bytes on
+most machines. On the example site
+an answer of the admin's is 1,368 bytes of headers without a source and 2,392 with every byte of that room used,
+which nginx 1.29.8 with its default buffers handed on; the rest is for what an application adds to its answers.
+It is room for twelve sources of 84 bytes. What does not fit is left out: the sources are taken in the order of
+their spelling, the application's own first, and each is named when it still fits. So the same ones are named on
+every load, and the log says how many were left out. `Admin::pictures_fit` says beforehand whether addresses fit,
+so that whatever saves one can refuse it:
+
+```rust
+let admin = laravel::resolve::<Admin>().await?;
+// Every address the pages would name together, the ones saved before included.
+if let Err(unfit) = admin.pictures_fit(addresses.iter().map(String::as_str)) {
+    // Not saved: `unfit` says whether one of them can't be named, and which, or that they are too long together.
+}
+```
+
+**A page come to from inside the admin.** A browser keeps the policy of the document it loaded. Someone who loads
+the dashboard and goes on to the library from its menu is still in the dashboard's document, whose policy names
+none of the library's sources, and their browser refuses the library's pictures. The server keeps nothing about
+which document a visit comes from. The browser says what it refused, and the script that draws the pictures
+(`dist/media.js`, and `dist/editor.js` for the pictures of a formatted text) then loads the page afresh, so that
+the document is the page's own. It does so once: a document that was loaded at the page's own address is not
+loaded afresh for a picture it refuses, and such a picture, from a site that no policy names, stays unshown. So
+the first time someone comes to a page with such pictures in a document that was loaded elsewhere, they see the
+page load twice, and a message that was waiting for the page ("Note added.") is shown by the first load only. A
+document that was loaded on the library's own list names the library's sources, so going on from there and
+coming back loads nothing afresh.
+
+The script does not do this under someone's hands. A page is not loaded afresh while the person stands in one of
+its boxes, nor, where the form has formatted text, once they have typed or chosen something in it. And a picture
+that comes while someone works never loads the page afresh: the chooser's tiles, a file just uploaded, a picture
+just put into a text. Those stay unshown until the page is loaded again, and the chooser says so. What the script
+can't tell is something typed into a form before the editor's own file had arrived, by someone who has left the
+box since: a page loaded afresh then comes back as it was saved.
+
+Not covered: a page of the application's own (`Admin::routes`) that shows the library's pictures is no resource's
+page, and nobody is asked for it. It shows pictures from the sites named with `pictures_from`, and from no other.
 
 **Name the path where there is one.** A bucket that is addressed by a path (`https://s3.eu-west-1.amazonaws.com/my-bucket`,
 `https://storage.googleapis.com/my-bucket`, a MinIO server) shares its host with every other owner's bucket. Named
@@ -1208,11 +1282,12 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. One file of them,
-`e2e/places.spec.ts`, is about what a browser does with an answer that comes while it is sending a file, and the
-whole script runs it in Firefox and WebKit as well (by hand: `E2E_ENGINES=all npx playwright test
-e2e/places.spec.ts`). It also builds the crate under another brand, and packs the crate as it would be published
-and builds it from the packed files alone.
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Two files of them
+are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file and
+`e2e/pictures.spec.ts` with a picture its page's policy refuses, and the whole script runs those two in Firefox
+and WebKit as well (by hand: `E2E_ENGINES=all npx playwright test e2e/places.spec.ts e2e/pictures.spec.ts`). It
+also builds the crate under another brand, and packs the crate as it would be published and builds it from the
+packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
 three database servers running (below), port 8765 free, and the three browser engines Playwright drives,
