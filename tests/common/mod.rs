@@ -12,7 +12,7 @@ use laravel::testing::prelude::*;
 use laravel::view::Html;
 use otwdesign_admin::capability::ADMINISTRATOR;
 use otwdesign_admin::{Action, BulkAction, Column, ListQuery, Listing, Notice, RegistersAdmin, Resource, Row, Sort};
-use serde_json::Value;
+use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
@@ -51,6 +51,23 @@ pub async fn account(name: &str, administrator: bool) -> laravel::Result<Account
     }
 
     Ok(account)
+}
+
+/// What a session holds once `account` has typed their password a moment ago, for a test that
+/// starts there: when, who, and which password of theirs. The admin keeps the password as a
+/// number made from its stored hash, the same way as here; `tests/confirm.rs` reads what a real
+/// sign-in keeps and holds the two together.
+pub fn typed_by(account: &Account) -> Value {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    Some(account.password.as_str()).hash(&mut hasher);
+
+    json!({ "admin.confirmed_at": {
+        "at": laravel::now().timestamp().as_second(),
+        "user": account.id.to_string(),
+        "password": hasher.finish(),
+    } })
 }
 
 /// An account with the role `role`.

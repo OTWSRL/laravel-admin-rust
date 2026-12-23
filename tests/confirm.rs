@@ -3,7 +3,8 @@
 mod common;
 
 use common::*;
-use laravel::prelude::Request;
+use laravel::auth::Auth;
+use laravel::prelude::{Json, Params, Redirect, Request, Session};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -327,25 +328,77 @@ async fn a_right_password_is_taken_and_starts_the_count_again(app: Application) 
 
 /// What a session says of when the password was typed is believed only when it can be true:
 /// a time in the last quarter of an hour, and not one still to come.
-#[laravel::test(app = create)]
-async fn a_typed_time_that_cannot_be_true_is_no_typed_time(app: Application) -> laravel::Result<()> {
+/// `GET /kept`: what the session keeps of a typed password, for the tests to read.
+async fn kept(session: Session) -> Json<Value> {
+    Json(session.get::<Value>("admin.confirmed_at").unwrap_or(Value::Null))
+}
+
+fn with_a_look_at_the_session() -> Application {
+    bare()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/kept", kept);
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_look_at_the_session)]
+async fn a_typed_password_that_cannot_be_this_accounts_is_no_typed_password(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
+    let dan = account("Dan", true).await?;
     let now = laravel::now().timestamp().as_second();
-    let asked = |typed: Value| {
+    // What a real sign-in keeps: when, who, and which password of theirs.
+    let session = enter(&app, "Ada").await;
+    let real = app.get("/kept").with_cookies_from(&session).await.json();
+    assert_eq!(real["user"], ada.id.to_string());
+    assert!(real["password"].is_u64() && real["at"].is_i64(), "{real}");
+    // The other tests start from what `typed_by` makes: it is what a sign-in keeps.
+    let made = typed_by(&ada)["admin.confirmed_at"].clone();
+    assert_eq!((&made["user"], &made["password"]), (&real["user"], &real["password"]));
+    let asked = |account: &Account, typed: Value| {
         app.get("/admin/users/new")
-            .acting_as(&ada)
+            .acting_as(account)
             .with_session(json!({ "admin.confirmed_at": typed }))
     };
+    let at = |seconds: i64| {
+        let mut typed = real.clone();
+        typed["at"] = json!(seconds);
+        typed
+    };
+    let with = |key: &str, value: Value| {
+        let mut typed = at(now - 60);
+        typed[key] = value;
+        typed
+    };
 
-    asked(json!(now - 60)).await.assert_ok();
+    asked(&ada, at(now - 60)).await.assert_ok();
     for (what, typed) in [
-        ("sixteen minutes ago", json!(now - 16 * 60)),
-        ("ten minutes from now", json!(now + 10 * 60)),
+        ("sixteen minutes ago", at(now - 16 * 60)),
+        ("ten minutes from now", at(now + 10 * 60)),
+        ("a time and nobody, as an older version kept it", json!(now - 60)),
         ("not a number", json!("soon")),
         ("nothing", Value::Null),
+        ("another account's", with("user", json!(dan.id.to_string()))),
+        (
+            "another spelling of her key",
+            with("user", json!(format!("0{}", ada.id))),
+        ),
+        ("her key as a number", with("user", json!(ada.id))),
+        (
+            "another password's",
+            with("password", json!(real["password"].as_u64().unwrap() ^ 1)),
+        ),
+        ("no password's", with("password", Value::Null)),
     ] {
-        assert_eq!(asked(typed).await.header("location"), Some(CONFIRM), "{what}");
+        assert_eq!(asked(&ada, typed).await.header("location"), Some(CONFIRM), "{what}");
     }
+    // Nor does hers count in a session that is Dan's.
+    assert_eq!(
+        asked(&dan, at(now - 60)).await.header("location"),
+        Some(CONFIRM),
+        "Ada's typed password, in a session that is Dan's"
+    );
 
     Ok(())
 }
@@ -499,6 +552,129 @@ async fn a_screen_of_the_applications_own_can_ask_for_the_password_too(app: Appl
         .form([("values[name]", "x")])
         .await
         .assert_redirect_to("/admin/vault");
+
+    Ok(())
+}
+
+/// `GET /by-link/{id}`: the application's own sign-in without a password, as a link in a mail or
+/// another service's sign-in gives. Like the framework's own sign-in, it keeps what the session
+/// held.
+async fn by_link(auth: Auth<Account>, Params(id): Params<i64>) -> laravel::Result<Redirect> {
+    let Some(user) = Account::query().filter(Account::id.eq(id)).first().await? else {
+        laravel::abort!(404);
+    };
+    auth.login(&user).await?;
+
+    Ok(Redirect::to("/admin"))
+}
+
+fn with_a_sign_in_link() -> Application {
+    bare()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/by-link/{id}", by_link);
+            });
+        })
+        .create()
+}
+
+/// The password that was typed is one account's. Whoever the session belongs to next, by a
+/// sign-in of the application's own that asks for no password, has typed nothing.
+#[laravel::test(app = with_a_sign_in_link)]
+async fn a_typed_password_counts_for_the_account_that_typed_it_and_for_no_other(
+    app: Application,
+) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let dan = account("Dan", true).await?;
+    let sue = account_as("Sue", SUBSCRIBER).await?;
+    let added = || async { Account::query().filter(Account::name.eq("Carried")).count().await };
+
+    // Ada signs in at the admin, which is typing her password: the form is hers to open.
+    let session = enter(&app, "Ada").await;
+    app.get("/admin/users/new")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok();
+    // The same browser is then signed in as Dan, another administrator, with no password.
+    let link = app
+        .get(format!("/by-link/{}", dan.id))
+        .with_cookies_from(&session)
+        .await;
+    link.assert_redirect_to("/admin");
+    let page = inertia(&app, &link, "/admin").await;
+    assert_eq!(
+        page["props"]["admin"]["user"]["name"], "Dan",
+        "the session is Dan's now"
+    );
+    // Dan typed nothing: he is asked, and what he sends is not done.
+    app.get("/admin/users/new")
+        .with_cookies_from(&link)
+        .await
+        .assert_redirect_to(CONFIRM);
+    app.post("/admin/users")
+        .with_cookies_from(&link)
+        .form(with_password(user_form("Carried", ADMINISTRATOR)))
+        .await
+        .assert_redirect_to(CONFIRM);
+    assert_eq!(added().await?, 0);
+    // His own password, typed, is his.
+    confirm(&app, &link, PASSWORD).await;
+    app.get("/admin/users/new").with_cookies_from(&link).await.assert_ok();
+
+    // The other way round: a subscriber types her own password, and an administrator arrives
+    // in her browser by a link.
+    let hers = enter(&app, "Sue").await;
+    confirm(&app, &hers, PASSWORD).await.assert_redirect_to("/admin");
+    let link = app.get(format!("/by-link/{}", dan.id)).with_cookies_from(&hers).await;
+    app.post("/admin/users")
+        .with_cookies_from(&link)
+        .form(with_password(user_form("Carried", ADMINISTRATOR)))
+        .await
+        .assert_redirect_to(CONFIRM);
+    assert_eq!(added().await?, 0);
+    let _ = sue;
+
+    Ok(())
+}
+
+fn with_password(mut form: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    for (key, value) in &mut form {
+        if *key == "values[password]" {
+            *value = typed("a long new password");
+        }
+    }
+
+    form
+}
+
+/// Setting a new password on one's own Profile takes the current one, and the person who typed
+/// it stays who typed it: what is kept goes on counting under the password they just set.
+#[laravel::test(app = create)]
+async fn a_typed_password_goes_on_counting_for_who_set_themselves_a_new_one(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let saved = app
+        .put("/admin/profile")
+        .with_cookies_from(&session)
+        .form([
+            ("values[name]", "Ada".to_owned()),
+            ("values[email]", "ada@example.test".to_owned()),
+            ("values[current_password]", typed(PASSWORD)),
+            ("values[password]", typed("a password of her own")),
+        ])
+        .await;
+    saved.assert_redirect_to("/admin/profile");
+    assert!(
+        !named("Ada").await?.password.as_str().is_empty(),
+        "the account has a password"
+    );
+    app.get("/admin/users/new").with_cookies_from(&saved).await.assert_ok();
+    // It still runs out when it would have.
+    app.travel(16.minutes());
+    app.get("/admin/users/new")
+        .with_cookies_from(&saved)
+        .await
+        .assert_redirect_to(CONFIRM);
 
     Ok(())
 }

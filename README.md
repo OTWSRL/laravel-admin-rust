@@ -253,7 +253,9 @@ to people who may do anything to any user.
   before this was added, is taken as it is.
 - The forms of both screens, and every change they make, ask for your password again when you haven't typed it in
   the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
-  no role. A password typed there is a try at the account's password like one typed at the sign-in page, and is
+  no role. The typed password is kept for the account that typed it, with the password it had then: an account
+  that the application signs in to the same session afterwards, by a link or another service and with no sign-out
+  between, has typed nothing and is asked for its own. A password typed there is a try at the account's password like one typed at the sign-in page, and is
   counted with those: five a minute for an account from one client, each counted before it is looked at, so tries
   sent together are five looked at and not more. Nobody is signed out for wrong ones. The other side of one count:
   once a client's five tries at an account are used, by anyone at that client's address, the account's owner at

@@ -775,7 +775,7 @@ pub async fn login<U: AdminUser>(
     auth.login(&user).remember(form.remember).await?;
     rate_limit::clear(&key).await?;
     // Signing in here is typing the password: the screens that ask for it again don't, for a while.
-    crate::confirm::typed_now(&session);
+    crate::confirm::typed_now(&session, &user);
     tracing::info!(client, user = %user.auth_id().to_string(), "Admin sign-in");
 
     let settings = settings();

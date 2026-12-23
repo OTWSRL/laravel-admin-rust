@@ -263,6 +263,9 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     // stays with it, the time the password was last typed included.
     if let Some(written) = with_new_password {
         auth.login(&written).await?;
+        // The typed password is kept for an account and its password: it goes on counting for
+        // the same person under the password they just set.
+        confirm::carried_to(&request, &written)?;
     }
     request.session()?.flash(NOTICE, Notice::success("Profile updated."));
 

@@ -330,6 +330,11 @@ impl Access {
         &self.0.id
     }
 
+    /// What the account's password was when this was read, as [`password_mark`] gives it.
+    pub(crate) fn password(&self) -> u64 {
+        self.0.password
+    }
+
     /// The name the admin shows for the signed-in user.
     pub(crate) fn user_name(&self) -> &str {
         &self.0.name
