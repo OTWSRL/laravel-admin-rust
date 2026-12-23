@@ -255,6 +255,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
+- **A change with a body over 64 kB from someone who is not signed in is answered `413`.** 0.1.0 read it and sent them to sign in. It matters to someone whose session ended while they wrote a long text: the save is refused by its length, and they sign in again from the address bar.
 - **Signing out is answered in front of the middleware an application gives the admin.** In 0.1.0 `POST {admin}/logout` passed through it like every other admin route, so someone it refused could not sign out there.
 - **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and anything else sent there, a form among them, is answered `404`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
@@ -589,7 +590,7 @@ a list's bulk action one that fits a full page of ticked rows. And a change whos
 doesn't say how long it is, is taken only from someone who is signed in: from anyone else it is refused with a
 `413` before any of it is read, at every address the admin serves. Someone signed in to the application,
 whatever they may do in the admin, can still have a body read up to the limit the application set before the
-admin refuses it.
+admin refuses it. Someone whose session ended while they wrote a long text meets that `413` when they save, where 0.1.0 sent them to sign in: the refusal is made in front of everything that could draw the sign-in page for them, the check that reads a body among it, and the text is not read either way.
 
 **Forms with files.** The framework writes the files of a form to the application's temporary folder while the
 form is read, and the check that a change comes from this site reads a form to look for its token: before the
