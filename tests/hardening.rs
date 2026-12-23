@@ -1195,7 +1195,25 @@ async fn the_admins_own_forms_keep_a_small_limit_whatever_the_application_raises
         ran[0],
         ran[1]
     );
-    // Each of those forms still takes what it is for.
+    // Each of those forms still takes what it is for. A bulk action's is the longest: every
+    // row of a full page ticked, each with the longest id there is, in letters that a form
+    // spells with three characters to the byte.
+    let ids: Vec<String> = (0..200)
+        .map(|number| format!("{number:03}{}", "é".repeat(94)))
+        .collect();
+    assert_eq!(ids[0].len(), 191);
+    let as_form: Vec<(&str, &str)> = std::iter::once(("action", "delete"))
+        .chain(ids.iter().map(|id| ("ids[]", id.as_str())))
+        .collect();
+    for sent in [
+        app.post("/admin/users/bulk").with_cookies_from(&session).form(as_form),
+        app.post("/admin/users/bulk")
+            .with_cookies_from(&session)
+            .json(serde_json::json!({"action": "delete", "ids": ids})),
+    ] {
+        let answer = sent.await;
+        assert!(matches!(answer.status().as_u16(), 302 | 303), "{}", answer.status());
+    }
     app.put("/admin/profile")
         .with_cookies_from(&session)
         .form([("values[name]", "Ada L"), ("values[password]", "")])

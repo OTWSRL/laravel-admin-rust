@@ -175,7 +175,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                     pages.register(route);
                     route.get("/{resource}", list::index);
                     route.post("/{resource}", form::create);
-                    route.post("/{resource}/bulk", list::bulk).middleware(http::SMALL_FORM);
+                    route.post("/{resource}/bulk", list::bulk).middleware(http::BULK_FORM);
                     route.get("/{resource}/new", form::new);
                     route.get("/{resource}/{id}/edit", form::edit);
                     route.put("/{resource}/{id}/edit", form::update);

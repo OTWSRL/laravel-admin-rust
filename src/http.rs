@@ -185,8 +185,8 @@ impl Middleware for Headers {
 }
 
 /// The most the admin reads of a request to one of its own forms of a few fields: signing in and
-/// out, the password asked for again, a person's own profile, and a list's bulk action with the
-/// rows ticked on one page.
+/// out, the password asked for again, and a person's own profile. A list's bulk action has a
+/// limit of its own, [`BULK_FORM`].
 ///
 /// An application whose lists take long texts raises the framework's limit for the admin, with
 /// a `LimitBody` among the middleware it gives it. That limit is for the forms of those lists.
@@ -197,6 +197,12 @@ pub(crate) const SMALL_FORM: LimitBody = LimitBody::bytes(SMALL_FORM_BYTES);
 
 /// [`SMALL_FORM`] in bytes.
 const SMALL_FORM_BYTES: usize = 64 * 1024;
+
+/// The most the admin reads of a list's bulk action: room for every row of the fullest page,
+/// each named by the longest id there is, written as a form writes it at its longest (three
+/// characters to the byte, and its field's name before each), and a little for the action.
+pub(crate) const BULK_FORM: LimitBody =
+    LimitBody::bytes(crate::resource::MAX_PER_PAGE as usize * (crate::resource::MAX_ID * 3 + 16) + 1024);
 
 /// Refuses a change with a long body from anyone who isn't signed in, before any of it is read.
 ///
