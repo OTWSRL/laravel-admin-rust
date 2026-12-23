@@ -149,14 +149,17 @@ pub(crate) fn date_time(value: &str) -> Option<String> {
 }
 
 /// What is wrong with `value` as the field's value, if anything.
-fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
+///
+/// `longest` is how long the value may be, in characters: the field's own limit, or the length
+/// of the text the record holds where that is longer ([`longest`]).
+fn problem(field: &Field, value: &str, adding: bool, longest: usize) -> Option<String> {
     let label = &field.label;
     if value.is_empty() {
         // A password is asked for when adding. An edit screen leaves it empty to keep it.
         let needed = field.required && (adding || field.kind != FieldKind::Password);
         return needed.then(|| format!("{label} is required."));
     }
-    if value.chars().count() > field.max {
+    if value.chars().count() > longest {
         return Some(format!("{label} can be at most {} characters.", field.max));
     }
     match &field.kind {
@@ -199,9 +202,9 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
 /// wrote, which is what a column has to hold and can be longer: each link is written out with
 /// its `rel`. Control characters are dropped for everyone: text pasted from a word processor
 /// carries them, a database refuses some of them, and nothing is lost with them.
-fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, String> {
+fn rich_text(field: &Field, typed: &str, unfiltered: bool, longest: usize) -> Result<String, String> {
     let label = &field.label;
-    if typed.chars().count() > field.max {
+    if typed.chars().count() > longest {
         return Err(format!("{label} can be at most {} characters.", field.max));
     }
     let typed: String = typed
@@ -216,7 +219,7 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, Str
     if nothing {
         return Ok(String::new());
     }
-    if written.chars().count() > field.max {
+    if written.chars().count() > longest {
         return Err(format!(
             "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
             field.max
@@ -224,6 +227,22 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, Str
     }
 
     Ok(written)
+}
+
+/// How long a text of `field` may be, in characters: the field's limit, or the length of the text
+/// the record holds now where that is longer. A record from before the limit, or from outside
+/// the admin, may hold a longer text than its field takes; changed, it must not grow, and it can
+/// be made shorter a part at a time, which a plain "at most" would refuse until one save cut it
+/// down all at once.
+fn longest(field: &Field, stored: Option<&Values>) -> usize {
+    let held = match field.kind {
+        FieldKind::Text | FieldKind::Textarea | FieldKind::RichText => stored
+            .and_then(|stored| stored.get(&field.key))
+            .map_or(0, |held| held.trim().chars().count()),
+        _ => 0,
+    };
+
+    field.max.max(held)
 }
 
 /// The values a resource is given: one for each of its fields and for nothing else, each within
@@ -298,6 +317,19 @@ fn clean_noting(
             }
             continue;
         }
+        // A choice sent back as the record holds it is no new choice: a rule on what may be
+        // chosen is for what is chosen. A record may hold a value that is no option today (one
+        // retired since, or one this person isn't offered), or a lookup's value that something
+        // else wrote and that is no plain line; saved untouched, it stays. The record's own is
+        // what goes on.
+        if matches!(field.kind, FieldKind::Select(_) | FieldKind::Lookup(_))
+            && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
+            && !held.trim().is_empty()
+            && held.trim() == typed.trim()
+        {
+            values.insert(field.key.clone(), held.clone());
+            continue;
+        }
         let value = match field.kind {
             // A password is taken as typed: its spaces are part of it. The page sends it as a
             // JSON string, quotes and all, because the framework trims every other string it
@@ -316,7 +348,7 @@ fn clean_noting(
             }
             // What a rich-text field hands on that the record didn't already hold is HTML from
             // someone trusted to write any, or HTML the filter wrote.
-            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered) {
+            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered, longest(field, stored)) {
                 Ok(written) => {
                     // What the filter wrote is safe only whole: noted, for whoever stores it.
                     if !unfiltered && !written.is_empty() {
@@ -337,7 +369,7 @@ fn clean_noting(
         let as_stored = !value.is_empty()
             && matches!(field.kind, FieldKind::Text | FieldKind::Textarea | FieldKind::Email)
             && stored.and_then(|stored| stored.get(&field.key)) == Some(&value);
-        if !as_stored && let Some(problem) = problem(field, &value, adding) {
+        if !as_stored && let Some(problem) = problem(field, &value, adding, longest(field, stored)) {
             invalid = invalid.and(&field.key, problem);
         }
         values.insert(field.key.clone(), value);
@@ -878,12 +910,20 @@ mod tests {
             pairs.push((key, typed));
             assert_eq!(saved(&pairs), [key], "{typed:?}");
         }
-        // A choice is one of the options there are now, stored or not; and a record being
-        // added has nothing stored to be left as.
+        // A choice the record holds stays too, though it is no option any more: nothing was
+        // chosen. Another value that is no option is a choice, and is refused; and a record
+        // being added has nothing stored to be left as.
         let mut pairs = as_stored.to_vec();
         pairs.push(("plan", "gone"));
+        assert!(saved(&pairs).is_empty());
+        pairs.pop();
+        pairs.push(("plan", "also gone"));
         assert_eq!(saved(&pairs), ["plan"]);
         assert_eq!(problems(&as_stored, true), ["bio", "email", "name", "password"]);
+        assert_eq!(
+            problems(&[("plan", "gone")], true),
+            ["email", "name", "password", "plan"]
+        );
         // What one field stores says nothing for another: the bio's text, typed as a name, is
         // held to the name's rule.
         let mut pairs = as_stored.to_vec();

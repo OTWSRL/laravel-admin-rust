@@ -249,7 +249,7 @@ cache.
 
 What changes for an application that ran 0.1.0. Everything else works as it did.
 
-- **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it is held to the limit, and the form says the limit.
+- **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
 - **A page of the application's own under the admin that takes a file names a limit on its route.** `.middleware(LimitUploads::megabytes(5))` on the route, or it answers `413` to a form with files of more than 64 kB. 0.1.0 took 16 MB at every address under the admin's path, from anyone.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing.
@@ -1003,8 +1003,12 @@ embed, override or isolate a direction of reading (U+202A to U+202E, U+2066 to U
 and U+061C, which are part of writing Hebrew and Arabic, are kept), a select is one of its options, a lookup is a line of plain text that the resource checks
 (below), a tick box is `1` or empty. A textarea takes 16,000
 characters unless `.max(..)` says otherwise. An address in another script goes in a text field, and the resource
-judges it. Text that comes back from an edit form exactly as the record holds it is not judged again, so a record
-from before a rule, or from outside the admin, can still be saved when something else on its form changes. The
+judges it. What comes back from an edit form exactly as the record holds it is not judged again, a text or a
+choice, so a record from before a rule, or from outside the admin, can still be saved when something else on its
+form changes: a select keeps a value that is no option any more (its box shows that value, as itself) until
+another is chosen, and a lookup keeps what it held. Changed, each is held to its rule. A text that is longer than
+its field takes may be made shorter and may not grow: changed, it can be as long as the record's own and no
+longer, so a long text from before a limit is cut down a part at a time. A new record takes the field's limit. The
 admin doesn't try to tell apart two texts that look alike: a name or a title is for people to read, and a resource
 that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, in no form, and a refused form goes back with
@@ -1173,9 +1177,12 @@ Who may save what follows WordPress:
 - **A text that says nothing is stored as no text**, and doesn't fill a required field: white space, empty
   paragraphs and comments, which is what an editor leaves in an empty text. White space is what Unicode calls
   white space (a space, a no-break space, a line end, an em space and the rest), written as itself, as a numbered
-  reference with its `;` (`&#160;`, `&#x00A0;`) or as `&nbsp;`. That is all that is promised. A character that
-  shows nothing and isn't white space, such as a zero-width space, is text to the admin, and so is any other
-  named reference: a text made of those fills a required field and is stored. For someone who holds `unfiltered_html`, an empty
+  reference with its `;` (`&#160;`, `&#x00A0;`) or as `&nbsp;`. Two things Unicode calls white space are text all
+  the same, because a browser draws them: the ogham space mark (U+1680), which is a stroke (at the very ends
+  of a value it is trimmed with all other white space before the admin reads it), and a numbered
+  reference from 128 to 159, which HTML reads as Windows-1252 (`&#133;` is an ellipsis in every browser). That is
+  all that is promised. A character that shows nothing and isn't white space, such as a zero-width space, is text
+  to the admin, and so is any other named reference: a text made of those fills a required field and is stored. For someone who holds `unfiltered_html`, an empty
   element with something written on it is something, and is stored as written: `<div id="map"></div>` for a script
   to fill, `<a name="top"></a>` to link to.
 - `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's

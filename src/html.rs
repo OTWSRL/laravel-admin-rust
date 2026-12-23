@@ -846,7 +846,10 @@ fn end_innermost(out: &mut String, open: &mut Vec<usize>, opened: &mut [usize; H
 ///
 /// Nothing more is promised. A character that shows nothing and is not white space, a
 /// zero-width space or a blank braille pattern, is text; so is a named reference the filter
-/// doesn't read, which it writes out as the text it is.
+/// doesn't read, which it writes out as the text it is. And two things Unicode calls white
+/// space are text here, because a browser draws them: the ogham space mark, which is a stroke,
+/// and a reference to one of the numbers 128 to 159, which HTML reads as Windows-1252 (`&#133;`
+/// is an ellipsis to every browser, whatever character the number names).
 fn is_spaces(text: &str) -> bool {
     let mut rest = text;
     while let Some(first) = rest.chars().next() {
@@ -856,18 +859,26 @@ fn is_spaces(text: &str) -> bool {
                 // One reference is one character when the decoder reads it, and itself when not.
                 let read = decoded(&rest[..length]);
                 let mut characters = read.chars();
-                if !matches!((characters.next(), characters.next()), (Some(one), None) if one.is_whitespace()) {
+                let (Some(one), None) = (characters.next(), characters.next()) else {
+                    return false;
+                };
+                if !shows_nothing(one) || ('\u{80}'..='\u{9f}').contains(&one) {
                     return false;
                 }
                 length
             }
-            None if first.is_whitespace() => first.len_utf8(),
+            None if shows_nothing(first) => first.len_utf8(),
             None => return false,
         };
         rest = &rest[length..];
     }
 
     true
+}
+
+/// Whether `character` is white space a browser draws nothing for.
+fn shows_nothing(character: char) -> bool {
+    character.is_whitespace() && character != '\u{1680}'
 }
 
 /// Whether `html` says nothing: no text but spaces, and no element that shows something by

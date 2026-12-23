@@ -325,6 +325,11 @@ function Control({ field, value, invalid, describedBy, onChange }: ControlProps)
             return (
                 <select {...shared} value={value} onChange={(event) => onChange(event.target.value)}>
                     {(!field.required || value === '') && <option value="">—</option>}
+                    {/* A record may hold a value that is no option any more. The box shows what the form
+                        holds and sends, as itself: never its first choice in that value's place. */}
+                    {value !== '' && !field.options?.some(([option]) => option === value) && (
+                        <option value={value}>{value}</option>
+                    )}
                     {field.options?.map(([option, label]) => (
                         <option key={option} value={option}>
                             {label}

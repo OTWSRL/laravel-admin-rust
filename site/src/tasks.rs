@@ -2,14 +2,21 @@
 //! by searching. Kept in memory. The browser tests go by it for what a choice shows before one
 //! is made.
 
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use laravel::prelude::Request;
 use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, searched};
 
-use crate::notes::{owners, people};
+use crate::notes::{owners, people, place};
 
-static TASKS: Mutex<Vec<Values>> = Mutex::new(Vec::new());
+/// The tasks. The first is from before "A fax" stopped being a kind: its form shows what it
+/// holds, and keeps it until someone chooses another.
+static TASKS: LazyLock<Mutex<Vec<Values>>> = LazyLock::new(|| {
+    Mutex::new(vec![Values::from(
+        [("title", "An old task"), ("kind", "fax"), ("owner", "1")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    )])
+});
 
 const KINDS: [(&str, &str); 3] = [("call", "A call"), ("visit", "A visit"), ("letter", "A letter")];
 
@@ -42,7 +49,7 @@ impl Resource for Tasks {
 
     async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
         let current = id
-            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(place)
             .and_then(|index| tasks().get(index).and_then(|task| task.get("owner").cloned()));
         let owners = owners(searched(request, "owner").as_deref(), current.as_deref());
 
@@ -80,7 +87,7 @@ impl Resource for Tasks {
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
-        Ok(id.parse::<usize>().ok().and_then(|index| tasks().get(index).cloned()))
+        Ok(place(id).and_then(|index| tasks().get(index).cloned()))
     }
 
     async fn allows_choice(&self, _: &Request, _: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
@@ -96,7 +103,7 @@ impl Resource for Tasks {
 
     async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
         let mut tasks = tasks();
-        let Some(task) = id.parse::<usize>().ok().and_then(|index| tasks.get_mut(index)) else {
+        let Some(task) = place(id).and_then(|index| tasks.get_mut(index)) else {
             return Ok(None);
         };
         *task = values.clone();

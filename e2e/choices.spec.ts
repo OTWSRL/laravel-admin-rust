@@ -102,3 +102,20 @@ test('a choice that may be left open stays open when nothing is chosen', async (
     await expect(page.locator('#field-owner')).toHaveValue('');
     expect(await showing(page, 'owner')).toBe('—');
 });
+
+test('a choice the record holds that is no option any more is what the box shows, and it is kept', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/tasks');
+    await page.getByRole('link', { name: 'An old task' }).first().click();
+    await expect(page.getByRole('heading', { name: 'Edit Task', level: 1 })).toBeVisible();
+    // "A fax" stopped being a kind. The box stands on what the form holds, as itself, and on none of the
+    // kinds there are now.
+    await expect(page.locator('#field-kind')).toHaveValue('fax');
+    expect(await showing(page, 'kind')).toBe('fax');
+    // Saved as it stands, the form sends what it shows, and the record keeps its kind.
+    const sent = await save(page, 'Update Task');
+    expect(sent.kind).toBe('fax');
+    await expect(page.getByText('Task updated.')).toBeVisible();
+    await expect(page.getByText('Choose one of the options for Kind.')).toHaveCount(0);
+    await expect(page.locator('#field-kind')).toHaveValue('fax');
+});
