@@ -126,6 +126,176 @@ function RichText({
     );
 }
 
+/** How long the search box waits after the last key before it asks, in milliseconds. */
+const SEARCH_WAIT = 250;
+/** The longest text the search box takes, and the most choices a lookup shows: the server's own two limits. */
+const SEARCH_MAX = 100;
+const CHOICES_MAX = 100;
+
+/**
+ * The choices of the lookup field `key` in what the server answered a search with, or null when the answer
+ * isn't this form's fields: a sign-in page, a refusal, another screen, or anything that isn't shaped as choices.
+ */
+function choicesIn(answer: unknown, component: string, key: string): [string, string][] | null {
+    if (typeof answer !== 'object' || answer === null) return null;
+    const page = answer as { component?: unknown; props?: unknown };
+    if (page.component !== component || typeof page.props !== 'object' || page.props === null) return null;
+    const fields = (page.props as { fields?: unknown }).fields;
+    if (!Array.isArray(fields)) return null;
+    const field = fields.find(
+        (one): one is { options: unknown[] } =>
+            typeof one === 'object' && one !== null && one.key === key && one.type === 'lookup' && Array.isArray(one.options),
+    );
+    if (!field) return null;
+    const pair = (one: unknown): one is [string, string] =>
+        Array.isArray(one) && one.length === 2 && typeof one[0] === 'string' && typeof one[1] === 'string';
+
+    return field.options.every(pair) ? field.options.slice(0, CHOICES_MAX) : null;
+}
+
+/**
+ * One of many choices, found by searching. The form came with one page of them. Typing in the box asks the
+ * form's own address for its fields again, with the field's key and the text, and shows the choices that come
+ * back. Nothing else of the page is asked for or changed: not the address, not the history, not what was typed
+ * into the other fields. The choice made so far stays on the list whatever is searched for next.
+ */
+function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) {
+    const { component, version } = usePage();
+    const first = field.options ?? [];
+    const [found, setFound] = useState<[string, string][] | null>(null);
+    const [chosen, setChosen] = useState<[string, string] | null>(null);
+    const [text, setText] = useState('');
+    const [said, setSaid] = useState('');
+    // Each search has a number. Only the newest one's answer is shown, whenever the others arrive.
+    const turn = useRef(0);
+    const waiting = useRef<number | undefined>(undefined);
+    const flying = useRef<AbortController | null>(null);
+    useEffect(
+        () => () => {
+            window.clearTimeout(waiting.current);
+            flying.current?.abort();
+        },
+        [],
+    );
+
+    const ask = (typed: string) => {
+        window.clearTimeout(waiting.current);
+        flying.current?.abort();
+        const mine = ++turn.current;
+        // No longer than the box takes, however the text got into it.
+        const wanted = typed.trim().slice(0, SEARCH_MAX);
+        if (wanted === '') {
+            // An empty box shows what the form came with.
+            setFound(null);
+            setSaid('');
+            return;
+        }
+        const control = new AbortController();
+        flying.current = control;
+        const query = new URLSearchParams({ lookup: field.key, s: wanted });
+        fetch(`${window.location.pathname}?${query}`, {
+            signal: control.signal,
+            credentials: 'same-origin',
+            headers: {
+                Accept: 'text/html, application/xhtml+xml',
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-Inertia': 'true',
+                'X-Inertia-Version': version ?? '',
+                'X-Inertia-Partial-Component': component,
+                'X-Inertia-Partial-Data': 'fields',
+            },
+        })
+            .then((response) => (response.ok ? response.json() : null))
+            .then((answer: unknown) => {
+                if (mine !== turn.current) return;
+                const choices = choicesIn(answer, component, field.key);
+                if (choices === null) {
+                    setSaid('The search could not be run. Reload the page and try again.');
+                    return;
+                }
+                setFound(choices);
+                setSaid(
+                    choices.length === 0
+                        ? 'Nothing found.'
+                        : choices.length >= CHOICES_MAX
+                          ? `The first ${CHOICES_MAX} found. Type more to narrow them.`
+                          : `${choices.length} found.`,
+                );
+            })
+            .catch(() => {
+                if (mine === turn.current) setSaid('The search could not be run. Reload the page and try again.');
+            });
+    };
+
+    const listed = found ?? first;
+    // The value the form holds is always one of the choices shown: by the name it was chosen under, by the name
+    // the form came with, or, when the resource sent neither, by the value itself.
+    const held =
+        value === '' || listed.some(([option]) => option === value)
+            ? null
+            : chosen?.[0] === value
+              ? chosen
+              : (first.find(([option]) => option === value) ?? ([value, value] as [string, string]));
+    const shown = held ? [held, ...listed] : listed;
+    const id = `field-${field.key}`;
+
+    return (
+        <span className="admin-lookup">
+            {!field.disabled && (
+                <input
+                    id={`${id}-search`}
+                    type="search"
+                    className="regular-text"
+                    placeholder="Search…"
+                    aria-label={`Search ${field.label}`}
+                    aria-controls={id}
+                    autoComplete="off"
+                    maxLength={SEARCH_MAX}
+                    value={text}
+                    onChange={(event) => {
+                        const typed = event.target.value;
+                        setText(typed);
+                        window.clearTimeout(waiting.current);
+                        waiting.current = window.setTimeout(() => ask(typed), SEARCH_WAIT);
+                    }}
+                    onKeyDown={(event) => {
+                        // Enter searches at once. It doesn't save the form the box stands in.
+                        if (event.key !== 'Enter') return;
+                        event.preventDefault();
+                        ask(text);
+                    }}
+                />
+            )}
+            <select
+                id={id}
+                name={field.key}
+                aria-invalid={invalid || undefined}
+                aria-describedby={describedBy}
+                disabled={field.disabled || undefined}
+                value={value}
+                onChange={(event) => {
+                    const picked = event.target.value;
+                    setChosen(shown.find(([option]) => option === picked) ?? null);
+                    onChange(picked);
+                }}
+            >
+                {!field.required && <option value="">—</option>}
+                {shown.map(([option, label]) => (
+                    <option key={option} value={option}>
+                        {label}
+                    </option>
+                ))}
+            </select>
+            {!field.disabled && (
+                // Read out when it changes. Not a second `status` beside the screen's own notice.
+                <span className="admin-lookup-said" aria-live="polite">
+                    {said}
+                </span>
+            )}
+        </span>
+    );
+}
+
 /** The key of a problem that belongs to the whole form and not to one field. */
 const FORM = '_form';
 
@@ -160,6 +330,8 @@ function Control({ field, value, invalid, describedBy, onChange }: ControlProps)
                     ))}
                 </select>
             );
+        case 'lookup':
+            return <Lookup field={field} value={value} invalid={invalid} describedBy={describedBy} onChange={onChange} />;
         case 'checkbox':
             return (
                 <input

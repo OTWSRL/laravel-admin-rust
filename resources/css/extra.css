@@ -217,3 +217,23 @@ body {
 #poststuff #save-action {
     float: left;
 }
+
+/* A choice among many: the search box stands over the choices it finds, and what it found is said under them. */
+.admin-lookup {
+    display: block;
+}
+
+.admin-lookup input[type='search'],
+.admin-lookup select {
+    display: block;
+    width: 100%;
+    max-width: 25em;
+    margin: 0 0 4px;
+}
+
+.admin-lookup .admin-lookup-said {
+    display: block;
+    min-height: 1.4em;
+    color: #646970;
+    font-size: 13px;
+}
