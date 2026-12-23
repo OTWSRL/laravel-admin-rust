@@ -251,6 +251,14 @@ impl Row {
         self.cells.insert(key.into(), value.to_string());
         self
     }
+
+    /// The row with the cells of `columns` and no others. A page's data can be read by whoever
+    /// is sent the page, so a cell no column shows is not sent with it.
+    pub(crate) fn showing(mut self, columns: &[Column]) -> Self {
+        self.cells
+            .retain(|key, _| columns.iter().any(|column| column.key == *key));
+        self
+    }
 }
 
 /// One page of a list, and how many rows the whole list has.
@@ -378,7 +386,10 @@ pub struct Field {
     /// Shown but not changeable. The admin never reads a disabled field from the form: its
     /// value reaches the resource empty.
     pub disabled: bool,
-    /// The value the add screen starts with.
+    /// The value the add screen starts with. It reaches the page as the field's value on that
+    /// screen and in no other way: a field is sent without it, so an edit screen carries
+    /// nothing of it. A password has none.
+    #[serde(skip)]
     pub initial: String,
     /// Where it stands on a screen laid out like WordPress's post screen.
     pub place: Place,
@@ -526,10 +537,13 @@ impl Field {
         self
     }
 
-    /// Sets the value the add screen starts with.
+    /// Sets the value the add screen starts with. A password field starts empty whatever is
+    /// given here: a password's value is never sent to a browser, a suggested one included.
     #[must_use]
     pub fn initial(mut self, value: impl Into<String>) -> Self {
-        self.initial = value.into();
+        if self.kind != FieldKind::Password {
+            self.initial = value.into();
+        }
         self
     }
 
@@ -1005,6 +1019,16 @@ impl fmt::Debug for dyn AnyResource {
 #[cfg(test)]
 mod tests {
     use super::{Field, is_key};
+
+    #[test]
+    fn a_password_field_starts_empty_whatever_it_is_given_to_start_with() {
+        assert_eq!(Field::password("pin", "PIN").initial("1234").initial, "");
+        assert_eq!(Field::password("pin", "PIN").optional().initial("1234").initial, "");
+        assert_eq!(Field::text("name", "Name").initial("Untitled").initial, "Untitled");
+        // And what any field starts with is no part of what a page is sent of the field.
+        let sent = serde_json::to_value(Field::text("name", "Name").initial("Untitled")).expect("a field");
+        assert!(sent.get("initial").is_none(), "{sent}");
+    }
 
     #[test]
     fn a_field_says_where_it_stands_on_a_post_screen() {

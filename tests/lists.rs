@@ -414,17 +414,25 @@ async fn a_bulk_request_from_the_admins_own_page_is_understood(app: Application)
         assert_eq!(page["props"]["shown"]["total"], 6, "{nothing_chosen}");
     }
 
-    // A body the page would never send is refused before it reaches the resource.
+    // A body the page would never send is refused before it reaches the resource, and
+    // answered where the person was: on the list.
     for misshapen in [
         serde_json::json!({ "action": "delete", "ids": [""] }),
         serde_json::json!({ "action": ["delete"], "ids": [bob.id.to_string()] }),
         serde_json::json!({ "action": "delete", "ids": { "0": { "id": bob.id } } }),
     ] {
-        app.post("/admin/accounts/bulk")
+        let refused = app
+            .post("/admin/accounts/bulk")
             .with_cookies_from(&session)
             .json(misshapen.clone())
-            .await
-            .assert_status(422);
+            .await;
+        refused.assert_redirect_to("/admin/accounts");
+        let page = visit(&app, &refused, "/admin/accounts").await;
+        assert_eq!(
+            page["props"]["admin"]["notice"],
+            serde_json::json!({ "kind": "error", "message": UNUSABLE }),
+            "{misshapen}"
+        );
         assert_eq!(Account::query().count().await?, 6, "{misshapen}");
     }
 
@@ -477,6 +485,218 @@ async fn bulk_actions_are_only_for_those_who_may_enter_and_only_from_the_admin(
         .assert_status(405);
 
     assert_eq!(Account::query().count().await?, 8, "nobody was deleted");
+
+    Ok(())
+}
+
+/// What a bulk request that can't be used is told.
+const UNUSABLE: &str = "That selection can't be used. Reload the page and try again.";
+
+/// Everything of an answer that could tell two answers apart.
+fn whole(answer: &TestResponse) -> (u16, Option<String>, String) {
+    let location = answer
+        .headers()
+        .get("location")
+        .map(|location| location.to_str().unwrap_or_default().to_owned());
+
+    (answer.status().as_u16(), location, answer.text())
+}
+
+/// Who may run an action is asked before anything is said about the request. Someone who may
+/// see the list and may not run its action gets the answer an action the list doesn't have
+/// gets, in every part and whatever rows are ticked: so nothing tells them which actions
+/// there are. The list itself offers them none.
+#[laravel::test(app = create)]
+async fn an_action_someone_may_not_run_is_answered_as_one_the_list_does_not_have(
+    app: Application,
+) -> laravel::Result<()> {
+    people().await?;
+    role_with("lister", &["access_admin", "list_accounts"]).await?;
+    let session = sign_in(&app, &account_as("Lil", "lister").await?).await;
+    let id = named("Bob").await?.id.to_string();
+    let too_long = "9".repeat(192);
+    let selections: [Vec<(&str, &str)>; 4] = [
+        vec![],
+        vec![("ids[]", &id)],
+        vec![("ids[]", &too_long)],
+        std::iter::repeat_n(("ids[]", id.as_str()), 201).collect(),
+    ];
+
+    for selection in selections {
+        let mut answers = Vec::new();
+        for action in ["delete", "nosuch", "Delete", "__proto__"] {
+            let form: Vec<(&str, &str)> = [("action", action)].into_iter().chain(selection.clone()).collect();
+            let answer = app
+                .post("/admin/accounts/bulk")
+                .with_cookies_from(&session)
+                .form(form)
+                .await;
+            // Nothing is kept for the next page either.
+            let page = visit(&app, &session, "/admin/accounts").await;
+            answers.push((whole(&answer), page["props"]["admin"]["notice"].clone()));
+        }
+        assert_eq!(answers[0].0.0, 403, "{} rows ticked", selection.len());
+        assert_eq!(answers[0].1, Value::Null, "{} rows ticked", selection.len());
+        for other in &answers[1..] {
+            assert_eq!(other, &answers[0], "{} rows ticked", selection.len());
+        }
+    }
+    // The same as the admin's own page sends it.
+    let mut answers = Vec::new();
+    for action in ["delete", "nosuch"] {
+        let answer = app
+            .post("/admin/accounts/bulk")
+            .with_cookies_from(&session)
+            .json(serde_json::json!({ "action": action, "ids": [] }))
+            .await;
+        answers.push(whole(&answer));
+    }
+    assert_eq!(answers[0].0, 403);
+    assert_eq!(answers[1], answers[0]);
+    // No action at all is a slip of the hand, for anyone who may see the list.
+    let slip = app
+        .post("/admin/accounts/bulk")
+        .with_cookies_from(&session)
+        .form([("ids[]", &id)])
+        .await;
+    slip.assert_redirect_to("/admin/accounts");
+    assert_eq!(Account::query().count().await?, 7, "nobody was deleted");
+
+    Ok(())
+}
+
+/// A list whose rows carry more than its columns show.
+struct Ledger;
+
+impl Resource for Ledger {
+    fn slug(&self) -> &str {
+        "ledger"
+    }
+
+    fn label(&self) -> &str {
+        "Ledger"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name"), Column::new("total", "Total").numeric()]
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing {
+            rows: vec![
+                Row::new(1)
+                    .cell("name", "Ink")
+                    .cell("total", "12")
+                    .cell("cost", "internal-cost-marker")
+                    .cell("__proto__", "internal-proto-marker"),
+                Row::new(2)
+                    .cell("name", "Paper")
+                    .cell("Name", "internal-capital-marker"),
+            ],
+            total: 2,
+        })
+    }
+}
+
+fn with_a_ledger() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().resource(Ledger);
+        })
+        .create()
+}
+
+/// A page's data is read by whoever is sent the page. A row is sent with the cells of the
+/// list's columns and no others, whatever else the resource put in it.
+#[laravel::test(app = with_a_ledger)]
+async fn a_row_is_sent_with_the_cells_its_columns_show_and_no_others(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let session = sign_in(&app, &ada).await;
+
+    let page = visit(&app, &session, "/admin/ledger").await;
+    assert_eq!(
+        page["props"]["rows"],
+        serde_json::json!([
+            { "id": "1", "cells": { "name": "Ink", "total": "12" } },
+            { "id": "2", "cells": { "name": "Paper" } },
+        ])
+    );
+    let document = app.get("/admin/ledger").with_cookies_from(&session).await;
+    document.assert_ok();
+    let sent = [document.text(), page.to_string()].concat();
+    assert!(sent.contains("Ink") && sent.contains("Paper"));
+    assert!(!sent.contains("internal-"), "a cell no column shows was sent");
+
+    Ok(())
+}
+
+/// A bulk request that isn't the controls' form is answered inside the admin, on the list, as
+/// a selection that can't be used: never with a way to wherever the request says it came from,
+/// which for a request that says nothing is the site's home page.
+#[laravel::test(app = create)]
+async fn a_bulk_request_that_cannot_be_read_is_answered_on_the_list(app: Application) -> laravel::Result<()> {
+    let ada = people().await?;
+    let session = sign_in(&app, &ada).await;
+    let id = named("Bob").await?.id.to_string();
+    let forms: [Vec<(&str, &str)>; 4] = [
+        vec![("action", "delete"), ("ids", &id)],
+        vec![("action[]", "delete"), ("ids[]", &id)],
+        vec![("action[now]", "delete"), ("ids[]", &id)],
+        vec![("action", "delete"), ("ids[0][id]", &id)],
+    ];
+    let bodies = [
+        serde_json::json!("delete"),
+        serde_json::json!([1, 2]),
+        serde_json::json!({ "action": "delete", "ids": id }),
+        serde_json::json!({ "action": 7, "ids": [id] }),
+    ];
+    let mut sent = Vec::new();
+    for form in forms {
+        for from in [None, Some("https://elsewhere.example/a/page"), Some("/")] {
+            let mut request = app
+                .post("/admin/accounts/bulk")
+                .with_cookies_from(&session)
+                .form(form.clone());
+            if let Some(from) = from {
+                request = request.header("referer", from);
+            }
+            sent.push((format!("{form:?} from {from:?}"), request));
+        }
+    }
+    for body in bodies {
+        let request = app.post("/admin/accounts/bulk").with_cookies_from(&session);
+        sent.push((body.to_string(), request.json(body)));
+    }
+
+    for (sent, request) in sent {
+        let answer = request.await;
+        assert_eq!(whole(&answer).1.as_deref(), Some("/admin/accounts"), "{sent}");
+        assert!(
+            matches!(answer.status().as_u16(), 302 | 303),
+            "{sent}: {}",
+            answer.status()
+        );
+        let kept_out = answer
+            .headers()
+            .get("cache-control")
+            .and_then(|said| said.to_str().ok());
+        assert!(kept_out.is_some_and(|said| said.contains("no-store")), "{sent}");
+        assert!(answer.headers().get("content-security-policy").is_some(), "{sent}");
+        // What it is told is one of the list's own refusals: a body with nothing in it that
+        // reads as an action is one with no action chosen.
+        let page = visit(&app, &answer, "/admin/accounts").await;
+        let notice = &page["props"]["admin"]["notice"];
+        assert_eq!(notice["kind"], "error", "{sent}");
+        assert!(
+            [UNUSABLE, "Choose an action first."].contains(&notice["message"].as_str().unwrap_or_default()),
+            "{sent}: {notice}"
+        );
+    }
+    assert_eq!(Account::query().count().await?, 6, "nobody was deleted");
 
     Ok(())
 }

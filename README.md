@@ -790,7 +790,9 @@ from before a rule, or from outside the admin, can still be saved when something
 admin doesn't try to tell apart two texts that look alike: a name or a title is for people to read, and a resource
 that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, in no form, and a refused form goes back with
-messages only, never with what was typed.
+messages only, never with what was typed. `.initial(..)` on a password field does nothing: there is no suggested
+password. What any other field starts with reaches the page as that field's value on the add screen and in no
+other way, so an edit screen carries none of it.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
@@ -956,8 +958,14 @@ What the admin checks before a resource is asked anything:
   and `query.per_page` is the resource's own, at most 200. A page past the end redirects to the last page.
 - A bulk request names one of the resource's bulk actions, which the visitor may run, and carries between 1 and
   200 ids, each at most 191 bytes with no control character. The ids come from the browser: the resource decides
-  which of them may be acted on, and does what `action` says and nothing else.
+  which of them may be acted on, and does what `action` says and nothing else. Who may run the action is asked
+  before anything is said about the request: an action the resource doesn't have and one the visitor may not run
+  are answered alike, `403`, whatever rows are ticked. A request that isn't the bulk controls' form is answered
+  on the list as a selection that can't be used.
 - An id in an address is at most 191 bytes, has no control character, and isn't `.` or `..`.
+- A row is sent to the page with the cells of the list's columns and no others. A cell no column shows is left
+  out, so what a resource puts in a row for its own use doesn't reach a browser; a column is shown to everyone who
+  may see the list, so what only some of them may read is not put in a cell at all.
 
 An id is what the browser sent, not what the record is called. MySQL and MariaDB find the record `home` for the ids
 `HOME` and `hómé` too, and MariaDB for `home` with a space after it. A resource keyed by text that has a rule about
