@@ -486,6 +486,17 @@ doesn't say how long it is, is taken only from someone who is signed in: from an
 whatever they may do in the admin, can still have a body read up to the limit the application set before the
 admin refuses it.
 
+**Forms with files.** The framework writes the files of a form to the application's temporary folder while the
+form is read, and the check that a change comes from this site reads a form to look for its token: before the
+admin knows who is asking, and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it,
+so no address under the admin's path takes more than 64 kB of such a form, whoever sends it: the answer is `413`,
+at once when the length the form states is also over the limit on a body, and otherwise once 64 kB of it have
+been read. What was written of a form is removed when its request ends. Up to 0.1.0 the admin set no such limit,
+and a stranger could have the site write up to 16 MB for each request sent to the sign-in address, or to any
+other address of the admin. A page of the application's own under the admin that takes a file now has to say how
+large on its route (see "Adding to the menu"): one that says nothing answers `413` to a form with files of more
+than 64 kB, where 0.1.0 took 16 MB.
+
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
 answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
@@ -603,6 +614,13 @@ and the admin's headers. What more the page asks, it asks itself: `authorize` an
 the capability. Don't put an admin page on a route of the `web` group and check by hand there: the application's
 own rules for the admin, such as a second factor, would not be asked. The admin's content security policy applies
 to the page, so its scripts and styles come from this site's own files.
+
+A page that takes a file says how large on its route. Nothing under the admin's path takes more than 64 kB of a
+form with a file in it otherwise (see "Forms with files" under "Security"):
+
+```rust
+route.post("/reports/import", import).middleware(LimitUploads::megabytes(5));
+```
 
 A page that decides something an open session shouldn't can ask for the person's password again, as the Users
 screen does:

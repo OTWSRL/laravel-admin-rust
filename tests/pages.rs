@@ -5,6 +5,8 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
+use laravel::http::client::Attachment;
+use laravel::http::middleware::LimitUploads;
 use laravel::http::{Middleware, Next};
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
@@ -65,6 +67,9 @@ fn with_a_page_of_its_own() -> Application {
                 route.get("/reports", reports);
                 route.post("/reports", save_report);
                 route.post("/reports/close", close_the_books);
+                route
+                    .post("/reports/import", save_report)
+                    .middleware(LimitUploads::bytes(200_000));
             });
         })
         .create()
@@ -137,6 +142,46 @@ async fn a_page_of_the_applications_own_is_behind_all_that_the_admins_are(app: A
     let change = app.post("/admin/reports").acting_as(&ada).await.status().as_u16();
     SECOND_FACTOR_PASSED.store(true, Ordering::SeqCst);
     assert_eq!((dashboard, page, change), (451, 451, 451));
+
+    Ok(())
+}
+
+/// Nothing under the admin's path takes a form with a file in it, unless its route says how
+/// large: a page of the application's own that takes one names its own limit, and is then
+/// behind everything else the admin's pages are behind, as before.
+#[laravel::test(app = with_a_page_of_its_own)]
+async fn a_page_of_the_applications_own_takes_a_file_when_its_route_says_how_large(
+    app: Application,
+) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let file = || Attachment::from_data(vec![b'a'; 70_000], "takings.csv");
+
+    // The page that said nothing takes no such form.
+    app.post("/admin/reports")
+        .acting_as(&ada)
+        .attach("file", file())
+        .await
+        .assert_status(413);
+    // The one that named a limit takes a file within it, and no larger one.
+    let taken = app
+        .post("/admin/reports/import")
+        .acting_as(&ada)
+        .attach("file", file())
+        .await;
+    taken.assert_ok();
+    assert_eq!(taken.text(), "Saved.");
+    app.post("/admin/reports/import")
+        .acting_as(&ada)
+        .attach("file", Attachment::from_data(vec![b'a'; 200_001], "takings.csv"))
+        .await
+        .assert_status(413);
+    // A stranger's is refused before it is read, as every long body from a stranger is: the
+    // page's own limit is for the people the admin let in.
+    app.post("/admin/reports/import")
+        .header("sec-fetch-site", "cross-site")
+        .attach("file", file())
+        .await
+        .assert_status(413);
 
     Ok(())
 }

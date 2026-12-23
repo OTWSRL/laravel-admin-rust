@@ -1,0 +1,288 @@
+//! Forms with files in them, sent to the admin's addresses.
+//!
+//! The framework writes the files of such a form to the temporary folder as they arrive, when
+//! the forgery check reads the form to look for its token: before the admin knows who is asking,
+//! and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it. These
+//! tests point the framework's temporary files at a folder of their own and watch what is
+//! written there while a request is answered.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+
+use common::*;
+use laravel::http::client::Attachment;
+use laravel::http::middleware::LimitUploads;
+use laravel::prelude::Request;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use otwdesign_admin::RegistersAdmin;
+
+/// What a form's text needs, and the most the admin takes of a form with a file in it.
+const FORM: u64 = 64 * 1024;
+
+/// One megabyte.
+const MEGABYTE: usize = 1024 * 1024;
+
+/// The tests here share one folder and count what is in it, so they run one at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The folder the framework writes a form's files to while these tests run: one of this test
+/// program's own, under Cargo's folder for tests, so that nothing else writes there.
+fn folder() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+    FOLDER.get_or_init(|| {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("form-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder for the forms' files");
+        tempfile::env::override_temp_dir(&folder).expect("nothing chose the temporary folder before this");
+
+        folder
+    })
+}
+
+/// The files of forms that are in the folder now, and their sizes together.
+fn in_the_folder() -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(folder()) else {
+        return (0, 0);
+    };
+    let (mut files, mut bytes) = (0, 0);
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("laravel-upload-") {
+            files += 1;
+            bytes += entry.metadata().map_or(0, |file| file.len());
+        }
+    }
+
+    (files, bytes)
+}
+
+/// Looks into the folder again and again while a request is answered, and keeps the most it saw.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    most: Arc<AtomicU64>,
+    looking: JoinHandle<()>,
+}
+
+impl Watch {
+    fn start() -> Self {
+        let (stop, most) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (stopped, seen) = (Arc::clone(&stop), Arc::clone(&most));
+        let looking = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                seen.fetch_max(in_the_folder().1, Ordering::Relaxed);
+            }
+        });
+
+        Self { stop, most, looking }
+    }
+
+    /// The most bytes that were in the folder at any look.
+    fn most(self) -> u64 {
+        self.stop.store(true, Ordering::Relaxed);
+        self.looking.join().expect("the watch ran to its end");
+
+        self.most.load(Ordering::Relaxed)
+    }
+}
+
+/// Reads the form it is sent, as a page that takes a file does.
+async fn taken(mut request: Request) -> laravel::Result<&'static str> {
+    request.load_input().await?;
+
+    Ok("Taken.")
+}
+
+/// The usual host, with two pages of its own under the admin that a form is sent to: one that
+/// says nothing of files, and one whose route says how large a form with files it takes.
+fn with_pages_of_its_own() -> Application {
+    folder();
+
+    bare()
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.post("/reports", taken);
+                route
+                    .post("/reports/import", taken)
+                    .middleware(LimitUploads::bytes(3 * MEGABYTE));
+            });
+        })
+        .create()
+}
+
+/// A form with one file of `bytes` bytes in it, sent to `path`. `session` is whose cookies it
+/// carries; a guest has none.
+async fn send(
+    app: &Application,
+    method: &str,
+    path: &str,
+    session: Option<&TestResponse>,
+    bytes: usize,
+) -> (TestResponse, u64) {
+    let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+    let mut request = app
+        .request(asked, path)
+        .attach("file", Attachment::from_data(vec![b'a'; bytes], "takings.csv"));
+    if let Some(session) = session {
+        request = request.with_cookies_from(session);
+    }
+    let watch = Watch::start();
+    let answer = request.await;
+
+    (answer, watch.most())
+}
+
+/// Every address a form can be sent to under the admin's path, but a page whose own route says
+/// how large.
+const DOORS: [(&str, &str); 9] = [
+    ("POST", "/admin/login"),
+    ("POST", "/admin/logout"),
+    ("POST", "/admin/confirm"),
+    ("PUT", "/admin/profile"),
+    ("POST", "/admin/accounts"),
+    ("POST", "/admin/accounts/bulk"),
+    ("PUT", "/admin/accounts/1/edit"),
+    ("POST", "/admin/reports"),
+    ("POST", "/admin/nowhere"),
+];
+
+/// No address under the admin's path takes more of a form with files than a form's text
+/// needs, whoever sends it: megabytes are refused, and no more than that little of them is
+/// ever in the temporary folder. A stranger could otherwise have the site store files by
+/// sending them to the sign-in address, and so could anyone signed in to the application.
+#[laravel::test(app = with_pages_of_its_own)]
+async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    account("Ada", true).await?;
+    account_as("Sue", "subscriber").await?;
+    // The watch sees what is written: the page that names a limit of its own takes two
+    // megabytes, and they were in the folder while it did.
+    let ada = enter(&app, "Ada").await;
+    let (answer, most) = send(&app, "POST", "/admin/reports/import", Some(&ada), 2 * MEGABYTE).await;
+    answer.assert_ok();
+    assert_eq!(answer.text(), "Taken.");
+    assert!(
+        most >= MEGABYTE as u64,
+        "the watch saw {most} bytes of a file of two megabytes"
+    );
+
+    for (who, name) in [
+        ("a guest", None),
+        ("a subscriber", Some("Sue")),
+        ("an administrator", Some("Ada")),
+    ] {
+        let session = match name {
+            Some(name) => Some(enter(&app, name).await),
+            None => None,
+        };
+        for (method, path) in DOORS {
+            // Two megabytes are inside the framework's own limit for a body, so nothing but a
+            // limit on forms with files refuses them by their size.
+            let (answer, most) = send(&app, method, path, session.as_ref(), 2 * MEGABYTE).await;
+            assert_eq!(answer.status().as_u16(), 413, "{who}, {method} {path}");
+            assert!(most <= FORM, "{who}, {method} {path}: {most} bytes were written");
+            // Twelve are over both: refused by the length they state.
+            let (answer, most) = send(&app, method, path, session.as_ref(), 12 * MEGABYTE).await;
+            assert_eq!(answer.status().as_u16(), 413, "{who}, {method} {path}");
+            assert!(most <= FORM, "{who}, {method} {path}: {most} bytes were written");
+        }
+        // An address under the path that nothing serves reads nothing of what was sent there.
+        let (answer, most) = send(
+            &app,
+            "POST",
+            "/admin/no-such/address/here",
+            session.as_ref(),
+            2 * MEGABYTE,
+        )
+        .await;
+        assert_eq!(answer.status().as_u16(), 413, "{who}");
+        assert_eq!(most, 0, "{who}: a form sent to no address was written");
+        // Nor does it matter where a guest's form says it comes from: the forgery check is what
+        // reads a form to look for its token.
+        if session.is_none() {
+            for (method, path) in DOORS {
+                let asked = laravel::http::Method::from_bytes(method.as_bytes()).expect("a method");
+                let watch = Watch::start();
+                let answer = app
+                    .request(asked, path)
+                    .header("sec-fetch-site", "cross-site")
+                    .attach("file", Attachment::from_data(vec![b'a'; 12 * MEGABYTE], "takings.csv"))
+                    .await;
+                let most = watch.most();
+                assert_eq!(answer.status().as_u16(), 413, "from another site, {method} {path}");
+                assert!(
+                    most <= FORM,
+                    "from another site, {method} {path}: {most} bytes were written"
+                );
+            }
+        }
+        // The same for a form that doesn't say how long it is.
+        let asked = app
+            .post("/admin/accounts")
+            .header("transfer-encoding", "chunked")
+            .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"));
+        let asked = match &session {
+            Some(session) => asked.with_cookies_from(session),
+            None => asked,
+        };
+        let watch = Watch::start();
+        let answer = asked.await;
+        let most = watch.most();
+        assert_eq!(answer.status().as_u16(), 413, "{who}, a form of no stated length");
+        assert!(
+            most <= FORM,
+            "{who}, a form of no stated length: {most} bytes were written"
+        );
+    }
+    // The page with a limit of its own is held to that one, and no stranger gets a file onto
+    // it: a guest's long form is refused before it is read.
+    let (answer, most) = send(&app, "POST", "/admin/reports/import", Some(&ada), 4 * MEGABYTE).await;
+    assert_eq!(answer.status().as_u16(), 413);
+    assert!(most <= 3 * MEGABYTE as u64, "{most} bytes were written");
+    let watch = Watch::start();
+    let answer = app
+        .post("/admin/reports/import")
+        .header("sec-fetch-site", "cross-site")
+        .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"))
+        .await;
+    assert_eq!(answer.status().as_u16(), 413);
+    assert_eq!(watch.most(), 0, "a guest's long form was written");
+    // Whatever was written while a request was answered is gone once it is.
+    assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
+    // The admin still works for the people it let in.
+    app.get("/admin").with_cookies_from(&ada).await.assert_ok();
+
+    Ok(())
+}
+
+/// A form's own text still goes through when it is sent as a form with files is, and a small
+/// file beside it is passed over: it is in the folder while the request is answered, a form's
+/// worth of it at most, and gone afterwards.
+#[laravel::test(app = with_pages_of_its_own)]
+async fn a_small_file_beside_a_forms_text_is_passed_over_and_gone_afterwards(app: Application) -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let ada = account("Ada", true).await?;
+    let small = || Attachment::from_data(vec![b'a'; 20_000], "small.txt");
+
+    let watch = Watch::start();
+    let session = app
+        .post("/admin/login")
+        .attach("file", small())
+        .form([("email", ada.email.as_str()), ("password", PASSWORD)])
+        .await;
+    let most = watch.most();
+    session.assert_redirect_to("/admin").assert_authenticated_as(&ada);
+    assert!(most <= FORM, "{most} bytes were written");
+    assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
+    // A guest's small form is answered as a guest's form is, and leaves nothing.
+    let (answer, most) = send(&app, "POST", "/admin/accounts", None, 20_000).await;
+    answer.assert_redirect_to("/admin/login");
+    assert!(most <= FORM, "{most} bytes were written");
+    assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
+
+    Ok(())
+}

@@ -10,7 +10,7 @@ use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
 use laravel::http::header::{self, HeaderValue};
-use laravel::http::middleware::{LimitBody, PreventRequestForgery};
+use laravel::http::middleware::{LimitBody, LimitUploads, PreventRequestForgery};
 use laravel::http::{Middleware, MiddlewareGroup, Next};
 use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
@@ -197,6 +197,18 @@ pub(crate) const SMALL_FORM: LimitBody = LimitBody::bytes(SMALL_FORM_BYTES);
 
 /// [`SMALL_FORM`] in bytes.
 const SMALL_FORM_BYTES: usize = 64 * 1024;
+
+/// The most the admin takes of a form with files in it, at every address under its path: what
+/// such a form's text needs, and too little for anyone to fill a temporary folder with.
+///
+/// The framework writes the files of such a form to the temporary folder while the form is
+/// read, which the forgery check does to look for its token, and takes 16 MB unless a route
+/// says otherwise. That is before the admin knows who is asking, so [`LongBodies`] alone would
+/// leave it to anyone who is signed in to the application. No form of the admin's has a file in
+/// it. A longer one is answered `413`: at once when the length it states is also over the
+/// limit on a body, and else once this much of it has been read. What was written of it goes
+/// when the request does.
+pub(crate) const FORM_WITH_FILES: LimitUploads = LimitUploads::bytes(SMALL_FORM_BYTES);
 
 /// The most the admin reads of a list's bulk action: room for every row of the fullest page,
 /// each named by the longest id there is, written as a form writes it at its longest (three
