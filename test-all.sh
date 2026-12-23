@@ -117,6 +117,13 @@ other_brand() {
     ./tools/brand-check.sh
 }
 
+# The README's install steps, run as a new application meets them today. It asks the registry
+# what the newest versions are, so it is part of the whole script and not of the quick one.
+fresh_install() {
+    step "A new application, installed as the README says"
+    ./tools/fresh-install.sh
+}
+
 if [ -n "$quick" ]; then
     step "Rust tests on SQLite"
     cargo test --workspace
@@ -190,6 +197,8 @@ LIST
 other_brand
 
 packed_crate
+
+fresh_install
 
 step "Browser tests on SQLite"
 npx playwright test

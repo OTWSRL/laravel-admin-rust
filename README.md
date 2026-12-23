@@ -16,6 +16,9 @@ Spatie, the admin honours, and the other way round.
 
 ## Installing
 
+The admin is built on `laravel-rust` 0.4, with its `database`, `inertia` and `minijinja` features, which it
+asks for itself. An application on a later framework can't use this version of it.
+
 Add the crate, and Spatie's permission crate beside it:
 
 ```toml
@@ -23,6 +26,18 @@ Add the crate, and Spatie's permission crate beside it:
 otwdesign-laravel-admin = "0.1"
 spatie-laravel-permission = "0.1.7"
 ```
+
+Spatie's crates take any `laravel-rust` from 0.3 up, so in a lock file Cargo writes today they get 0.5 while the
+application and the admin are on 0.4: two frameworks in one build, which does not compile. Put Spatie's crates on
+the application's framework:
+
+```sh
+cargo update -p laravel-rust@0.5.0 --precise 0.4.0
+```
+
+`cargo tree -d` then no longer lists `laravel-rust`. Commit `Cargo.lock`: whatever has Cargo choose versions
+afresh (`cargo generate-lockfile`, a lock file thrown away) brings the second framework back, and the step with
+it. When a later framework is out, the first number is the one `cargo tree -d` shows beside 0.4.
 
 Tell the admin about the application's user model. For a model of the usual shape, with a `name`, an `email` and a
 `PasswordHash` `password`, that is one line:
@@ -118,7 +133,13 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 }
 ```
 
-Then, once:
+The application needs its `APP_KEY`, as every Laravel application does: `cargo run -- key:generate` writes one into
+`.env`, and where there is no `.env`, a container say, it is set in the environment. Without it the application
+starts and its health address answers, and every page of the admin is a `500`. Every copy of the application
+needs the same key.
+
+Then, once (where the application runs as production, which it does unless `APP_ENV` says otherwise, `migrate`
+asks before it goes on: `migrate --force` answers for a deploy that nobody watches):
 
 ```sh
 cargo run -- migrate
