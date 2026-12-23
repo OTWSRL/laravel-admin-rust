@@ -89,4 +89,6 @@ site key:generate
 site migrate:fresh --force
 site e2e:seed
 
-exec env -i PATH="$PATH" HOME="$HOME" "$bin" serve --host 127.0.0.1 --port 8765
+# The application under its other name is another site to a browser: the example library serves
+# some of its pictures from there, for the tests of pictures that come from elsewhere.
+exec env -i PATH="$PATH" HOME="$HOME" FILES_ELSEWHERE=http://localhost:8765 "$bin" serve --host 127.0.0.1 --port 8765

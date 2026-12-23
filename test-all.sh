@@ -11,8 +11,9 @@
 # and MariaDB. The three servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
 #
-# The browser tests run in Chromium, and e2e/places.spec.ts in Firefox and WebKit as well. All
-# three have to be installed: the script says how when one is not, and never runs without one.
+# The browser tests run in Chromium, and e2e/places.spec.ts and e2e/pictures.spec.ts in Firefox and
+# WebKit as well. All three have to be installed: the script says how when one is not, and never
+# runs without one.
 set -eu
 # A shell that sets this would send `cd` to another folder of the same name.
 unset CDPATH
@@ -130,8 +131,9 @@ if [ -n "$quick" ]; then
 fi
 
 step "Browsers: Chromium, Firefox and WebKit"
-# Asked before the long part: what a browser does with an answer that comes while it sends a file
-# differs by engine, so a run with one of them left out has not run those tests.
+# Asked before the long part: what a browser does with an answer that comes while it sends a file,
+# and what it says of a picture its page's policy refuses, differ by engine, so a run with one of
+# them left out has not run those tests.
 node e2e/engines.mjs
 
 step "Databases: PostgreSQL, MySQL and MariaDB"
@@ -199,8 +201,9 @@ other_brand
 
 packed_crate
 
-step "Browser tests on SQLite, with e2e/places.spec.ts in Chromium, Firefox and WebKit"
-# The engines are asked for once: what they do with an upload does not depend on the database.
+step "Browser tests on SQLite, with e2e/places.spec.ts and e2e/pictures.spec.ts in Chromium, Firefox and WebKit"
+# The engines are asked for once: what they do with an upload or a refused picture does not depend
+# on the database.
 E2E_ENGINES=all npx playwright test
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 while IFS='|' read -r name url sql <&3; do

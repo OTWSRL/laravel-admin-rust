@@ -43,6 +43,8 @@ pub fn configure() -> ApplicationBuilder {
             routing.web(|route| {
                 route.get("/", async || "The site's own home page.");
                 route.get("/kept/{index}", files::kept);
+                // The same files under a folder the library names nowhere: see `files::address_of`.
+                route.get("/stray/{index}", files::kept);
                 // The site's own logo, which the browser tests give the admin as its logo and icon.
                 route.get("/brand/logo.svg", async || {
                     laravel::http::Response::new(LOGO).with_header("content-type", "image/svg+xml")

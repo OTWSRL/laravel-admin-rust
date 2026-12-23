@@ -4,24 +4,26 @@ import { defineConfig } from '@playwright/test';
 export const PASSWORD = 'e2e-only-password-1';
 
 /**
- * The tests run in Chromium. One file of them is about what each browser engine does with an answer that comes
- * while it is still sending a file (e2e/places.spec.ts): with E2E_ENGINES=all it also runs in Firefox and in
- * WebKit, and fails where one of those is not installed. ./test-all.sh runs it that way, and says first how to
- * install an engine that is missing. E2E_FIREFOX names a Firefox to start when the installed build isn't the
- * one this version of Playwright looks for.
+ * The tests run in Chromium. Two files of them are about what each browser engine does: with an answer that comes
+ * while it is still sending a file (e2e/places.spec.ts), and with a picture its page's content security policy
+ * refuses (e2e/pictures.spec.ts). With E2E_ENGINES=all those two also run in Firefox and in WebKit, and fail
+ * where one of those is not installed. ./test-all.sh runs them that way, and says first how to install an engine
+ * that is missing. E2E_FIREFOX names a Firefox to start when the installed build isn't the one this version of
+ * Playwright looks for.
  */
+const everyEngine = /(places|pictures)\.spec\.ts/;
 const others =
     process.env.E2E_ENGINES === 'all'
         ? [
               {
                   name: 'firefox',
-                  testMatch: /places\.spec\.ts/,
+                  testMatch: everyEngine,
                   use: {
                       browserName: 'firefox' as const,
                       launchOptions: process.env.E2E_FIREFOX ? { executablePath: process.env.E2E_FIREFOX } : {},
                   },
               },
-              { name: 'webkit', testMatch: /places\.spec\.ts/, use: { browserName: 'webkit' as const } },
+              { name: 'webkit', testMatch: everyEngine, use: { browserName: 'webkit' as const } },
           ]
         : [];
 

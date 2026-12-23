@@ -151,6 +151,50 @@ export function address(url: unknown): string {
     }
 }
 
+/** The address of the page now shown, without what follows a `#`. */
+const here = () => window.location.href.replace(/#.*/, '');
+
+/**
+ * Whether the browser's document was loaded at another address than the page now shown: the person came to this
+ * page from inside the admin. A browser takes a content security policy with a document, and the admin names the
+ * site a page's pictures come from only in the document of such a page, so a document that was loaded elsewhere
+ * may refuse them. Where a browser doesn't say where its document was loaded, the answer is no.
+ */
+function cameFromElsewhere(): boolean {
+    const loaded = performance.getEntriesByType?.('navigation')[0]?.name;
+
+    return !!loaded && loaded.replace(/#.*/, '') !== here();
+}
+
+/** Whether someone is at work in the page, as far as can be told: they stand in one of its boxes. */
+const atWork = () => /^(INPUT|TEXTAREA|SELECT|IFRAME)$/.test(document.activeElement?.nodeName ?? '');
+
+/** Whether this document is on its way out: the page was asked to load afresh. */
+let leaving = false;
+
+// A picture this file drew was refused by the document's content security policy. When it was drawn with the page
+// (a list's tiles, a form's file as it stands), the document was loaded elsewhere and nobody stands in a box of
+// the page, the page is loaded afresh: its own document names where its pictures come from. That happens once:
+// the document is then this page's own, and a picture it still refuses comes from a site that is named nowhere.
+// A picture that comes later (the chooser's, a file just sent) never loads the page afresh, since what the person
+// was doing would be lost: the chooser says what to do. Nothing is kept for any of this, in the browser or on the
+// server.
+document.addEventListener('securitypolicyviolation', (event) => {
+    if (event.effectiveDirective !== 'img-src' || !event.blockedURI || !cameFromElsewhere()) return;
+    const refused = (among: string) =>
+        Array.from(document.querySelectorAll<HTMLImageElement>(among)).filter((picture) => picture.src.startsWith(event.blockedURI));
+    if (refused('img[data-with-page]').length > 0 && !atWork()) {
+        // Asked for once, however many pictures were refused: a second asking would end the first.
+        if (!leaving) window.location.reload();
+        leaving = true;
+        return;
+    }
+    for (const picture of refused('.admin-picker img')) {
+        const said = picture.closest('.admin-picker')?.querySelector('[role=status]');
+        if (said) said.textContent = 'Pictures show here once this page is loaded again. Save your changes first.';
+    }
+});
+
 /** A size in words: `2 MB`. */
 export function bytes(count: number): string {
     const units = ['B', 'KB', 'MB', 'GB'];
@@ -185,11 +229,20 @@ function sheet(): SVGElement {
     return svg;
 }
 
-/** What a tile shows of a file: its picture, or a sheet of paper with its name. */
-function face(file: Attachment | undefined, title: string): HTMLElement {
+/**
+ * What a tile shows of a file: its picture, or a sheet of paper with its name. `withPage` says that the tile is
+ * drawn as the page is, and not later, while someone is at work in it.
+ */
+function face(file: Attachment | undefined, title: string, withPage = false): HTMLElement {
     const picture = file ? thumbnail(file) : '';
     if (file && picture) {
-        return element('img', { src: picture, alt: file.alt || title, loading: 'lazy', decoding: 'async' });
+        return element('img', {
+            src: picture,
+            alt: file.alt || title,
+            loading: 'lazy',
+            decoding: 'async',
+            ...(withPage ? { 'data-with-page': '' } : {}),
+        });
     }
 
     return element('span', { class: 'admin-file' }, sheet(), file?.name || title);
@@ -230,7 +283,7 @@ export function grid(host: HTMLElement, options: GridOptions): Mounted {
                 element('input', { type: 'checkbox', name: options.select, value: row.id, 'aria-label': `Select ${title}` }),
             );
         }
-        const inside = face(row.file, title);
+        const inside = face(row.file, title, true);
         if (options.editable && !row.locked) {
             tile.append(
                 element(
@@ -842,6 +895,8 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
     const frame = element('div', { class: 'admin-attachment', id: options.id, role: 'group', 'aria-label': options.label });
     let value = options.value;
     let shown = options.shown;
+    // The file the form came with is drawn with the page; one chosen afterwards is not.
+    let withPage = true;
 
     const draw = () => {
         const parts: (Node | string)[] = [];
@@ -851,7 +906,11 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
                 // The largest of the smaller sizes is enough for a preview; the file itself is what it links to.
                 const sizes = Array.isArray(shown.sizes) ? shown.sizes : [];
                 const preview = address(sizes[sizes.length - 1]?.url) || url;
-                const picture = element('img', { src: preview, alt: shown.alt || shown.title });
+                const picture = element('img', {
+                    src: preview,
+                    alt: shown.alt || shown.title,
+                    ...(withPage ? { 'data-with-page': '' } : {}),
+                });
                 parts.push(element('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, picture));
             } else {
                 const name = shown.name || shown.title;
@@ -894,6 +953,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
         frame.replaceChildren(...parts);
     };
     draw();
+    withPage = false;
     host.replaceChildren(frame);
 
     return { destroy: () => frame.remove() };

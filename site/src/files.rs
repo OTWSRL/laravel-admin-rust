@@ -35,8 +35,30 @@ fn measures(bytes: &[u8]) -> (u32, u32) {
     (side(16), side(20))
 }
 
+/// Another site that serves this library's files, for the browser tests of pictures that come
+/// from elsewhere: this same application under another name, such as `http://localhost:8765`
+/// beside `http://127.0.0.1:8765`, which a browser takes for another site. `e2e/serve.sh` sets
+/// it. Left unset, every file is served by the site itself and the library names no source.
+fn elsewhere() -> Option<&'static str> {
+    static ELSEWHERE: LazyLock<Option<String>> =
+        LazyLock::new(|| std::env::var("FILES_ELSEWHERE").ok().filter(|site| !site.is_empty()));
+
+    ELSEWHERE.as_deref()
+}
+
+/// Where a file is served. A file named `far-…` is served by the other site, from the folder
+/// the library names as a picture source; one named `stray-…` from a folder of that site which
+/// the library does not name, so no page of the admin shows it.
+fn address_of(index: usize, name: &str) -> String {
+    match elsewhere() {
+        Some(site) if name.starts_with("far-") => format!("{site}/kept/{index}"),
+        Some(site) if name.starts_with("stray-") => format!("{site}/stray/{index}"),
+        _ => format!("/kept/{index}"),
+    }
+}
+
 fn shown(index: usize, name: &str, bytes: &[u8]) -> Attachment {
-    let address = format!("/kept/{index}");
+    let address = address_of(index, name);
     let file = Attachment::new(
         &address,
         name,
@@ -209,6 +231,13 @@ impl Resource for Files {
         Ok(Ok(row(files.len() - 1, &name, &bytes)))
     }
 
+    /// The folder of the other site that some of the pictures are served from. The admin names
+    /// it in the content security policy of this library's own pages, and of a form that shows
+    /// its files, when a browser loads one as a document.
+    async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
+        Ok(elsewhere().map(|site| format!("{site}/kept")).into_iter().collect())
+    }
+
     async fn bulk(&self, _: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
         if action != "delete" {
             laravel::abort!(403);
@@ -232,8 +261,8 @@ impl Resource for Files {
     }
 }
 
-/// `GET /kept/{index}`: a kept file, as the site serves it: as what its ending says it is, and
-/// never to be read as anything else.
+/// `GET /kept/{index}` and `GET /stray/{index}`: a kept file, as the site serves it: as what its
+/// ending says it is, and never to be read as anything else.
 pub async fn kept(Params(index): Params<String>) -> laravel::Result<Response> {
     let files = files();
     let Some((name, bytes)) = index
