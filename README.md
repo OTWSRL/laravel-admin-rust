@@ -249,7 +249,7 @@ cache.
 
 What changes for an application that ran 0.1.0. Everything else works as it did.
 
-- **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, so it can be shortened a part at a time, and a text that grows is told the limit.
+- **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
 - **A page of the application's own under the admin that takes a file names a limit on its route.** `.middleware(LimitUploads::megabytes(5))` on the route, or it answers `413` to a form with files of more than 64 kB. 0.1.0 took 16 MB at every address under the admin's path, from anyone.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing.
@@ -265,6 +265,9 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 - **On MySQL and MariaDB outside strict mode, formatted text from someone whose HTML is filtered is not saved.** The save asks the connection for its `sql_mode` (one statement, on that save only) and, without `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`, sends the text back to the form: a server in that mode shortens a text that doesn't fit, and a filtered text cut inside a tag can be finished as a script. Both servers start in strict mode, where nothing changes; Administrators and Editors are never asked about. A resource that writes in a transaction asks its own connection with `stores_text_whole(tx)` and says so in `Resource::asks_its_own_connection`.
+- **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
+- **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A new record takes the field's limit.
+- **`&#133;` and the other numbered references from 128 to 159, and the ogham space mark (U+1680), are text.** A formatted text made only of those was stored as no text; a browser draws each of them, so it is stored and fills a required field.
 
 ## Roles and capabilities
 
@@ -1008,7 +1011,8 @@ choice, so a record from before a rule, or from outside the admin, can still be 
 form changes: a select keeps a value that is no option any more (its box shows that value, as itself) until
 another is chosen, and a lookup keeps what it held. Changed, each is held to its rule. A text that is longer than
 its field takes may be made shorter and may not grow: changed, it can be as long as the record's own and no
-longer, so a long text from before a limit is cut down a part at a time. A new record takes the field's limit. The
+longer, in characters and in bytes (a column may count either), so a long text from before a limit is cut down
+a part at a time. A new record takes the field's limit. The
 admin doesn't try to tell apart two texts that look alike: a name or a title is for people to read, and a resource
 that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, in no form, and a refused form goes back with

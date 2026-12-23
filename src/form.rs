@@ -150,16 +150,16 @@ pub(crate) fn date_time(value: &str) -> Option<String> {
 
 /// What is wrong with `value` as the field's value, if anything.
 ///
-/// `longest` is how long the value may be, in characters: the field's own limit, or the length
-/// of the text the record holds where that is longer ([`longest`]).
-fn problem(field: &Field, value: &str, adding: bool, longest: usize) -> Option<String> {
+/// `room` is how much the value may hold: the field's own limit, or what the record holds now
+/// where that is more ([`Room`]).
+fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<String> {
     let label = &field.label;
     if value.is_empty() {
         // A password is asked for when adding. An edit screen leaves it empty to keep it.
         let needed = field.required && (adding || field.kind != FieldKind::Password);
         return needed.then(|| format!("{label} is required."));
     }
-    if value.chars().count() > longest {
+    if !room.takes(value) {
         return Some(format!("{label} can be at most {} characters.", field.max));
     }
     match &field.kind {
@@ -202,9 +202,9 @@ fn problem(field: &Field, value: &str, adding: bool, longest: usize) -> Option<S
 /// wrote, which is what a column has to hold and can be longer: each link is written out with
 /// its `rel`. Control characters are dropped for everyone: text pasted from a word processor
 /// carries them, a database refuses some of them, and nothing is lost with them.
-fn rich_text(field: &Field, typed: &str, unfiltered: bool, longest: usize) -> Result<String, String> {
+fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result<String, String> {
     let label = &field.label;
-    if typed.chars().count() > longest {
+    if !room.takes(typed) {
         return Err(format!("{label} can be at most {} characters.", field.max));
     }
     let typed: String = typed
@@ -219,7 +219,7 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, longest: usize) -> Re
     if nothing {
         return Ok(String::new());
     }
-    if written.chars().count() > longest {
+    if !room.takes(&written) {
         return Err(format!(
             "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
             field.max
@@ -229,20 +229,39 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, longest: usize) -> Re
     Ok(written)
 }
 
-/// How long a text of `field` may be, in characters: the field's limit, or the length of the text
-/// the record holds now where that is longer. A record from before the limit, or from outside
-/// the admin, may hold a longer text than its field takes; changed, it must not grow, and it can
-/// be made shorter a part at a time, which a plain "at most" would refuse until one save cut it
-/// down all at once.
-fn longest(field: &Field, stored: Option<&Values>) -> usize {
-    let held = match field.kind {
-        FieldKind::Text | FieldKind::Textarea | FieldKind::RichText => stored
-            .and_then(|stored| stored.get(&field.key))
-            .map_or(0, |held| held.trim().chars().count()),
-        _ => 0,
-    };
+/// How much a text of a field may hold: the field's limit in characters, or as much as the
+/// text the record holds now where that is longer. A record from before the limit, or from
+/// outside the admin, may hold a longer text than its field takes; changed, it must not grow,
+/// and it can be made shorter a part at a time, which a plain "at most" would refuse until one
+/// save cut it down all at once.
+#[derive(Clone, Copy)]
+struct Room {
+    limit: usize,
+    /// The characters and the bytes of the text the record holds.
+    held: (usize, usize),
+}
 
-    field.max.max(held)
+impl Room {
+    fn of(field: &Field, stored: Option<&Values>) -> Self {
+        let held = match field.kind {
+            FieldKind::Text | FieldKind::Textarea | FieldKind::RichText => stored
+                .and_then(|stored| stored.get(&field.key))
+                .map_or((0, 0), |held| (held.trim().chars().count(), held.trim().len())),
+            _ => (0, 0),
+        };
+
+        Self { limit: field.max, held }
+    }
+
+    /// Whether `text` fits. Past the limit it has to be no more than the stored text by both
+    /// counts: some columns count characters and others bytes, and all that is known of this
+    /// one is that it held the stored text. As many characters of four bytes each would not
+    /// fit a column that held that many of one.
+    fn takes(self, text: &str) -> bool {
+        let characters = text.chars().count();
+
+        characters <= self.limit || (characters <= self.held.0 && text.len() <= self.held.1)
+    }
 }
 
 /// The values a resource is given: one for each of its fields and for nothing else, each within
@@ -348,7 +367,7 @@ fn clean_noting(
             }
             // What a rich-text field hands on that the record didn't already hold is HTML from
             // someone trusted to write any, or HTML the filter wrote.
-            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered, longest(field, stored)) {
+            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered, Room::of(field, stored)) {
                 Ok(written) => {
                     // What the filter wrote is safe only whole: noted, for whoever stores it.
                     if !unfiltered && !written.is_empty() {
@@ -369,7 +388,7 @@ fn clean_noting(
         let as_stored = !value.is_empty()
             && matches!(field.kind, FieldKind::Text | FieldKind::Textarea | FieldKind::Email)
             && stored.and_then(|stored| stored.get(&field.key)) == Some(&value);
-        if !as_stored && let Some(problem) = problem(field, &value, adding, longest(field, stored)) {
+        if !as_stored && let Some(problem) = problem(field, &value, adding, Room::of(field, stored)) {
             invalid = invalid.and(&field.key, problem);
         }
         values.insert(field.key.clone(), value);

@@ -183,9 +183,15 @@ async fn a_choice_the_record_holds_stays_when_its_form_is_saved_untouched() -> l
         );
         // A value that only begins with the stored one is another value.
         let refused = save(&app, &devs, 0, &changed(&held, "kind", "gone-too")).await;
-        assert_eq!(errors(&app, &refused, 0).await["kind"], "Choose one of the options for Kind.");
+        assert_eq!(
+            errors(&app, &refused, 0).await["kind"],
+            "Choose one of the options for Kind."
+        );
         let refused = save(&app, &devs, 0, &changed(&held, "owner", "n\t56")).await;
-        assert_eq!(errors(&app, &refused, 0).await["owner"], "Choose one of the options for Owner.");
+        assert_eq!(
+            errors(&app, &refused, 0).await["owner"],
+            "Choose one of the options for Owner."
+        );
         let refused = save(&app, &devs, 0, &changed(&held, "owner", "n7")).await;
         assert_eq!(
             errors(&app, &refused, 0).await["owner"],
@@ -241,6 +247,22 @@ async fn a_text_longer_than_its_field_takes_can_be_made_shorter_a_part_at_a_time
         let said = errors(&app, &refused, 0).await;
         assert_eq!(said["title"], "Title can be at most 20 characters.");
         assert_eq!(said["body"], "Body can be at most 16000 characters.");
+        assert_eq!(cards.card(0), shorter);
+
+        // No longer in characters and four times the bytes: refused too. A column that counts
+        // bytes held the stored text, and that is all it is known to hold.
+        let wider = paragraphs(559).replace("A paragraph of a long text.", &"\u{1F600}".repeat(27));
+        assert_eq!(wider.chars().count(), shorter["body"].chars().count());
+        let refused = save(&app, &devs, 0, &changed(&shorter, "body", &wider)).await;
+        assert_eq!(
+            errors(&app, &refused, 0).await["body"],
+            "Body can be at most 16000 characters."
+        );
+        let refused = save(&app, &devs, 0, &changed(&shorter, "title", &"\u{e9}".repeat(25))).await;
+        assert_eq!(
+            errors(&app, &refused, 0).await["title"],
+            "Title can be at most 20 characters."
+        );
         assert_eq!(cards.card(0), shorter);
 
         // What a new record may hold is the field's limit and nothing more.
