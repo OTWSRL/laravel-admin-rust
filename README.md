@@ -704,9 +704,10 @@ one address on IPv4, and on IPv6 one `/64` network, as to Laravel's own sign-in 
 line is given a whole `/64`, and could otherwise try from another address each time. So people whose addresses are
 in one `/64` share their tries at an account, as people behind one IPv4 address do: a household or an office, and
 the customers of a hosting company that gives each a few addresses out of one `/64`. A line that is given more than
-one `/64` (a `/56` is 256 of them) has its tries in each. And where a server has IPv6 alone and its IPv4 visitors
-come through a translator, as addresses in `64:ff9b::/96`, all of them are in one `/64` and are one client: there,
-have the proxy in front hand on the IPv4 address itself. There is no limit for anything wider, none for one client across
+one `/64` (a `/56` is 256 of them) has its tries in each. Where a server has IPv6 alone and its IPv4 visitors
+come through a translator, as addresses in `64:ff9b::/96`, each is the IPv4 address it came from. A translator that
+uses a range of its own puts them all in one `/64`, and there they are one client: have the proxy in front hand on
+the IPv4 address itself. There is no limit for anything wider, none for one client across
 the addresses it types, and none for one account across all clients: each would be a count shared by people who have
 nothing to do with each other, a provider's customers or everyone who knows an address, and would let any of them
 shut the others out. So one client can try a password on many accounts, and many clients can try many passwords on

@@ -409,19 +409,51 @@ async fn an_ipv6_network_has_one_count_of_tries_and_an_ipv4_address_has_its_own(
     Ok(())
 }
 
-/// What the README says of a server that has IPv6 only and gets its IPv4 visitors through a
-/// translator: all of them arrive in one /64, and so they are one client.
+/// A server that has IPv6 only gets its IPv4 visitors through a translator, all of them in one
+/// /64 (`64:ff9b::/96`). Each is still the IPv4 address it came from, or five wrong tries by any
+/// one of them would keep an account from all the others.
 #[laravel::test(app = behind_a_proxy)]
-async fn visitors_behind_one_translator_are_one_client(app: Application) -> laravel::Result<()> {
-    let ada = account("Ada", true).await?;
+async fn visitors_behind_one_translator_have_a_count_each(app: Application) -> laravel::Result<()> {
+    for (way, name) in [(Way::Straight, "Ada"), (Way::ThroughTheProxy, "Eve")] {
+        let theirs = account(name, true).await?;
 
-    for last in 1..=5 {
-        let wrong = try_from(&app, &format!("64:ff9b::203.0.113.{last}"), &ada.email, "a guess").await;
-        assert!(refusal(&wrong).contains(LOOKED_AT), "{}", refusal(&wrong));
+        // One visitor, by both spellings of the translated address and by the address itself.
+        for from in [
+            "64:ff9b::203.0.113.70",
+            "64:ff9b::cb00:7146",
+            "203.0.113.70",
+            "64:ff9b::203.0.113.70",
+            "203.0.113.70",
+        ] {
+            let wrong = way.try_from(&app, from, &theirs.email, "a guess").await;
+            assert!(
+                refusal(&wrong).contains(LOOKED_AT),
+                "{way:?}, {from}: {}",
+                refusal(&wrong)
+            );
+        }
+        let over = way
+            .try_from(&app, "64:ff9b::203.0.113.70", &theirs.email, PASSWORD)
+            .await;
+        over.assert_guest();
+        assert!(refusal(&over).contains(TOO_MANY), "{way:?}: {}", refusal(&over));
+
+        // Another visitor through the same translator.
+        way.try_from(&app, "64:ff9b::203.0.113.71", &theirs.email, PASSWORD)
+            .await
+            .assert_redirect_to("/admin")
+            .assert_authenticated_as(&theirs);
+
+        // Beside the translator's own range, /64 by /64 as everywhere: one count.
+        for last in 1..=5 {
+            let wrong = way
+                .try_from(&app, &format!("64:ff9b:0:1::{last}"), &theirs.email, "a guess")
+                .await;
+            assert!(refusal(&wrong).contains(LOOKED_AT), "{way:?}: {}", refusal(&wrong));
+        }
+        let over = way.try_from(&app, "64:ff9b:0:1::6", &theirs.email, PASSWORD).await;
+        assert!(refusal(&over).contains(TOO_MANY), "{way:?}: {}", refusal(&over));
     }
-    let another = try_from(&app, "64:ff9b::198.51.100.9", &ada.email, PASSWORD).await;
-    another.assert_guest();
-    assert!(refusal(&another).contains(TOO_MANY), "{}", refusal(&another));
 
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! The admin's routes: signing in and out, the dashboard, and the middleware in front of them.
 
 use std::marker::PhantomData;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1112,6 +1112,23 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
+/// Who a request comes from, where tries and log lines are counted: an IPv4 address, or the /64 an
+/// IPv6 address is in, as [`Request::ip_network`] says and Laravel's own sign-in counts.
+///
+/// One range is told apart further than Laravel does. A server that has IPv6 only gets its IPv4
+/// visitors through a translator, every one of them in `64:ff9b::/96` (RFC 6052) and so in one /64.
+/// There the client is the IPv4 address in the last four bytes: with one count for them all, any
+/// visitor could keep everyone else from an account.
+pub(crate) fn client(request: &Request) -> String {
+    match request.ip() {
+        IpAddr::V6(address) if address.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] => {
+            let [.., a, b, c, d] = address.octets();
+            Ipv4Addr::new(a, b, c, d).to_string()
+        }
+        _ => request.ip_network(),
+    }
+}
+
 /// Takes one of the tries a client has at the password of the account that signs in by `login`,
 /// before the password is looked at. There is one count, for the sign-in page and for every place
 /// a signed-in person is asked for their password again: a session gives nobody more guesses at
@@ -1119,9 +1136,8 @@ fn public(address: IpAddr) -> bool {
 /// whether or not others arrive beside it, so a thousand sent together are five looked at.
 ///
 /// `login` is the account's address as it is stored: one account, one count. `client` is who
-/// tries, as [`Request::ip_network`] names it and as Laravel's own sign-in counts it: an IPv4
-/// address, or the /64 an IPv6 address is in. One line holds a whole /64, so a count of single
-/// addresses would hold nobody on IPv6. Nothing wider is taken for one client: a count that
+/// tries, as [`client`] names it: an IPv4 address, or the /64 an IPv6 address is in. One line holds
+/// a whole /64, so a count of single addresses would hold nobody on IPv6. Nothing wider is taken for one client: a count that
 /// people with nothing to do with each other share lets one of them use up the others' tries.
 ///
 /// `Ok` carries the count's name, for [`rate_limit::clear`] once the password was right. `Err`
@@ -1289,7 +1305,7 @@ pub async fn login<U: AdminUser>(
     let address = request.ip();
     // The lines about one try name the address it came from. What is counted is its network.
     let client = address.to_string();
-    let network = request.ip_network();
+    let network = self::client(&request);
     if !public(address) {
         static SAID: Once = Once::new();
         SAID.call_once(|| {

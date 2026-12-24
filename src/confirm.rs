@@ -236,7 +236,7 @@ pub async fn confirm<U: AdminUser>(
         laravel::abort!(404);
     }
     let (form, request) = form.into_parts();
-    match typed_password(&auth, &request.ip_network(), &form.password).await? {
+    match typed_password(&auth, &crate::http::client(&request), &form.password).await? {
         Typed::Right => {}
         Typed::Wrong => return Err(refused(WRONG)),
         Typed::TooMany => return Err(refused(TOO_MANY)),

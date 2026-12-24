@@ -367,6 +367,33 @@ async fn an_ipv6_network_has_one_count_wherever_a_password_is_asked_for(app: App
         .await
         .assert_redirect_to("/admin");
 
+    // Behind a translator a client is the IPv4 address it came from: what one visitor uses up at
+    // either place is not another's.
+    for _ in 1..=5 {
+        let wrong = at_the_confirmation("64:ff9b::203.0.113.90", "a guess").await;
+        assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }));
+        let wrong = on_the_profile("64:ff9b::203.0.113.92", "a guess").await;
+        assert_eq!(
+            errors(&wrong, "/admin/profile").await,
+            json!({ "current_password": WRONG })
+        );
+    }
+    let over = at_the_confirmation("203.0.113.90", PASSWORD).await;
+    assert_eq!(said(&app, &over).await, json!({ "password": TOO_MANY }));
+    let over = on_the_profile("203.0.113.92", PASSWORD).await;
+    assert_eq!(
+        errors(&over, "/admin/profile").await,
+        json!({ "current_password": TOO_MANY })
+    );
+    at_the_confirmation("64:ff9b::203.0.113.91", PASSWORD)
+        .await
+        .assert_redirect_to("/admin");
+    let wrong = on_the_profile("64:ff9b::203.0.113.93", "a guess").await;
+    assert_eq!(
+        errors(&wrong, "/admin/profile").await,
+        json!({ "current_password": WRONG })
+    );
+
     Ok(())
 }
 

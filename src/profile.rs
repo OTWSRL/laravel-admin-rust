@@ -170,11 +170,12 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             let needed = Invalid::field(CURRENT, "Type your current password to set a new one.");
             return Ok(form::refuse(path, &needed).into_response());
         }
-        let refusal = match confirm::typed_password(&auth, &request.ip_network(), &Password::from(current)).await? {
-            Typed::Right => None,
-            Typed::Wrong => Some(confirm::WRONG),
-            Typed::TooMany => Some(TOO_MANY),
-        };
+        let refusal =
+            match confirm::typed_password(&auth, &crate::http::client(&request), &Password::from(current)).await? {
+                Typed::Right => None,
+                Typed::Wrong => Some(confirm::WRONG),
+                Typed::TooMany => Some(TOO_MANY),
+            };
         if let Some(refusal) = refusal {
             return Ok(form::refuse(path, &Invalid::field(CURRENT, refusal)).into_response());
         }
