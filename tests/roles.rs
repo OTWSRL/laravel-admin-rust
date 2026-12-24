@@ -1052,21 +1052,31 @@ async fn the_built_in_roles_keep_their_names_and_the_administrator_keeps_everyth
     Ok(())
 }
 
-/// A host whose first account passes every check through Spatie's `before` callback, as an
-/// application's super-user does, and whose second account is refused everything.
-/// The ids of the user the callback passes everywhere and of the one it refuses everywhere.
-/// The test fills them in once it has the accounts: on a database server ids keep counting
-/// from one test to the next, so they can't be written down ahead.
-static SUPER_USER: std::sync::Mutex<(String, Vec<String>)> = std::sync::Mutex::new((String::new(), Vec::new()));
+/// The user the application's own rule passes everywhere, and those it refuses everywhere. The
+/// test names them once it has the accounts: on a database server ids keep counting from one
+/// test to the next, so they can't be written down ahead. Each test's application holds its
+/// own, because the tests run side by side.
+#[derive(Default)]
+struct SuperUser(std::sync::Mutex<(String, Vec<String>)>);
 
+/// Tells the test's application whom its rule passes everywhere and whom it refuses everywhere.
+async fn the_rule_passes(passes: &Account, refused: Vec<String>) -> laravel::Result<()> {
+    *laravel::resolve::<SuperUser>().await?.0.lock().unwrap() = (passes.id.to_string(), refused);
+
+    Ok(())
+}
+
+/// A host whose own rule, through Spatie's `before` callback, passes one account in every check,
+/// as an application's super-user does, and refuses others everything.
 fn with_a_super_user() -> Application {
     bare()
         .with_services(|app| {
+            app.singleton(|_| async { Ok(SuperUser::default()) });
             app.singleton(|app| async move {
                 let config = app.config().section::<PermissionConfig>().clone();
 
                 Ok(PermissionRegistrar::new(config)?.before(|subject| async move {
-                    let (passes, refused) = SUPER_USER.lock().unwrap().clone();
+                    let (passes, refused) = laravel::resolve::<SuperUser>().await?.0.lock().unwrap().clone();
                     Ok(if subject.id == passes {
                         Some(true)
                     } else if refused.contains(&subject.id) {
@@ -1084,7 +1094,7 @@ fn with_a_super_user() -> Application {
 async fn spaties_before_callback_decides_in_the_admin_as_it_does_elsewhere(app: Application) -> laravel::Result<()> {
     let passes = account("Root", false).await?;
     let refused = account("Banned", true).await?;
-    *SUPER_USER.lock().unwrap() = (passes.id.to_string(), vec![refused.id.to_string()]);
+    the_rule_passes(&passes, vec![refused.id.to_string()]).await?;
     let ada = account("Ada", true).await?;
 
     // The super-user holds no role and no permission, and passes everywhere.
@@ -1193,7 +1203,7 @@ impl Resource for Reports {
 #[laravel::test(app = with_a_super_user)]
 async fn a_list_of_the_applications_own_keeps_whoever_the_application_lets_in(app: Application) -> laravel::Result<()> {
     let root = account("Root", false).await?;
-    *SUPER_USER.lock().unwrap() = (root.id.to_string(), Vec::new());
+    the_rule_passes(&root, Vec::new()).await?;
     let plain = account("Plain", false).await?;
     role_with("clerk", &["access_admin", "list_accounts", "delete_accounts"]).await?;
     account_as("Cleo", "clerk").await?;
@@ -1243,7 +1253,7 @@ async fn the_administrator_who_remains_may_be_the_last_one_asked(app: Applicatio
     for number in 0..26 {
         refused.push(account(&format!("Banned{number}"), true).await?.id.to_string());
     }
-    *SUPER_USER.lock().unwrap() = (passes.id.to_string(), refused);
+    the_rule_passes(&passes, refused).await?;
     let last = account("Last", true).await?;
     let ada = account("Ada", true).await?;
     let root = enter(&app, "Root").await;
@@ -1339,7 +1349,7 @@ async fn the_last_one_who_can_manage_cannot_undo_themselves(app: Application) ->
 #[laravel::test(app = with_a_super_user)]
 async fn a_super_user_manages_alone(app: Application) -> laravel::Result<()> {
     let root = account("Root", false).await?;
-    *SUPER_USER.lock().unwrap() = (root.id.to_string(), Vec::new());
+    the_rule_passes(&root, Vec::new()).await?;
     let eve = account_as("Eve", EDITOR).await?;
     let gone = account_as("Gone", EDITOR).await?;
     let session = enter(&app, "Root").await;
