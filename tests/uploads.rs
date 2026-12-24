@@ -411,6 +411,20 @@ fn create_on_database_sessions() -> Application {
     host(handed).with_env("SESSION_DRIVER", "database").create()
 }
 
+/// The same application with the README's lines for a body anyone may send: 64 kB everywhere,
+/// said in front of everything the framework does itself.
+fn create_with_a_limit_on_every_body() -> Application {
+    temporary();
+    let handed = Handed::default();
+    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
+
+    host(handed)
+        .with_middleware(|middleware, _| {
+            middleware.prepend(laravel::http::middleware::LimitBody::bytes(64 * 1024));
+        })
+        .create()
+}
+
 /// Where the application on file sessions keeps them.
 fn session_files() -> PathBuf {
     temporary().join("sessions")
@@ -796,6 +810,51 @@ async fn the_tests_own_count_sees_a_form_that_is_read(app: Application) -> larav
     assert!(bytes > 2_000_000, "{bytes} bytes of it were there");
     assert_eq!(handed().names(), ["films/a.bin"]);
     assert_eq!(on_disk(), (0, 0), "the file is gone with its request");
+
+    Ok(())
+}
+
+/// A plain form with no file in it, of a megabyte, from anyone, to any address: how much of it
+/// was pulled.
+async fn pulled_of_a_plain_form(app: &Application, path: &str) -> usize {
+    let wire = Wire::post(path, form(1_000_000))
+        .without("content-type")
+        .header("content-type", "application/x-www-form-urlencoded");
+
+    send(app, wire).await.pulled
+}
+
+/// The framework looks into a plain form for the method it names before it has chosen a route,
+/// and reads all of it for that, up to its limit on a body (2 MB): at every address, the admin's
+/// and everyone else's, before anything of the admin's runs. When this test fails, a release of
+/// the framework has stopped, and the README's lines for it can go.
+#[laravel::test(app = create)]
+async fn a_plain_form_is_read_by_the_framework_before_a_route_is_chosen(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    for path in ["/nobodys-address", "/admin/login"] {
+        assert!(pulled_of_a_plain_form(&app, path).await >= 1_000_000, "{path}");
+    }
+
+    Ok(())
+}
+
+/// An application that names a limit of its own in front of the framework's look has none of
+/// such a form read, at any address.
+#[laravel::test(app = create_with_a_limit_on_every_body)]
+async fn an_application_that_limits_every_body_has_no_long_form_read_before_a_route_is_chosen(
+    app: Application,
+) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    for path in [
+        "/nobodys-address",
+        "/admin/login",
+        "/admin/films/upload",
+        "/admin/films",
+    ] {
+        assert_eq!(pulled_of_a_plain_form(&app, path).await, 0, "{path}");
+    }
 
     Ok(())
 }

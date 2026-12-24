@@ -642,6 +642,28 @@ which stands in front of the check that a change comes from this site: such a re
 body is refused, and its changes are taken up to 64 kB and answered `413` beyond. Send long changes with a
 session, or keep such a client's changes short.
 
+**A plain form is read before the admin is asked.** The framework looks into every `POST` of a plain form
+(`application/x-www-form-urlencoded`) for a `_method` field before it has chosen a route, and reads the whole form
+for that when it states a length within the limit on a body, 2 MB unless set: from anyone, at every address of the
+application, the admin's and those nobody serves. Nothing of the admin's runs before it, so no refusal above stands
+in front of it. Measured on the example site: 100 such forms of 2 MB, held open, took a copy from 42 to 307 MB. An
+application closes it with a limit of its own in front of everything, and gives the admin back what its long
+texts need:
+
+```rust
+Application::configure()
+    .with_middleware(|middleware, _| {
+        // The most anyone may send to an address that says nothing else.
+        middleware.prepend(LimitBody::bytes(64 * 1024));
+    })
+    .with_providers(|providers| {
+        providers.add(otwdesign_admin::service_provider::<User>().middleware(LimitBody::megabytes(2)));
+    })
+```
+
+With these lines the same 100 forms took 1 MB, and a person who is signed in saves a text of 1.5 MB as before. A
+page of the application's own that takes a longer body names a `LimitBody` on its route.
+
 **Forms with files.** The framework writes the files of a form to the application's temporary folder while the
 form is read, and the check that a change comes from this site reads a form to look for its token: before the
 admin knows who is asking, and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it,

@@ -1,4 +1,5 @@
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::middleware::LimitBody;
 use laravel::{Application, model};
 use otwdesign_admin::RegistersAdmin;
 
@@ -17,7 +18,14 @@ pub fn configure() -> ApplicationBuilder {
             auth.session::<model::Users<Account>>();
         })
         .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>());
+            // Long texts are saved in the admin: what the limit below takes from everyone is given
+            // back to its forms, which take a long body only from someone signed in.
+            providers.add(otwdesign_admin::service_provider::<Account>().middleware(LimitBody::megabytes(2)));
+        })
+        .with_middleware(|middleware, _| {
+            // The framework reads a plain form for the method it names before it has chosen a
+            // route, up to its limit on a body: the most anyone may send, then.
+            middleware.prepend(LimitBody::bytes(64 * 1024));
         })
         .with_services(|app| {
             app.admin().capability("list_accounts", "See accounts");
