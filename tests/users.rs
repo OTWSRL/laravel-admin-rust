@@ -1055,12 +1055,20 @@ async fn another_spelling_of_ones_own_key_is_not_a_way_around_ones_own_account(
 ) -> laravel::Result<()> {
     people().await?;
     let session = sign_in(&app, "ada@example.test").await;
+    // A database server counts on from one test to the next: hers is any number.
     let ada = by_name("Ada").await?;
-    assert_eq!(ada.id, 1);
+    let id = ada.id;
 
     // The role field is kept from a person's own screen. A spelling that the screen wouldn't
     // know for their own names nobody at all.
-    for spelled in ["%201", "+1", "01", "1%20", "1%0a", "1.0"] {
+    for spelled in [
+        format!("%20{id}"),
+        format!("+{id}"),
+        format!("0{id}"),
+        format!("{id}%20"),
+        format!("{id}%0a"),
+        format!("{id}.0"),
+    ] {
         let path = format!("/admin/users/{spelled}/edit");
         app.get(&path).with_cookies_from(&session).await.assert_not_found();
         app.put(&path)
@@ -1080,11 +1088,11 @@ async fn another_spelling_of_ones_own_key_is_not_a_way_around_ones_own_account(
         .post("/admin/users/bulk")
         .with_cookies_from(&session)
         .form([
-            ("action", "delete"),
-            ("ids[]", " 1"),
-            ("ids[]", "+1"),
-            ("ids[]", "01"),
-            ("ids[]", "1.0"),
+            ("action", "delete".to_owned()),
+            ("ids[]", format!(" {id}")),
+            ("ids[]", format!("+{id}")),
+            ("ids[]", format!("0{id}")),
+            ("ids[]", format!("{id}.0")),
         ])
         .await;
     deleted.assert_redirect_to("/admin/users");
