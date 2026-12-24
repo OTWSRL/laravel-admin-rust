@@ -236,7 +236,9 @@ impl Resource for Papers {
         if values["title"] == "Echo" {
             return Ok(Err(Invalid::form(format!(
                 "cover={} kept={}",
-                values["cover"], values["kept"]
+                values["cover"],
+                // A disabled field has no entry: whatever was sent for it is not handed on.
+                values.get("kept").map_or("", String::as_str)
             ))));
         }
 
@@ -689,7 +691,9 @@ async fn a_form_with_a_file_proves_where_it_comes_from_before_anything_of_it_is_
 async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Application) -> laravel::Result<()> {
     people().await?;
     let kays = enter(&app, "Kay").await;
-    let file = || Sent::from_data(vec![b'a'; 70_000], "elsewhere-big.txt");
+    // Under the 64 kB the forms of a few fields state as their limit: a longer one is the
+    // framework's to refuse there, by its length, in front of the admin (`413`, below).
+    let file = || Sent::from_data(vec![b'a'; 50_000], "elsewhere-big.txt");
 
     // From a stranger, with and without the browser's word that the form comes from this site.
     for path in ["/admin/login", "/admin/logout", "/admin/files/bulk", "/admin/nowhere"] {
@@ -714,6 +718,20 @@ async fn no_address_but_an_uploads_takes_a_form_with_a_file_in_it(app: Applicati
         let request = if method == "PUT" { app.put(path) } else { app.post(path) };
         let refused = request.with_cookies_from(&kays).attach("file", file()).await;
         assert_eq!(refused.status(), 415, "{method} {path}: {}", refused.text());
+    }
+    // A longer one is refused by its length at the forms of a few fields, and by its kind at the
+    // others: nothing of either is read.
+    for (path, status) in [
+        ("/admin/login", 413),
+        ("/admin/files/bulk", 415),
+        ("/admin/papers", 415),
+    ] {
+        let longer = app
+            .post(path)
+            .with_cookies_from(&kays)
+            .attach("file", Sent::from_data(vec![b'a'; 100_000], "longer.txt"))
+            .await;
+        assert_eq!(longer.status(), status, "{path}: {}", longer.text());
     }
     // However small the file: the refusal is of the kind of form, since it is made before any
     // of the form is read. A form sent without files, as a plain form is, goes through.

@@ -2,8 +2,9 @@
 //!
 //! The framework writes the files of such a form to the temporary folder as they arrive, when
 //! the forgery check reads the form to look for its token: before the admin knows who is asking,
-//! and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it. These
-//! tests point the framework's temporary files at a folder of their own and watch what is
+//! and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it, and none
+//! is taken but at an address that was made for one: anywhere else such a form is refused from
+//! its headers, with nothing of it written. These tests point the framework's temporary files at a folder of their own and watch what is
 //! written there while a request is answered.
 #![cfg(unix)]
 
@@ -17,15 +18,11 @@ use std::thread::JoinHandle;
 use common::*;
 use laravel::http::client::Attachment;
 use laravel::http::middleware::LimitUploads;
-use laravel::http::{Middleware, Next, Response};
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::RegistersAdmin;
 use percent_encoding::percent_decode_str;
-
-/// What a form's text needs, and the most the admin takes of a form with a file in it.
-const FORM: u64 = 64 * 1024;
 
 /// One megabyte.
 const MEGABYTE: usize = 1024 * 1024;
@@ -126,20 +123,9 @@ async fn imported(mut request: Request) -> laravel::Result<&'static str> {
     Ok("Imported.")
 }
 
-/// The README's few lines for such a page: its capability is asked in front of the form.
-struct MayImport;
-
-impl Middleware for MayImport {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        otwdesign_admin::authorize(&request, "delete_accounts").await?;
-
-        Ok(next.run(request).await)
-    }
-}
-
 /// The usual host, with pages of its own under the admin that a form is sent to: one that says
-/// nothing of files, one whose route says how large a form with files it takes, and two that
-/// take a file from whoever holds a capability, the second asking for it in front of the form.
+/// nothing of files, one whose route only names a limit, which was not made to take files, and
+/// two that were: for whoever may enter the admin, and for whoever holds a capability.
 fn with_pages_of_its_own() -> Application {
     folder();
 
@@ -147,16 +133,11 @@ fn with_pages_of_its_own() -> Application {
         .with_services(|app| {
             app.admin().routes(|route| {
                 route.post("/reports", taken);
+                otwdesign_admin::takes_files(route.post("/reports/import", taken), 3, "access_admin");
                 route
-                    .post("/reports/import", taken)
+                    .post("/reports/bare", imported)
                     .middleware(LimitUploads::bytes(3 * MEGABYTE));
-                route
-                    .post("/reports/late", imported)
-                    .middleware(LimitUploads::bytes(3 * MEGABYTE));
-                route
-                    .post("/reports/sales", imported)
-                    .middleware(LimitUploads::bytes(3 * MEGABYTE))
-                    .middleware(MayImport);
+                otwdesign_admin::takes_files(route.post("/reports/sales", imported), 3, "delete_accounts");
             });
         })
         .create()
@@ -184,9 +165,9 @@ async fn send(
     (answer, watch.most())
 }
 
-/// Every address a form can be sent to under the admin's path, but a page whose own route says
-/// how large.
-const DOORS: [(&str, &str); 9] = [
+/// Every address a form can be sent to under the admin's path, but a page that was made to take
+/// files.
+const DOORS: [(&str, &str); 10] = [
     ("POST", "/admin/login"),
     ("POST", "/admin/logout"),
     ("POST", "/admin/confirm"),
@@ -195,12 +176,14 @@ const DOORS: [(&str, &str); 9] = [
     ("POST", "/admin/accounts/bulk"),
     ("PUT", "/admin/accounts/1/edit"),
     ("POST", "/admin/reports"),
+    ("POST", "/admin/reports/bare"),
     ("POST", "/admin/nowhere"),
 ];
 
-/// No address under the admin's path takes more of a form with files than a form's text
-/// needs, whoever sends it: megabytes are refused, and no more than that little of them is
-/// ever in the temporary folder. A stranger could otherwise have the site store files by
+/// No address under the admin's path takes anything of a form with files unless it was made to,
+/// whoever sends it: the form is refused from its headers, and nothing of it is ever in the
+/// temporary folder. (The framework answers first where the length a form states is over the
+/// limits of its route: `413`, with nothing read either.) A stranger could otherwise have the site store files by
 /// sending them to the sign-in address, and so could anyone signed in to the application.
 #[laravel::test(app = with_pages_of_its_own)]
 async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) -> laravel::Result<()> {
@@ -230,26 +213,27 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
             None => None,
         };
         for (method, path) in DOORS {
-            // Two megabytes are inside the framework's own limit for a body, so nothing but a
-            // limit on forms with files refuses them by their size.
-            let (answer, most) = send(&app, method, path, session.as_ref(), 2 * MEGABYTE).await;
-            assert_eq!(answer.status().as_u16(), 413, "{who}, {method} {path}");
-            assert!(most <= FORM, "{who}, {method} {path}: {most} bytes were written");
-            // Twelve are over both: refused by the length they state.
+            // A megabyte is inside the framework's own limit for a body. The forms of a few
+            // fields and a list's bulk action state a smaller one of their own.
+            let small = ["/login", "/logout", "/confirm", "/profile", "/bulk"]
+                .iter()
+                .any(|form| path.ends_with(form));
+            let (answer, most) = send(&app, method, path, session.as_ref(), MEGABYTE).await;
+            let status = if small { 413 } else { 415 };
+            assert_eq!(answer.status().as_u16(), status, "{who}, {method} {path}");
+            assert_eq!(most, 0, "{who}, {method} {path}: {most} bytes were written");
+            // Twelve are over every limit there is: refused by the length they state.
             let (answer, most) = send(&app, method, path, session.as_ref(), 12 * MEGABYTE).await;
             assert_eq!(answer.status().as_u16(), 413, "{who}, {method} {path}");
-            assert!(most <= FORM, "{who}, {method} {path}: {most} bytes were written");
+            assert_eq!(most, 0, "{who}, {method} {path}: {most} bytes were written");
+            // A small one is under every limit, and refused by what it is.
+            let (answer, most) = send(&app, method, path, session.as_ref(), 20_000).await;
+            assert_eq!(answer.status().as_u16(), 415, "{who}, {method} {path}");
+            assert_eq!(most, 0, "{who}, {method} {path}: {most} bytes were written");
         }
         // An address under the path that nothing serves reads nothing of what was sent there.
-        let (answer, most) = send(
-            &app,
-            "POST",
-            "/admin/no-such/address/here",
-            session.as_ref(),
-            2 * MEGABYTE,
-        )
-        .await;
-        assert_eq!(answer.status().as_u16(), 413, "{who}");
+        let (answer, most) = send(&app, "POST", "/admin/no-such/address/here", session.as_ref(), MEGABYTE).await;
+        assert_eq!(answer.status().as_u16(), 404, "{who}");
         assert_eq!(most, 0, "{who}: a form sent to no address was written");
         // Nor does it matter where a guest's form says it comes from: the forgery check is what
         // reads a form to look for its token.
@@ -264,10 +248,7 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
                     .await;
                 let most = watch.most();
                 assert_eq!(answer.status().as_u16(), 413, "from another site, {method} {path}");
-                assert!(
-                    most <= FORM,
-                    "from another site, {method} {path}: {most} bytes were written"
-                );
+                assert_eq!(most, 0, "from another site, {method} {path}: {most} bytes were written");
             }
         }
         // The same for a form that doesn't say how long it is.
@@ -282,24 +263,24 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
         let watch = Watch::start();
         let answer = asked.await;
         let most = watch.most();
-        assert_eq!(answer.status().as_u16(), 413, "{who}, a form of no stated length");
-        assert!(
-            most <= FORM,
-            "{who}, a form of no stated length: {most} bytes were written"
-        );
+        assert_eq!(answer.status().as_u16(), 415, "{who}, a form of no stated length");
+        assert_eq!(most, 0, "{who}, a form of no stated length: {most} bytes were written");
     }
     // The page with a limit of its own is held to that one, and no stranger gets a file onto
     // it: a guest's long form is refused before it is read.
     let (answer, most) = send(&app, "POST", "/admin/reports/import", Some(&ada), 4 * MEGABYTE).await;
     assert_eq!(answer.status().as_u16(), 413);
-    assert!(most <= 3 * MEGABYTE as u64, "{most} bytes were written");
+    assert_eq!(
+        most, 0,
+        "{most} bytes of a form that states too great a length were written"
+    );
     let watch = Watch::start();
     let answer = app
         .post("/admin/reports/import")
         .header("sec-fetch-site", "cross-site")
         .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"))
         .await;
-    assert_eq!(answer.status().as_u16(), 413);
+    assert_eq!(answer.status().as_u16(), 403);
     assert_eq!(watch.most(), 0, "a guest's long form was written");
     // Whatever was written while a request was answered is gone once it is.
     assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
@@ -309,10 +290,10 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
     Ok(())
 }
 
-/// A route's own limit says how much of a form with files is taken from anyone who may enter
-/// the admin, whatever the page then asks of them: the files are written while the form is
-/// read, and a page reads its form before its own first line runs. A page for some people asks
-/// for its capability in front of the form, in a middleware on its route, as the README shows.
+/// A page that was made to take files asks who is sending one before anything of it is read:
+/// `takes_files` puts the capability in front of the form. A route that only names a limit was
+/// not made to, and takes none from anyone: its handler would be asked after the files were
+/// written.
 #[laravel::test(app = with_pages_of_its_own)]
 async fn a_page_that_takes_a_file_asks_who_is_sending_it_before_the_form_is_read(
     app: Application,
@@ -322,36 +303,27 @@ async fn a_page_that_takes_a_file_asks_who_is_sending_it_before_the_form_is_read
     account_as("Sue", "subscriber").await?;
     let (ada, sue) = (enter(&app, "Ada").await, enter(&app, "Sue").await);
 
-    // Asked by the handler alone, the capability comes after the form: Sue is refused, and her
-    // two megabytes were in the temporary folder first.
     at_the_page();
-    let (answer, _) = send(&app, "POST", "/admin/reports/late", Some(&sue), 2 * MEGABYTE).await;
-    answer.assert_forbidden();
-    let there = at_the_page();
-    assert!(
-        there >= 2 * MEGABYTE as u64,
-        "{there} bytes were written before the page asked"
-    );
+    for session in [&ada, &sue] {
+        let (answer, most) = send(&app, "POST", "/admin/reports/bare", Some(session), MEGABYTE).await;
+        assert_eq!(answer.status().as_u16(), 415);
+        assert_eq!(most, 0, "a form at a page that only names a limit was written");
+    }
     // Asked in front of the form, nothing of hers is written, and the page is never called.
     let (answer, most) = send(&app, "POST", "/admin/reports/sales", Some(&sue), 2 * MEGABYTE).await;
     answer.assert_forbidden();
     assert_eq!(most, 0, "a form from someone the page isn't for was written");
     assert_eq!(at_the_page(), 0, "the page was called for someone it isn't for");
-    // Ada holds the capability: her file is taken, at both.
-    for path in ["/admin/reports/late", "/admin/reports/sales"] {
-        let (answer, _) = send(&app, "POST", path, Some(&ada), 2 * MEGABYTE).await;
-        answer.assert_ok();
-        assert_eq!(answer.text(), "Imported.");
-        let there = at_the_page();
-        assert!(there >= 2 * MEGABYTE as u64, "{path}: the page found {there} bytes");
-    }
+    // Ada holds the capability: her file is taken.
+    let (answer, _) = send(&app, "POST", "/admin/reports/sales", Some(&ada), 2 * MEGABYTE).await;
+    answer.assert_ok();
+    assert_eq!(answer.text(), "Imported.");
+    let there = at_the_page();
+    assert!(there >= 2 * MEGABYTE as u64, "the page found {there} bytes");
     // A guest's is refused unread at both, as everywhere under the admin.
-    for path in ["/admin/reports/late", "/admin/reports/sales"] {
-        let (answer, most) = send(&app, "POST", path, None, 2 * MEGABYTE).await;
-        assert!(
-            answer.status().is_client_error() || answer.status().is_redirection(),
-            "{path}"
-        );
+    for (path, status) in [("/admin/reports/bare", 415), ("/admin/reports/sales", 302)] {
+        let (answer, most) = send(&app, "POST", path, None, MEGABYTE).await;
+        assert_eq!(answer.status().as_u16(), status, "{path}");
         assert_eq!(most, 0, "{path}: a guest's form was written");
     }
     assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
@@ -410,43 +382,30 @@ fn tokens(session: &TestResponse) -> (String, String) {
     (token, as_set)
 }
 
-/// The README's page asks its capability in front of the form, and that is in front of the
-/// form only where the check that a change comes from this site needs nothing of the form's
-/// body: the browser's own word (`Sec-Fetch-Site: same-origin`, which a page of this site
-/// sends), or the token in a header. A request with neither has its form read by that check,
-/// to look for a `_token` field after the file, before any middleware of the route is asked:
-/// from someone signed in, up to the route's limit is written and removed again, and the
-/// answer is that check's `403`.
+/// A form with files proves where it comes from in a header, or nothing of it is read: the
+/// browser's own word (`Sec-Fetch-Site: same-origin`, which a page of this site sends), or the
+/// session's token in a header. One that has its token in a field alone would have to be read
+/// for it, files and all, before anyone asked who sent it: it is refused, wherever in the form
+/// the field stands and whoever sends it.
 #[laravel::test(app = with_pages_of_its_own)]
-async fn a_form_whose_token_has_to_be_looked_for_is_read_before_the_page_is_asked(
-    app: Application,
-) -> laravel::Result<()> {
+async fn a_form_with_files_whose_token_is_in_no_header_is_refused_unread(app: Application) -> laravel::Result<()> {
     let _alone = ONE_AT_A_TIME.lock().await;
     account("Ada", true).await?;
     account_as("Sue", "subscriber").await?;
     let (ada, sue) = (enter(&app, "Ada").await, enter(&app, "Sue").await);
-    let (token, as_set) = tokens(&sue);
     let form = |session: &TestResponse| {
         app.post("/admin/reports/sales")
             .with_cookies_from(session)
             .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"))
+            .header("sec-fetch-site", "cross-site")
     };
-    let elsewhere = "cross-site";
+    let (token, as_set) = tokens(&ada);
 
-    // The control, with the folder open: each of the three ways is taken from a request that
-    // doesn't say it comes from this site, and the page is reached. So where Sue is refused
-    // below, it is the page's own question that refused her.
-    let (hers, hers_as_set) = tokens(&ada);
+    // The control, with the folder open: with the token in either header it is taken, though the
+    // request says it comes from another site.
     for sent in [
-        form(&ada)
-            .header("sec-fetch-site", elsewhere)
-            .header("x-csrf-token", &hers),
-        form(&ada)
-            .header("sec-fetch-site", elsewhere)
-            .header("x-xsrf-token", &hers_as_set),
-        form(&ada)
-            .header("sec-fetch-site", elsewhere)
-            .form([("_token", hers.as_str())]),
+        form(&ada).header("x-csrf-token", &token),
+        form(&ada).header("x-xsrf-token", &as_set),
     ] {
         let answer = sent.await;
         answer.assert_ok();
@@ -459,66 +418,56 @@ async fn a_form_whose_token_has_to_be_looked_for_is_read_before_the_page_is_aske
             return Ok(());
         };
         // The control: with the folder shut, a file that is written is an error of the server's.
-        let taken = form(&ada).await;
+        let taken = form(&ada).header("x-csrf-token", &token).await;
         assert!(taken.status().is_server_error(), "{}", taken.status());
-        // From this site's own page, and with the token in a header: Sue is refused by the page's
-        // own question, and nothing was written, or the answer would be the server's error.
-        form(&sue).await.assert_forbidden();
-        form(&sue)
-            .header("sec-fetch-site", elsewhere)
-            .header("x-csrf-token", &token)
-            .await
-            .assert_forbidden();
-        form(&sue)
-            .header("sec-fetch-site", elsewhere)
-            .header("x-xsrf-token", &as_set)
-            .await
-            .assert_forbidden();
-        // And a plain form whose `_token` field stands in front of its file.
-        form(&sue)
-            .header("sec-fetch-site", elsewhere)
-            .form([("_token", token.as_str())])
-            .await
-            .assert_forbidden();
-        // With neither, the form is read to look for its token, before the page's question.
-        let read = form(&sue).header("sec-fetch-site", elsewhere).await;
-        assert!(
-            read.status().is_server_error(),
-            "the form was read before anyone asked who sent it: {}",
-            read.status()
-        );
+        // With no token, and with it in a field in front of the file: refused, and nothing was
+        // written, or the answer would be the server's error. Ada holds the page's capability.
+        let (hers, _) = tokens(&sue);
+        for (session, token) in [(&ada, &token), (&sue, &hers)] {
+            form(session).await.assert_forbidden();
+            form(session)
+                .form([("_token", token.as_str())])
+                .await
+                .assert_forbidden();
+        }
+        // With the token in a header, someone the page isn't for is refused by the page's own
+        // question, before the form is read too.
+        let (hers, as_set) = tokens(&sue);
+        form(&sue).header("x-csrf-token", &hers).await.assert_forbidden();
+        form(&sue).header("x-xsrf-token", &as_set).await.assert_forbidden();
     }
-    // The same request with the folder open: read, refused by the check, and gone.
-    form(&sue).header("sec-fetch-site", elsewhere).await.assert_forbidden();
-    assert_eq!(at_the_page(), 0, "the page itself was never called for her");
+    assert_eq!(at_the_page(), 0, "the page itself was never called");
     assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
 
     Ok(())
 }
 
-/// A form's own text still goes through when it is sent as a form with files is, and a small
-/// file beside it is passed over: it is in the folder while the request is answered, a form's
-/// worth of it at most, and gone afterwards.
+/// Nor does a small file beside a form's text pass: the refusal is of the kind of form, so
+/// signing in with such a form signs nobody in and writes nothing. The same text sent as a form
+/// without files goes through.
 #[laravel::test(app = with_pages_of_its_own)]
-async fn a_small_file_beside_a_forms_text_is_passed_over_and_gone_afterwards(app: Application) -> laravel::Result<()> {
+async fn a_small_file_beside_a_forms_text_is_refused_with_it(app: Application) -> laravel::Result<()> {
     let _alone = ONE_AT_A_TIME.lock().await;
     let ada = account("Ada", true).await?;
-    let small = || Attachment::from_data(vec![b'a'; 20_000], "small.txt");
+    let typed = [("email", ada.email.as_str()), ("password", PASSWORD)];
 
     let watch = Watch::start();
-    let session = app
+    let refused = app
         .post("/admin/login")
-        .attach("file", small())
-        .form([("email", ada.email.as_str()), ("password", PASSWORD)])
+        .attach("file", Attachment::from_data(vec![b'a'; 20_000], "small.txt"))
+        .form(typed)
         .await;
-    let most = watch.most();
-    session.assert_redirect_to("/admin").assert_authenticated_as(&ada);
-    assert!(most <= FORM, "{most} bytes were written");
-    assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
-    // A guest's small form is answered as a guest's form is, and leaves nothing.
-    let (answer, most) = send(&app, "POST", "/admin/accounts", None, 20_000).await;
-    answer.assert_redirect_to("/admin/login");
-    assert!(most <= FORM, "{most} bytes were written");
+    assert_eq!(refused.status().as_u16(), 415);
+    assert!(
+        refused.headers().get("set-cookie").is_none(),
+        "a session was begun for it"
+    );
+    assert_eq!(watch.most(), 0, "a file beside a sign-in was written");
+    app.post("/admin/login")
+        .form(typed)
+        .await
+        .assert_redirect_to("/admin")
+        .assert_authenticated_as(&ada);
     assert_eq!(in_the_folder(), (0, 0), "nothing of a form stays behind");
 
     Ok(())

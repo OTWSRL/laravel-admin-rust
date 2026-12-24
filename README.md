@@ -247,7 +247,7 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 391 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+The admin's script is 394 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
 them as they are, so compress responses in the application or in front of it. Gzipped they are 120 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
@@ -264,13 +264,14 @@ A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name t
 The layer compresses the admin's files and pages alike, on each request that isn't answered from the browser's
 cache.
 
-## Upgrading from 0.1.0
+## Upgrading from 0.1
 
-What changes for an application that ran 0.1.0. Everything else works as it did.
+What changes for an application that ran 0.1.0. Everything else works as it did. One that runs 0.1.1 has done all of
+this but one thing: a page of its own that takes a file is made with `takes_files` now (the third point).
 
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
-- **A page of the application's own under the admin that takes a file names a limit on its route.** `.middleware(LimitUploads::megabytes(5))` on the route, or it answers `413` to a form with files of more than 64 kB. 0.1.0 took 16 MB at every address under the admin's path, from anyone.
+- **A page of the application's own under the admin that takes a file is made with `takes_files`.** `otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports")` names the largest form in megabytes and the capability that is asked before the form is read (see "Adding to the menu"). Everywhere else under the admin's path a form with a file in it is answered `415` from its headers. 0.1.1 took one at a route that named a limit (`LimitUploads`), and up to 64 kB of one anywhere; 0.1.0 took 16 MB at every address, from anyone. A route that only names a limit takes none now.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing. It makes nobody under an address the users table already reads as someone's: in other capitals, padded by a `char` or `binary` column, or told apart only by what the column's own comparison ignores (a space after it, an accent).
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
@@ -644,13 +645,14 @@ session, or keep such a client's changes short.
 **Forms with files.** The framework writes the files of a form to the application's temporary folder while the
 form is read, and the check that a change comes from this site reads a form to look for its token: before the
 admin knows who is asking, and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it,
-so no address under the admin's path takes more than 64 kB of such a form, whoever sends it: the answer is `413`,
-at once when the length the form states is also over the limit on a body, and otherwise once 64 kB of it have
-been read. What was written of a form is removed when its request ends. Up to 0.1.0 the admin set no such limit,
-and a stranger could have the site write up to 16 MB for each request sent to the sign-in address, or to any
-other address of the admin. A page of the application's own under the admin that takes a file now has to say how
-large on its route (see "Adding to the menu"): one that says nothing answers `413` to a form with files of more
-than 64 kB, where 0.1.0 took 16 MB.
+so no address under the admin's path takes such a form unless it was made for files, whoever sends it: the answer
+is `415`, from the form's headers, with nothing of it read or written. (Where the length a form states is over the
+limits of its route, the framework answers first, with `413` and nothing read either.) An address made for files, a
+resource's upload address or a page made with `takes_files`, reads one only for a signed-in person who holds its
+capability, once a header has proved where the form comes from, and no further than its own limit: see "Files".
+Behind that refusal every other route still names 64 kB as the most the framework reads of a form with files, the
+limit 0.1.1 answered with. Up to 0.1.0 there was none of this, and a stranger could have the site write up to 16 MB
+for each request sent to the sign-in address, or to any other address of the admin.
 
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
