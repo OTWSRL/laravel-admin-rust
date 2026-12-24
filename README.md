@@ -889,6 +889,12 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   every answer was the `429`; for files of 1 MB and 3 MB, 2 of 23 answers in Chromium, 3 of 19 in Firefox and 3
   of 26 in Safari's engine were the proxy's `502`. Six of those eight ended the line that way, and two, in
   Safari's engine, came while the file was still on its way and were tried again.
+  Whether a file is still being sent is the browser's word, and a browser says a file is sent once the machine
+  has taken its last byte, which for a small file is before any answer can come. Measured on one Mac, with a
+  far side that had stopped reading: a file of 3 MB was taken in whole one time in ten, and one of 4 MB never.
+  So a refusal that reaches the page with no status of the application's, as a lost connection or a proxy's
+  `502`, is tried again for a file large enough to be still on its way, and ends with the word to look for a
+  smaller one. A refusal that reaches the page with its own status is not touched by this.
   The page does not send a file again once the whole file had been sent and what came back was a lost
   connection or a proxy's `502`, nor when the answer is `503` or `504`. Such a file may have been taken: the
   answer to a file that was stored can be lost on the way, `502` is also what a proxy says for a copy that took
