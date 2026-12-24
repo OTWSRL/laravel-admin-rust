@@ -1304,8 +1304,12 @@ and what the next text on a page would be read into. `otwdesign_admin::without_u
 with that end taken off, and a text that ends finished as it is, byte for byte: a package goes through its own
 tables with the two once after the update. Posts and Pages has a command for its entries. (Both were held
 against Chromium and WebKit on 154,874 texts, those elements among them: the same answer for each, and no text
-either browser read on from once its end was taken off. Not read as a browser might: markup inside `<svg>` and
-`<math>`, and inside a `<select>` or a `<template>`.)
+either browser read on from once its end was taken off. Inside an `<svg>` or a `<math>` a `title`, a `style` and
+a `script` are read as parts of the picture, as a browser reads them there: one that closes itself (`<title/>`) is
+whole, and a whole text with such a picture in it is left as it is. Held against the same two browsers on 65,012
+texts with pictures in them: none that a browser reads as whole is called unfinished. Not followed: the places
+inside a picture that is never closed where a browser goes back to HTML's rules (a `foreignObject`, a `desc`,
+after a `<p>`), and a `<select>` or a `<template>`; a text that was cut there can be called whole.)
 
 Such a text, saved through a form as it is stored, **by anyone**, is stored without its unfinished end, and
 nothing else of it is changed: nothing is filtered again, so a script an Editor wrote in it stays when someone

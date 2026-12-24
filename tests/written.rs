@@ -1035,6 +1035,10 @@ async fn a_whole_text_saved_as_it_is_stored_is_left_byte_for_byte() -> laravel::
             "<p>e\u{301}\u{323} \u{200f}abc \u{1f468}\u{200d}\u{1f469}</p>",
             "<P CLASS=\"X\">Capitals</P>",
             "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>",
+            // A picture: a `title`, a `style` and a `script` that close themselves are whole there.
+            "<svg viewBox=\"0 0 1 1\"><title/><circle r=\"1\"/></svg><p>after the picture</p>",
+            "<svg><style/><script href=\"/a.js\"/><path d=\"M0 0\"/></svg><p>after the picture</p>",
+            "<math><mi>x</mi><mo>&lt;</mo><mn>1</mn></math><p>after the formula</p>",
         ];
         for held in whole {
             assert_eq!(without_unfinished_end(held), held);

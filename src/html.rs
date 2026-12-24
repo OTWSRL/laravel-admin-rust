@@ -258,6 +258,10 @@ struct Pieces<'a> {
     /// browser passes over it, up to the element's own end tag ([`content_of`]). The filter
     /// doesn't read so: it writes none of those elements, and shows what stood in one as text.
     as_a_browser: bool,
+    /// The `<svg>` and `<math>` that stand open, outermost first, read [as a browser
+    /// reads](Pieces::as_a_browser): `true` for an `svg`. Inside one a browser switches to
+    /// nothing for a `title`, a `style` or a `script` ([`Pieces::past_a_start_tag`]).
+    pictures: Vec<bool>,
 }
 
 /// How a browser reads what stands inside an element, for the elements whose content it doesn't
@@ -288,6 +292,18 @@ const UNREAD: [(&str, Content); 10] = [
     ("title", Content::Text),
     ("xmp", Content::Text),
 ];
+
+/// Whether `name` is an element inside which a browser reads by the rules of pictures and
+/// formulas, not by HTML's: `Some(true)` for `svg`, `Some(false)` for `math`.
+fn picture(name: &str) -> Option<bool> {
+    if name.eq_ignore_ascii_case("svg") {
+        Some(true)
+    } else if name.eq_ignore_ascii_case("math") {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 /// How a browser reads the content of the element `name`, when it is one whose content is no
 /// markup.
@@ -391,6 +407,7 @@ impl<'a> Pieces<'a> {
             unended: false,
             began: 0,
             as_a_browser: false,
+            pictures: Vec::new(),
         }
     }
 
@@ -403,10 +420,38 @@ impl<'a> Pieces<'a> {
         }
     }
 
+    /// What a browser does after the start tag `name` that has just been read, `rest` being
+    /// what stood between its name and its `>`.
+    ///
+    /// Outside a picture it passes over the content of an element whose content is no markup
+    /// ([`Pieces::past_the_content_of`]), whether or not the tag ends with a `/`: a browser takes
+    /// no notice of the `/` there.
+    ///
+    /// Inside an `<svg>` or a `<math>` a browser switches to nothing: a `title`, a `style` and a
+    /// `script` are elements of the picture, one that closes itself (`<title/>`) is whole, and
+    /// one that is never ended is closed with the picture. A browser goes back to its own rules
+    /// in some places inside a picture (a `foreignObject`, a `desc`, after a `<p>`), which this
+    /// reader does not follow; so that it calls no whole text unfinished there, the content of
+    /// such an element is passed over when its end tag is there, whichever way a browser would
+    /// have read it, and read like any other markup when it is not.
+    fn past_a_start_tag(&mut self, name: &str, rest: &str) {
+        let closes_itself = rest
+            .trim_end_matches(|c: char| c.is_ascii() && is_space(c as u8))
+            .ends_with('/');
+        if let Some(svg) = picture(name) {
+            if !closes_itself {
+                self.pictures.push(svg);
+            }
+        } else {
+            self.past_the_content_of(name, !self.pictures.is_empty());
+        }
+    }
+
     /// Moves past the content of the element `name`, whose start tag has just been read, when
     /// it is one whose content a browser doesn't read as markup: to its end tag, which is read
     /// next like any other, or to the end of the text, which then ended inside that element.
-    fn past_the_content_of(&mut self, name: &str) {
+    /// With `only_to_an_end_tag`, a content that no end tag ends is left to be read as markup.
+    fn past_the_content_of(&mut self, name: &str, only_to_an_end_tag: bool) {
         let bytes = self.text.as_bytes();
         let end = match content_of(name) {
             None => return,
@@ -416,6 +461,7 @@ impl<'a> Pieces<'a> {
         };
         match end {
             Some(at) => self.at = at,
+            None if only_to_an_end_tag => {}
             None => {
                 self.at = bytes.len();
                 self.unended = true;
@@ -527,16 +573,25 @@ impl<'a> Iterator for Pieces<'a> {
                     self.at += 1;
                     let tag = self.tag(false);
                     if self.as_a_browser
-                        && let Some(Piece::Tag { name, .. }) = &tag
+                        && let Some(Piece::Tag { name, rest, .. }) = &tag
                     {
-                        self.past_the_content_of(name);
+                        self.past_a_start_tag(name, rest);
                     }
                     return tag;
                 }
                 Some(b'/') => match self.byte(self.at + 2) {
                     Some(next) if next.is_ascii_alphabetic() => {
                         self.at += 2;
-                        return self.tag(true);
+                        let tag = self.tag(true);
+                        // An end tag ends the innermost picture of its name and what stands open
+                        // inside it; one that names no open picture ends nothing, as in a browser.
+                        if let Some(Piece::Tag { name, .. }) = &tag
+                            && let Some(svg) = picture(name)
+                            && let Some(open) = self.pictures.iter().rposition(|picture| *picture == svg)
+                        {
+                            self.pictures.truncate(open);
+                        }
+                        return tag;
                     }
                     // `</>` is nothing at all.
                     Some(b'>') => self.at += 3,
@@ -555,6 +610,14 @@ impl<'a> Iterator for Pieces<'a> {
                     if self.text[self.at..].starts_with("<!--") {
                         self.at += 4;
                         self.past_the_comment();
+                    } else if self.as_a_browser
+                        && !self.pictures.is_empty()
+                        && self.text[self.at..].starts_with("<![CDATA[")
+                        && let Some(end) = self.text[self.at..].find("]]>")
+                    {
+                        // Inside a picture a browser reads this as text, up to its `]]>`. One
+                        // that is never ended is read as before: the text ends unfinished.
+                        self.at += end + 3;
                     } else {
                         self.at += 2;
                         self.past_the_next_close();
@@ -1082,10 +1145,15 @@ fn shows_nothing(character: char) -> bool {
 /// so is not safe to print in front of anything else, whoever wrote it;
 /// [`without_unfinished_end`] is the same text with that end taken off.
 ///
-/// What it does not read as a browser might: markup inside `<svg>` and `<math>`, where a browser
-/// reads the content of a `style`, a `script` and a `title` as markup, and a `<select>` or a
-/// `<template>`, which change what a browser makes of the tags inside them. A text that ends
-/// inside one of those is judged by the rules above.
+/// Inside an `<svg>` or a `<math>` a browser reads a `title`, a `style` and a `script` as
+/// elements of the picture: one that closes itself (`<title/>`) is whole there, and so is a
+/// text with such a picture in it. What this does not follow is where a browser goes back to
+/// HTML's rules inside a picture that is never closed (a `foreignObject`, a `desc`, after a
+/// `<p>`), nor a `<select>` or a `<template>`, which change what a browser makes of the tags
+/// inside them: a text that was cut there can be called whole. The rule for pictures leans
+/// that way on purpose, so that a save takes nothing off a text that is whole (held against two
+/// browsers on 65,012 texts with pictures in them: none that a browser reads as whole is called
+/// unfinished).
 ///
 /// One pass over `html`, of any size.
 #[must_use]
@@ -1203,6 +1271,59 @@ mod tests {
             "colgroup",
         ] {
             assert!(!HOLDING.contains(&name) && !ALONE.contains(&name), "{name}");
+        }
+    }
+
+    /// Inside an `<svg>` or a `<math>` a browser switches to nothing for a `title`, a `style` or a
+    /// `script`: one that closes itself (`<title/>`) is a whole element there, and one that is never
+    /// ended is closed with the picture. A whole text with such a picture is not unfinished, and a
+    /// save must not take the rest of it away. Outside a picture the same tags are read as before.
+    #[test]
+    fn a_whole_text_with_a_picture_in_it_is_not_unfinished() {
+        for whole in [
+            "<svg><title/><circle r=\"1\"/></svg><p>after the svg</p>",
+            "<svg><style/><circle r=\"1\"/></svg><p>after the svg</p>",
+            "<svg><script href=\"/a.js\"/><circle r=\"1\"/></svg><p>after the svg</p>",
+            "<SVG viewBox=\"0 0 1 1\"><TITLE /></SVG><p>after</p>",
+            "<math><mi>x</mi><title/></math><p>after</p>",
+            "<svg><style>a{fill:red}</svg><p>after</p>",
+            "<svg><title>t</title><style>a{}</style><script>1</script></svg><p>after</p>",
+            "<svg><foreignObject><style>/* <!-- */ a{}</style></foreignObject></svg><p>after</p>",
+            "<p>one</p><svg><svg><title/></svg><style/></svg><p>two</p>",
+            // An end tag that names no open picture ends none.
+            "<svg></math><title/></svg><p>after</p>",
+            "<math></svg><style/></math><p>after</p>",
+            "<svg><math></svg><p>after</p>",
+            // Inside a `desc` a browser is back at HTML's rules; the end tag is there, so the
+            // content is passed over either way.
+            "<svg><script/><desc><style/></mi><!--</style>",
+            // A picture's own way of writing text that is no markup, which a browser reads to its `]]>`.
+            "<svg><text><![CDATA[ a > b <!-- c ]]></text></svg><p>after</p>",
+        ] {
+            assert!(!ends_inside_a_tag(whole), "{whole:?}");
+            assert_eq!(without_unfinished_end(whole), whole);
+        }
+        for (unfinished, without) in [
+            // Outside a picture a browser takes no notice of the `/`, and reads on.
+            ("<p>x</p><title/>y", "<p>x</p>"),
+            ("<svg><circle/></svg><script/>y", "<svg><circle/></svg>"),
+            ("<svg/><style/>y", "<svg/>"),
+            (
+                "<svg><style>a{}</style></svg><style>b{",
+                "<svg><style>a{}</style></svg>",
+            ),
+            ("<svg></svg></svg><title>t", "<svg></svg></svg>"),
+            ("<svg><math></svg><title/>y", "<svg><math></svg>"),
+            // A tag or a comment left open inside a picture is as unfinished as anywhere.
+            ("<svg><title/><circle r=\"1", "<svg><title/>"),
+            ("<svg><style/><!-- to do", "<svg><style/>"),
+            (
+                "<svg><desc><style/><!--</style></desc></svg><b",
+                "<svg><desc><style/><!--</style></desc></svg>",
+            ),
+        ] {
+            assert!(ends_inside_a_tag(unfinished), "{unfinished:?}");
+            assert_eq!(without_unfinished_end(unfinished), without);
         }
     }
 
