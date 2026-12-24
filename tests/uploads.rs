@@ -83,6 +83,21 @@ fn files_in(folder: &Path) -> Vec<(PathBuf, u64)> {
         .collect()
 }
 
+/// The same once it has stopped growing. The last piece a held upload was asked for before the one it
+/// holds back may still be on its way from the framework's writer to the file: seen once in the whole
+/// script on MySQL, where the folder grew by 1,184 bytes under a test that counts it.
+async fn on_disk_when_settled() -> (usize, u64) {
+    let mut last = on_disk();
+    loop {
+        laravel::task::sleep(100.milliseconds()).await;
+        let now = on_disk();
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+}
+
 /// How many files lie in the temporary folder, and their bytes together.
 fn on_disk() -> (usize, u64) {
     let files = files_in(temporary());
@@ -2781,7 +2796,7 @@ async fn an_upload_that_finds_no_place_is_answered_at_once_with_its_body_unread(
     // The copy's one place is taken.
     let mut holder = Flight::launch(&app, film("holds-the-place.bin", &dees), true);
     assert!(holder.until_held().await);
-    let held = on_disk();
+    let held = on_disk_when_settled().await;
     assert_eq!(held.0, 1, "the upload that holds the place has its file in the folder");
 
     // Three megabytes from someone who may add films, whose end never comes: answered all the
@@ -2912,7 +2927,7 @@ async fn someone_who_holds_their_places_has_every_further_upload_answered_at_onc
         futures_util::future::join_all(holders.iter_mut().map(Flight::until_held)).await,
         [true, true]
     );
-    let held = on_disk();
+    let held = on_disk_when_settled().await;
     assert_eq!(held.0, 2);
     // The count sees an upload that is waited for: the two that have places are open.
     assert_eq!(holders.iter().filter(|holder| holder.open()).count(), 2);
@@ -2960,7 +2975,7 @@ async fn someone_who_holds_their_places_at_a_page_made_for_files_has_every_furth
         futures_util::future::join_all(holders.iter_mut().map(Flight::until_held)).await,
         [true, true]
     );
-    let held = on_disk();
+    let held = on_disk_when_settled().await;
 
     let flood: Vec<Wire> = (0..300).map(|_| report()).collect();
     for answered in none_is_waited_for(&app, flood, "someone who holds their two places at a page").await {
