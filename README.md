@@ -690,11 +690,14 @@ that names nobody, for an address no account has, is written while the client is
 their password at once, and one more every six seconds after that; what is refused beyond leaves one line a
 minute, which says that more were refused from that client and that only the ones that name an account are
 written down. Every such refusal is counted and looked up in the same way, whether or not its address is an
-account's, so how long a refusal takes tells nobody which addresses have accounts. Everyone the application sees
-under one address (a proxy that isn't named, a shared network) is one client and shares those ten. Only the lines
-that name nobody are held to it, never the refusal, the count of tries or the `LoginFailed` event the
-application's own listeners are told. What a client can still fill the log with is the lines of its tries at
-accounts, five at once and one more every twelve seconds for each account it tries, its own accounts included.
+account's, so how long a refusal takes tells nobody which addresses have accounts. The right password of an
+account that may not enter is one of the client's ten as well, and its refusal runs as many statements as a
+wrong password's (the account's grants are read where a wrong password has the account looked for). Everyone
+the application sees under one address (a proxy that isn't named, a shared network) is one client and shares
+those ten. Only the lines that name nobody are held to it, never the refusal, the count of tries or the
+`LoginFailed` event the application's own listeners are told. What a client can still fill the log with is the
+lines of its tries at accounts, five at once and one more every twelve seconds for each account it tries, its
+own accounts included.
 A change
 that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
 path, for ten refusals a minute from one person; what is refused after the tenth leaves one line more, which

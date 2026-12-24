@@ -1165,7 +1165,8 @@ const SIGN_INS_SAID: u32 = 10;
 ///
 /// It is counted for every such refusal, whether or not the address is an account's, so that a
 /// refusal does the same work either way: how long one takes tells nobody which addresses have
-/// accounts.
+/// accounts. The right password of an account that may not enter is counted as well, so that
+/// its refusal runs as many statements as a wrong password's.
 ///
 /// It costs a sign-in that is made nothing: it is asked once a sign-in was refused. Nothing
 /// but lines is bounded by it. The refusal, the count of tries and the event the application
@@ -1326,8 +1327,13 @@ pub async fn login<U: AdminUser>(
         user => {
             match &user {
                 // A line that names an account is always written. The count of tries bounds
-                // them: five a minute at one account from one client.
+                // them: five a minute at one account from one client. The refusal is counted
+                // for the client all the same, as a wrong password's is: the account's grants
+                // were read where a wrong password has the account looked for, so the two
+                // refusals run as many statements, and how long this one takes doesn't tell
+                // whoever typed the password that it was the account's.
                 Some(user) => {
+                    within_its_lines(&client).await;
                     tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
                 }
                 // The same work whether or not the address is an account's: the account is

@@ -444,18 +444,27 @@ async fn a_name_in_other_capitals_is_answered_as_spatie_answers_it(_app: Applica
 /// store clears rows whose time is up in a task of its own, once in a while; what that task
 /// runs is nobody's sign-in and is left out.
 async fn refused_from(app: &Application, queries: &Queries, address: &str, email: &str) -> Vec<String> {
+    refused_with(app, queries, address, email, "a guess").await
+}
+
+/// The same, with the password `password`.
+async fn refused_with(app: &Application, queries: &Queries, address: &str, email: &str, password: &str) -> Vec<String> {
     queries.take();
     app.post("/admin/login")
         .from("/admin/login")
         .header("x-forwarded-for", address)
-        .form([("email", email), ("password", "a guess")])
+        .form([("email", email), ("password", password)])
         .await
         .assert_guest();
 
     queries
         .take()
         .into_iter()
-        .filter(|sql| !(sql.contains("cache_locks") || sql.contains("limit 1000") || sql.contains(" in (")))
+        .filter(|sql| {
+            let on_the_cache = sql.contains("`cache`") || sql.contains("\"cache\"");
+            let clears = on_the_cache && (sql.contains("limit 1000") || sql.contains(" in ("));
+            !(clears || sql.contains("cache_locks"))
+        })
         .collect()
 }
 
@@ -473,6 +482,11 @@ async fn refused_from(app: &Application, queries: &Queries, address: &str, email
 /// nobody's too, so that an address with an account costs exactly what one without does. A
 /// refusal that took a statement less for one kind would tell whoever times it which
 /// addresses have accounts.
+///
+/// The right password of an account that may not enter the admin is refused as a wrong one is,
+/// and costs the seven as well: in place of the account the line would name, the account's
+/// grants are read, and the refusal is counted for the client like any other. A refusal that
+/// was cheaper there would tell whoever times it that the password is the account's.
 #[laravel::test]
 async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_the_database() -> laravel::Result<()> {
     let app = bare()
@@ -486,11 +500,14 @@ async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_
         app.get("/admin/login").await.assert_ok();
         let queries = Queries::listen();
         let client = "203.0.113.70";
+        // Sam holds no role that enters the admin.
+        let sam = account("Sam", false).await?;
         let (hers, nobodys) = (ada.email.as_str(), "nobody@example.test");
         // Each address typed once, so that its count of tries is a row that is there: a first
         // try writes that row with a statement more, whoever's address it is.
         refused_from(&app, &queries, client, hers).await;
         refused_from(&app, &queries, client, nobodys).await;
+        refused_from(&app, &queries, client, &sam.email).await;
 
         for beyond in [false, true] {
             if beyond {
@@ -514,6 +531,16 @@ async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_
                 for_nobody.join("\n  ")
             );
             assert_eq!(for_an_account, for_nobody, "beyond the ten lines: {beyond}");
+
+            let a_wrong_password = refused_from(&app, &queries, client, &sam.email).await;
+            let the_right_one = refused_with(&app, &queries, client, &sam.email, PASSWORD).await;
+            assert_eq!(a_wrong_password, for_nobody, "beyond the ten lines: {beyond}");
+            assert_eq!(
+                the_right_one.len(),
+                7,
+                "beyond the ten lines: {beyond}; the right password of an account that may not enter ran:\n  {}",
+                the_right_one.join("\n  ")
+            );
         }
 
         Ok(())
