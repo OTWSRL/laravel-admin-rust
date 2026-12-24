@@ -484,6 +484,25 @@ async fn naming_a_pages_pictures_costs_the_resources_own_read_and_only_where_the
         // two and the library's read, and nothing of the page.
         assert_eq!(inside(&session, path).await, (409, (3, 1, 0)), "a visit of {path}");
     }
+    // The page asking for itself again (its paging, its search, the redirect after a save) is
+    // drawn inside its own document: what it ran before, and nobody asked.
+    for (path, pages_own) in [("/admin/shelves?mode=list", 1), ("/admin/leaflets/new", 0)] {
+        queries.take();
+        let from = format!("http://localhost{}", path.split('?').next().unwrap_or(path));
+        let answer = app
+            .get(path)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .header("referer", &from)
+            .with_cookies_from(&session)
+            .await;
+        answer.assert_ok();
+        assert_eq!(
+            reads(&queries.take()),
+            (2 + pages_own, 0, pages_own),
+            "{path}, asked for from itself"
+        );
+    }
     // While the library names nothing, a visit is drawn inside the open page: what it ran
     // before, and the library's one read, since nobody can say "nothing" without being asked.
     NAMES_A_PLACE.store(false, std::sync::atomic::Ordering::SeqCst);

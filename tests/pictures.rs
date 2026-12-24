@@ -458,6 +458,19 @@ async fn visit(app: &Application, session: &TestResponse, path: &str) -> TestRes
         .await
 }
 
+/// The same, as a browser sends it from the page whose address is `from`: with that address as
+/// the one `Referer`.
+async fn visit_from(app: &Application, session: &TestResponse, path: &str, from: &str) -> TestResponse {
+    let version = admin_version(app).await;
+
+    app.get(path)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("referer", from)
+        .with_cookies_from(session)
+        .await
+}
+
 /// That `answer` tells the open page to load `address` as a document: the framework's own answer
 /// for that, with the address as it was asked for and nothing of a page in it.
 #[track_caller]
@@ -770,6 +783,127 @@ async fn a_visit_to_a_page_that_names_a_source_is_answered_with_a_load_of_it_as_
         assert_drawn_inside(&visit(&app, &pias, path).await, component, path);
     }
     assert_eq!(asked(), so_far);
+
+    Ok(())
+}
+
+/// A page that asks for itself again (its own search, paging, view links and drop-downs, and
+/// the redirect that follows a save) is the open page, in a document that was loaded for it:
+/// such a visit is drawn inside it. What says so is the request's `Referer`, which is the
+/// sender's own word: it decides nothing but how the sender's own page is loaded, and only an
+/// address of this site's own origin with exactly the path asked for is taken for the page
+/// itself.
+#[laravel::test(app = create)]
+async fn a_page_that_asks_for_itself_is_drawn_inside_and_every_other_coming_is_a_document(
+    app: Application,
+) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    tell(&["https://storage.example.com/prints"]);
+    let (kays, pias) = (enter(&app, "Kay").await, enter(&app, "Pia").await);
+    // What this site's own origin is to the application, as these tests ask it.
+    let here = "http://localhost";
+    let so_far = asked();
+
+    // The page asking for itself, with another query or none: drawn inside, and nobody is
+    // asked, since the open document is the page's own.
+    for (path, from, component) in [
+        ("/admin/prints?orderby=name&order=desc", "/admin/prints", "List"),
+        ("/admin/prints?mode=list&s=a", "/admin/prints?orderby=name", "List"),
+        ("/admin/prints", "/admin/prints?mode=list#top", "List"),
+        ("/admin/prints/0/edit", "/admin/prints/0/edit", "Edit"),
+        ("/admin/prints/new", "/admin/prints/new", "Upload"),
+    ] {
+        let answer = visit_from(&app, &kays, path, &format!("{here}{from}")).await;
+        assert_drawn_inside(&answer, component, path);
+        assert_eq!(policy(&answer), PLAIN, "{path}");
+    }
+    assert_drawn_inside(
+        &visit_from(
+            &app,
+            &pias,
+            "/admin/essays/7/edit",
+            &format!("{here}/admin/essays/7/edit"),
+        )
+        .await,
+        "Edit",
+        "/admin/essays/7/edit",
+    );
+    assert_eq!(asked(), so_far, "a page that asked for itself had its resource asked");
+
+    // Everything else is a coming from elsewhere, and is answered with a document: another
+    // page of the same resource, a path that only begins like this one or ends in a slash more,
+    // another spelling, another site, another scheme or port, an address that is none, and no
+    // word at all.
+    let elsewhere = [
+        format!("{here}/admin"),
+        format!("{here}/admin/prints/0/edit"),
+        format!("{here}/admin/prints/"),
+        format!("{here}/admin/print"),
+        format!("{here}/admin/prints-2"),
+        format!("{here}/admin/Prints"),
+        format!("{here}/admin/%70rints"),
+        format!("{here}/x/../admin/prints/.."),
+        format!("{here}/other?next=/admin/prints"),
+        "http://other.example/admin/prints".to_owned(),
+        "http://localhost.other.example/admin/prints".to_owned(),
+        "https://localhost/admin/prints".to_owned(),
+        "http://localhost:8765/admin/prints".to_owned(),
+        "//localhost/admin/prints".to_owned(),
+        "/admin/prints".to_owned(),
+        "admin/prints".to_owned(),
+        "about:blank".to_owned(),
+        String::new(),
+    ];
+    for (number, from) in elsewhere.iter().enumerate() {
+        let answer = visit_from(&app, &kays, "/admin/prints", from).await;
+        assert_loads_as_a_document(&answer, "/admin/prints");
+        assert_eq!(asked(), so_far + number + 1, "{from:?}");
+    }
+    let so_far = asked();
+    // The word decides the sender's own load and nothing else: a document is what it was with
+    // any such word, for whoever sends it, and so is a page the sender may not open.
+    let page = app
+        .get("/admin/prints")
+        .header("referer", format!("{here}/admin/prints"))
+        .with_cookies_from(&kays)
+        .await;
+    page.assert_ok();
+    assert_eq!(policy(&page), naming("https://storage.example.com/prints/"));
+    let wes = enter(&app, "Wes").await;
+    visit_from(&app, &wes, "/admin/prints", &format!("{here}/admin/prints"))
+        .await
+        .assert_status(403);
+    assert_eq!(asked(), so_far + 1);
+
+    // The redirect that follows a save leads back to the form, which asks for itself: the
+    // save's word is on the visit, in the form's own document.
+    let form = "/admin/essays/7/edit";
+    let saved = app
+        .put(form)
+        .with_cookies_from(&pias)
+        .form(essay_form("On rivers", None))
+        .await;
+    saved.assert_redirect_to(form);
+    let drawn = visit_from(&app, &saved, form, &format!("{here}{form}")).await;
+    assert_drawn_inside(&drawn, "Edit", form);
+    assert_eq!(drawn.json()["props"]["admin"]["notice"]["message"], "Item updated.");
+
+    // The limit this has: a document that was loaded before a source was named, and then
+    // asks for itself, is drawn inside as it is, and shows no picture from that source until
+    // it is loaded again. Coming from anywhere else, it is a document.
+    tell(&[]);
+    assert_eq!(policy(&document(&app, &kays, "/admin/prints").await), PLAIN);
+    tell(&["https://storage.example.com/prints"]);
+    assert_drawn_inside(
+        &visit_from(&app, &kays, "/admin/prints?mode=list", &format!("{here}/admin/prints")).await,
+        "List",
+        "/admin/prints?mode=list",
+    );
+    assert_loads_as_a_document(
+        &visit_from(&app, &kays, "/admin/prints", &format!("{here}/admin")).await,
+        "/admin/prints",
+    );
 
     Ok(())
 }

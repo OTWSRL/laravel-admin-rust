@@ -994,10 +994,12 @@ pub trait Resource: Send + Sync + 'static {
     ///
     /// A browser takes a policy with a document. So when the page is loaded as a document,
     /// what is said here goes into that answer's policy. And when the page is asked for from
-    /// inside the open page, the method is asked before anything of the page is done: when it
-    /// names a source, the visit is answered with a load of the page as a document, and
-    /// nothing of the page is run for it. So the method runs for every coming to such a page,
-    /// and it may ask the database: nothing is kept between requests, here or in the admin.
+    /// another page of the admin, inside the open page, the method is asked before anything of
+    /// the page is done: when it names a source, the visit is answered with a load of the page
+    /// as a document, and nothing of the page is run for it. (A page that asks for itself
+    /// again, by its own search or paging or after a save, is in its own document already,
+    /// and nobody is asked for that.) So the method runs for every coming to such a page, and
+    /// it may ask the database: nothing is kept between requests, here or in the admin.
     /// When it fails, the page is answered without these sources, and the failure is an error
     /// line of that request.
     fn picture_sources(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<String>>> + Send {

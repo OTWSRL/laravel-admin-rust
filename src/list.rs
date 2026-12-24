@@ -352,20 +352,52 @@ fn names_itself(address: &str) -> bool {
         && address.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// Whether `said`, the `Referer` headers of a request, name the very page the request asks for:
+/// there is exactly one of them, it reads as an address of `origin`, which is this site's own
+/// as the request itself was asked, and its path is exactly `path`. Then the open page is
+/// asking for itself again: by its own search, paging, view links or drop-downs, or by the
+/// redirect that follows a save.
+///
+/// The header is the sender's own word, and it is taken for nothing but how the sender's own
+/// page is loaded: wrong or made up, the worst it does is that the sender's page is drawn
+/// inside a document that lacks its picture sources, until they load it again. So everything
+/// that is not plainly the page itself is the other side, a load as a document: no header, two
+/// of them, one that is no text or no address, another site, scheme or port, and another
+/// path, which a path that only begins like this one, ends in a slash more or is spelled in
+/// other capitals is too. The address is read by the `url` crate, as a browser reads one.
+fn names_this_page<'a>(
+    mut said: impl Iterator<Item = &'a laravel::http::header::HeaderValue>,
+    origin: &str,
+    path: &str,
+) -> bool {
+    let (Some(one), None) = (said.next(), said.next()) else {
+        return false;
+    };
+    let Some(from) = one.to_str().ok().and_then(|address| url::Url::parse(address).ok()) else {
+        return false;
+    };
+
+    from.origin().ascii_serialization() == origin && from.path() == path
+}
+
 /// The address of `request`, when it is a visit made inside the open page that may be answered
 /// with a load of that address as a document: the path and the query, as they were asked for.
 ///
 /// A browser takes a content security policy with a document. A visit made inside the open
 /// page (told as the page's own script and the framework tell one, by Inertia's header being
 /// there) keeps the policy its document came with, so the pictures of a page that names their
-/// source would be refused there. Two visits are left to be drawn inside the open page all the
-/// same, because answering them otherwise would lose more than a picture:
+/// source would be refused there. Three visits are drawn inside the open page all the same:
 ///
-/// - one that follows a save which was refused for what was typed. The form is then drawn
-///   again where it stands, with what was typed and what was wrong with it, and both live in
-///   the open page alone: the admin keeps nothing of what was typed. What says that such a
-///   refusal waits is the session of the request itself: the errors the redirect left there
-///   for the next page.
+/// - one by which the open page asks for itself ([`names_this_page`]): the document it is
+///   drawn in was loaded for this page. Where a source was named only after that document was
+///   loaded, its pictures don't show until the page is loaded again, as in any tab that was
+///   open before.
+/// - one that follows a save which was refused for what was typed, where the browser did not
+///   say that the form asks for itself (a proxy took the header off, or names the site
+///   otherwise than the browser does). The form is then drawn again where it stands, with
+///   what was typed and what was wrong with it, and both live in the open page alone: a
+///   document would bring the form back as it was saved. What says that such a refusal waits
+///   is the session of the request itself: the errors the redirect left there for the next page.
 /// - one whose address can't be named in the answer's header ([`names_itself`]).
 ///
 /// A change is never answered so, since only the handlers that draw a page ask this: a save
@@ -375,6 +407,10 @@ fn visit_inside(request: &Request) -> Option<&str> {
         return None;
     }
     let address = request.uri().path_and_query()?.as_str();
+    let said = request.headers().get_all(laravel::http::header::REFERER);
+    if names_this_page(said.iter(), &request.origin(), request.path()) {
+        return None;
+    }
     let refused = request.session().is_ok_and(|session| session.has("errors"));
 
     (names_itself(address) && !refused).then_some(address)
@@ -561,6 +597,72 @@ mod tests {
             mode: String::new(),
             paged,
         }
+    }
+
+    #[test]
+    fn only_one_address_of_this_site_with_exactly_this_path_is_the_page_itself() {
+        use laravel::http::header::HeaderValue;
+        let (origin, path) = ("https://admin.example.test", "/admin/files");
+        let says = |said: &[&str]| {
+            let said: Vec<HeaderValue> = said.iter().map(|one| HeaderValue::from_str(one).unwrap()).collect();
+
+            names_this_page(said.iter(), origin, path)
+        };
+
+        for itself in [
+            "https://admin.example.test/admin/files",
+            "https://admin.example.test/admin/files?paged=2&s=a%20b",
+            "https://admin.example.test/admin/files?",
+            "https://admin.example.test/admin/files#top",
+            "https://admin.example.test:443/admin/files",
+            "HTTPS://ADMIN.example.test/admin/files",
+        ] {
+            assert!(says(&[itself]), "{itself}");
+        }
+        for other in [
+            "",
+            "/admin/files",
+            "admin.example.test/admin/files",
+            "//admin.example.test/admin/files",
+            "about:blank",
+            "https://admin.example.test",
+            "https://admin.example.test/",
+            "https://admin.example.test/admin",
+            "https://admin.example.test/admin/files/",
+            "https://admin.example.test/admin/files/7/edit",
+            "https://admin.example.test/admin/file",
+            "https://admin.example.test/admin/files2",
+            "https://admin.example.test/admin/Files",
+            "https://admin.example.test/admin/%66iles",
+            "https://admin.example.test/admin/files%2F",
+            "https://admin.example.test/admin/files;x",
+            "https://admin.example.test/x?next=/admin/files",
+            "https://admin.example.test/x#/admin/files",
+            "http://admin.example.test/admin/files",
+            "https://admin.example.test:8443/admin/files",
+            "https://other.example.test/admin/files",
+            "https://admin.example.test.other.example/admin/files",
+            "https://other.example/https://admin.example.test/admin/files",
+            "https://admin.example.test@other.example/admin/files",
+            "https://admin.example.test\\@other.example/admin/files",
+            "javascript://admin.example.test/admin/files",
+            "data:text/html,https://admin.example.test/admin/files",
+        ] {
+            assert!(!says(&[other]), "{other:?}");
+        }
+        // No word, and two of them: nobody's word, even when one of the two is the page's own.
+        assert!(!says(&[]));
+        assert!(!says(&[
+            "https://admin.example.test/admin/files",
+            "https://admin.example.test/admin/files"
+        ]));
+        assert!(!says(&[
+            "https://admin.example.test/admin",
+            "https://admin.example.test/admin/files"
+        ]));
+        // A word that is no text.
+        let bytes = [HeaderValue::from_bytes(b"https://admin.example.test/admin/files\xff").unwrap()];
+        assert!(!names_this_page(bytes.iter(), origin, path));
     }
 
     #[test]

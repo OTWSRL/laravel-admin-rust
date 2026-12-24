@@ -1108,31 +1108,49 @@ script's, as for a page whose script is out of date: it first notes in the tab's
 the scroll position, and where that storage can't be written it drops the load, so the click does nothing. (Run
 by making the write fail, in Chromium, Firefox and Safari's engine; a page that names no source was drawn as ever.)
 
-What it costs is a document where there was a visit, each time someone comes to such a page from inside the
-admin: from another page, by the list's own search, paging, view links and drop-downs, and by the redirect that
-follows a save. A page that names no source is a visit as it always was, so a site whose files are all served by
-the application itself, or from sites named with `pictures_from`, sees no difference. Timed on the example site,
-from the click on the library in the menu to its first picture drawn, ten times each, in Chromium, Firefox and
+What it costs is a document where there was a visit, each time someone comes to such a page from another page of
+the admin. A page that names no source is a visit as it always was, so a site whose files are all served by the
+application itself, or from sites named with `pictures_from`, sees no difference. Timed on the example site, from
+the click on the library in the menu to its first picture drawn, ten times each, in Chromium, Firefox and
 Safari's engine, with browser and application on one machine (the median, in milliseconds): 44, 43 and 48 for a
 library that names no source, drawn by a visit; 58, 67 and 74 for one that names a source, loaded as a document;
 and 60, 77 and 85 with the script this replaces, which drew the list, had its pictures refused and loaded the
 page afresh. Over a network the difference to a visit is one more request, and a document's own loading with the
 admin's scripts in the browser's cache.
 
-What waits for a page waits for its document: the word of a save ("Note updated."), and the word of a save that
-was refused because someone else had changed the record, are on the document that follows. The back button then
-leads through documents, each loaded from the application again, and a browser puts a form in such a document
-back as the person left it: a list's search box and drop-downs may show what was typed or chosen before leaving,
-while the list is what its address says.
+**A page that asks for itself again is no such coming.** A list's own search, paging, view links and drop-downs,
+and the redirect that follows a save back to its form, are asked for by the page that is already open, in the
+document that was loaded for it: they are visits inside it, as they always were (the library's own search on
+the example site: 53, 42 and 41 milliseconds, no document). The admin tells such a visit by the browser's word
+of where a request comes from, its `Referer`: exactly one, an address of this site's own origin, as the
+application itself was asked, with exactly the path that is asked for. Everything else is a coming from
+elsewhere: no such header or two, another site, scheme or port, and another path, which one that only begins
+like this one, ends in a slash more or is spelled in other capitals is too. The header is the sender's own word,
+and it decides nothing but how the sender's own page is loaded: made up, the worst it does is that the sender's
+page is drawn inside a document without its picture sources, until they load it again. It has two limits. Where
+the word does not arrive, or the application does not know the address the browser used (a proxy that takes the
+header off or hands on neither the browser's `Host` nor forwarded headers the application trusts, as the lines
+of "A proxy in front" do not by themselves; a `Referrer-Policy` set in front that forbids it), no visit is taken
+for the page itself and every coming is a document: more loads, and nothing else. And a document that was loaded
+before a source was named, and is then paged or saved in, shows no picture from that source until it is loaded
+again, as any tab that was open before.
 
-Two visits are drawn inside the open page all the same. One that follows a save refused for what was typed (a
-required box left empty): the form is drawn again where it stands, with what was typed and what was wrong, since
-both live in the open page alone and a document would bring back the form as it was saved. And one whose address,
-path and query, is longer than 512 bytes, which is not named in a header beside the answer's others: up to that
-length the document that follows fitted nginx's default buffer on the example site even with sessions kept in the
-cookie and the room for sources full (3,848 bytes). Such a page's pictures from a named source are not shown until
-it is loaded as a document. A change is never answered so: a save answers with its redirect, and the visit that
-follows the redirect is what this is about.
+What waits for a page waits for it either way: the word of a save ("Note updated."), and the word of a save that
+was refused because someone else had changed the record, are on the form when it is drawn again, and on the
+document where what was done leads to another page that names a source (a file deleted on its own screen, then
+the library's list). Where comings are documents, the back button leads through documents, each loaded from the
+application again, and a browser puts a form in such a document back as the person left it: a list's search box
+and drop-downs may then show what was typed or chosen before leaving, while the list is what its address says.
+
+Two more visits are drawn inside the open page. One that follows a save refused for what was typed (a required
+box left empty), where nothing said that the form asks for itself: the form is drawn again where it stands, with
+what was typed and what was wrong, since both live in the open page alone and a document would bring back the
+form as it was saved. What tells it is the refusal itself, waiting in the session for the next page. And one
+whose address, path and query, is longer than 512 bytes, which is not named in a header beside the answer's
+others: up to that length the document that follows fitted nginx's default buffer on the example site even with
+sessions kept in the cookie and the room for sources full (3,848 bytes). Such a page's pictures from a named
+source are not shown until it is loaded as a document. A change is never answered so: a save answers with its
+redirect, and the visit that follows the redirect is what this is about.
 
 Not covered: a page of the application's own (`Admin::routes`) that shows the library's pictures is no resource's
 page, and nobody is asked for it. It shows pictures from the sites named with `pictures_from`, and from no other.

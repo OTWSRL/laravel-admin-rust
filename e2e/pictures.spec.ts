@@ -1,4 +1,5 @@
 import { expect, request, test, type Locator, type Page } from '@playwright/test';
+import net from 'node:net';
 import { crc32, deflateSync } from 'node:zlib';
 import { PASSWORD } from '../playwright.config';
 
@@ -10,9 +11,14 @@ import { PASSWORD } from '../playwright.config';
  * page that names a source with a load of that page as a document, before anything of it is drawn, and the
  * document that follows names the source.
  *
+ * A page that asks for itself again, by its own search, paging, view links and drop-downs or by the redirect
+ * that follows a save, is in its own document already: the browser says where a visit comes from, and such a
+ * visit is drawn inside the open page, as every visit once was.
+ *
  * What is asked here, in each engine (see playwright.config.ts for running Firefox and WebKit): that it does;
  * that no page is ever drawn and then loaded again, so nothing typed, ticked or said in one is lost; that a
- * picture nobody named loads nothing; and that what waits for a page waits for its document.
+ * picture nobody named loads nothing; that what waits for a page waits for its document; and that nothing breaks
+ * where a proxy takes the browser's word away.
  */
 
 /** The other site, as e2e/serve.sh names it. A run against another copy of the application says where its is. */
@@ -176,7 +182,7 @@ async function holdBack(page: Page, file: 'editor' | 'media'): Promise<() => voi
     return release;
 }
 
-test('a list that names a picture source is loaded as a document when it is come to from inside the admin, and its search, paging, views and filter work', async ({ page }) => {
+test('a list that names a picture source is loaded as a document when it is come to from inside the admin, and its own search, paging, views and filter are visits inside that document', async ({ page }) => {
     test.setTimeout(120_000);
     await signIn(page);
     // Five pictures of this test's own and a file that is no picture, so that its search has two pages of them.
@@ -208,7 +214,7 @@ test('a list that names a picture source is loaded as a document when it is come
     expect(await stands(page)).toBe(true);
     expect(comings).toHaveLength(2);
 
-    // Its search.
+    // Its search: the list asking for itself, drawn inside the document it has, whose policy names the source.
     comings.length = 0;
     await page.getByRole('searchbox').fill(`far-paged-`);
     await page.getByRole('button', { name: 'Search Files' }).click();
@@ -216,7 +222,7 @@ test('a list that names a picture source is loaded as a document when it is come
     await expect(page.getByText('Search results for:')).toBeVisible();
     await expect(page.getByRole('searchbox')).toHaveValue('far-paged-');
     await expect.poll(() => drawn(tileOf(page, names[4]!))).toBe(true);
-    expect(comings).toEqual(['visit /admin/files?s=far-paged- 409', 'document /admin/files?s=far-paged- 200']);
+    expect(comings).toEqual(['visit /admin/files?s=far-paged- 200']);
     // Its paging: four tiles to a page, so the oldest two of the six are on the second.
     comings.length = 0;
     await page.getByRole('searchbox').fill(`paged-`);
@@ -228,7 +234,7 @@ test('a list that names a picture source is loaded as a document when it is come
     await expect(page).toHaveURL(/\/admin\/files\?s=paged-&paged=2$/);
     await expect(searched.first()).toBeVisible();
     await expect.poll(async () => drawn(searched.first().locator('img'))).toBe(true);
-    expect(documents(comings)).toEqual(['document /admin/files?s=paged- 200', 'document /admin/files?s=paged-&paged=2 200']);
+    expect(comings).toEqual(['visit /admin/files?s=paged- 200', 'visit /admin/files?s=paged-&paged=2 200']);
     // Its other view, which starts at the first page.
     comings.length = 0;
     await page.getByRole('link', { name: 'List view' }).click();
@@ -239,7 +245,7 @@ test('a list that names a picture source is loaded as a document when it is come
     await expect.poll(() => drawn(small)).toBe(true);
     const sheetsRow = page.getByRole('row', { name: new RegExp(sheet) });
     await expect(sheetsRow).toHaveCount(1);
-    expect(comings).toEqual(['visit /admin/files?mode=list&s=paged- 409', 'document /admin/files?mode=list&s=paged- 200']);
+    expect(comings).toEqual(['visit /admin/files?mode=list&s=paged- 200']);
     // Its drop-down.
     comings.length = 0;
     await page.getByLabel('Filter by kind').selectOption('picture');
@@ -249,13 +255,11 @@ test('a list that names a picture source is loaded as a document when it is come
     await expect(sheetsRow).toHaveCount(0);
     await expect(page.locator('.media-icon img').first()).toBeVisible();
     await expect.poll(() => drawn(page.locator('.media-icon img').first())).toBe(true);
-    expect(comings).toHaveLength(2);
-    expect(comings[0]).toMatch(/^visit \/admin\/files\?mode=list&filter%5Bkind%5D=picture&s=paged- 409$/);
-    expect(comings[1]).toMatch(/^document \/admin\/files\?mode=list&filter%5Bkind%5D=picture&s=paged- 200$/);
+    expect(comings).toEqual(['visit /admin/files?mode=list&filter%5Bkind%5D=picture&s=paged- 200']);
+    // All of it in the one document the list was loaded as.
+    expect(await stands(page)).toBe(true);
 
-    // The back button leads through the same addresses, each loaded from the application again, and each list
-    // is what its address says. (What a drop-down or the search box shows after a step back is the browser's to
-    // say: it puts a form back as the person left it.)
+    // The back button leads through the same addresses, and each list is what its address says.
     await page.goBack();
     await expect(page).toHaveURL(/\/admin\/files\?mode=list&s=paged-$/);
     await expect(page.getByRole('link', { name: 'List view' })).toHaveAttribute('aria-current', 'page');
@@ -270,6 +274,8 @@ test('a list that names a picture source is loaded as a document when it is come
     await page.goForward();
     await expect(page).toHaveURL(/\/admin\/files\?s=paged-&paged=2$/);
     await expect(searched.first()).toBeVisible();
+    await expect.poll(async () => drawn(searched.first().locator('img'))).toBe(true);
+    expect(await stands(page)).toBe(true);
 
     // Away to a page that names nothing, which is a visit as it always was, and back: a document again.
     comings.length = 0;
@@ -543,7 +549,7 @@ async function elsewhereSignedIn(baseURL: string) {
     return { api, tokenOf };
 }
 
-test('the word of a save, and of a save that was refused, is on the document that follows it', async ({ page, baseURL }) => {
+test('the word of a save, and of a save that was refused, is on the page that follows it: the form itself, or the document of another page', async ({ page, baseURL }) => {
     test.setTimeout(120_000);
     await signIn(page);
     const title = await note(page, `Kept in step ${run}`, '<p>No picture yet.</p>');
@@ -589,17 +595,136 @@ test('the word of a save, and of a save that was refused, is on the document tha
     await expect.poll(() => refused(picture)).toBe(true);
     expect(await stands(page)).toBe(true);
     await expect(refusal).toBeVisible();
-    expect(comings).toEqual([`PUT ${form} 303`, `visit ${form} 409`, `document ${form} 200`]);
+    // The redirect led back to the form, which asked for itself: a visit, in the form's own document.
+    expect(comings).toEqual([`PUT ${form} 303`, `visit ${form} 200`]);
 
-    // A save that is taken: its word is on the document that follows too, with what was saved.
+    // A save that is taken: its word is there the same way, with what was saved.
     await page.getByLabel('Title').fill(`${title}, saved`);
     comings.length = 0;
     await page.getByRole('button', { name: 'Save Draft' }).click();
     await expect(page.getByRole('status')).toHaveText('Note updated.');
     await expect(page.getByLabel('Title')).toHaveValue(`${title}, saved`);
-    expect(comings).toEqual([`PUT ${form} 303`, `visit ${form} 409`, `document ${form} 200`]);
+    expect(comings).toEqual([`PUT ${form} 303`, `visit ${form} 200`]);
+    expect(await stands(page)).toBe(true);
+
+    // Where what was done leads to another page that names a source, that page is loaded as a document, and
+    // the word waits for it: a file deleted on its own screen, and the library's list after it.
+    const gone = `far-gone-${run}.png`;
+    await add(page, gone);
+    await page.locator('.admin-uploads').getByRole('link', { name: 'Edit' }).click();
+    await expect(page.getByRole('heading', { name: 'Edit File', level: 1 })).toBeVisible();
+    comings.length = 0;
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Delete permanently' }).click();
+    await expect(page.getByRole('heading', { name: 'Files', level: 1 })).toBeVisible();
+    await expect(page.getByText('File permanently deleted.')).toBeVisible();
     await mark(page);
     expect(await stands(page)).toBe(true);
+    await expect(page.getByText('File permanently deleted.')).toBeVisible();
+    expect(comings.map((coming) => coming.replace(/ 30[23]$/, ' 30x'))).toEqual(['POST /admin/files/bulk 30x', 'visit /admin/files 409', 'document /admin/files 200']);
+});
+
+/**
+ * A proxy in front of the application that takes the browser's word of where a request comes from away, as a
+ * front that is told to send no `Referer` does. Each connection carries one request.
+ */
+async function withoutReferer(baseURL: string): Promise<{ origin: string; close(): Promise<void> }> {
+    const application = new URL(baseURL);
+    const open = new Set<net.Socket>();
+    const server = net.createServer((client) => {
+        open.add(client);
+        client.on('close', () => open.delete(client));
+        client.on('error', () => undefined);
+        let head = Buffer.alloc(0);
+        const decide = (data: Buffer) => {
+            head = Buffer.concat([head, data]);
+            const end = head.indexOf('\r\n\r\n');
+            if (end < 0) return;
+            client.off('data', decide);
+            const kept = head
+                .subarray(0, end)
+                .toString('latin1')
+                .split('\r\n')
+                .filter((line) => !/^(referer|connection):/i.test(line));
+            const copy = net.connect(Number(application.port), application.hostname);
+            copy.on('error', () => client.destroy());
+            copy.write(`${kept.join('\r\n')}\r\nConnection: close\r\n\r\n`);
+            copy.write(head.subarray(end + 4));
+            client.pipe(copy);
+            copy.pipe(client);
+        };
+        client.on('data', decide);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    return {
+        origin: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
+        close: () => {
+            for (const client of open) client.destroy();
+            return new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+    };
+}
+
+test('where a proxy takes the browser\'s word away, every coming is a document, and a save refused for what was typed still keeps it', async ({ page, baseURL }) => {
+    test.setTimeout(120_000);
+    await signIn(page);
+    const name = `far-wordless-${run}.png`;
+    await add(page, name);
+    const title = await note(page, `Wordless ${run}`, '<p>As it was saved.</p>');
+    const proxy = await withoutReferer(baseURL!);
+    try {
+        // The session is the one signed in above: a cookie is the host's, whatever the port.
+        await page.goto(`${proxy.origin}/admin`);
+        await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+        const comings = comingsOf(page);
+        await menu(page, 'Files').click();
+        await expect(tileOf(page, name)).toBeVisible();
+        await expect.poll(() => drawn(tileOf(page, name))).toBe(true);
+        // The list's own search: nothing says that the list asks for itself, so it is a document too. It works.
+        await page.getByRole('searchbox').fill('far-wordless-');
+        await page.getByRole('button', { name: 'Search Files' }).click();
+        await expect(page).toHaveURL(/\/admin\/files\?s=far-wordless-$/);
+        await expect.poll(() => drawn(tileOf(page, name))).toBe(true);
+        expect(comings).toEqual([
+            'visit /admin/files 409',
+            'document /admin/files 200',
+            'visit /admin/files?s=far-wordless- 409',
+            'document /admin/files?s=far-wordless- 200',
+        ]);
+
+        // A note's form. A paragraph is written and the title emptied, which the form refuses: the form is
+        // drawn again where it stands, with what was written and what was wrong. What says so here is the
+        // refusal itself, waiting in the session.
+        await menu(page, 'Notes').click();
+        await page.getByRole('link', { name: `Edit ${title}` }).click();
+        await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
+        await expect(visualOf(page)).toContainText('As it was saved.');
+        await mark(page);
+        await visualOf(page).locator('p').first().click();
+        await page.keyboard.press('End');
+        await page.keyboard.type(' AND A SENTENCE WRITTEN SINCE.');
+        await page.getByLabel('Title').fill('');
+        comings.length = 0;
+        await page.getByRole('button', { name: 'Save Draft' }).click();
+        await expect(page.getByText('Title is required.')).toBeVisible();
+        expect(await stands(page)).toBe(true);
+        await expect(visualOf(page)).toContainText('As it was saved. AND A SENTENCE WRITTEN SINCE.');
+        expect(comings.map((coming) => coming.replace(/\d+\/edit/, 'N/edit'))).toEqual(['PUT /admin/notes/N/edit 303', 'visit /admin/notes/N/edit 200']);
+        // With the title put back the save is taken, and its word is on the document that follows.
+        await page.getByLabel('Title').fill(`${title}, finished`);
+        comings.length = 0;
+        await page.getByRole('button', { name: 'Save Draft' }).click();
+        await expect(page.getByRole('status')).toHaveText('Note updated.');
+        await expect(visualOf(page)).toContainText('As it was saved. AND A SENTENCE WRITTEN SINCE.');
+        expect(comings.map((coming) => coming.replace(/\d+\/edit/, 'N/edit'))).toEqual([
+            'PUT /admin/notes/N/edit 303',
+            'visit /admin/notes/N/edit 409',
+            'document /admin/notes/N/edit 200',
+        ]);
+    } finally {
+        await proxy.close();
+    }
 });
 
 test('a save refused for what was typed is drawn again where it stands, with everything that was typed', async ({ page }) => {
