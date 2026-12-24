@@ -572,7 +572,7 @@ async fn a_change_by_someone_who_writes_any_html_is_read_back_too() -> laravel::
                 .update(db::values! { teaser: stored.clone(), title: "A clip" })
                 .await?;
         }
-        assert_eq!(teasers().await?, [stored.clone()], "the row is as it was");
+        assert_eq!(teasers().await?, std::slice::from_ref(&stored), "the row is as it was");
         assert_eq!(
             db::table("clips").value::<String>("title").await?,
             Some("A clip".to_owned())
