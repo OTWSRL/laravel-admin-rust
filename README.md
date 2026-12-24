@@ -975,6 +975,11 @@ location ~ ^/admin/[^/]+/upload$ {
 }
 ```
 
+These lines are about bodies and nothing else: what the site's own proxy hands on beside them stays yours. It has to
+hand on the address the browser used (`proxy_set_header Host $http_host;`): in production the framework answers `400`
+to a request for any host but `APP_URL`'s, and an application that doesn't know that address takes no visit for a page
+that asks for itself ("Pictures from another site").
+
 A page made with `takes_files` gets a `location` of its own in the same way, with its own limit. The admin
 answers an upload it will not take, from a guest, from someone who may not add, or when there is no place for
 it, before the upload has arrived, and closes the connection. A front that counts such a request as a failure of the copy that answered it must be
