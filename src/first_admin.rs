@@ -268,29 +268,41 @@ async fn administrators<U: AdminUser>() -> laravel::Result<Option<u64>> {
     Ok(Some(holders))
 }
 
-/// Whether a user has `address`, in any capitals. The address asked about is plain ASCII in
+/// Whether `address` is someone's already. The address asked about is plain ASCII in
 /// lowercase, as the Users screen stores one; an application may have stored the same address
-/// as someone typed it.
+/// as someone typed it, in a column of its own choosing.
 ///
-/// The database is asked for the rows whose address, with its letters made small, is the one
-/// asked about, and each is then compared here, letter for letter but for the capitals of the
-/// plain letters. Nothing is read as a pattern.
+/// The database is asked, and its answer decides: a row found is an address taken, and the
+/// program compares nothing again. A value a column hands back is the column's, padded where
+/// the column pads (`char`, `binary`), so a second comparison here would tell apart what the
+/// database had found. The statement asks two things at once, and either is enough:
 ///
-/// The making small is spelled out for each database, because a database's own way with
-/// capitals is its locale's, its column's and its server's: under a Turkish rule the small
-/// letter of `I` is the dotless one, so a match that ignores capitals there doesn't find
-/// `INFO@…` for `info@…`, and a column with a binary collation on MySQL or MariaDB tells every
-/// capital apart. So the rule is named in the statement, and nothing is left to a default.
-/// PostgreSQL is told the "C" collation, whose small letters are the plain ones alone. MySQL
-/// and MariaDB are handed the column as utf8mb4 text, whatever it is stored as, under
-/// `utf8mb4_bin`: naming the character set alone leaves the collation to the server's default
-/// for it, which an operator can set to a Turkish one for a whole MariaDB server
-/// (`character_set_collations`). Under `utf8mb4_bin` the small letter of every plain capital
-/// is the plain small one, and the value asked about is compared under it too, being the
-/// side that names no collation: no column's collation can clash with it. Both servers have
-/// known that collation for as long as they have known utf8mb4. SQLite's own `lower` knows
-/// the plain letters only. A database that makes more letters small than the plain ones hands
-/// back a row too many, never one too few, and the comparison here decides.
+/// - **Whether a stored address is the one asked about once its plain capitals are made
+///   small.** The making small is spelled out for each database, because a database's own way
+///   with capitals is its locale's, its column's and its server's: under a Turkish rule the
+///   small letter of `I` is the dotless one, so a match that ignores capitals there doesn't
+///   find `INFO@…` for `info@…`, and a column with a binary collation on MySQL or MariaDB
+///   tells every capital apart. So the rule is named in the statement, and nothing is left to
+///   a default. PostgreSQL is told the "C" collation, whose small letters are the plain ones
+///   alone, on the column read as text, which is the column without its padding. MySQL and
+///   MariaDB are handed the column as utf8mb4 text, whatever it is stored as, with the NUL
+///   bytes a `binary` column pads with taken off its end, under `utf8mb4_bin`: naming the
+///   character set alone leaves the collation to the server's default for it, which an
+///   operator can set to a Turkish one for a whole MariaDB server
+///   (`character_set_collations`). The value asked about is compared under that collation
+///   too, being the side that names none: no column's collation can clash with it. Both
+///   servers have known that collation for as long as they have known utf8mb4. SQLite's own
+///   `lower` knows the plain letters only.
+/// - **Whether the column's own comparison reads a stored address as the one asked about.**
+///   That comparison is the application's sign-in's: an address stored with a space after it
+///   in a column that takes no notice of one, or with an accent in a column that ignores
+///   accents, is the same account to whoever signs in, and a second one under it would be a
+///   second person at one address.
+///
+/// Nothing is read as a pattern. A database that makes more letters small than the plain
+/// ones, or whose column reads more addresses as one, finds a row too many, never one too
+/// few: the command then stops and changes nothing, which is the safe side of a command that
+/// makes an administrator.
 async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> {
     // The name of a column of the application's own model, which nobody typed. It is written
     // into the statement in the database's own quotes, and only a name made of plain letters,
@@ -304,15 +316,18 @@ async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> 
     }
     let small = match db::default_connection()?.driver() {
         Driver::Postgres => format!("lower(\"{column}\"::text collate \"C\")"),
-        Driver::MySql | Driver::MariaDb => format!("lower(convert(`{column}` using utf8mb4) collate utf8mb4_bin)"),
+        Driver::MySql | Driver::MariaDb => {
+            format!("lower(trim(trailing _utf8mb4 0x00 from convert(`{column}` using utf8mb4)) collate utf8mb4_bin)")
+        }
         Driver::Sqlite => format!("lower(\"{column}\")"),
     };
-    let like: Vec<String> = db::table(U::META.table)
-        .filter(db::Expr::from(db::raw!(AssertSqlSafe(small))).eq(address.to_ascii_lowercase()))
-        .pluck(U::LOGIN_FIELD)
+    let plain = db::Expr::from(db::raw!(AssertSqlSafe(small))).eq(address.to_ascii_lowercase());
+    let found = db::table(U::META.table)
+        .filter(plain | db::col(U::LOGIN_FIELD).eq(address.to_owned()))
+        .count()
         .await?;
 
-    Ok(like.iter().any(|stored| stored.eq_ignore_ascii_case(address)))
+    Ok(found > 0)
 }
 
 /// The user to make, from the settings and the terminal, held to the rules the Users screen

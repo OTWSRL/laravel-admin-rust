@@ -763,10 +763,12 @@ async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: 
             assert_eq!(rows("model_has_roles").await, 0, "{said_of}, {stored}");
         }
 
-        // The control: an address with a letter that is no plain one is another address, whatever
-        // a database's folding makes of it (the dotted capital I, and the Kelvin sign for a k).
+        // The control: other addresses, one of them with a letter a database may fold to a plain
+        // one (the Kelvin sign for a k), and the administrator is made. (An address that a
+        // database folds to the very one asked about is taken there: see
+        // `an_address_the_database_reads_as_someones_is_taken`.)
         Account::query().delete().await?;
-        for other in ["\u{130}NFO@EXAMPLE.TEST", "info@example.test.u\u{212a}"] {
+        for other in ["other@example.test", "info@example.test.u\u{212a}"] {
             laravel::model::create!(Account {
                 name: "Other",
                 email: other,
@@ -776,8 +778,6 @@ async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: 
             .await?;
         }
         app.command("admin:first-admin").await.assert_successful();
-        // Counted here, letter for letter: a Turkish column that ignores capitals reads the
-        // dotted capital I as the capital of `i`, and would count that row as well.
         let stored: Vec<String> = db::table("accounts").pluck("email").await?;
         assert_eq!(
             stored.iter().filter(|stored| *stored == "info@example.test").count(),
@@ -789,6 +789,153 @@ async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: 
         db::table("model_has_roles").delete().await?;
         put_back(&way).await?;
     }
+
+    Ok(())
+}
+
+/// An address column of the application's own choosing, in front of the users table for this
+/// test's connection: a temporary table of the same name, which has no unique index, so that
+/// the look alone says whether an address is taken.
+async fn with_address_column(email: &str) -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let table = match database().0.as_str() {
+        "mysql" | "mariadb" => format!(
+            "create temporary table accounts (id bigint unsigned not null auto_increment primary key, \
+             name varchar(255) not null, email {email} not null, password varchar(255) not null, \
+             remember_token varchar(100) null, staff tinyint(1) not null default 0, created_at timestamp null, \
+             updated_at timestamp null)"
+        ),
+        "postgres" => format!(
+            "create temporary table accounts (id bigserial primary key, name varchar(255) not null, \
+             email {email} not null, password varchar(255) not null, remember_token varchar(100) null, \
+             staff boolean not null default false, created_at timestamptz null, updated_at timestamptz null)"
+        ),
+        _ => format!(
+            "create temporary table accounts (id integer primary key autoincrement, name varchar(255) not null, \
+             email {email} not null, password varchar(255) not null, remember_token varchar(100) null, \
+             staff boolean not null default 0, created_at datetime null, updated_at datetime null)"
+        ),
+    };
+    connection.query(AssertSqlSafe(table)).statement().await?;
+
+    Ok(())
+}
+
+/// The statement that takes the temporary table away again. MySQL and MariaDB end a
+/// transaction, the test's own among them, at any other `drop table`; PostgreSQL and SQLite
+/// name the temporary table by where it is kept.
+fn drop_it() -> &'static str {
+    match database().0.as_str() {
+        "mysql" | "mariadb" => "drop temporary table accounts",
+        "postgres" => "drop table pg_temp.accounts",
+        _ => "drop table temp.accounts",
+    }
+}
+
+/// The address columns of each database under which an address is someone's though it is not
+/// stored as the plain letters of the one asked about: each with what is stored there, for
+/// `info@example.test`.
+fn columns_that_hold_it_another_way() -> Vec<(&'static str, &'static str, &'static str)> {
+    match database().0.as_str() {
+        "postgres" => vec![
+            ("a column that pads with spaces", "char(255)", "INFO@Example.test"),
+            (
+                "a column that ignores accents",
+                "varchar(255) collate \"und-u-ks-level1-x-icu-nd\"",
+                "\u{ed}nfo@example.test",
+            ),
+            ("a column of plain text", "text", "Info@Example.Test"),
+        ],
+        "mysql" | "mariadb" => vec![
+            ("a column that pads with NUL bytes", "binary(64)", "INFO@Example.test"),
+            (
+                "a space after it, where the column takes no notice of one",
+                "varchar(255) character set utf8mb4 collate utf8mb4_unicode_ci",
+                "info@example.test ",
+            ),
+            (
+                "a space after it, under the older rule",
+                "varchar(255) character set utf8mb4 collate utf8mb4_general_ci",
+                "info@example.test ",
+            ),
+            (
+                "an accent, where the column ignores accents",
+                "varchar(255) character set utf8mb4 collate utf8mb4_unicode_ci",
+                "\u{ed}nfo@example.test",
+            ),
+            ("a column that pads with spaces", "char(255)", "INFO@Example.test"),
+            // A row too many, and the safe side: these servers make the dotted capital I a
+            // small plain `i`, so the address is taken for the one asked about.
+            (
+                "a dotted capital I, which the server makes a plain small i",
+                "varchar(255) character set utf8mb4 collate utf8mb4_bin",
+                "\u{130}NFO@EXAMPLE.TEST",
+            ),
+        ],
+        _ => vec![
+            (
+                "a space after it, where the column takes no notice of one",
+                "varchar(255) collate rtrim",
+                "info@example.test ",
+            ),
+            (
+                "a column that ignores capitals",
+                "varchar(255) collate nocase",
+                "INFO@Example.test",
+            ),
+            ("a column of plain text", "text", "Info@Example.Test"),
+        ],
+    }
+}
+
+/// The database's own answer decides whether an address is taken, and the program compares
+/// nothing again. The statement asks two things at once: whether a stored address is the one
+/// asked about once its plain capitals are made small, and whether the column's own comparison,
+/// which is the application's sign-in's, reads a stored address as the one asked about. A
+/// value the column hands back padded (`char`, `binary`), an address stored with a space
+/// after it where the column takes no notice of one, and an accent where the column ignores
+/// accents are each someone's address. No unique index stands behind the look here.
+#[laravel::test(app = told_in_small_letters)]
+async fn an_address_the_database_reads_as_someones_is_taken(app: Application) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let connection = db::default_connection()?;
+    if database().0 == "postgres" {
+        connection
+            .query(
+                "create collation if not exists \"und-u-ks-level1-x-icu-nd\" \
+                 (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+            )
+            .statement()
+            .await?;
+    }
+    for (said_of, column, stored) in columns_that_hold_it_another_way() {
+        with_address_column(column).await?;
+        db::table("accounts")
+            .insert(db::values! { name: "Someone", email: stored, password: "x" })
+            .await?;
+
+        let ran = app.command("admin:first-admin").await;
+        let said = one_line(&format!("{} {}", ran.output(), ran.error_output()));
+        assert!(
+            said.contains("already exists. Nothing was changed."),
+            "{said_of}: {said}"
+        );
+        ran.assert_exit_code(1);
+        assert_eq!(rows("accounts").await, 1, "{said_of}");
+        assert_eq!(rows("model_has_roles").await, 0, "{said_of}");
+        connection.query(drop_it()).statement().await?;
+    }
+
+    // The control: another address in such a table, and the administrator is made.
+    with_address_column("varchar(255)").await?;
+    connection
+        .query("insert into accounts (name, email, password) values ('Someone', 'other@example.test', 'x')")
+        .statement()
+        .await?;
+    app.command("admin:first-admin").await.assert_successful();
+    assert_eq!(rows("accounts").await, 2);
+    assert_eq!(rows("model_has_roles").await, 1);
+    connection.query(drop_it()).statement().await?;
 
     Ok(())
 }

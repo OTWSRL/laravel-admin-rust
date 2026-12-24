@@ -193,10 +193,15 @@ Administrator role, whether or not the application's `admin_users()` shows them,
 so, whatever it is given, and of several runs at the same moment one makes the administrator. Both of those
 outcomes exit with 0, so that the command can stay in a deploy; what it prints tells them apart: "The
 administrator was created" or "There is already an administrator". It changes no user who is already there:
-where the address is taken, in whatever capitals of the plain letters the users table has it, it stops, with 1 (the
-look is the command's own and leans on no rule of the database's for capitals, a column's or a server's: it names
-the rule it folds by in its statement, so a Turkish locale, a Turkish or a binary column, and a MariaDB server
-whose default collation for utf8mb4 is set to a Turkish one all find the same user). It stops the same way
+where the address is someone's already it stops, with 1. The database's own answer decides that, to one statement
+that asks two things: whether a stored address is the one asked about in whatever capitals of the plain letters
+(the statement names the rule it folds by, so a Turkish locale, a Turkish or a binary column, and a MariaDB server
+whose default collation for utf8mb4 is set to a Turkish one all find the same user, and it reads a `char` or a
+`binary` column without its padding), and whether the column's own comparison, which is the application's
+sign-in's, reads a stored address as the one asked about (an address stored with a space after it where the
+column takes no notice of one, or with an accent where the column ignores accents). Either is an address taken.
+Where a database reads more addresses as one than that, the command stops on those too: it changes nothing
+rather than make a second person at an address the database reads as someone's. It stops the same way
 where `admin:install` has not been run, or stopped on roles of the application's own. And what it makes has to
 be a way in: the new user is read back through the application's `admin_users()` and asked whether they manage
 users and roles, and where the answer is no (an `admin_users()` that leaves out the user `admin_create` makes,
@@ -265,7 +270,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
 - **A page of the application's own under the admin that takes a file names a limit on its route.** `.middleware(LimitUploads::megabytes(5))` on the route, or it answers `413` to a form with files of more than 64 kB. 0.1.0 took 16 MB at every address under the admin's path, from anyone.
-- **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing.
+- **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing. It makes nobody under an address the users table already reads as someone's: in other capitals, padded by a `char` or `binary` column, or told apart only by what the column's own comparison ignores (a space after it, an accent).
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
 - **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. A question the store has not answered after thirty seconds is given up, and the next request asks again. 0.1.0 counted nothing there and said nothing.
