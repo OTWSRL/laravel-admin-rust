@@ -284,8 +284,9 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and a form or any other change the admin serves at the address is answered `404` when it is sent there. Two answers stay the framework's own at such an address, as they are at the address without the slash, because it makes them before anything of the admin's runs: `405` for a method the address isn't served by (`DELETE /admin/users/`), and `200` with the list of methods for `OPTIONS`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
-- **A formatted text is read back where it is written, or it is not saved.** One rule, for everyone, on every database: a resource without the call takes no formatted text from anyone. After it has written the row, inside the transaction that wrote it, the resource calls `stored_as_written(tx, table, column, key, id, text)` for each formatted text that `written(request, key)` says the save writes, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, a formatted text goes back to the form with "… can't be saved as formatted text on this screen yet …", whoever sent it, and a line in the log names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on a save that writes a formatted text and on no other; the admin itself runs none. A database can store less of a text than it was sent, or other characters, and a formatted text is safe to show only as it was written: an Editor's change to a text holds what a Contributor wrote in it. A text sent back as the record holds it is not written, and neither is an empty one. Nothing changes in how a text is stored, searched or counted.
-- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there. `otwdesign_admin::ends_inside_a_tag(html)` says whether a stored text ends unfinished (inside a tag, a comment, or the content of a style, a script or the like), and `without_unfinished_end(html)` is the text with that end taken off: go through your own tables' formatted texts with them once. Posts and Pages has a command for its own entries. Saved through a form as it is stored, by anyone, such a text is stored without its unfinished end, and nothing else of it is changed. On a screen whose resource doesn't read back what it stored, a record that holds such a text can't be saved until the resource does.
+- **A formatted text is read back where it is written, or it is not saved.** One rule, for everyone, on every database: a resource without the call takes no formatted text from anyone. After each statement that writes a formatted text, inside its transaction, the resource calls `stored_as_written(tx, table, column, key, id, text)` for each one the statement names, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, a formatted text goes back to the form with "… can't be saved as formatted text on this screen yet …", whoever sent it, and a line in the log names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on a save that writes a formatted text and on no other: an update leaves out a text the row holds already. The admin itself runs none. Where a row doesn't hold what was written, the log says which column, once a minute. A database can store less of a text than it was sent, or other characters, and a formatted text is safe to show only as it was written: an Editor's change to a text holds what a Contributor wrote in it. Nothing changes in how a text is stored, searched or counted.
+- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. Posts and Pages has a command for its own entries. No save changes such a text by itself.
+- **A formatted text that ends unfinished is refused where it is typed.** Someone who writes any HTML saved such a text as it was; now it goes back to the form: "… was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the very end, finish or remove what is there, and save again." A stored text sent back unchanged is never refused, and a text with an SVG picture, a formula, a select, a template or a frameset in it is taken as it is typed.
 - **A user who holds several roles keeps them when the form's role is left as it was.** The Users form shows the first role and says the others beside it ("This user also holds: …"); saved untouched, it took the others away before. Another role chosen is still the one role the user is left with.
 - **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
 - **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A change that is refused says so: "… is already longer than the … characters this field takes. It can be saved shorter than it is now, in characters and in bytes, and not longer …". A new record takes the field's limit.
@@ -1243,18 +1244,25 @@ not written and is not read back, nor is an empty one.
 
 **Checking what was stored.**
 
-- **A resource that stores a formatted text reads it back**, after it has written the row and inside the
-  transaction that wrote it, for each formatted text that `written(request, key)` says the save writes (it says
-  something, and it is not the record's own text sent back), and says that it checks in `checks_what_it_stored`:
+- **A resource that stores a formatted text reads it back**, after each statement that writes one and inside the
+  transaction of that statement, for each formatted text the statement names, and says that it checks in
+  `checks_what_it_stored`:
 
   ```rust
   fn checks_what_it_stored(&self) -> bool {
       true
   }
 
-  // In `create` and `update`, inside the transaction that wrote the row `id`:
-  if written(request, "body") && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+  // In `create`, inside the transaction that wrote the row `id`:
+  if !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
       // An error ends the transaction, and the database undoes what it wrote.
+      return Err(Invalid::not_as_written("body", "Body").into());
+  }
+
+  // In `update`, inside its transaction, with the row held (`for update`) as `held`:
+  let changed = values["body"] != held.body;
+  // ... the update names `body` only when it has `changed`, and then it is read back:
+  if changed && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
       return Err(Invalid::not_as_written("body", "Body").into());
   }
   ```
@@ -1264,8 +1272,9 @@ not written and is not read back, nor is an empty one.
   characters come back whatever the text, and no comparison is left to a collation. An `Invalid` handed back as
   the error of `create` or `update` goes to the form like any other refusal: "… was not saved: the database
   could not store this text as it was written …". That is **one statement for each formatted text a
-  save writes, whoever saves, on MySQL, MariaDB and PostgreSQL**, in the resource's own transaction, and nothing
-  on any page, nothing on a save that leaves the text as the record holds it, and nothing on SQLite
+  statement writes, whoever saves, on MySQL, MariaDB and PostgreSQL**, in the resource's own transaction, and
+  nothing on any page, nothing for an empty text, nothing on a save that leaves the text out because the row holds
+  it already, and nothing on SQLite
   (`tests/written.rs` and `tests/queries.rs` pin each). PostgreSQL is read back too: in a database whose encoding is one of
   the Japanese ones it stores some characters as others (U+00A6 comes back as U+FFE4 in `EUC_JP`). SQLite is
   not: it has one encoding and no length to a column, and `tests/written.rs` hands it each of the cases above.
@@ -1278,12 +1287,16 @@ not written and is not read back, nor is an empty one.
   no database answers yes in `checks_what_it_stored` once it has made sure, in its own way, that what it keeps is
   what it was handed.
 
-**A text the save leaves as the row holds it is left out of the update.** The row holds it already. Written again,
-it is read again by the connection of the moment, and nobody reads it back: on MariaDB 11.4 a row that held
+**The look goes by the statement, and the statement by the row as it is held.** A text the row holds already is left
+out of the update: written again, it is read again by the connection of the moment. On MariaDB 11.4 a row that held
 U+2003C whole, written again as it stood on a connection whose `collation_connection` was `tis620_thai_ci`, held a
-`<` in its place. Compare the value with the row's own, not with what `written` says: it says no to a text the
-save empties too, and that one is written. Posts and Pages names the body in its update only where the save
-changed it.
+`<` in its place. And a text the update does name is read back, whatever the request sent: somebody else may have
+changed the row since the form was drawn, and then the record's own text of a moment ago is a text this save writes.
+Posts and Pages does both.
+
+Where the row doesn't hold what was written, the log says so too, at `error`, once a minute for each table and column:
+the person who wrote is told on the form, and whoever runs the site learns that a column is too short or that a
+connection can't carry a character.
 
 What reading a row back does not see, and so what a resource does not do with a formatted text:
 
@@ -1303,30 +1316,36 @@ A text that reaches a table by any other way than a form of the admin's (an impo
 own) is checked by nobody unless whatever writes it does: filter it with `filter_html`, write it, and call
 `stored_as_written` in the same transaction.
 
-**Texts stored before 0.1.1** were checked by nobody. `otwdesign_admin::ends_inside_a_tag(html)` says whether a
-text ends unfinished, as a browser reads it: inside a tag, an attribute or a comment, on a `<` with nothing after
-it, or inside the content of an element whose content a browser doesn't read as markup (`script`, `style`,
-`textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes`, `noscript`, `plaintext`). That is what a cut leaves
-and what the next text on a page would be read into. `otwdesign_admin::without_unfinished_end(html)` is the text
-with that end taken off, and a text that ends finished as it is, byte for byte: a package goes through its own
-tables with the two once after the update. Posts and Pages has a command for its entries. (Both were held
-against Chromium and WebKit on 154,874 texts, those elements among them: the same answer for each, and no text
-either browser read on from once its end was taken off. Inside an `<svg>` or a `<math>` a `title`, a `style` and
-a `script` are read as parts of the picture, as a browser reads them there: one that closes itself (`<title/>`) is
-whole, and a whole text with such a picture in it is left as it is. Held against the same two browsers on 65,012
-texts with pictures in them: none that a browser reads as whole is called unfinished. Not followed: the places
-inside a picture that is never closed where a browser goes back to HTML's rules (a `foreignObject`, a `desc`,
-after a `<p>`), and a `<select>` or a `<template>`; a text that was cut there can be called whole.)
+**A text that ends unfinished** leaves its last tag, comment, style or script open on the page, and whatever the page
+prints next is read as part of it: someone's next text can finish it with a handler of their own. The filter
+finishes what it writes. From someone who writes any HTML such a text is refused where it is typed or changed, at an
+add and at a save, with nothing stored and their text still in the form: "… was not saved: its last piece of HTML
+is unfinished. Open the Text tab, go to the very end, finish or remove what is there, and save again." (The Visual
+tab sends finished HTML once something is changed in it.) Three things are taken as they are:
 
-Such a text, saved through a form as it is stored, **by anyone**, is stored without its unfinished end, and
-nothing else of it is changed: nothing is filtered again, so a script an Editor wrote in it stays when someone
-whose HTML is filtered saves the record. The text that is left is one the save writes: it is read back like any
-other, and on a screen whose resource doesn't check, the record can't be saved until the resource does.
+- **a stored text sent back as the record holds it**, however it ends: nobody is kept from changing a title by an
+  old text's end, and no save changes such a text by itself;
+- **a text with an `<svg>`, a `<math>`, a `<template>`, a `<select>` or a `<frameset>` in it.** A browser reads some of
+  what stands inside those another way, so its end can't be judged for certain here, and a wrong judgment would
+  keep a whole text out. The writer is someone trusted with the site's pages, and finishes it;
+- what reaches the table by another way than a form.
+
+`otwdesign_admin::ends_inside_a_tag(html)` says of any text whether it may end unfinished, as a browser reads it:
+inside a tag, an attribute or a comment, on a `<` with nothing after it, or inside the content of an element whose
+content a browser doesn't read as markup (`script`, `style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`,
+`noframes`, `noscript`, `plaintext`). A text with one of the five elements above in it is read both ways a browser may
+read it and named when it ends unfinished in either, so a whole one can be named too: a yes is for a person to look
+at, and never a reason to change a text by. (Held against Chromium, WebKit and Firefox on some 245,000 texts
+made to be odd: without one of the five, the same answer for each; with one, about 1 in 400 of those a browser
+reads on from is not named, and about 1 in 4 of the whole ones is.)
+
+**Texts stored before 0.1.1** were checked by nobody: a package goes through its own tables with that function once
+after the update, and a person finishes what it names. Posts and Pages has a command for its entries.
 
 Who may save what follows WordPress:
 
 - **Whoever holds `unfiltered_html` saves the HTML they wrote, as they wrote it**: scripts, styles, frames,
-  forms, classes, handlers, anything. `admin:install` gives the capability to the Administrator and Editor
+  forms, classes, handlers, anything, as long as its end is finished (above). `admin:install` gives the capability to the Administrator and Editor
   roles, and the Roles screen can give it to another role or take it away. These are people the application
   trusts with its pages: a script one of them saves runs for every visitor of a page that prints the text, an
   administrator signed in to the same site included. Give the capability to nobody you wouldn't give the site to.
@@ -1397,13 +1416,11 @@ Who may save what follows WordPress:
   someone whose own HTML is filtered, such a text rests on what the record held when the request arrived, and
   `kept_as_stored(request, "body")` says so. A resource that reads the record again inside its change compares
   that text with the row it holds there and answers `Invalid::stale()` when they differ: someone may have cleaned
-  the record while the change waited, and this save would put back what they took out. The one text that is not
-  handed on as the record holds it is one that ends unfinished: it goes on without that end (above), so the
-  comparison is with `without_unfinished_end` of the row's text.
+  the record while the change waited, and this save would put back what they took out.
 
   ```rust
   // Inside the transaction, with the row held:
-  if kept_as_stored(request, "body") && without_unfinished_end(&held.body) != values["body"] {
+  if kept_as_stored(request, "body") && held.body != values["body"] {
       return Ok(Some(Err(Invalid::stale())));
   }
   ```
@@ -1425,8 +1442,7 @@ or written by the filter. Print the title beside it escaped, like any text.
 - Control characters are dropped for everyone; a database refuses some of them.
 - **A text that comes back exactly as the record holds it is passed on untouched**, whoever saves. Someone whose
   HTML is filtered can change a title without taking the scripts out of a body an editor wrote. Once they change
-  the body, what they save is theirs, and filtered. (A stored text that ends unfinished loses that end, and only
-  that, whoever saves it.)
+  the body, what they save is theirs, and filtered.
 - `otwdesign_admin::filter_html(html)` is the same filter, for HTML a package takes from somewhere it doesn't
   trust, such as an import or a comment form. It is safe to call on text of any size. Its answer is safe only
   as it was written, like any formatted text: whatever stores it calls `stored_as_written` after the write, in

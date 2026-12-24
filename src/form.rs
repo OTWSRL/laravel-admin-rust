@@ -16,12 +16,12 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
 use crate::confirm;
-use crate::html::{bare, blank, filter_html, without_unfinished_end};
+use crate::html::{bare, blank, filter_html, is_left_open};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, Written, fingerprint,
-    is_key, say_unchecked, shown,
+    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, fingerprint, is_key,
+    say_unchecked, shown,
 };
 
 /// What a form sends: its fields' values, by field key.
@@ -219,6 +219,15 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result
     if nothing {
         return Ok(String::new());
     }
+    // The filter finishes what it writes. What someone who writes any HTML typed is stored as they
+    // typed it, or not at all: an open tag at its end would take in whatever a page prints next,
+    // and someone's next text could finish it with a handler of their own.
+    if unfiltered && is_left_open(&written) {
+        return Err(format!(
+            "{label} was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the very end, \
+             finish or remove what is there, and save again."
+        ));
+    }
     if !room.takes(&written) {
         return Err(if room.holds_more() {
             room.refusal(label)
@@ -311,15 +320,14 @@ pub(crate) fn clean(
 struct Cleaned {
     /// The values the resource is handed.
     values: Values,
-    /// The formatted texts handed on as the record holds them (or as it holds them [without an
-    /// unfinished end](without_unfinished_end)), for someone whose own HTML is filtered: what
-    /// [`kept_as_stored`] answers from.
+    /// The formatted texts handed on as the record holds them, for someone whose own HTML is
+    /// filtered: what [`kept_as_stored`] answers from.
     ///
     /// [`kept_as_stored`]: crate::resource::kept_as_stored
     kept: Vec<String>,
     /// The formatted texts this save writes, each with its field's label: every one that says
-    /// something and is not the record's own text sent back, whoever sent it. What
-    /// [`written`](crate::resource::written) answers from.
+    /// something and is not the record's own text sent back, whoever sent it. They are refused
+    /// for a resource that doesn't check what its database stored ([`unchecked`]).
     written: Vec<(String, String)>,
 }
 
@@ -359,21 +367,7 @@ fn clean_noting(
             if !unfiltered {
                 kept.push(field.key.clone());
             }
-            // A stored text that ends unfinished is the exception, whoever saves it: it is
-            // what a database that cut a text left behind, and the next text a page prints
-            // after it is read as part of what it left open. It goes on without that end and
-            // otherwise as it is stored; nothing of it is filtered again. That is a text this
-            // save writes, and it is held to what a written one is held to.
-            let whole = without_unfinished_end(held);
-            if whole.len() != held.len() {
-                if let Some(problem) = problem(field, whole, adding, Room::of(field, stored)) {
-                    invalid = invalid.and(&field.key, problem);
-                }
-                if !whole.is_empty() {
-                    written.push((field.key.clone(), field.label.clone()));
-                }
-            }
-            values.insert(field.key.clone(), whole.to_owned());
+            values.insert(field.key.clone(), held.clone());
             continue;
         }
         // A choice sent back as the record holds it is no new choice: a rule on what may be
@@ -652,7 +646,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
 }
 
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened.
-pub async fn create(Params(slug): Params<String>, mut request: Request) -> laravel::Result<Redirect> {
+pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
     authorize(&request, resource.capability(Action::Create)).await?;
     if !resource.creatable() {
@@ -677,9 +671,6 @@ pub async fn create(Params(slug): Params<String>, mut request: Request) -> larav
     }
     if let Some(invalid) = unchecked(&*resource, &written) {
         return Ok(refuse(form, &invalid));
-    }
-    if !written.is_empty() {
-        request.extensions_mut().insert(Written(written));
     }
     let id = match contained(resource.create(&request, &values).await)? {
         Ok(Ok(id)) => id,
@@ -795,9 +786,6 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     }
     if let Some(invalid) = unchecked(&*resource, &written) {
         return Ok(refuse(form, &invalid));
-    }
-    if !written.is_empty() {
-        request.extensions_mut().insert(Written(written));
     }
     // Handed on, for a resource that looks again once it holds its own lock.
     if let Some(seen) = seen {
@@ -975,57 +963,70 @@ mod tests {
         assert_eq!(said.0["name"], "Name can be at most 20 characters.");
     }
 
-    /// A stored text that ends unfinished is what a database that cut a text left behind. Sent
-    /// back as stored, by anyone, it goes on without that end; nothing else of it is changed
-    /// and nothing is filtered again.
+    /// A stored text sent back as stored is handed on as it is stored, whoever sends it and however
+    /// it ends: somebody who changes a title is not stopped by an old text's end, and nothing of
+    /// the text is changed. Typed or changed by someone who writes any HTML, a text whose end is
+    /// open is refused; anyone else's is finished by the filter.
     #[test]
-    fn a_stored_text_that_ends_unfinished_is_saved_without_that_end() {
+    fn a_text_that_ends_unfinished_is_kept_as_stored_and_refused_as_typed() {
         let fields = [Field::rich_text("body", "Body")];
-        let saved = |held: &str, unfiltered: bool| {
-            let stored = Values::from([("body".to_owned(), held.to_owned())]);
-            let sent = BTreeMap::from([("body".to_owned(), Some(held.to_owned()))]);
-            match clean_noting(&fields, sent, false, Some(&stored), unfiltered) {
-                Ok(cleaned) => (
-                    cleaned.values["body"].clone(),
-                    cleaned.kept.len(),
-                    cleaned.written.len(),
-                ),
-                Err(_) => panic!("{held} is refused"),
-            }
-        };
-        let whole = "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>";
-        let cut = &whole[..30];
-        // Whole, it is handed on as the record holds it, and is no text this save writes.
-        assert_eq!(saved(whole, false), (whole.to_owned(), 1, 0));
-        assert_eq!(saved(whole, true), (whole.to_owned(), 0, 0));
-        // Cut, it goes on without the unfinished tag, for someone whose HTML is filtered and
-        // for someone who writes any HTML alike: a text this save writes, for whoever stores it.
-        assert_eq!(saved(cut, false), ("<p>One</p><p>".to_owned(), 1, 1));
-        assert_eq!(saved(cut, true), ("<p>One</p><p>".to_owned(), 0, 1));
-        // What an editor wrote stays as the editor wrote it when someone whose HTML is filtered
-        // saves it: the script and the class are kept, and only the unfinished end goes.
-        for (held, left) in [
-            (
-                "<p class=\"lead\">Kept</p><script>window.hit(4)</script>if a <",
-                "<p class=\"lead\">Kept</p><script>window.hit(4)</script>if a ",
-            ),
-            (
-                "<p>Kept</p><script>window.hit(3)</script><iframe src=\"/x\"></iframe><!-- to do",
-                "<p>Kept</p><script>window.hit(3)</script><iframe src=\"/x\"></iframe>",
-            ),
-            ("<p>Kept</p><style>.lead{color:red}", "<p>Kept</p>"),
+        let sent = |body: &str| BTreeMap::from([("body".to_owned(), Some(body.to_owned()))]);
+        for held in [
+            "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>",
+            "<p>One</p><p><a href=\"/somewh",
+            "<p class=\"lead\">Kept</p><script>window.hit(4)</script>if a <",
+            "<p>Kept</p><iframe src=\"/x\"></iframe><!-- to do",
+            "<p>Kept</p><style>.lead{color:red}",
+            "<svg data-icons=/img/><script href=\"/a.js\"/></svg><p>The rest</p>",
         ] {
-            assert_eq!(saved(held, false), (left.to_owned(), 1, 1), "{held}");
-            assert_eq!(saved(held, true), (left.to_owned(), 0, 1), "{held}");
+            let stored = Values::from([("body".to_owned(), held.to_owned())]);
+            for unfiltered in [false, true] {
+                let Ok(cleaned) = clean_noting(&fields, sent(held), false, Some(&stored), unfiltered) else {
+                    panic!("{held} is refused");
+                };
+                assert_eq!(cleaned.values["body"], held);
+                // Its own text again is nothing this save writes.
+                assert_eq!(
+                    (cleaned.kept.len(), cleaned.written.len()),
+                    (usize::from(!unfiltered), 0),
+                    "{held}"
+                );
+            }
         }
-        // Nothing is left of a text that is one unfinished tag: it is stored as no text, and
-        // is nothing this save writes.
-        assert_eq!(saved("<a href=\"/somewh", false), (String::new(), 1, 0));
-        // And where the field has to be filled, the form says so.
-        let required = [Field::rich_text("body", "Body").required()];
-        let stored = Values::from([("body".to_owned(), "<a href=\"/somewh".to_owned())]);
-        let sent = BTreeMap::from([("body".to_owned(), Some("<a href=\"/somewh".to_owned()))]);
-        assert!(clean_noting(&required, sent, false, Some(&stored), true).is_err());
+        let old = Values::from([("body".to_owned(), "<p>One</p><p><a href=\"/somewh".to_owned())]);
+        for typed in [
+            "<p>News</p><p><a href=\"/read-more",
+            "<p>x</p><!-- to do",
+            "<p>x</p><style>.a{",
+            "<p>x</p><script>/* t",
+            "if a <",
+            "<p>Two</p><p><a href=\"/somewh",
+        ] {
+            for (adding, stored) in [(true, None), (false, Some(&old))] {
+                let Err(refused) = clean_noting(&fields, sent(typed), adding, stored, true) else {
+                    panic!("{typed} is taken");
+                };
+                assert_eq!(
+                    refused.0["body"],
+                    "Body was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the very end, \
+                     finish or remove what is there, and save again."
+                );
+                let Ok(filtered) = clean_noting(&fields, sent(typed), adding, stored, false) else {
+                    panic!("{typed} is refused for the filter to finish");
+                };
+                assert!(!is_left_open(&filtered.values["body"]), "{typed}");
+            }
+        }
+        // What can't be judged for certain is taken as it is typed.
+        for typed in [
+            "<svg><title/><circle r=\"1\"/></svg><p>x</p>",
+            "<svg></svg><a href=\"/x",
+        ] {
+            let Ok(cleaned) = clean_noting(&fields, sent(typed), true, None, true) else {
+                panic!("{typed} is refused");
+            };
+            assert_eq!(cleaned.values["body"], typed);
+        }
     }
 
     /// A formatted text a save writes is noted for whoever stores it, whoever sent it: the

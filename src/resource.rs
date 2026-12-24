@@ -669,8 +669,8 @@ pub fn seen(request: &Request) -> Option<&str> {
     request.extension::<Seen>().map(|seen| seen.0.as_str())
 }
 
-/// The formatted texts of this save that were handed on as the record holds them, or as it holds
-/// them without an unfinished end, for someone whose own HTML is filtered.
+/// The formatted texts of this save that were handed on as the record holds them, for someone
+/// whose own HTML is filtered.
 #[derive(Debug, Clone)]
 pub(crate) struct KeptAsStored(pub(crate) Vec<String>);
 
@@ -686,14 +686,10 @@ pub(crate) struct KeptAsStored(pub(crate) Vec<String>);
 ///
 /// ```ignore
 /// // Inside the transaction, with the row held:
-/// if kept_as_stored(request, "body") && without_unfinished_end(&held.body) != values["body"] {
+/// if kept_as_stored(request, "body") && held.body != values["body"] {
 ///     return Ok(Some(Err(Invalid::stale())));
 /// }
 /// ```
-///
-/// The comparison is with the row's text as the admin hands a stored text on: as it is, or, where
-/// it [ends unfinished](crate::ends_inside_a_tag),
-/// [without that end](crate::without_unfinished_end).
 ///
 /// It is `false` for a text the filter wrote, for a text from someone who writes any HTML
 /// ([`Access::writes_any_html`](crate::Access::writes_any_html), which such a resource asks again
@@ -705,66 +701,52 @@ pub fn kept_as_stored(request: &Request, key: &str) -> bool {
         .is_some_and(|kept| kept.0.iter().any(|kept| kept == key))
 }
 
-/// The formatted texts this save writes, each with its field's label: the texts that are safe to
-/// show only as they were written.
-#[derive(Debug, Clone)]
-pub(crate) struct Written(pub(crate) Vec<(String, String)>);
-
-/// Whether this save writes the formatted text `key`: it says something, and it is not the
-/// record's own text sent back as the record holds it. Whoever sent it, and whether the filter
-/// wrote it or someone who writes any HTML did.
-///
-/// A formatted text is safe to show only as it was written. Cut short inside a tag, a style or
-/// a script, it leaves that open on the page, and whatever the page prints next is read as part
-/// of it: someone's next text can then finish it with a handler of their own, which is a script
-/// on the page. That is so for a text an Editor wrote as for one the filter wrote, and an
-/// Editor's save of a text holds what a filtered person wrote in it. So a resource asks this
-/// when it writes a formatted text, and where the answer is yes reads the text back in the
-/// transaction that wrote it ([`stored_as_written`]).
-///
-/// It is `false` for a text sent back as the record holds it and handed on so, for a text that
-/// says nothing, and for any other kind of field. **A text the row holds already is left out of
-/// the update**: written again, it is read again by a connection that may not carry it, with
-/// nobody reading it back. (Compare it with the row's own; a text the save empties is `false`
-/// here too, and is written.) A stored text that
-/// [ends unfinished](crate::ends_inside_a_tag) and is sent back as stored goes on
-/// [without that end](crate::without_unfinished_end), and is written.
-#[must_use]
-pub fn written(request: &Request, key: &str) -> bool {
-    request
-        .extension::<Written>()
-        .is_some_and(|written| written.0.iter().any(|(written, _)| written == key))
-}
-
-/// When this process last said in the log that a screen doesn't check what it stored, in
-/// seconds, for each screen it said it of. The line is for the site's developer and is written
-/// once a minute for a screen at most, however many saves meet it. Nothing is decided by it.
-/// Only a screen the application registered gets here, so it holds as many entries as the
-/// application has screens that take a formatted text and don't check.
+/// When this process last said each thing the log is told once a minute at most, in seconds.
+/// Nothing is decided by it. What is said here is said of a screen the application registered or
+/// of a column the program names, never of anything a request sent, so it holds as many entries
+/// as the application has of the two.
 static SAID: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+
+/// Whether `what` has not been said in the log for a minute; it is taken as said then.
+fn is_due(what: String) -> bool {
+    let now = laravel::now().timestamp().as_second();
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = said.get(&what).is_none_or(|last| now - last >= 60);
+    if due {
+        said.insert(what, now);
+    }
+
+    due
+}
 
 /// Says in the log, once a minute at most for each screen, that the screen `slug` was sent a
 /// formatted text it could not take, and what its resource has to add.
 pub(crate) fn say_unchecked(slug: &str) {
-    let now = laravel::now().timestamp().as_second();
-    let due = {
-        let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
-        let due = said.get(slug).is_none_or(|last| now - last >= 60);
-        if due {
-            said.insert(slug.to_owned(), now);
-        }
-        due
-    };
-    if due {
+    if is_due(format!("the screen {slug}")) {
         tracing::error!(
             screen = slug,
             "A formatted text was not saved: this screen's resource doesn't check what its database stored. A \
              formatted text is safe to show only as it was written, and a database can store less of a text, or \
-             other characters, than it was sent. Add two things to the resource: after it writes a row, inside \
-             the transaction that writes it, `stored_as_written(tx, table, column, key, id, text)` for each \
-             formatted text that `written(request, key)` says the save writes, ending the transaction with \
-             `Invalid::not_as_written(key, label)` where the answer is no; and `fn checks_what_it_stored(&self) -> \
-             bool {{ true }}`. Until then every formatted text is refused on this screen, whoever sends it."
+             other characters, than it was sent. Add two things to the resource: after a statement that writes a \
+             formatted text, inside its transaction, `stored_as_written(tx, table, column, key, id, text)` for each \
+             formatted text the statement names, ending the transaction with `Invalid::not_as_written(key, label)` \
+             where the answer is no; and `fn checks_what_it_stored(&self) -> bool {{ true }}`. Until then every \
+             formatted text is refused on this screen, whoever sends it."
+        );
+    }
+}
+
+/// Says in the log, once a minute at most for each column, that a row did not hold the text that
+/// had just been written there. The person who wrote it is told on the form; the site's owner
+/// learns it here. Nothing of the text or of the row is said.
+fn say_not_as_written(table: &str, column: &str) {
+    if is_due(format!("the column {table}.{column}")) {
+        tracing::error!(
+            table,
+            column,
+            "A text was not stored as it was written: read back, the row held something else than it was sent. The \
+             column is too short for the text, or the column or the connection has a character set that can't hold \
+             its characters. Saves like it are refused, whoever makes them, until that is changed."
         );
     }
 }
@@ -795,12 +777,17 @@ fn checksum(text: &str) -> String {
 /// Whether the row `id` of `table` holds, in `column`, exactly the `text` that was just written
 /// there: the database's own answer about this text, read back on the connection that wrote it.
 ///
-/// **A resource that stores a formatted text calls this after it has written the row, inside
-/// the transaction that wrote it, for each formatted text the save [`written`] says it writes,
-/// ends that transaction with an error when the answer is no, and answers yes in
+/// **A resource that stores a formatted text calls this after each statement that writes one,
+/// inside the transaction of that statement, for each formatted text the statement names. It
+/// ends the transaction with an error when the answer is no, and answers yes in
 /// [`Resource::checks_what_it_stored`]. A resource without the call takes no formatted text
 /// from anyone: until it makes it, the admin refuses every formatted text for that resource,
 /// whoever sends it, on every database.**
+///
+/// The look goes by the statement: what an update names is read back, and what it leaves out is
+/// not. So an update leaves out a text the row holds already, as the row is **behind the lock**:
+/// then a save that changes a title costs no look, and a text somebody else changed meanwhile is
+/// written and read back like any other.
 ///
 /// A formatted text is safe to show only as it was written: everything a browser makes of it is
 /// a tag someone wrote and closed. A database can store something else than it was sent. MySQL
@@ -813,15 +800,24 @@ fn checksum(text: &str) -> String {
 /// answers for one text, so the text itself is read back:
 ///
 /// ```ignore
+/// // In `create`:
 /// db::transaction(async |tx| {
 ///     let id = /* ... write the row ... */;
-///     if written(request, "body") && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+///     if !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
 ///         // An error ends the transaction, and with it the row that was written.
 ///         return Err(Invalid::not_as_written("body", "Body").into());
 ///     }
 ///     Ok(Ok(id.to_string()))
 /// })
 /// .await
+///
+/// // In `update`, inside its transaction:
+/// let held = /* ... the row, held (`for update`) ... */;
+/// let changed = values["body"] != held.body;
+/// /* ... the update names `body` only when it has `changed` ... */
+/// if changed && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+///     return Err(Invalid::not_as_written("body", "Body").into());
+/// }
 /// ```
 ///
 /// An [`Invalid`] handed back as the error of [`Resource::create`] or [`Resource::update`] is
@@ -831,9 +827,11 @@ fn checksum(text: &str) -> String {
 /// SHA-256 of what the row holds, as UTF-8 (`sha2(convert(column using utf8mb4), 256)` on MySQL
 /// and MariaDB, `encode(sha256(convert_to(column, 'UTF8')), 'hex')` on PostgreSQL): sixty-four
 /// plain characters whatever the text, so nothing on the way back can change the answer, and
-/// no comparison is left to a collation. One statement on MySQL, MariaDB and PostgreSQL. None on
-/// SQLite, which has one encoding and no length to a column: it stores the text it is handed in
-/// every way the others don't (`tests/written.rs` runs each of them).
+/// no comparison is left to a collation. One statement on MySQL, MariaDB and PostgreSQL, and none
+/// for an empty text, of which there is nothing to cut or to change. None on SQLite, which has
+/// one encoding and no length to a column: it stores the text it is handed in every way the
+/// others don't (`tests/written.rs` runs each of them). Where the answer is no the log says so,
+/// once a minute for each column.
 ///
 /// What it does not see, and what a resource therefore does not do with a formatted text:
 /// - **a copy a trigger makes.** The row is read, not what a trigger wrote elsewhere from it.
@@ -844,8 +842,9 @@ fn checksum(text: &str) -> String {
 /// - **a row written outside this transaction.** A resource that writes first and opens a
 ///   transaction afterwards to check is answered rightly and has nothing to undo: the row
 ///   stays as it was written. The write and this call are in one transaction.
-/// - **a text the save left as the row holds it, written again.** Nobody reads it back: it is
-///   left out of the update ([`written`]).
+/// - **a text that is written and not asked about.** The row's own text written again is read
+///   again by the connection of the moment, which may not carry it: what the statement names is
+///   read back, and what the row holds already is left out of the statement.
 /// - **a key that names another row.** `key` is the column that is the row's own key, and `id`
 ///   the row that was written: the answer is no when no row or more than one has that key.
 ///
@@ -872,6 +871,9 @@ pub async fn stored_as_written<'a>(
             )));
         }
     }
+    if text.is_empty() {
+        return Ok(true);
+    }
     // Each name is plain, so there is nothing in one to write another way inside its quotes.
     let sql = match tx.driver() {
         // One encoding, no length to a column, and no mode in which a statement stores less than
@@ -888,7 +890,12 @@ pub async fn stored_as_written<'a>(
     };
     let held: Vec<(Option<String>,)> = tx.query(AssertSqlSafe(sql)).bind(id).select_as().await?;
 
-    Ok(matches!(held.as_slice(), [(Some(held),)] if held.eq_ignore_ascii_case(&checksum(text))))
+    let as_written = matches!(held.as_slice(), [(Some(held),)] if held.eq_ignore_ascii_case(&checksum(text)));
+    if !as_written {
+        say_not_as_written(table, column);
+    }
+
+    Ok(as_written)
 }
 
 /// The most choices a [lookup](Field::lookup) sends with a form.
@@ -1159,10 +1166,10 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
-    /// Whether this resource checks, after it has written a formatted text and inside the
-    /// transaction that wrote it, that its database holds the text as it was written
-    /// ([`stored_as_written`], for each text [`written`] says the save writes), and undoes the
-    /// save where it doesn't.
+    /// Whether this resource checks, after each statement that writes a formatted text and inside
+    /// its transaction, that its database holds the text as it was written
+    /// ([`stored_as_written`], for each formatted text the statement names), and undoes the save
+    /// where it doesn't.
     ///
     /// **The answer is no until the resource says otherwise, and then every formatted text is
     /// refused for this resource, whoever sends it**, on every database, before

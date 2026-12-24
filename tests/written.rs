@@ -19,7 +19,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{
     Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Values, filter_html,
-    stored_as_written, without_unfinished_end, written,
+    stored_as_written,
 };
 use serde_json::Value;
 
@@ -48,6 +48,9 @@ struct Clips {
     /// while it is used.
     now_and_then: Option<&'static str>,
     saves: Arc<Mutex<usize>>,
+    /// A teaser that somebody else stores in every row while a save is on its way: after the
+    /// admin read the record, and before this resource holds the row.
+    meanwhile: Option<&'static str>,
     /// The screen's address, where it is not `clips`: a second screen over the same table.
     named: Option<&'static str>,
 }
@@ -60,9 +63,9 @@ impl Clips {
         }
     }
 
-    /// Writes a clip and, where the resource checks, reads back each formatted text the save
-    /// writes.
-    async fn write(&self, request: &Request, id: Option<i64>, values: &Values) -> laravel::Result<i64> {
+    /// Writes a clip and, where the resource checks, reads back each formatted text the
+    /// statement names.
+    async fn write(&self, id: Option<i64>, values: &Values) -> laravel::Result<i64> {
         let nth = {
             let mut saves = self.saves.lock().unwrap_or_else(PoisonError::into_inner);
             *saves += 1;
@@ -70,6 +73,9 @@ impl Clips {
         };
         let (checks, insert, other_mode, now_and_then) = (self.checks, self.insert, self.other_mode, self.now_and_then);
         let body_in = if self.folded { "folded" } else { "body" };
+        if let Some(teaser) = self.meanwhile {
+            db::table("clips").update(db::values! { teaser: teaser }).await?;
+        }
         db::transaction(async |tx| {
             if let Some((set, _)) = other_mode {
                 tx.query(set).statement().await?;
@@ -77,20 +83,32 @@ impl Clips {
             if let Some(set) = now_and_then.filter(|_| nth % 4 == 0) {
                 tx.query(set).statement().await?;
             }
-            let row = if body_in == "folded" {
-                db::values! {
-                    title: values["title"].clone(),
-                    teaser: values["teaser"].clone(),
-                    body: "",
-                    folded: values["body"].clone(),
+            // What the README tells a resource that stores a formatted text. An update holds the
+            // row, and names a text only where the row holds another; an add names each.
+            let held: Option<(String, String)> = match id {
+                Some(id) => {
+                    db::table("clips")
+                        .filter(db::col("id").eq(id))
+                        .select(["teaser", body_in])
+                        .lock_for_update()
+                        .first()
+                        .await?
                 }
-            } else {
-                db::values! {
-                    title: values["title"].clone(),
-                    teaser: values["teaser"].clone(),
-                    body: values["body"].clone(),
-                }
+                None => None,
             };
+            let named = [("teaser", "teaser", "Teaser"), ("body", body_in, "Body")].map(|(key, column, label)| {
+                let row_holds = held
+                    .as_ref()
+                    .map(|held| if key == "teaser" { &held.0 } else { &held.1 });
+                (row_holds != Some(&values[key])).then_some((key, column, label))
+            });
+            let mut row = db::values! { title: values["title"].clone() };
+            for (key, column, _) in named.iter().flatten() {
+                row = row.set(column, values[*key].clone());
+            }
+            if id.is_none() && body_in == "folded" {
+                row = row.set("body", "");
+            }
             let id = match (id, insert) {
                 (Some(id), _) => {
                     db::table("clips").filter(db::col("id").eq(id)).update(row).await?;
@@ -105,12 +123,11 @@ impl Clips {
                         .unwrap_or_default()
                 }
             };
-            // What the README tells a resource that stores a formatted text.
+            // Each formatted text the statement named is read back.
             let mut not_kept = None;
-            for (key, column, label) in [("teaser", "teaser", "Teaser"), ("body", body_in, "Body")] {
+            for (key, column, label) in named.into_iter().flatten() {
                 if checks
                     && not_kept.is_none()
-                    && written(request, key)
                     && !stored_as_written(tx, "clips", column, "id", id, &values[key]).await?
                 {
                     not_kept = Some(Invalid::not_as_written(key, label));
@@ -195,20 +212,15 @@ impl Resource for Clips {
         self.checks
     }
 
-    async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        Ok(Ok(self.write(request, None, values).await?.to_string()))
+    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        Ok(Ok(self.write(None, values).await?.to_string()))
     }
 
-    async fn update(
-        &self,
-        request: &Request,
-        id: &str,
-        values: &Values,
-    ) -> laravel::Result<Option<Result<(), Invalid>>> {
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
         let Ok(id) = id.parse::<i64>() else {
             return Ok(None);
         };
-        self.write(request, Some(id), values).await?;
+        self.write(Some(id), values).await?;
 
         Ok(Some(Ok(())))
     }
@@ -386,7 +398,6 @@ async fn a_formatted_text_is_refused_where_nothing_checks_what_was_stored() -> l
         for word in [
             "screen=\"clips\"",
             "stored_as_written(tx, table, column, key, id, text)",
-            "written(request, key)",
             "Invalid::not_as_written(key, label)",
             "fn checks_what_it_stored(&self) -> bool { true }",
         ] {
@@ -442,25 +453,18 @@ async fn a_formatted_text_is_refused_where_nothing_checks_what_was_stored() -> l
             assert_eq!(problem(&app, &answer, &path, "teaser").await, UNCHECKED);
             assert_eq!(teasers().await?[0], "<p>As it was stored</p>");
         }
-        // A stored text that ends unfinished would go on without that end, which is a text the
-        // save writes: on this screen the record can't be saved until its resource checks.
+        // However it ends: a text an earlier version stored cut stops nobody from saving a title.
         let cut = "<p>One</p><p><a href=\"/somewhere";
         db::table("clips")
             .filter(db::col("id").eq(id))
             .update(db::values! { teaser: cut })
             .await?;
-        for session in [&devs, &adas] {
-            let answer = app
-                .put(&path)
+        for (session, title) in [(&devs, "Dev's again"), (&adas, "Ada's again")] {
+            app.put(&path)
                 .with_cookies_from(session)
-                .form([
-                    ("values[title]", "A title for the cut one"),
-                    ("values[teaser]", cut),
-                    ("values[body]", ""),
-                ])
-                .await;
-            answer.assert_redirect_to(&path);
-            assert_eq!(problem(&app, &answer, &path, "teaser").await, UNCHECKED);
+                .form([("values[title]", title), ("values[teaser]", cut), ("values[body]", "")])
+                .await
+                .assert_redirect_to(&path);
             assert_eq!(teasers().await?[0], cut);
         }
 
@@ -930,80 +934,108 @@ async fn a_pool_whose_connections_differ_keeps_nothing_cut() -> laravel::Result<
     Ok(())
 }
 
-/// A text that was cut before anything checked is still in its table. Saved as it is stored,
-/// by anyone, it goes on without its unfinished end: the tag the cut left open is taken off,
-/// nothing else of the text is changed, and the next text has nothing to finish.
+/// The look goes by what the statement writes, not by what the request sent back: a text that is
+/// the record's own when the save arrives, and is no more when the row is held, is written over
+/// somebody else's change, and read back like any other. A resource that asked the request
+/// instead wrote it unread.
 #[laravel::test]
-async fn a_text_that_was_stored_cut_is_mended_when_it_is_saved() -> laravel::Result<()> {
+async fn a_text_the_row_no_longer_holds_is_written_and_read_back() -> laravel::Result<()> {
+    for (meanwhile, looks) in [(Some("<p>Somebody else's</p>"), reads_back()), (None, 0)] {
+        let app = with(
+            &[],
+            Clips {
+                meanwhile,
+                ..Clips::checking()
+            },
+        );
+        app.scope(async || {
+            // Someone who writes any HTML: nobody asks what let their text through again.
+            account("Ada", true).await?;
+            let adas = enter(&app, "Ada").await;
+            let id: i64 = db::table("clips")
+                .insert_get_id(db::values! { title: "A clip", teaser: SHORT, body: "" }, "id")
+                .await?;
+            let path = format!("/admin/clips/{id}/edit");
+            let statements = Statements::listen();
+            app.put(&path)
+                .with_cookies_from(&adas)
+                .form([
+                    ("values[title]", "Another title"),
+                    ("values[teaser]", SHORT),
+                    ("values[body]", ""),
+                ])
+                .await
+                .assert_redirect_to(&path);
+            let ran = statements.take();
+            assert_eq!(teasers().await?, [SHORT]);
+            assert_eq!(
+                ran.iter()
+                    .filter(|sql| sql.contains("sha2(") || sql.contains("sha256("))
+                    .count(),
+                looks,
+                "{meanwhile:?}: {ran:?}"
+            );
+
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Nobody stores a text whose end is open by typing it: from someone whose HTML is filtered the
+/// filter finishes it, and from someone who writes any HTML it goes back to the form, at an add
+/// and at a save, with nothing stored. What was open under 0.1.0, or was put into the table by
+/// something else, stays as it is until someone finishes it, and then nothing is read into it.
+#[laravel::test]
+async fn a_typed_text_whose_end_is_open_is_not_stored() -> laravel::Result<()> {
+    const UNFINISHED: &str = "Teaser was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the \
+                              very end, finish or remove what is there, and save again.";
     let app = with(&[], Clips::checking());
     app.scope(async || {
         account("Ada", true).await?;
         account_as("Dev", "subscriber").await?;
         let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
-        let statements = Statements::listen();
-        // As a server outside strict mode left it under 0.1.0: the first 255 characters.
-        let cut: String = filter_html(&long_teaser()).chars().take(255).collect();
-        assert!(otwdesign_admin::ends_inside_a_tag(&cut));
-        let mended = format!("<p>{}</p><p>", "a".repeat(180));
-        assert_eq!(without_unfinished_end(&cut), mended);
-        // What an editor wrote, ending on a comment left open: the script stays.
-        let theirs = "<p class=\"lead\">Kept</p><script>window.kept()</script><!-- to do";
-        for (session, held, left) in [
-            (&devs, cut.as_str(), mended.as_str()),
-            (&adas, cut.as_str(), mended.as_str()),
-            (
-                &devs,
-                theirs,
-                "<p class=\"lead\">Kept</p><script>window.kept()</script>",
-            ),
-            (
-                &adas,
-                theirs,
-                "<p class=\"lead\">Kept</p><script>window.kept()</script>",
-            ),
-        ] {
-            db::table("clips").delete().await?;
-            let id: i64 = db::table("clips")
-                .insert_get_id(db::values! { title: "A clip", teaser: held, body: "" }, "id")
-                .await?;
-            let path = format!("/admin/clips/{id}/edit");
-            statements.take();
+        let open = "<p>News</p><p><a href=\"/read-more";
+
+        let answer = add(&app, &adas, open, "").await;
+        answer.assert_redirect_to("/admin/clips/new");
+        assert_eq!(problem(&app, &answer, "/admin/clips/new", "teaser").await, UNFINISHED);
+        assert_eq!(teasers().await?, Vec::<String>::new());
+        add(&app, &devs, open, "").await.assert_redirect_to("/admin/clips");
+        assert_eq!(teasers().await?, ["<p>News</p><p></p>"]);
+
+        // An old text with an open end: whole changes to it are refused until its end is finished.
+        let id: i64 = db::table("clips").min("id").await?.expect("the clip");
+        let path = format!("/admin/clips/{id}/edit");
+        let save = async |session: &TestResponse, teaser: &str| {
             app.put(&path)
                 .with_cookies_from(session)
                 .form([
                     ("values[title]", "Another title"),
-                    ("values[teaser]", held),
+                    ("values[teaser]", teaser),
                     ("values[body]", ""),
                 ])
                 .await
-                .assert_redirect_to(&path);
-            assert_eq!(teasers().await?, [left]);
-            assert_eq!(
-                statements.read_back(),
-                reads_back(),
-                "the mended text is one the save writes"
-            );
-        }
-        // The same person's next text, the one that finished the tag under 0.1.0.
-        db::table("clips").delete().await?;
-        let id: i64 = db::table("clips")
-            .insert_get_id(db::values! { title: "A clip", teaser: cut.clone(), body: "" }, "id")
-            .await?;
-        let path = format!("/admin/clips/{id}/edit");
-        app.put(&path)
-            .with_cookies_from(&devs)
-            .form([
-                ("values[title]", "Another title"),
-                ("values[teaser]", cut.as_str()),
-                ("values[body]", ""),
-            ])
+        };
+        db::table("clips").update(db::values! { teaser: open }).await?;
+        let answer = save(&adas, "<p>More news</p><p><a href=\"/read-more").await;
+        assert_eq!(problem(&app, &answer, &path, "teaser").await, UNFINISHED);
+        assert_eq!(teasers().await?, [open]);
+        save(&adas, "<p>More news</p><p><a href=\"/read-more\">here</a></p>")
             .await
             .assert_redirect_to(&path);
-        let next = "<p>\" onmouseover=\"window.__hit(8)\" style=\"position:fixed;inset:0\" x=</p>";
-        add(&app, &devs, next, "").await.assert_redirect_to("/admin/clips");
-        let page = teasers().await?.concat();
-        assert!(!otwdesign_admin::ends_inside_a_tag(&teasers().await?[0]));
-        assert!(page.contains("<p><p>\" onmouseover=\"window.__hit(8)\""), "{page}");
+        assert_eq!(
+            teasers().await?,
+            ["<p>More news</p><p><a href=\"/read-more\">here</a></p>"]
+        );
+        // Changed by someone whose HTML is filtered, it is finished by the filter.
+        db::table("clips").update(db::values! { teaser: open }).await?;
+        save(&devs, "<p>My news</p><p><a href=\"/read-more")
+            .await
+            .assert_redirect_to(&path);
+        assert_eq!(teasers().await?, ["<p>My news</p><p></p>"]);
 
         Ok(())
     })
@@ -1041,7 +1073,6 @@ async fn a_whole_text_saved_as_it_is_stored_is_left_byte_for_byte() -> laravel::
             "<math><mi>x</mi><mo>&lt;</mo><mn>1</mn></math><p>after the formula</p>",
         ];
         for held in whole {
-            assert_eq!(without_unfinished_end(held), held);
             db::table("clips").delete().await?;
             let id: i64 = db::table("clips")
                 .insert_get_id(db::values! { title: "A clip", teaser: "", body: held }, "id")
