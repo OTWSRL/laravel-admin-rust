@@ -14,6 +14,7 @@ use std::task::Poll;
 
 use common::*;
 use laravel::auth::events::LoginFailed;
+use laravel::db;
 use laravel::event::Event;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -96,7 +97,7 @@ fn lines() -> [Vec<String>; 3] {
     [
         of("message=Admin sign-in refused "),
         of("Admin sign-in refused: the account may not enter the admin"),
-        of("more sign-ins at addresses no account has were refused from this client"),
+        of("more sign-ins were refused from this client than ten at once"),
     ]
 }
 
@@ -249,6 +250,37 @@ async fn a_refused_sign_in_that_names_an_account_is_always_written_and_one_that_
     }
     let [refused, _, _] = lines();
     assert_eq!(refused.len(), 1, "one more after six seconds: {refused:?}");
+
+    // A refusal does the same work whether or not the address is an account's, within the ten
+    // lines and beyond them: the same statements, so that how long one takes tells nobody
+    // which addresses have accounts.
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&seen);
+    db::listen(move |query| {
+        kept.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(query.sql.clone())
+    });
+    let statements = || std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner));
+    let dave = "198.51.100.44";
+    for beyond in [false, true] {
+        if beyond {
+            for typed in 0..12 {
+                try_from(&app, dave, &format!("nobody-{typed}@example.test"), "a guess").await;
+            }
+        }
+        statements();
+        try_from(&app, dave, &eve.email, "a guess").await.assert_guest();
+        let for_an_account = statements();
+        try_from(&app, dave, "nobody-there@example.test", "a guess")
+            .await
+            .assert_guest();
+        let for_nobody = statements();
+        assert!(!for_an_account.is_empty());
+        assert_eq!(for_an_account, for_nobody, "beyond the ten lines: {beyond}");
+    }
+    logged("");
+    told();
 
     // A minute on, the first client's are written again.
     app.travel(61.seconds());

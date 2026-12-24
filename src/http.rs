@@ -1146,28 +1146,31 @@ async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::R
     Ok(Err(over.retry_after()))
 }
 
-/// How many refused sign-ins at addresses no account has a client leaves a line for at once.
-/// The framework's limiter gives them back one at a time, each a tenth of a minute after the
-/// last: ten at once, then one more every six seconds.
+/// How many sign-ins refused for their password one client is counted for at once before the
+/// lines that name nobody stop being written. The framework's limiter gives them back one at
+/// a time, each a tenth of a minute after the last: ten at once, then one more every six
+/// seconds.
 const SIGN_INS_SAID: u32 = 10;
 
-/// Whether a refused sign-in from `client` at an address no account has is written down.
+/// Counts a sign-in from `client` that was refused for its password, and says whether the
+/// client is within its ten.
 ///
 /// A try at one account's password is one of five a minute from one client, and each that is
 /// looked at leaves a line that names the account: those lines are bounded by the tries, and
-/// are always written. But a client may type any number of addresses nobody has, and each
-/// would be a line: so those lines, which name nobody, are held to ten at once and one more
-/// every six seconds for a client, and what is refused beyond that leaves one line a minute
-/// which says there were more than are written.
+/// are always written, whatever this answers. But a client may type any number of addresses
+/// nobody has, and each would be a line: so a line that names nobody is written only while the
+/// client is within its ten, and what is refused beyond that leaves one line a minute which
+/// says so. A client can therefore not use its ten up to keep the account it then tries out of
+/// the log.
 ///
-/// Only the lines that name nobody are counted here. Counted together with them, the lines
-/// that name an account could be used up by the client itself: ten addresses nobody has, and
-/// then its tries at a real account's password would leave no line that names it.
+/// It is counted for every such refusal, whether or not the address is an account's, so that a
+/// refusal does the same work either way: how long one takes tells nobody which addresses have
+/// accounts.
 ///
 /// It costs a sign-in that is made nothing: it is asked once a sign-in was refused. Nothing
 /// but lines is bounded by it. The refusal, the count of tries and the event the application
 /// is told are as they were.
-async fn names_nobody_is_written(client: &str) -> bool {
+async fn within_its_lines(client: &str) -> bool {
     let said = format!("admin-login-refused:{client}:said");
     match rate_limit::attempt(&said, Limit::per_minute(SIGN_INS_SAID)).await {
         Ok(Ok(_)) => true,
@@ -1176,8 +1179,8 @@ async fn names_nobody_is_written(client: &str) -> bool {
             if matches!(once, Ok(Ok(_))) {
                 tracing::warn!(
                     client,
-                    "Admin: more sign-ins at addresses no account has were refused from this client than are \
-                     written down this minute"
+                    "Admin: more sign-ins were refused from this client than ten at once: of those beyond, only \
+                     the ones that name an account are written down this minute"
                 );
             }
             false
@@ -1224,20 +1227,13 @@ async fn emit<E: Send + Sync + 'static>(event: E) {
 /// capitalisation would be a count of its own. PostgreSQL and SQLite read two capitalisations as
 /// two accounts: named in lowercase, the two would share a count, and one's right password
 /// would give the other's guesser new tries.
-///
-/// The second answer is whether no account can have the address that is handed back: the
-/// table has no row for what was typed, and what was typed is what is handed back. Then a
-/// refused sign-in names nobody, and nothing more is read to say so.
-async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<(String, bool)> {
+async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<String> {
     let stored: Option<String> = db::table(U::META.table)
         .filter(db::col(U::LOGIN_FIELD).eq(typed.to_owned()))
         .value(U::LOGIN_FIELD)
         .await?;
-    let nobodys = stored.is_none();
-    let login = stored.unwrap_or_else(|| typed.to_lowercase());
-    let nobodys = nobodys && login == typed;
 
-    Ok((login, nobodys))
+    Ok(stored.unwrap_or_else(|| typed.to_lowercase()))
 }
 
 fn refused<U: AdminUser>(message: impl Into<String>) -> laravel::Error {
@@ -1306,7 +1302,7 @@ pub async fn login<U: AdminUser>(
         }
         return Err(refused::<U>(REFUSED));
     }
-    let (login, nobodys) = stored_spelling::<U>(&form.email).await?;
+    let login = stored_spelling::<U>(&form.email).await?;
     let key = match password_try(&login, address).await? {
         Ok(key) => key,
         Err(retry_after) => {
@@ -1334,13 +1330,12 @@ pub async fn login<U: AdminUser>(
                 Some(user) => {
                     tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
                 }
+                // The same work whether or not the address is an account's: the account is
+                // looked for and the refusal is counted either way.
                 None => {
-                    let account = if nobodys {
-                        "unknown".to_owned()
-                    } else {
-                        account_id::<U>(&login).await?
-                    };
-                    if account != "unknown" || names_nobody_is_written(&client).await {
+                    let account = account_id::<U>(&login).await?;
+                    let within = within_its_lines(&client).await;
+                    if within || account != "unknown" {
                         tracing::warn!(client, user = account, "Admin sign-in refused");
                     }
                 }
