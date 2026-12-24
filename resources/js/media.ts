@@ -9,6 +9,8 @@
 // are the server's to judge, at the addresses this file asks. What it draws, it draws as text and as elements it
 // makes itself: no text from a record is ever read as HTML.
 
+import { token } from './token';
+
 export interface Size {
     name: string;
     label: string;
@@ -252,16 +254,6 @@ export function grid(host: HTMLElement, options: GridOptions): Mounted {
 // ---------------------------------------------------------------------------------------------------------------
 // Uploads
 // ---------------------------------------------------------------------------------------------------------------
-
-/** The session's token, which the page sends with every change: the server refuses an upload without it. */
-function token(): string {
-    const cookie = document.cookie.split('; ').find((pair) => pair.startsWith('XSRF-TOKEN='));
-    try {
-        return cookie ? decodeURIComponent(cookie.slice('XSRF-TOKEN='.length)) : '';
-    } catch {
-        return '';
-    }
-}
 
 interface Sending {
     /** How far the file has gone, from 0 to 1. */

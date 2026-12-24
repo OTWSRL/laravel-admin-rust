@@ -6,6 +6,7 @@ use otwdesign_admin::RegistersAdmin;
 use crate::admin::Accounts;
 use crate::bookmarks::{self, Bookmarks};
 use crate::files::{self, Covers, Files, Scans};
+use crate::genres::Genres;
 use crate::models::Account;
 use crate::notes::Notes;
 use crate::shelves::Shelves;
@@ -58,6 +59,8 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().resource(Tasks).icon("posts").order(83);
             app.admin().resource(Bookmarks).icon("book").order(84);
             app.admin().resource(Shelves).icon("archive").order(85);
+            // What the bookmarks' box of genres is made of, and adds to.
+            app.admin().resource(Genres).icon("category").order(86);
             // The names the bookmarks' box of tags suggests.
             app.admin().routes(|route| {
                 route.get("/bookmarks/names", bookmarks::names);

@@ -11,6 +11,7 @@ use otwdesign_admin::{
     searched,
 };
 
+use crate::genres;
 use crate::notes::place;
 
 /// The topics, each with how deep it stands under the ones before it.
@@ -32,6 +33,7 @@ static BOOKMARKS: LazyLock<Mutex<Vec<Values>>> = LazyLock::new(|| {
             ("title".to_owned(), title.to_owned()),
             ("topics".to_owned(), topics.to_owned()),
             ("tags".to_owned(), tags.to_owned()),
+            ("genres".to_owned(), String::new()),
         ])
     };
 
@@ -104,6 +106,10 @@ impl Resource for Bookmarks {
             Field::tags("tags", "Tags", "bookmarks/names", MOST)
                 .max(20)
                 .side("Tags"),
+            Field::checklist("genres", "Genres", genres::choices())
+                .side("Genres")
+                .adds("genres", "name", Some("under"))
+                .levels(genres::LEVELS),
         ])
     }
 

@@ -223,7 +223,7 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
                               </a>,
                           ]
                         : []),
-                    ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row)).map((action) => (
+                    ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row && !row.without?.includes(action.key))).map((action) => (
                         <button
                             key={action.key}
                             type="button"

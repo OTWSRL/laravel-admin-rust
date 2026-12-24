@@ -311,14 +311,36 @@ async fn a_user_that_cannot_be_added_goes_back_with_messages_and_without_the_pas
     );
     assert_eq!(Account::query().count().await?, 4, "nobody was added");
 
-    // A body that isn't a form's goes back the same way.
+    // A body that isn't a form's goes back the same way, sent as the admin's own page sends one.
     let misshapen = app
         .post("/admin/users")
         .with_cookies_from(&session)
-        .json(serde_json::json!({ "values": "name=Zoe" }))
+        .json(json!({ "values": "name=Zoe" }))
+        .header("accept", "text/html, application/xhtml+xml")
+        .header("x-requested-with", "XMLHttpRequest")
+        .header("x-inertia", "true")
         .await;
     misshapen.assert_redirect_to("/admin/users/new");
     misshapen.assert_session_missing("_old_input");
+    // A script that asks for JSON is told in JSON, and neither answer has the password in it.
+    for (values, field) in [
+        (json!("name=Zoe"), "_form"),
+        (
+            json!({ "name": "Zoe", "email": "bob@example.test", "role": "_none", "password": typed("a long password") }),
+            "email",
+        ),
+    ] {
+        let told = app
+            .post("/admin/users")
+            .with_cookies_from(&session)
+            .json(json!({ "values": values }))
+            .await;
+        told.assert_status(422);
+        assert!(told.json()["errors"][field].is_array(), "{}", told.text());
+        assert!(!told.text().contains("a long password"), "{}", told.text());
+        told.assert_session_missing("_old_input");
+    }
+    assert_eq!(Account::query().count().await?, 4, "nobody was added");
 
     Ok(())
 }

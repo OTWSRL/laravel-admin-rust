@@ -6,6 +6,7 @@ mod app;
 mod bookmarks;
 mod console;
 mod files;
+mod genres;
 pub mod models;
 mod notes;
 mod shelves;

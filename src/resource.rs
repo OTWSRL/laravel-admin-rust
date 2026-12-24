@@ -385,6 +385,8 @@ pub struct Row {
     locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<Attachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    without: Vec<String>,
 }
 
 impl Row {
@@ -395,6 +397,7 @@ impl Row {
             cells: BTreeMap::new(),
             locked: false,
             file: None,
+            without: Vec::new(),
         }
     }
 
@@ -414,6 +417,17 @@ impl Row {
     #[must_use]
     pub const fn locked(mut self) -> Self {
         self.locked = true;
+        self
+    }
+
+    /// Leaves the action `key` off the ones offered under this row, for a record it is never run
+    /// on: "Delete" for WordPress's default category. The record's own screen is told the same by
+    /// [`withholds`](Resource::withholds). It is what the list shows and nothing more: the row can
+    /// still be ticked with others, and what keeps the record is the resource's answer in
+    /// [`bulk`](Resource::bulk).
+    #[must_use]
+    pub fn without(mut self, key: impl Into<String>) -> Self {
+        self.without.push(key.into());
         self
     }
 
@@ -530,6 +544,24 @@ pub struct Names {
     pub most: usize,
 }
 
+/// Where a tree of tick boxes adds a choice, and what that takes: see [`Field::adds`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Adds {
+    /// The slug of the resource the choices are records of.
+    pub to: String,
+    /// The key of that resource's field a new record is named in.
+    pub name: String,
+    /// The key of its field that says which record the new one is under, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// How many levels deep the tree goes at most, when it has an end: see [`Field::levels`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<usize>,
+    /// What one record is called, in the words the page shows: `Category`. The admin says it, of
+    /// the resource's own noun.
+    pub(crate) noun: String,
+}
+
 /// Where a field stands on a screen laid out like WordPress's post screen: see
 /// [`Field::title`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -593,6 +625,10 @@ pub struct Field {
     /// The file an attachment field shows: see [`shows`](Self::shows).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<Attachment>,
+    /// Where a choice is added from this field: see [`adds`](Self::adds). It reaches the page of
+    /// whoever may add one, and of nobody else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adds: Option<Adds>,
 }
 
 impl Field {
@@ -610,6 +646,7 @@ impl Field {
             group: None,
             status: None,
             attachment: None,
+            adds: None,
         }
     }
 
@@ -703,6 +740,45 @@ impl Field {
             .map(|(value, label, depth)| (value.into(), label.into(), depth))
             .collect();
         Self::new(key, label, FieldKind::Checklist(choices), 255)
+    }
+
+    /// Lets whoever may add records of the resource `to` add one from under this tree of tick boxes,
+    /// as WordPress's "+ Add Category" does: a link opens a box for the name and a list of what the
+    /// new one may be under, and the new choice stands in the tree, ticked. Nothing else on the form
+    /// is sent, saved or changed.
+    ///
+    /// The choices of this field have to be records of `to`, each by its id. `name` is the key of the
+    /// field of `to` that names a record, and `parent` the key of its field that says what a record
+    /// is under, for a resource that has one; what that list offers is this field's own choices.
+    ///
+    /// The record is added where the resource's own form adds one: `POST {admin}/{to}`, behind the
+    /// capability `to` asks for [`Action::Create`], with every check of its form and through its
+    /// [`create`](Resource::create). Its other fields have the values its form starts with. The form
+    /// says nothing of it to someone who may not add one, nor where `to` takes uploads or
+    /// [asks for the password](Resource::confirms_password), and it runs no statement to know.
+    ///
+    /// It is for a [`checklist`](Self::checklist) and does nothing on another field.
+    #[must_use]
+    pub fn adds(mut self, to: impl Into<String>, name: impl Into<String>, parent: Option<&str>) -> Self {
+        self.adds = Some(Adds {
+            to: to.into(),
+            name: name.into(),
+            parent: parent.map(str::to_owned),
+            levels: None,
+            noun: String::new(),
+        });
+        self
+    }
+
+    /// How many levels deep the records that [`adds`](Self::adds) makes may stand, for a resource that
+    /// refuses a deeper one: a choice at the last level isn't offered as a parent. Without `adds` it
+    /// does nothing.
+    #[must_use]
+    pub fn levels(mut self, most: usize) -> Self {
+        if let Some(adds) = &mut self.adds {
+            adds.levels = Some(most);
+        }
+        self
     }
 
     /// Any number of names, such as WordPress's Tags box: each is typed, or chosen from the names
@@ -1554,6 +1630,16 @@ pub trait Resource: Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// The keys of the actions that the record `id`'s edit screen doesn't offer, of those marked
+    /// [`on_row`](BulkAction::on_row): for a record an action is never run on, such as "Delete" for
+    /// WordPress's default category. The list leaves the same action off the record's row with
+    /// [`Row::without`]. It is asked after [`find`](Self::find), of a record that is there, and it is
+    /// what the screen shows and nothing more: [`bulk`](Self::bulk) is what refuses.
+    fn withholds(&self, request: &Request, id: &str) -> impl Future<Output = laravel::Result<Vec<String>>> + Send {
+        let _ = (request, id);
+        async { Ok(Vec::new()) }
+    }
+
     /// Whether `value` is a choice this person may make in the [lookup](Field::lookup) field
     /// `key`: of the record `id` on an edit form, of a new record otherwise.
     ///
@@ -1642,6 +1728,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
+    fn withholds<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Vec<String>>;
     fn allows_choice<'a>(
         &'a self,
         request: &'a Request,
@@ -1749,6 +1836,10 @@ impl<R: Resource> AnyResource for R {
 
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>> {
         Box::pin(Resource::find(self, request, id))
+    }
+
+    fn withholds<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Vec<String>> {
+        Box::pin(Resource::withholds(self, request, id))
     }
 
     fn allows_choice<'a>(

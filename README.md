@@ -268,9 +268,13 @@ cache.
 ## Upgrading from 0.1
 
 What changes for an application that ran 0.1.0. Everything else works as it did. One that runs 0.1.1 has done all of
-this but three things: the first two, and that a page of its own that takes a file is made with `takes_files` now
-(the fifth point).
+this but four things: the first three, and that a page of its own that takes a file is made with `takes_files` now
+(the sixth point).
 
+- **A request that adds a record and asks for JSON is answered in JSON.** `POST {admin}/{resource}` with
+  `Accept: application/json` was answered with a redirect, as the form is, whatever became of it. Now it is `201` with
+  the new record's id, or `422` with what is wrong ("From a script", under "Add and edit screens"). It matters to an
+  application whose own script adds records there and reads the redirect. A form is answered as before.
 - **The application is on `laravel-rust` 0.5.** Its own `laravel-rust` line says `0.5`, and Spatie's crates are moved to it with the step under "Installing". The framework's upgrade guide says what else 0.5 changes. Two things of it reach the admin's pages: a request that comes after more than a second of quiet asks its database connection whether it is still there, one round trip more, and a statement outside a transaction whose connection is lost is sent once more on a new one. The admin's own changes are made in transactions, which are not: one whose connection is lost is answered with an error, as before. What can count twice is a try at a password, whose count is such a statement: one of the five is then gone.
 - **On IPv6 a client is its `/64` network.** The tries at a password, and the lines the log keeps of refused sign-ins, were counted for each single address, so that a line with a whole `/64` had five tries at each of its addresses. Now it has five in all, as with Laravel's own sign-in from 0.5 on. On IPv4 nothing changes.
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
@@ -1399,6 +1403,22 @@ attacks; that package's README says what nginx still does with an answer given w
 offered under each row of the table and beside the button that saves on the record's own screen. It runs through
 `bulk` with that one id, behind the same checks.
 
+For a record it is never run on, as WordPress never deletes its default category, the resource leaves it off that
+record alone. The other actions stay, and so does the action on every other record:
+
+```rust
+Row::new(id).cell("name", name).without("delete")   // in `list`: no "Delete" under this row
+
+// And beside the button that saves on the record's own screen. It is asked after `find`, so answer from what
+// `find` read.
+async fn withholds(&self, _: &Request, id: &str) -> laravel::Result<Vec<String>> {
+    Ok(if id == self.default { vec!["delete".to_owned()] } else { Vec::new() })
+}
+```
+
+Both are what is shown and nothing more. The row can still be ticked with others, and a request can name it all the
+same, so `bulk` is what refuses, with the notice that says so.
+
 **An attachment field** is a file of the admin's library, by its record's id:
 
 ```rust
@@ -1640,6 +1660,15 @@ Someone who may add and may not see the list still gets the screen, and so does 
 `confirms_password` or takes `uploads`. A form with a `rich_text`, an `attachment` or a `lookup` needs a screen of
 its own: beside a list it is an error, which the list's page answers with a `500` and names in the log.
 
+**From a script.** `POST {admin}/{resource}` with `Accept: application/json` adds a record as the form does, behind
+the same sign-in, the same check that it comes from the site's own pages (send the `XSRF-TOKEN` cookie's value as
+`X-XSRF-TOKEN`), the same capability and the same rules, and answers in JSON: `201` with
+`{"id": "12"}`, or `422` with what is wrong, as Laravel says it: `{"message": "..", "errors": {"name": [".."]}}`,
+where what is about no field is under `_form`. Someone signed out is answered `401`, someone without the capability
+`403`, and so is everyone who has to type their password again first. A request without that proof is a `403` too,
+with the header `X-CSRF-Error: token-mismatch`, which can also mean that the session has ended. The next page says
+nothing of it, neither that a record was added nor what was wrong. "+ Add Topic" (below) is such a script.
+
 Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
 `date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
@@ -1736,7 +1765,7 @@ A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (sh
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
 
 **Any number of them** has two fields, drawn as WordPress's Categories and Tags boxes are. A form with either loads
-one more file of the admin's, `fields.js` (7 kB; 3 kB gzipped), and no other page does.
+one more file of the admin's, `fields.js` (10 kB; 4 kB gzipped), and no other page does.
 
 ```rust
 Field::checklist("topics", "Topics", [("1", "News", 0), ("12", "Local", 1), ("5", "Science", 0)]).side("Topics"),
@@ -1747,6 +1776,19 @@ Field::tags("tags", "Tags", "clips/names", 50).max(200).side("Tags"),
   that are ticked, separated by commas (`12,5`), so a value has no comma in it; the page with one that has is an
   error. What is handed on holds only values of the list, each once and in the list's order. Every choice goes with
   the form, so offer only what this person may be shown, and a bounded number of them.
+- `checklist(..).adds("topics", "name", Some("parent"))` puts "+ Add Topic" under the tree, as WordPress has "+ Add
+  Category", when the choices are records of a resource of the admin's: here the resource `topics`, whose field `name`
+  names a record and whose field `parent` says what it is under (`None` for a resource without one). The link opens a
+  name, a list of the tree's own choices to put it under, and a button. The new record stands in the tree, ticked, and
+  nothing else of the form is sent or changed; it is filed when the form is saved. Adding costs what the resource's
+  own form costs, and offering it runs no statement. Where the resource refuses a tree deeper than ten levels, say
+  `.levels(10)` after it, and a topic at the tenth isn't offered as a parent.
+  - The link is on the form of whoever holds the capability the resource asks for `Action::Create`, and the form of
+    anyone else has no word of it. It is also left out where the field is disabled, and where the resource isn't
+    `creatable`, takes `uploads` or `confirms_password`. A name no resource has is an error, which the page answers
+    with a `500` and names in the log.
+  - It is sent where the resource's own form is sent, `POST {admin}/topics`, and goes through the same checks and the
+    same `create`. A field the request leaves out has the value the form starts with.
 - `tags` is a line to type names in, with suggestions, and the names used most on request. Its value is the names,
   separated by a comma and a space (`rust, wasm`). What is handed on holds up to 50 names here, each once, of up to
   200 characters each, and each a plain line as a lookup's value is. Names that differ in capitals or accents are
@@ -2135,10 +2177,11 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Two files of them
-are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file and
-`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, and the whole script runs
-those two in Firefox and WebKit as well (by hand: `E2E_ENGINES=all npx playwright test e2e/places.spec.ts e2e/pictures.spec.ts`). It
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Three files of
+them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
+`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document and `e2e/adding.spec.ts`
+with the focus of someone who clicks a button, and the whole script runs those three in Firefox and WebKit as well
+(by hand: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/places.spec.ts e2e/pictures.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 

@@ -9,6 +9,8 @@
 // are told to whom are the server's to judge, at the address this file asks and when the form is saved. What it
 // draws, it draws as text and as elements it makes itself: no name is ever read as HTML.
 
+import { token } from './token';
+
 export interface Mounted {
     destroy(): void;
 }
@@ -32,6 +34,10 @@ export interface FieldOptions<Extra> {
 const STYLE = `
 .categorychecklist .children{margin:6px 0 0 18px;padding:0;list-style:none}
 @media (max-width:782px){.categorychecklist>li:first-child{margin-top:4px}}
+.category-adder .button-link{margin:10px 0;font-weight:600}
+.category-adder :is(input,select){display:block;box-sizing:border-box;width:100%;max-width:none;margin:0 0 1em}
+.category-adder .field-error{margin:0 0 1em}
+.category-adder .button+.field-error{margin-top:1em}
 .tagsdiv{position:relative}
 .tagsdiv .ajaxtag{display:flex;gap:6px}
 .tagsdiv .newtag{flex:1;min-width:0;margin:0}
@@ -81,22 +87,159 @@ function described(made: HTMLElement, { describedBy, invalid }: { describedBy?: 
 /** A choice of a list of tick boxes: its value, its label and how deep in the tree it stands. */
 export type Choice = [value: string, label: string, depth: number];
 
+/** Where a tree of tick boxes adds a choice, for whoever may: a record of the resource `to`. */
+interface Adds {
+    to: string;
+    /** The keys of the fields a new record is named in, and says in what it is under. */
+    name: string;
+    parent?: string;
+    /** How many levels deep one may stand. A choice at the last is no parent. */
+    levels?: number;
+    /** What one is called: "Category". */
+    noun: string;
+}
+
+/** How long the box waits to hear that a choice was added, in milliseconds. */
+const UNHEARD = 30_000;
+
+const SIGNED_OUT = 'You are signed out. Sign in again in another tab, then add it here.';
+const NOT_ALLOWED = 'Sorry, you are not allowed to add this.';
+
+const UNKNOWN =
+    "It can't be told whether that was added. Save this form, open it again, and look for it in this list before you add it again.";
+
+/** What a server says of a record it was sent: the new one's id, or what is wrong, by the field it is about. */
+async function add(address: string, values: Record<string, string>): Promise<{ id: string } | { errors: Record<string, string> }> {
+    try {
+        const response = await fetch(address, {
+            method: 'POST',
+            signal: AbortSignal.timeout(UNHEARD),
+            credentials: 'same-origin',
+            headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-XSRF-TOKEN': token(),
+            },
+            body: JSON.stringify({ values }),
+        });
+        // Where a browser doesn't say that a request comes from the site's own page, the session's token says it, and
+        // a session that ended is found out by that: a 403 of its own, which the header tells from the other.
+        if (response.status === 401 || response.headers.has('X-CSRF-Error')) return { errors: { '': SIGNED_OUT } };
+        if (response.status === 403) return { errors: { '': NOT_ALLOWED } };
+        const answer = (await response.json()) as { id?: unknown; errors?: Record<string, string[]> };
+        if (response.status === 201 && typeof answer.id === 'string') return { id: answer.id };
+        if (response.status === 422 && answer.errors) {
+            return { errors: Object.fromEntries(Object.entries(answer.errors).map(([key, said]) => [key, said.join(' ')])) };
+        }
+    } catch {
+        // No answer, or one that can't be read, says neither that it was added nor that it wasn't.
+    }
+
+    return { errors: { '': UNKNOWN } };
+}
+
+/**
+ * "+ Add Category", as WordPress has it under its box of categories: a link that opens a name and a list of what the
+ * new one may be under. `added` is told of each that was added, with what it is under.
+ */
+function adder(id: string, address: string, adds: Adds, choices: Choice[], added: (choice: Choice, parent: string) => void): HTMLElement {
+    const { noun } = adds;
+    const naming = `New ${noun} Name`;
+    const name = element('input', { type: 'text', 'aria-label': naming, placeholder: naming, autocomplete: 'off' });
+    const parent = element('select', { 'aria-label': `Parent ${noun}` }, element('option', { value: '' }, `— Parent ${noun} —`));
+    const depths = new Map(choices.map(([value, , depth]) => [value, depth]));
+    // Offered after the choice it stands under, and none that nothing can stand under.
+    const offer = ([value, label, depth]: Choice, after: Element) => {
+        if (depth + 1 >= (adds.levels ?? Infinity)) return after;
+        const made = element('option', { value }, '\u00a0'.repeat(depth * 3) + label);
+        after.after(made);
+
+        return made;
+    };
+    choices.reduce((after, choice) => offer(choice, after), parent.firstElementChild!);
+    const button = element('button', { type: 'button', class: 'button' }, `Add ${noun}`);
+    const said = element('span', { class: 'screen-reader-text', 'aria-live': 'polite' });
+    const wrong = element('p', { id: `${id}-error`, class: 'field-error', role: 'alert' });
+    const open = element('div', { id, hidden: '' }, name, ...(adds.parent ? [parent] : []), button, said);
+    const link = element('button', { type: 'button', class: 'button-link', 'aria-expanded': 'false', 'aria-controls': id }, `+ Add ${noun}`);
+    const root = element('div', { class: 'category-adder' }, link, open);
+
+    const refused = (errors: Record<string, string>) => {
+        const about = errors[adds.name] ? name : adds.parent && errors[adds.parent] ? parent : button;
+        wrong.textContent = Object.values(errors).join(' ');
+        about.after(wrong);
+        about.setAttribute('aria-describedby', wrong.id);
+        if (about !== button) about.setAttribute('aria-invalid', 'true');
+
+        return about;
+    };
+    let busy = false;
+    const send = async () => {
+        if (busy) return;
+        busy = true;
+        button.classList.add('disabled');
+        const [typed, above] = [name.value.trim(), parent.selectedOptions[0]!];
+        const answer = await add(address, { [adds.name]: typed, ...(adds.parent && { [adds.parent]: above.value }) });
+        busy = false;
+        button.classList.remove('disabled');
+        wrong.remove();
+        for (const one of [name, parent, button]) for (const stale of ['aria-invalid', 'aria-describedby']) one.removeAttribute(stale);
+        // Whoever went on to another field meanwhile is left there. In Safari a button that is clicked takes no focus:
+        // it goes to what the button stands in.
+        const at = document.activeElement;
+        const here = !at || at.contains(open) || open.contains(at);
+        if ('errors' in answer) {
+            const about = refused(answer.errors);
+            if (here) about.focus();
+            return;
+        }
+        const depth = above.value ? (depths.get(above.value) ?? 0) + 1 : 0;
+        const made: Choice = [answer.id, typed, depth];
+        depths.set(answer.id, depth);
+        offer(made, above);
+        name.value = parent.value = '';
+        said.textContent = `${noun} added: ${typed}.`;
+        if (here) name.focus();
+        added(made, above.value);
+    };
+    button.addEventListener('click', send);
+    name.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing) return;
+        event.preventDefault();
+        void send();
+    });
+    link.addEventListener('click', () => {
+        open.hidden = !open.hidden;
+        link.setAttribute('aria-expanded', String(!open.hidden));
+        if (!open.hidden) name.focus();
+    });
+
+    return root;
+}
+
 /**
  * A tree of tick boxes. As in WordPress, what is ticked when the form opens stands first, as a tree of its own, where it
  * is seen without looking for it. The field's value is the ticked choices' values.
  */
-export function checklist(host: HTMLElement, options: FieldOptions<Choice[]>): Mounted {
+export function checklist(host: HTMLElement, options: FieldOptions<Choice[]> & { adds?: Adds }): Mounted {
     style();
     const ticked = new Set(split(options.value));
     const root = element('ul', { id: options.id, class: 'categorychecklist', role: 'group', 'aria-label': options.label });
     described(root, options);
+    const rows = new Map<string, HTMLLIElement>();
     const row = ([value, label]: Choice) => {
         const box = element('input', { type: 'checkbox', value });
         box.checked = ticked.has(value);
         box.disabled = options.disabled;
+        const made = element('li', {}, element('label', { class: 'selectit' }, box, ` ${label}`));
+        rows.set(value, made);
 
-        return element('li', {}, element('label', { class: 'selectit' }, box, ` ${label}`));
+        return made;
     };
+    /** The list of what stands under a choice, or of what stands under none. */
+    const under = (parent?: HTMLLIElement) =>
+        parent ? (parent.querySelector('ul') ?? parent.appendChild(element('ul', { class: 'children' }))) : root;
     for (const first of [true, false]) {
         // What the next choice can stand under, from the outermost in, each with how deep it is in the whole tree.
         const above: [depth: number, row: HTMLLIElement][] = [];
@@ -104,19 +247,32 @@ export function checklist(host: HTMLElement, options: FieldOptions<Choice[]>): M
             while (above.length && above.at(-1)![0] >= choice[2]) above.pop();
             // What stands under a choice of the other tree moves up to where that one stood.
             if (ticked.has(choice[0]) !== first) continue;
-            const parent = above.at(-1)?.[1];
             const made = row(choice);
-            const list = parent?.querySelector('ul') ?? parent?.appendChild(element('ul', { class: 'children' })) ?? root;
-            list.append(made);
+            under(above.at(-1)?.[1]).append(made);
             above.push([choice[2], made]);
         }
     }
-    root.addEventListener('change', () => {
+    const changed = () => {
         options.onChange(Array.from(root.querySelectorAll<HTMLInputElement>('input:checked'), (box) => box.value).join(','));
-    });
+    };
+    root.addEventListener('change', changed);
     host.append(root);
+    const { adds } = options;
+    if (adds) {
+        host.append(
+            adder(`${options.id}-adder`, `${options.root}/${adds.to}`, adds, options.options, (choice, parent) => {
+                // The form was drawn again while the answer was on its way: this tree is no part of it any more.
+                if (!root.isConnected) return;
+                ticked.add(choice[0]);
+                const made = row(choice);
+                under(rows.get(parent)).prepend(made);
+                made.scrollIntoView({ block: 'nearest' });
+                changed();
+            }),
+        );
+    }
 
-    return { destroy: () => root.remove() };
+    return { destroy: () => host.replaceChildren() };
 }
 
 /** Where a tag box asks for names, and the most of them a value takes. */

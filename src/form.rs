@@ -767,11 +767,48 @@ async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Opt
     Ok((attaches || library.pick.is_some()).then_some(library))
 }
 
+/// Leaves on a tree of tick boxes the way to add a choice, for whoever the resource it adds to
+/// would take one from, and takes it off for anyone else: see [`Field::adds`]. Answered from what
+/// the request already knows of the person. What the page is then sent is an offer and no right:
+/// [`create`] asks for itself.
+async fn offer_adding(request: &Request, fields: &mut [Field]) -> laravel::Result<()> {
+    for field in fields {
+        let Some(mut adds) = field.adds.take() else {
+            continue;
+        };
+        let Some(to) = laravel::resolve::<Admin>().await?.find(&adds.to) else {
+            return Err(laravel::Error::msg(format!(
+                "the field `{}` adds choices to the admin resource `{}`, and there is none",
+                field.key, adds.to
+            )));
+        };
+        let takes = matches!(field.kind, FieldKind::Checklist(_))
+            && !field.disabled
+            && to.creatable()
+            && to.uploads().is_none()
+            && !to.confirms_password();
+        if takes
+            && let Some(access) = Access::of(request)
+            && access.can(to.capability(Action::Create)).await?
+        {
+            adds.noun = capitalised(to.noun().0);
+            field.adds = Some(adds);
+        }
+    }
+
+    Ok(())
+}
+
 /// The actions this person may run on the one record a form shows: those the resource offers
-/// for a row alone.
-async fn row_actions(resource: &dyn AnyResource, access: &Access) -> laravel::Result<Vec<BulkAction>> {
+/// for a row alone, but for the ones it `withholds` of this record.
+async fn row_actions(
+    resource: &dyn AnyResource,
+    access: &Access,
+    withholds: &[String],
+) -> laravel::Result<Vec<BulkAction>> {
+    let offered = |action: &BulkAction| action.row && !withholds.contains(&action.key);
     let mut actions = Vec::new();
-    for action in resource.bulk_actions().into_iter().filter(|action| action.row) {
+    for action in resource.bulk_actions().into_iter().filter(offered) {
         if access.can(resource.capability(Action::Bulk(&action.key))).await?
             && access.can(resource.capability(Action::List)).await?
         {
@@ -901,7 +938,8 @@ pub(crate) async fn stands_beside(resource: &dyn AnyResource, access: &Access) -
 
 /// The form that adds a record, for the list it stands beside.
 pub(crate) async fn beside_list(resource: &dyn AnyResource, request: &Request) -> laravel::Result<NewRecord> {
-    let fields = fields_of(resource, request, None).await?;
+    let mut fields = fields_of(resource, request, None).await?;
+    offer_adding(request, &mut fields).await?;
     if let Some(field) = fields.iter().find(|field| {
         matches!(
             field.kind,
@@ -964,7 +1002,8 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     if let Some(document) = as_a_document(&request, &*resource).await? {
         return Ok(document);
     }
-    let fields = fields_of(&*resource, &request, None).await?;
+    let mut fields = fields_of(&*resource, &request, None).await?;
+    offer_adding(&request, &mut fields).await?;
     // Only the fields say whether the form shows the library's files, so the library is asked
     // once they are known.
     let librarys = library_shown(&request, &*resource, &fields).await?;
@@ -993,17 +1032,89 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     pictures(page, &request, &*resource, librarys.as_deref()).await
 }
 
+/// Adds the record a request sends, and gives its id or what is wrong with it. Whoever calls this
+/// has asked who is sending it.
+///
+/// A field that `starts` names and the request doesn't has that value: for a request that sends a
+/// few of the form's fields and not the whole form.
+async fn add_record(
+    resource: &dyn AnyResource,
+    request: &Request,
+    starts: impl FnOnce(&[Field]) -> Values,
+) -> laravel::Result<Result<String, Invalid>> {
+    let Ok(sent) = request.parse::<Save>() else {
+        return Ok(Err(misshapen()));
+    };
+    let fields = fields_of(resource, request, None).await?;
+    let mut values = sent.values.unwrap_or_default();
+    for (key, value) in starts(&fields) {
+        values.entry(key).or_insert(Some(value));
+    }
+    let unfiltered = unfiltered(request, &fields).await?;
+    let Cleaned { values, written, .. } = match clean_noting(&fields, values, true, None, unfiltered) {
+        Ok(cleaned) => cleaned,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
+    if let Some(invalid) = not_a_choice(resource, request, None, &fields, &values, None).await? {
+        return Ok(Err(invalid));
+    }
+    if let Some(invalid) = unchecked(resource, &written) {
+        return Ok(Err(invalid));
+    }
+
+    Ok(contained(resource.create(request, &values).await)?.and_then(|id| id))
+}
+
+/// What a record that was added is answered with, where a page's script added it.
+#[derive(Serialize)]
+struct NewId {
+    id: String,
+}
+
+/// What is wrong with a record that wasn't, as Laravel says it to a script: each field's problems by
+/// its key.
+#[derive(Serialize)]
+struct Problems {
+    message: String,
+    errors: BTreeMap<String, [String; 1]>,
+}
+
+/// Adds a record for a page's script, which stays where it is: [`Field::adds`]. The next page is
+/// told nothing of it, neither what was wrong nor that it went well.
+async fn add_for_a_script(resource: &dyn AnyResource, request: &Request) -> laravel::Result<Response> {
+    if confirm::needed(resource, request, &settings().url(resource.slug()))
+        .await?
+        .is_some()
+    {
+        return Ok(refused(403, UNCONFIRMED));
+    }
+
+    Ok(match add_record(resource, request, first_values).await? {
+        Ok(id) => laravel::http::Json(NewId { id }).into_response().with_status(201),
+        Err(Invalid(problems)) => laravel::http::Json(Problems {
+            message: problems.values().next().cloned().unwrap_or_default(),
+            errors: problems.into_iter().map(|(key, problem)| (key, [problem])).collect(),
+        })
+        .into_response()
+        .with_status(422),
+    })
+}
+
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened. `params` is
-/// how the list was shown, for a form that stands beside it.
+/// how the list was shown, for a form that stands beside it. A script that asks for JSON is
+/// answered with the new record's id, or with what is wrong.
 pub async fn create(
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
     request: Request,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     let access = authorize(&request, resource.capability(Action::Create)).await?;
     if !resource.creatable() {
         laravel::abort!(404);
+    }
+    if request.wants_json() {
+        return add_for_a_script(&*resource, &request).await;
     }
     let beside = stands_beside(&*resource, &access).await?;
     let form = if beside {
@@ -1012,27 +1123,12 @@ pub async fn create(
         settings().url(&format!("{slug}/new"))
     };
     if let Some(confirm) = confirm::needed(&*resource, &request, &form).await? {
-        return Ok(confirm);
+        return Ok(confirm.into_response());
     }
-    let Ok(sent) = request.parse::<Save>() else {
-        return Ok(refuse(form, &misshapen()));
-    };
-    let fields = fields_of(&*resource, &request, None).await?;
-    let unfiltered = unfiltered(&request, &fields).await?;
-    let Cleaned { values, written, .. } =
-        match clean_noting(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
-            Ok(cleaned) => cleaned,
-            Err(invalid) => return Ok(refuse(form, &invalid)),
-        };
-    if let Some(invalid) = not_a_choice(&*resource, &request, None, &fields, &values, None).await? {
-        return Ok(refuse(form, &invalid));
-    }
-    if let Some(invalid) = unchecked(&*resource, &written) {
-        return Ok(refuse(form, &invalid));
-    }
-    let id = match contained(resource.create(&request, &values).await)? {
-        Ok(Ok(id)) => id,
-        Ok(Err(invalid)) | Err(invalid) => return Ok(refuse(form, &invalid)),
+    // A whole form says what each of its fields holds.
+    let id = match add_record(&*resource, &request, |_| Values::new()).await? {
+        Ok(id) => id,
+        Err(invalid) => return Ok(refuse(form, &invalid).into_response()),
     };
     let added = format!("{} added.", capitalised(resource.noun().0));
     request.session()?.flash(NOTICE, Notice::success(added));
@@ -1049,7 +1145,7 @@ pub async fn create(
         form
     };
 
-    Ok(Redirect::to(next))
+    Ok(Redirect::to(next).into_response())
 }
 
 /// `GET {admin}/{resource}/{id}/edit`: the screen that edits a record.
@@ -1068,7 +1164,8 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     let Some(found) = resource.find(&request, &id).await? else {
         laravel::abort!(404);
     };
-    let fields = fields_of(&*resource, &request, Some(&id)).await?;
+    let mut fields = fields_of(&*resource, &request, Some(&id)).await?;
+    offer_adding(&request, &mut fields).await?;
     // Only the fields say whether the form shows the library's files, and they are the fields
     // of a record that is there: so the library is asked once both are known.
     let librarys = library_shown(&request, &*resource, &fields).await?;
@@ -1090,7 +1187,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
         editor => editor_for(&fields),
         unfiltered => unfiltered(&request, &fields).await?,
         library => library,
-        actions => row_actions(&*resource, &access).await?,
+        actions => row_actions(&*resource, &access, &resource.withholds(&request, &id).await?).await?,
         fields => fields,
         values => values,
         id => Some(id),

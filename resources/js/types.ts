@@ -115,6 +115,8 @@ export interface ListRow {
     cells: Record<string, string>;
     /** Not this person's to open: the row has no way into an edit screen. */
     locked?: boolean;
+    /** The keys of the actions that are not offered under this row. */
+    without?: string[];
     /** The file the row stands for. */
     file?: Attachment;
 }
