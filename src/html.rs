@@ -262,7 +262,31 @@ struct Pieces<'a> {
     /// reads](Pieces::as_a_browser): `true` for an `svg`. Inside one a browser switches to
     /// nothing for a `title`, a `style` or a `script` ([`Pieces::past_a_start_tag`]).
     pictures: Vec<bool>,
+    /// How many of [`pictures`](Pieces::pictures) are a `math` and how many an `svg`, so that an
+    /// end tag that names none of them is known without a look through them.
+    open: [usize; 2],
+    /// What looks ahead inside a picture have not found, so that a text of nothing but
+    /// beginnings doesn't ask for the same again at each.
+    missing: Missing,
 }
+
+/// The ends that stand nowhere in the rest of a text, by the looks for them that found none.
+#[derive(Clone, Copy, Default)]
+struct Missing {
+    /// By the element's place in [`UNREAD`]: no end tag of this name. What isn't there from one
+    /// place on is not there from a later one.
+    end_tags: [bool; UNREAD.len()],
+    /// How many looks for the end of a script found none. A script's own rules hide an end tag
+    /// from one place and not from a later one, so each script is looked at by itself, up to
+    /// [`SCRIPTS`].
+    scripts: u8,
+    /// No `]]>`.
+    cdata: bool,
+}
+
+/// How many scripts inside pictures may have no end by a script's own rules before no later one
+/// is looked for: each such look reads the rest of the text.
+const SCRIPTS: u8 = 16;
 
 /// How a browser reads what stands inside an element, for the elements whose content it doesn't
 /// read as markup. The names are the ones the HTML standard's tree construction switches the
@@ -305,13 +329,13 @@ fn picture(name: &str) -> Option<bool> {
     }
 }
 
-/// How a browser reads the content of the element `name`, when it is one whose content is no
-/// markup.
-fn content_of(name: &str) -> Option<Content> {
+/// The place of the element `name` in [`UNREAD`] and how a browser reads its content, when it is
+/// one whose content is no markup.
+fn content_of(name: &str) -> Option<(usize, Content)> {
     UNREAD
         .iter()
-        .find(|(unread, _)| name.eq_ignore_ascii_case(unread))
-        .map(|(_, content)| *content)
+        .position(|(unread, _)| name.eq_ignore_ascii_case(unread))
+        .map(|place| (place, UNREAD[place].1))
 }
 
 /// Whether `</name` stands at `at`, with what ends a tag's name after it: a space, a `/` or a
@@ -408,6 +432,8 @@ impl<'a> Pieces<'a> {
             began: 0,
             as_a_browser: false,
             pictures: Vec::new(),
+            open: [0; 2],
+            missing: Missing::default(),
         }
     }
 
@@ -441,32 +467,80 @@ impl<'a> Pieces<'a> {
         if let Some(svg) = picture(name) {
             if !closes_itself {
                 self.pictures.push(svg);
+                self.open[usize::from(svg)] += 1;
             }
-        } else {
-            self.past_the_content_of(name, !self.pictures.is_empty());
+        } else if self.pictures.is_empty() {
+            self.past_the_content_of(name);
+        } else if let Some(end) = self.end_inside_a_picture(name) {
+            self.at = end;
         }
     }
 
     /// Moves past the content of the element `name`, whose start tag has just been read, when
     /// it is one whose content a browser doesn't read as markup: to its end tag, which is read
     /// next like any other, or to the end of the text, which then ended inside that element.
-    /// With `only_to_an_end_tag`, a content that no end tag ends is left to be read as markup.
-    fn past_the_content_of(&mut self, name: &str, only_to_an_end_tag: bool) {
+    fn past_the_content_of(&mut self, name: &str) {
         let bytes = self.text.as_bytes();
         let end = match content_of(name) {
             None => return,
-            Some(Content::Text) => end_of_text(bytes, self.at, name),
-            Some(Content::Script) => end_of_script(bytes, self.at),
-            Some(Content::Rest) => None,
+            Some((_, Content::Text)) => end_of_text(bytes, self.at, name),
+            Some((_, Content::Script)) => end_of_script(bytes, self.at),
+            Some((_, Content::Rest)) => None,
         };
-        match end {
-            Some(at) => self.at = at,
-            None if only_to_an_end_tag => {}
-            None => {
-                self.at = bytes.len();
-                self.unended = true;
+        self.at = end.unwrap_or_else(|| {
+            self.unended = true;
+            bytes.len()
+        });
+    }
+
+    /// Where the end tag of the element `name` stands, whose start tag has just been read
+    /// inside a picture, when `name` is one whose content a browser may pass over there and
+    /// that end tag is there at all.
+    ///
+    /// A look that finds none has read the rest of the text, and the next beginning would ask
+    /// for the same: what one look has not found is not looked for again ([`Missing`]), so all
+    /// of them together read the text a fixed number of times.
+    fn end_inside_a_picture(&mut self, name: &str) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let (place, content) = content_of(name)?;
+        match content {
+            Content::Text if !self.missing.end_tags[place] => {
+                let end = end_of_text(bytes, self.at, name);
+                self.missing.end_tags[place] = end.is_none();
+                end
+            }
+            Content::Script if self.missing.scripts < SCRIPTS => {
+                let end = end_of_script(bytes, self.at);
+                self.missing.scripts += u8::from(end.is_none());
+                end
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends the innermost open picture of the kind `svg`, and what stands open inside it. An end
+    /// tag that names no open picture ends nothing, as in a browser.
+    fn end_picture(&mut self, svg: bool) {
+        while self.open[usize::from(svg)] > 0
+            && let Some(ended) = self.pictures.pop()
+        {
+            self.open[usize::from(ended)] -= 1;
+            if ended == svg {
+                break;
             }
         }
+    }
+
+    /// Where the `<![CDATA[` at `self.at` ends, inside a picture: just after its `]]>`, looked
+    /// for once in a text that has none.
+    fn end_of_cdata(&mut self) -> Option<usize> {
+        if self.missing.cdata || !self.text[self.at..].starts_with("<![CDATA[") {
+            return None;
+        }
+        let end = self.text[self.at..].find("]]>").map(|found| self.at + found + 3);
+        self.missing.cdata = end.is_none();
+
+        end
     }
 
     fn byte(&self, at: usize) -> Option<u8> {
@@ -583,13 +657,10 @@ impl<'a> Iterator for Pieces<'a> {
                     Some(next) if next.is_ascii_alphabetic() => {
                         self.at += 2;
                         let tag = self.tag(true);
-                        // An end tag ends the innermost picture of its name and what stands open
-                        // inside it; one that names no open picture ends nothing, as in a browser.
                         if let Some(Piece::Tag { name, .. }) = &tag
                             && let Some(svg) = picture(name)
-                            && let Some(open) = self.pictures.iter().rposition(|picture| *picture == svg)
                         {
-                            self.pictures.truncate(open);
+                            self.end_picture(svg);
                         }
                         return tag;
                     }
@@ -610,14 +681,12 @@ impl<'a> Iterator for Pieces<'a> {
                     if self.text[self.at..].starts_with("<!--") {
                         self.at += 4;
                         self.past_the_comment();
-                    } else if self.as_a_browser
-                        && !self.pictures.is_empty()
-                        && self.text[self.at..].starts_with("<![CDATA[")
-                        && let Some(end) = self.text[self.at..].find("]]>")
+                    } else if !self.pictures.is_empty()
+                        && let Some(end) = self.end_of_cdata()
                     {
                         // Inside a picture a browser reads this as text, up to its `]]>`. One
-                        // that is never ended is read as before: the text ends unfinished.
-                        self.at += end + 3;
+                        // that is never ended is read as anywhere else: to the next `>`.
+                        self.at = end;
                     } else {
                         self.at += 2;
                         self.past_the_next_close();
@@ -1155,7 +1224,8 @@ fn shows_nothing(character: char) -> bool {
 /// browsers on 65,012 texts with pictures in them: none that a browser reads as whole is called
 /// unfinished).
 ///
-/// One pass over `html`, of any size.
+/// One pass over `html`, and inside a picture a fixed number of looks ahead for ends that aren't
+/// there: the time goes with the size, whatever stands in it.
 #[must_use]
 pub fn ends_inside_a_tag(html: &str) -> bool {
     unfinished_from(html).is_some()
@@ -1325,6 +1395,45 @@ mod tests {
             assert!(ends_inside_a_tag(unfinished), "{unfinished:?}");
             assert_eq!(without_unfinished_end(unfinished), without);
         }
+    }
+
+    /// Inside a picture the reader looks ahead for an end tag or a `]]>` that may not be there. A
+    /// text made of nothing but such beginnings costs a fixed number of looks, not one for each
+    /// beginning: half a million bytes of any of these took between one and thirty seconds of a
+    /// worker's time before that was so.
+    #[test]
+    fn a_picture_full_of_beginnings_is_read_in_one_pass() {
+        let full = 500_000;
+        let of = |begins: &str, unit: &str| {
+            let mut text = begins.to_owned();
+            while text.len() + unit.len() <= full {
+                text.push_str(unit);
+            }
+            text
+        };
+        let begun = std::time::Instant::now();
+        for (begins, unit) in [
+            ("<svg>", "<style>"),
+            ("<svg>", "<title/>"),
+            ("<svg>", "<script>"),
+            ("<svg>", "<script><!--<script></script>-->"),
+            ("<math>", "<![CDATA[>"),
+            ("<svg>", "<style><title><xmp><iframe><textarea>"),
+        ] {
+            let text = of(begins, unit);
+            assert!(!ends_inside_a_tag(&text), "{begins}{unit}");
+            assert_eq!(without_unfinished_end(&text).len(), text.len(), "{begins}{unit}");
+        }
+        // And as many end tags that name no open picture, below as many open ones.
+        let nested = format!("{}{}", "<svg>".repeat(50_000), "</math>".repeat(35_000));
+        assert!(!ends_inside_a_tag(&nested));
+        let nested = format!("{}{}", "<svg><math>".repeat(25_000), "</svg>".repeat(40_000));
+        assert!(!ends_inside_a_tag(&nested));
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            begun.elapsed()
+        );
     }
 
     /// What stands inside a style, a script and the like is no markup to a browser: a text cut
