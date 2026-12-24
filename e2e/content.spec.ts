@@ -51,9 +51,14 @@ test('formatted text is written in an editor like the classic one, and only its 
         // The browser says the page's policy stopped a handler when the editor only reads a text that has one,
         // without ever putting it where it could run. The next test takes the policy away and shows none runs.
         if (message.text().startsWith('Executing inline event handler violates')) return;
+        // A visit to a form that names a picture source is answered with a load of the form as a document: the
+        // framework's own answer for that, a 409 that names the address, which a browser's console notes as it
+        // notes every answer of that kind.
+        if (message.text().includes('status of 409 (Conflict)')) return;
         if (['error', 'warning'].includes(message.type())) problems.push(message.text());
     });
     page.on('response', (response) => {
+        if (response.status() === 409 && response.headers()['x-inertia-location']) return;
         if (response.status() >= 400) problems.push(`${response.status()} ${response.url()}`);
     });
     const ran = await watch(page);

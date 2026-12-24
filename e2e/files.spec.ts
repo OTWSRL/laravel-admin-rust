@@ -66,6 +66,10 @@ function scriptsOf(page: Page): string[] {
 function problemsOf(page: Page): string[] {
     const problems: string[] = [];
     page.on('console', (message) => {
+        // A visit to a page that names a picture source is answered with a load of the page as a document: the
+        // framework's own answer for that, a 409 that names the address, which a browser's console notes as it
+        // notes every answer of that kind.
+        if (message.text().includes('status of 409 (Conflict)')) return;
         if (['error', 'warning'].includes(message.type())) problems.push(message.text());
     });
     page.on('pageerror', (error) => problems.push(String(error)));
