@@ -836,7 +836,7 @@ async fn the_connection_that_wrote_is_the_one_that_is_read() -> laravel::Result<
 
 /// A pool whose connections come to differ while sixty-four saves go through it, eight at once:
 /// every fourth save leaves its connection outside strict mode. Through a resource that checks,
-/// no text is stored cut; through one that doesn't, no filtered text is stored at all.
+/// no text is stored cut; through one that doesn't, no formatted text is stored at all.
 #[laravel::test]
 async fn a_pool_whose_connections_differ_keeps_nothing_cut() -> laravel::Result<()> {
     if !can_shorten() {
@@ -855,10 +855,10 @@ async fn a_pool_whose_connections_differ_keeps_nothing_cut() -> laravel::Result<
             account("Ada", true).await?;
             account_as("Dev", "subscriber").await?;
             let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
-            // Someone who writes any HTML saves through it first, so that the pool does differ
+            // Saves with no formatted text go through it first, so that the pool does differ
             // whichever resource this is.
             for _ in 0..8 {
-                add(&app, &adas, "<p>An administrator's</p>", "").await;
+                add(&app, &devs, "", "").await.assert_redirect_to("/admin/clips");
             }
             db::table("clips").delete().await?;
 
@@ -878,15 +878,27 @@ async fn a_pool_whose_connections_differ_keeps_nothing_cut() -> laravel::Result<
                 stored.len()
             );
             assert_eq!(stored.len(), 0, "and the long text fits nowhere here");
-            // That the pool did differ: the same save, by someone nobody checks, is cut on some
-            // connection of it.
-            let mut cut = 0;
-            for _ in 0..16 {
-                add(&app, &adas, &long, "").await;
+            // Someone who writes any HTML is held to the same: nothing of theirs is cut either.
+            let round = (0..8).map(|_| add(&app, &adas, &long, "")).collect();
+            at_once(round).await;
+            assert_eq!(teasers().await?.len(), 0, "checks: {checks}");
+            // That the pool did differ: the same text, written by a statement nobody reads
+            // back, is cut on some connection of it.
+            for _ in 0..4 {
+                let round = (0..8)
+                    .map(|_| async {
+                        db::table("clips")
+                            .insert(db::values! { title: "By hand", teaser: written.clone(), body: "" })
+                            .await
+                    })
+                    .collect();
+                at_once(round).await;
             }
-            for teaser in teasers().await? {
-                cut += usize::from(teaser.chars().count() == 255);
-            }
+            let cut = teasers()
+                .await?
+                .iter()
+                .filter(|teaser| teaser.chars().count() == 255)
+                .count();
             assert!(cut > 0, "the pool had a connection outside strict mode");
 
             Ok::<(), laravel::Error>(())
