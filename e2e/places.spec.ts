@@ -396,9 +396,8 @@ async function front(baseURL: string, turns: Turn[]): Promise<Front> {
             };
             if (turn === '502 while sending') {
                 // As a proxy does whose copy answered an upload at once and hung up on it: the proxy says 502 as
-                // soon as it has the upload's first bytes, reads no more of it, and hangs up. It stops reading
-                // before anything else: what a paused connection can still take in is far less than the file,
-                // so the file can't have been wholly sent when the answer arrives.
+                // soon as it has the upload's first bytes, reads no more of it, and hangs up. Whether the file
+                // has wholly gone by then is the machine's to say and not the proxy's: see `STILL_ON_ITS_WAY`.
                 client.pause();
                 answer(502);
                 setTimeout(() => client.destroy(), 300);
@@ -477,6 +476,20 @@ async function front(baseURL: string, turns: Turn[]): Promise<Front> {
     };
 }
 
+/**
+ * A file of which a part is certainly still on its way when a proxy that has stopped reading answers or hangs
+ * up: the largest the scans take.
+ *
+ * A browser says a file is sent once the machine has taken its last byte, and a machine takes bytes in for a
+ * connection whose far side reads nothing: into the sender's buffer and the receiver's. How many is the
+ * machine's to say. Measured on the Mac these tests were written on, with a far side that read one piece and
+ * stopped: a file of 3,000,000 bytes was taken whole in 40 of 380 tries, and one of this size in none of 420 (nor
+ * in 40 on Linux). With 3,000,000 the test of a 502 failed twice in the whole script, rightly by the page's
+ * rule: the file had wholly gone, so it was not sent again. A machine that takes this file in whole fails these
+ * tests the same way, and that says nothing against the page.
+ */
+const STILL_ON_ITS_WAY = 4 * 1024 * 1024;
+
 /** The upload screen of the scans, reached through the test's own proxy. */
 async function throughFront(page: Page, proxy: Front) {
     await signIn(page, 'admin@example.test', proxy.origin);
@@ -490,7 +503,7 @@ test('a connection cut while the file is being sent is tried again by the page, 
     try {
         await throughFront(page, proxy);
         const name = `cut-while-sending-${run}-${test.info().project.name}.bin`;
-        await drop(page, name, 3_000_000);
+        await drop(page, name, STILL_ON_ITS_WAY);
         const line = page.locator('.admin-uploads li');
         await expect(line).toContainText('Uploaded', { timeout: 60_000 });
         // Two tries lost their connection with nothing of them handed on, and the third was taken.
@@ -530,7 +543,7 @@ test('a proxy\'s 502 that comes while the file is still being sent is tried agai
     try {
         await throughFront(page, proxy);
         const name = `after-502-${run}-${test.info().project.name}.bin`;
-        await drop(page, name, 3_000_000);
+        await drop(page, name, STILL_ON_ITS_WAY);
         await expect(page.locator('.admin-uploads li')).toContainText('Uploaded', { timeout: 60_000 });
         expect(proxy.uploads()).toBe(3);
         expect(proxy.handedOn()).toBe(1);
