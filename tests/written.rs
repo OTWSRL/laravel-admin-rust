@@ -442,6 +442,27 @@ async fn a_formatted_text_is_refused_where_nothing_checks_what_was_stored() -> l
             assert_eq!(problem(&app, &answer, &path, "teaser").await, UNCHECKED);
             assert_eq!(teasers().await?[0], "<p>As it was stored</p>");
         }
+        // A stored text that ends unfinished would go on without that end, which is a text the
+        // save writes: on this screen the record can't be saved until its resource checks.
+        let cut = "<p>One</p><p><a href=\"/somewhere";
+        db::table("clips")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { teaser: cut })
+            .await?;
+        for session in [&devs, &adas] {
+            let answer = app
+                .put(&path)
+                .with_cookies_from(session)
+                .form([
+                    ("values[title]", "A title for the cut one"),
+                    ("values[teaser]", cut),
+                    ("values[body]", ""),
+                ])
+                .await;
+            answer.assert_redirect_to(&path);
+            assert_eq!(problem(&app, &answer, &path, "teaser").await, UNCHECKED);
+            assert_eq!(teasers().await?[0], cut);
+        }
 
         Ok(())
     })
