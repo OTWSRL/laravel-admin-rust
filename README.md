@@ -881,8 +881,14 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   on their way. Try this file again in a moment." (Chromium, Safari's engine) or "The connection was lost, or
   the site had no place for this upload. Try again." (Firefox, which was told no more than that). Behind nginx
   1.28 with the lines of "A proxy in front", each of the three gets an answer whole: the copy's `429`, and now
-  and then the proxy's own `502` in its place, which the page takes the same way; the last line is the first
-  sentence after a `429` and the second after a `502`.
+  and then the proxy's own `502` in its place. The page takes such a `502` as it takes the `429` only when it
+  comes while the file is still being sent. nginx goes on reading a file it has already answered for, so mostly
+  its `502` reaches the page once the whole file has gone, and the page, which can't tell that from a copy that
+  took the file and went away, ends the line with "The connection was lost after this file was sent. Look
+  whether it is there before you send it again." Run with every place taken: for files of 1 kB, 60 kB and 300 kB
+  every answer was the `429`; for files of 1 MB and 3 MB, 2 of 23 answers in Chromium, 3 of 19 in Firefox and 3
+  of 26 in Safari's engine were the proxy's `502`. Six of those eight ended the line that way, and two, in
+  Safari's engine, came while the file was still on its way and were tried again.
   The page does not send a file again once the whole file had been sent and what came back was a lost
   connection or a proxy's `502`, nor when the answer is `503` or `504`. Such a file may have been taken: the
   answer to a file that was stored can be lost on the way, `502` is also what a proxy says for a copy that took
