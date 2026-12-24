@@ -821,7 +821,8 @@ impl Door<'_> {
     /// for a body that is not taken: what waits has to be counted, and a refusal that waited
     /// was the one thing here that no count held. A browser that is still sending may not show
     /// an answer given this early, and reports a lost connection in its place. That is the
-    /// page's to deal with, and it does: it sends the file again.
+    /// page's to deal with, and it does: it sends the file again after an answer it was shown,
+    /// and after a lost connection it tells the person to look whether the file is there.
     async fn open(self, request: Request, next: Next) -> laravel::Result<Response> {
         let access = authorize(&request, self.capability).await?;
         let Some(room) = self.room else {

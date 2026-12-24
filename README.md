@@ -787,8 +787,8 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   browser that is sending a file of a megabyte or more may show a lost connection and not the `415` or its
   words (Firefox: a connection that was reset; Safari's engine: that it is offline, or nothing), and over 2 MB
   Chromium shows the framework's own `413` in its place. The same holds for an upload refused because its
-  sender's role or session ended meanwhile: where only a lost connection reaches the admin's page, it sends the
-  file again as told below, and then says that the connection was lost or the site had no place.
+  sender's role or session ended meanwhile: where only a lost connection reaches the admin's page, it says that,
+  and sends nothing again.
 - **At an address made for files, a form proves where it comes from, in a header**: `Sec-Fetch-Site: same-origin`,
   which a browser sends by itself over HTTPS and on `localhost`, or the session's token in `X-CSRF-TOKEN`, or the
   token's cookie in `X-XSRF-TOKEN`, which the admin's own page sends. A header that is there and isn't the
@@ -871,47 +871,47 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 - **What a person sees when no place is free.** An answer given this early comes while the browser is still
   sending the file, and browsers differ in what they do with it. So the admin's page deals with it: it notes a
   refusal's status as it arrives, ends a request that has not ended three seconds later, and sends a file again
-  by itself, five more times over half a minute, when nothing of it can have been kept: when it was told that
-  there is no place (`429`), which is the copy's own word that it took nothing, and when its connection was
-  lost, or a proxy answered `502`, while the file was still being sent. `502` is a proxy's word for a copy that
-  hung up on it, as a copy does on an upload it turns away. Run with every place taken and a file of 3 MB, straight at the
-  application: Chromium hands the `429` to the page; Firefox reports a connection that was reset and no
-  answer; Safari's engine hands the `429` on and at times never ends the request. In all three the line keeps
-  its bar, the file is taken once a place is free, and after the sixth try the line says "Too many uploads are
-  on their way. Try this file again in a moment." (Chromium, Safari's engine) or "The connection was lost, or
-  the site had no place for this upload. Try again." (Firefox, which was told no more than that). Behind nginx
+  by itself, five more times over half a minute, when it knows that nothing of the file was kept: when it was told
+  that there is no place (`429`), which is the copy's own word that it took nothing, and when a proxy answered
+  `502` while the file was still being sent, which is a proxy's word for a copy that hung up on it, as a copy does
+  on an upload it turns away. Run with every place taken and a file of 3 MB, straight at the application:
+  Chromium hands the `429` to the page, and Safari's engine hands it on and at times never ends the request. In
+  both the line keeps its bar, the file is taken once a place is free, and after the sixth try the line says "Too
+  many uploads are on their way. Try this file again in a moment." Firefox reports a connection that was reset
+  and no answer, and the line ends at once, as told below for a lost connection; a smaller file has wholly gone
+  before the answer, and there Firefox hands the `429` on too (1 kB, 60 kB and 300 kB). Behind nginx
   1.28 with the lines of "A proxy in front", each of the three gets an answer whole: the copy's `429`, and now
   and then the proxy's own `502` in its place. The page takes such a `502` as it takes the `429` only when it
   comes while the file is still being sent. nginx goes on reading a file it has already answered for, so mostly
   its `502` reaches the page once the whole file has gone, and the page, which can't tell that from a copy that
-  took the file and went away, ends the line with "The connection was lost after this file was sent. Look
-  whether it is there before you send it again." Run with every place taken: for files of 1 kB, 60 kB and 300 kB
-  every answer was the `429`; for files of 1 MB and 3 MB, 2 of 23 answers in Chromium, 3 of 19 in Firefox and 3
-  of 26 in Safari's engine were the proxy's `502`. Six of those eight ended the line that way, and two, in
-  Safari's engine, came while the file was still on its way and were tried again.
-  Whether a file is still being sent is the browser's word, and a browser says a file is sent once the machine
-  has taken its last byte, which for a small file is before any answer can come. Measured on one Mac, with a
-  far side that had stopped reading: a file of 3 MB was taken in whole one time in ten, and one of 4 MB never.
-  So a refusal that reaches the page with no status of the application's, as a lost connection or a proxy's
-  `502`, is tried again for a file large enough to be still on its way, and ends with the word to look for a
-  smaller one. A refusal that reaches the page with its own status is not touched by this.
-  The page does not send a file again once the whole file had been sent and what came back was a lost
-  connection or a proxy's `502`, nor when the answer is `503` or `504`. Such a file may have been taken: the
-  answer to a file that was stored can be lost on the way, `502` is also what a proxy says for a copy that took
-  a file and was gone before its answer, a proxy answers `504` for a copy that is still at work, and `503` is
-  also the admin's own answer when an upload's handler runs out of its five minutes, somewhere in its work. The
-  line then says "The connection was lost after this file was sent. Look whether it is there before you send it
-  again.", or that the file could not be uploaded. Run through a front that let the application take the file
-  and then answered `502` in its place, once and every time, with files of 1 kB, 200 kB and 3 MB: in Chromium,
-  Firefox and Safari's engine the file reached the application once, and the line said to look.
-  What the page has no say in is a browser that sends a request again by itself. Firefox does, for an upload
-  whose connection is reset before any byte of an answer has arrived: through a front that let the application
-  take the file and then reset the connection, Firefox's upload reached the application twice and was taken
-  twice (1 kB, 60 kB and 3 MB), and the line said "Uploaded"; Chromium and Safari's engine sent it once, and
-  the line said to look. A resource that must not take a file twice says so itself, as it would for a person
-  who drops the same file twice. Someone who was signed out, or whose role was taken away, while a file was on
-  its way is told so where the browser hands the answer on ("You are signed out", "Sorry, you are not
-  allowed"); in Firefox the page knows only of a lost connection, tries again as above, and then says that.
+  took the file and went away, ends the line with the word to look. Run with every place taken: for files of
+  1 kB, 60 kB and 300 kB every answer was the `429`; for files of 1 MB and 3 MB, 2 of 23 answers in Chromium, 3 of
+  19 in Firefox and 3 of 26 in Safari's engine were the proxy's `502`. Six of those eight ended the line that way,
+  and two, in Safari's engine, came while the file was still on its way and were tried again. Whether a file is
+  still being sent when a `502` comes is the browser's word, and a browser says a file is sent once the machine has
+  taken its last byte. Measured on one Mac, with a far side that had stopped reading: a file of 3 MB was taken in
+  whole one time in ten, and one of 4 MB never.
+- **The page never sends a file again that may have been taken.** That is every upload whose connection was lost,
+  whenever it was lost; a proxy's `502` that comes once the whole file has gone; a `503` and a `504`. The answer to
+  a file that was stored can be lost on the way, `502` is also what a proxy says for a copy that took a file and
+  was gone before its answer, a proxy answers `504` for a copy that is still at work, and `503` is also the
+  admin's own answer when an upload's handler runs out of its five minutes, somewhere in its work. The line then
+  says "The connection was lost. Look whether this file is there before you send it again.", or that the file
+  could not be uploaded. For a lost connection the page asks no more than that: what it last heard of how far the
+  file had gone can be old by then, and in Firefox a file that was taken and whose connection was lost within
+  50 ms looked like one still being sent. Run through a front that let the application take the file and then
+  answered `502` in its place, or lost the connection 0, 30 and 500 ms later, with files of 1 kB, 60 kB and 3 MB:
+  in Chromium, Firefox and Safari's engine the file reached the application once, and the line said to look.
+- **What the page has no say in is a browser that sends a request again by itself.** Chromium and Firefox do, when
+  they sent an upload on a connection they had used before and that connection is lost before any byte of an
+  answer: through a front that keeps its connections open, let the application take the file and then dropped the
+  connection, one file (1 kB, 3 MB) reached the application three times in both and was taken three times, and the
+  line said to look; Safari's engine sent it once, and so did all three on a connection of its own. It takes a
+  copy that dies between taking a file and answering, and no proxy in front that would answer `502` for it. A
+  resource that must not take a file twice says so itself, as it would for a person who drops the same file twice.
+- **Someone who was signed out**, or whose role was taken away, while a file was on its way is told so where the
+  browser hands the answer on ("You are signed out", "Sorry, you are not allowed"); in Firefox the page may know
+  only of a lost connection, and says that.
 - **What a copy's temporary folder has to hold** is the number of places times the largest file a resource takes,
   and 64 kB each for the forms: four places and files of up to 10 MB are 40 MB. A resource that writes a file
   once more while it works on it, as a package that rewrites pictures may, adds that much again for each place,

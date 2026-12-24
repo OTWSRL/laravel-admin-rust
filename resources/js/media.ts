@@ -276,19 +276,22 @@ const AGAIN_AFTER = [1000, 2000, 4000, 8000, 16000];
 
 /**
  * Whether the page may send a file again by itself, after an answer of `status` (none is 0: the connection was
- * lost). `whole` says whether the whole file had been sent when the request ended.
+ * lost). `whole` says whether the whole file had been sent when the answer came.
  *
- * It may when nothing of the file can have been kept, and never otherwise. A 429 is the copy's own word that it
- * took nothing. The copy answers an upload it turns away at once, while the file is still being sent, and closes
- * the connection: a browser may then report a lost connection and no answer at all, and a proxy in front may
- * answer 502 for the copy that hung up on it. A file that had not been sent whole was not kept, so both are tried
- * again. Once the whole file was sent, neither is: a lost connection may be a lost answer, and a 502 is also what
- * a proxy says for a copy that took the file and then went away. The page can't tell the two apart, so a
- * refusal that reaches it as a proxy's 502 after the whole file had gone, as it does where the proxy goes on
- * reading a file it has already answered for, ends the line with the word to look, and is not tried again.
- * Nothing else is tried again: a 503 or a 504 is a copy that may still be at work on the file.
+ * It may when it knows that nothing of the file was kept, and never otherwise. A 429 is the copy's own word that
+ * it took nothing. The copy answers an upload it turns away at once, while the file is still being sent, and
+ * closes the connection, and a proxy in front may answer 502 for the copy that hung up on it: a file that had not
+ * been sent whole by then was not kept, so that is tried again. Once the whole file was sent it is not, since a
+ * 502 is also what a proxy says for a copy that took the file and then went away. The page can't tell the two
+ * apart, so a refusal that reaches it as a proxy's 502 after the whole file had gone, as it does where the proxy
+ * goes on reading a file it has already answered for, ends the line with the word to look.
+ *
+ * A lost connection is never tried again. It may be a lost answer to a file that was taken, and the page can't
+ * know: with no answer there is no last word on how far the file had gone, and what Firefox says of that while
+ * the file is on its way can be 50 ms old. Nothing else is tried again either: a 503 or a 504 is a copy that may
+ * still be at work on the file.
  */
-const mayResend = (status: number, whole: boolean) => status === 429 || ((status === 502 || !status) && !whole);
+const mayResend = (status: number, whole: boolean) => status === 429 || (status === 502 && !whole);
 
 /** How long a request is given to end by itself once a refusal's status has arrived, in milliseconds. */
 const EARLY = 3000;
@@ -312,10 +315,9 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             sent.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
             const proof = token();
             if (proof) sent.setRequestHeader('X-XSRF-TOKEN', proof);
-            // Whether the whole file has been sent: how far the upload had come when it was last heard of.
-            // (Not the upload's `load`: Firefox does not fire it when the connection is lost before an answer.)
-            // Where an engine can't say how long the upload is, it counts as sent whole: the side on which no
-            // file is sent a second time.
+            // Whether the whole file has been sent: how far the upload had come when it was last heard of, which
+            // an answer brings up to date. Where an engine can't say how long the upload is, it counts as sent
+            // whole: the side on which no file is sent a second time.
             let whole = false;
             sent.upload.addEventListener('progress', (event) => {
                 if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
@@ -336,7 +338,6 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 } catch {
                     // Not the upload's own answer: said below by its status.
                 }
-                // No status is a lost connection.
                 const again = mayResend(status, whole);
                 if (status === 201 && answer.row && typeof answer.row.id === 'string') {
                     resolve(answer.row);
@@ -348,7 +349,7 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 } else if (again) {
                     reject(new Error('The connection was lost, or the site had no place for this upload. Try again.'));
                 } else if (status === 502 || !status) {
-                    reject(new Error('The connection was lost after this file was sent. Look whether it is there before you send it again.'));
+                    reject(new Error('The connection was lost. Look whether this file is there before you send it again.'));
                 } else if (typeof answer.error === 'string' && answer.error) {
                     reject(new Error(answer.error));
                 } else if (status === 413) {
