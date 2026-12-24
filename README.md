@@ -286,7 +286,7 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 - **A formatted text is read back where it is written, or it is not saved.** One rule, for everyone, on every database: a resource without the call takes no formatted text from anyone. After each statement that writes a formatted text, inside its transaction, the resource calls `stored_as_written(tx, table, column, key, id, text)` for each one the statement names, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, a formatted text goes back to the form with "… can't be saved as formatted text on this screen yet …", whoever sent it, and a line in the log names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on a save that writes a formatted text and on no other: an update leaves out a text the row holds already. The admin itself runs none. Where a row doesn't hold what was written, the log says which column, once a minute. A database can store less of a text than it was sent, or other characters, and a formatted text is safe to show only as it was written: an Editor's change to a text holds what a Contributor wrote in it. Nothing changes in how a text is stored, searched or counted.
 - **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. Posts and Pages has a command for its own entries. No save changes such a text by itself.
-- **A formatted text that ends unfinished is refused where it is typed.** Someone who writes any HTML saved such a text as it was; now it goes back to the form: "… was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the very end, finish or remove what is there, and save again." A stored text sent back unchanged is never refused, and a text with an SVG picture, a formula, a select, a template or a frameset in it is taken as it is typed.
+- **A formatted text that ends unfinished is refused where it is typed, whoever saves.** 0.1.0 stored it as it was from someone who writes any HTML, or as no text at all where the open piece came first; from anyone else the filter left out the open piece, and with it everything after a forgotten quote, and the form said it was saved. Now it goes back to the form with everything that was typed: "… was not saved: the HTML that begins with “…” is never finished. Find it on the Text tab, finish it or take it out, and save again." A stored text sent back unchanged is never refused, and a text with an SVG picture, a formula, a select, a template or a frameset in it is taken as it is typed.
 - **A user who holds several roles keeps them when the form's role is left as it was.** The Users form shows the first role and says the others beside it ("This user also holds: …"); saved untouched, it took the others away before. Another role chosen is still the one role the user is left with.
 - **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
 - **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A change that is refused says so: "… is already longer than the … characters this field takes. It can be saved shorter than it is now, in characters and in bytes, and not longer …". A new record takes the field's limit.
@@ -706,9 +706,9 @@ says that more of that person's changes were refused than are written down. A re
 application's own middleware turned away leaves none: both come before the admin has read who is signed in. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
 client that hangs up while its save is on its way stops neither, and an application that is told to stop
-(`SIGTERM`, a deployment's way) ends such a change first, whether its client is still there or not. It waits as
+(`SIGTERM`, a deployment's way) finishes such a change first, whether its client is still there or not. It waits as
 long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
-waits for a lock then is not made. Changes to users and roles go one after another,
+waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
 and a change waits for a lock someone else holds as long as the database makes it wait: while something outside
 the admin holds a user's row for long (an application's slow transaction, a migration), such changes wait behind
 it. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
@@ -1320,17 +1320,21 @@ own) is checked by nobody unless whatever writes it does: filter it with `filter
 `stored_as_written` in the same transaction.
 
 **A text that ends unfinished** leaves its last tag, comment, style or script open on the page, and whatever the page
-prints next is read as part of it: someone's next text can finish it with a handler of their own. The filter
-finishes what it writes. From someone who writes any HTML such a text is refused where it is typed or changed, at an
-add and at a save, with nothing stored and their text still in the form: "… was not saved: its last piece of HTML
-is unfinished. Open the Text tab, go to the very end, finish or remove what is there, and save again." (The Visual
-tab sends finished HTML once something is changed in it.) Three things are taken as they are:
+prints next is read as part of it: someone's next text can finish it with a handler of their own. So such a text is
+refused where it is typed or changed, whoever saves, at an add and at a save, with nothing stored and the text still
+in the form: "… was not saved: the HTML that begins with “…” is never finished. Find it on the Text tab, finish it or
+take it out, and save again." It names the first characters of what is open, which can stand far above the end: a
+forgotten quote takes in everything after it. (The
+Visual tab shows such a text without the open piece and everything that piece took in, as a browser does, and once
+something is changed there it sends the text that way: finished, and without them. An old text with an open end is
+finished on the Text tab.) Three things are taken as they are:
 
 - **a stored text sent back as the record holds it**, however it ends: nobody is kept from changing a title by an
   old text's end, and no save changes such a text by itself;
-- **a text with an `<svg>`, a `<math>`, a `<template>`, a `<select>` or a `<frameset>` in it.** A browser reads some of
-  what stands inside those another way, so its end can't be judged for certain here, and a wrong judgment would
-  keep a whole text out. The writer is someone trusted with the site's pages, and finishes it;
+- **a text with an `<svg>`, a `<math>`, a `<template>`, a `<select>` or a `<frameset>` element in it** (not the name in a
+  comment or a value, and not a longer name such as `<svg-icon>`). A browser reads some of what stands inside those
+  another way, so its end can't be judged for certain here, and a wrong judgment would keep a whole text out. From someone who writes any HTML it is stored as typed, for its writer to finish; from
+  anyone else the filter leaves those elements out, and the open piece with them;
 - what reaches the table by another way than a form.
 
 `otwdesign_admin::ends_inside_a_tag(html)` says of any text whether it may end unfinished, as a browser reads it:

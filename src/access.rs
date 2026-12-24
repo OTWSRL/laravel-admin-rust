@@ -19,6 +19,7 @@ use crate::capability::{ADMINISTRATOR, UNFILTERED_HTML};
 use crate::roles::{self, Known};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::AbortHandle;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -50,10 +51,9 @@ struct Inner {
     asked: Mutex<BTreeMap<String, bool>>,
     /// Every role with what it holds, read the first time this request asks.
     roles: Mutex<Option<Arc<Vec<Known>>>>,
-    /// The roles of the user this request's form is about, beside the one the form shows, with
-    /// that user's key: noted when the user is read, for the form's own words. It lives as long
-    /// as the request does.
-    beside: Mutex<Option<(String, Vec<String>)>>,
+    /// The roles of the user this request's form is about, beside the one the form shows: noted
+    /// when the user is read, for the form's own words. They live as long as the request does.
+    beside: Mutex<Vec<String>>,
 }
 
 enum Grants {
@@ -241,18 +241,16 @@ impl Access {
         Ok(read)
     }
 
-    /// Notes the roles the user `id` holds beside the one their form shows.
-    pub(crate) fn note_roles_beside(&self, id: &str, roles: Vec<String>) {
-        *self.0.beside.lock().unwrap_or_else(PoisonError::into_inner) = Some((id.to_owned(), roles));
+    /// Notes the roles the user this request's form is about holds beside the one the form shows.
+    /// A request reads one user for a form and draws the form of that one: nothing outside this
+    /// crate reads or draws one.
+    pub(crate) fn note_roles_beside(&self, roles: Vec<String>) {
+        *self.0.beside.lock().unwrap_or_else(PoisonError::into_inner) = roles;
     }
 
-    /// The roles noted for the user `id` in this request, when that user was read in it and
-    /// holds more than the form shows.
-    pub(crate) fn roles_beside(&self, id: &str) -> Vec<String> {
-        noted_for(
-            self.0.beside.lock().unwrap_or_else(PoisonError::into_inner).as_ref(),
-            id,
-        )
+    /// The roles noted in this request, none when its form shows all there are.
+    pub(crate) fn roles_beside(&self) -> Vec<String> {
+        self.0.beside.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The signed-in user's access, on any admin route. `None` for a guest.
@@ -417,9 +415,15 @@ where
     // An application that is told to stop waits for the requests it is answering, and for
     // background work, up to its own limit; it doesn't wait for a task like this one. So while
     // the change runs a piece of background work stands for it: a change whose client has left
-    // is made and logged before the process ends. Refused once the application is stopping: this
-    // request is one it is still answering then, and it waits for that.
+    // is made and logged before the process ends. At the limit that work is let go of, and it
+    // ends the change with it: one that got its lock a moment later would be made while its
+    // client is told that the server stopped. The work is refused once the application is
+    // stopping: this request is one it is still answering then, and it waits for that.
+    let ending = change.abort_handle();
     let _ = laravel::task::background(async move {
+        // Made here, in the work itself: work that is refused is dropped without having begun,
+        // and ends nothing.
+        let _ends = Ends(ending);
         while ended.changed().await.is_ok() {}
 
         Ok(())
@@ -429,6 +433,15 @@ where
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change in the admin stopped before its end: {stopped}"
         ))),
+    }
+}
+
+/// Ends a change when it is dropped. A change that has ended by itself is left as it is.
+struct Ends(AbortHandle);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -664,32 +677,11 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
     }
 }
 
-/// The roles that were noted, when it was for the user `id`, and none when it was for somebody
-/// else.
-fn noted_for(noted: Option<&(String, Vec<String>)>, id: &str) -> Vec<String> {
-    noted
-        .filter(|(user, _)| user == id)
-        .map(|(_, roles)| roles.clone())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use spatie_permission::PermissionConfig;
 
     use super::*;
-
-    /// A request that reads one user and draws another's form says nothing of the first one's
-    /// roles on it.
-    #[test]
-    fn roles_noted_for_one_user_are_said_of_that_user_only() {
-        let noted = ("7".to_owned(), vec!["administrator".to_owned()]);
-        assert_eq!(noted_for(Some(&noted), "7"), ["administrator"]);
-        for other in ["8", "77", "07", " 7", ""] {
-            assert!(noted_for(Some(&noted), other).is_empty(), "{other:?}");
-        }
-        assert!(noted_for(None, "7").is_empty());
-    }
 
     #[test]
     fn only_a_keys_own_spelling_holds_what_the_key_holds() {

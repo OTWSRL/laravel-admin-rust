@@ -252,6 +252,9 @@ struct Pieces<'a> {
     /// content of an element whose content is no markup. Known once the last piece has been
     /// handed out.
     unended: bool,
+    /// Where the last `<` that was read stands: once the text has [ended inside
+    /// something](Pieces::unended), that is where the unfinished thing began.
+    began: usize,
     reading: Reading,
 }
 
@@ -398,6 +401,7 @@ impl<'a> Pieces<'a> {
             text,
             at: 0,
             unended: false,
+            began: 0,
             reading: Reading::Filter,
         }
     }
@@ -528,6 +532,7 @@ impl<'a> Iterator for Pieces<'a> {
                     .map_or(bytes.len(), |found| start + found);
                 return Some(Piece::Text(&self.text[start..self.at]));
             }
+            self.began = self.at;
             match self.byte(self.at + 1) {
                 Some(next) if next.is_ascii_alphabetic() => {
                     self.at += 1;
@@ -1106,7 +1111,9 @@ fn shows_nothing(character: char) -> bool {
 /// One pass over `html` of any size, or two.
 #[must_use]
 pub fn ends_inside_a_tag(html: &str) -> bool {
-    ends_unfinished(html, Reading::Html) || (is_read_in_two_ways(html) && ends_unfinished(html, Reading::Picture))
+    let read = End::of(html, Reading::Html);
+
+    read.open.is_some() || (read.in_two_ways && End::of(html, Reading::Picture).open.is_some())
 }
 
 /// The elements inside which a browser doesn't switch to [reading a content as no
@@ -1114,34 +1121,47 @@ pub fn ends_inside_a_tag(html: &str) -> bool {
 /// construction, foreign content, a template's own insertion modes, a select's, a frameset's.
 const READ_IN_TWO_WAYS: [&str; 5] = ["frameset", "math", "select", "svg", "template"];
 
-/// Whether one of [`READ_IN_TWO_WAYS`] begins anywhere in `html`, inside a value or a comment
-/// too.
-fn is_read_in_two_ways(html: &str) -> bool {
-    let bytes = html.as_bytes();
-
-    (0..bytes.len()).filter(|at| bytes[*at] == b'<').any(|at| {
-        READ_IN_TWO_WAYS.iter().any(|name| {
-            bytes
-                .get(at + 1..at + 1 + name.len())
-                .is_some_and(|typed| typed.eq_ignore_ascii_case(name.as_bytes()))
-        })
-    })
+/// What a reading of a text says of its end.
+struct End<'a> {
+    /// The thing the text ends inside, from its `<` on, when it ends unfinished.
+    open: Option<&'a str>,
+    /// Whether one of [`READ_IN_TWO_WAYS`] stands in the text, as a start tag that is finished
+    /// and has that very name. Read [as HTML](Reading::Html), everything in front of the first
+    /// one is read as a browser reads it, so the first one is found where a browser finds it,
+    /// and a text without one is read to its end as a browser reads it. A name inside a
+    /// comment, a value or a script is no element, and neither is `<svg-icon>`.
+    in_two_ways: bool,
 }
 
-/// Whether `html` ends unfinished, `reading` it so.
-fn ends_unfinished(html: &str, reading: Reading) -> bool {
-    let mut pieces = Pieces::read(html, reading);
-    while pieces.next().is_some() {}
+impl<'a> End<'a> {
+    fn of(html: &'a str, reading: Reading) -> Self {
+        let mut pieces = Pieces::read(html, reading);
+        let mut in_two_ways = false;
+        for piece in pieces.by_ref() {
+            if let Piece::Tag {
+                name, closing: false, ..
+            } = piece
+            {
+                in_two_ways |= READ_IN_TWO_WAYS.iter().any(|odd| name.eq_ignore_ascii_case(odd));
+            }
+        }
 
-    pieces.unended
+        Self {
+            open: pieces.unended.then(|| &html[pieces.began..]),
+            in_two_ways,
+        }
+    }
 }
 
-/// Whether `html` ends unfinished beyond doubt: none of [`READ_IN_TWO_WAYS`] is in it, so it is
-/// read here as every browser reads it (held against Chromium, WebKit and Firefox on some
-/// 143,000 texts: no difference). A text this says yes of is refused where someone types it; so
-/// a text with one of those elements in it, which can't be judged for certain, is a no.
-pub(crate) fn is_left_open(html: &str) -> bool {
-    !is_read_in_two_ways(html) && ends_unfinished(html, Reading::Html)
+/// The thing `html` certainly ends inside, from its `<` on, and `None` for a text that ends
+/// finished. Certain is a text with none of [`READ_IN_TWO_WAYS`] in it: it is read here as every
+/// browser reads it (held against Chromium, WebKit and Firefox on some 143,000 texts: no
+/// difference). A text that has one is refused where someone types it; so a text with one of
+/// those elements in it, which can't be judged for certain, is none.
+pub(crate) fn left_open(html: &str) -> Option<&str> {
+    let read = End::of(html, Reading::Html);
+
+    read.open.filter(|_| !read.in_two_ways)
 }
 
 /// Whether `html` says nothing: no text but spaces, and no element that shows something by
@@ -1308,9 +1328,12 @@ mod tests {
         ];
         for text in whole {
             assert!(!ends_inside_a_tag(text), "{text:?}");
-            assert!(!is_left_open(text), "{text:?}");
+            assert!(left_open(text).is_none(), "{text:?}");
             let filtered = filter_html(text);
-            assert!(!ends_inside_a_tag(&filtered) && !is_left_open(&filtered), "{text:?}");
+            assert!(
+                !ends_inside_a_tag(&filtered) && left_open(&filtered).is_none(),
+                "{text:?}"
+            );
         }
         // The work goes with the size: half a million bytes of nothing but beginnings.
         for begins in ["<", "<a ", "<svg><style>", "<svg><![CDATA[>", "<script><!--", "<math>"] {
@@ -1340,7 +1363,7 @@ mod tests {
             "<select><title>x</select><p>rest</p>",
             "<math><mi>x</mi><style/></math><p>after</p>",
         ] {
-            assert!(!is_left_open(whole), "{whole}");
+            assert!(left_open(whole).is_none(), "{whole}");
         }
         for open in [
             "<svg viewBox=\"0 0 9 9\"><style type=\"text/css\"><![CDATA[ .icon>.dot{fill:#c00} .icon>.ri",
@@ -1350,7 +1373,7 @@ mod tests {
             "<template><p title=\"",
             "<frameset><frame src=\"",
         ] {
-            assert!(ends_inside_a_tag(open) && !is_left_open(open), "{open}");
+            assert!(ends_inside_a_tag(open) && left_open(open).is_none(), "{open}");
         }
         for whole in [
             "<svg viewBox=\"0 0 1 1\"><title>t</title><path d=\"M0 0\"/></svg><p>x</p>",
@@ -1359,14 +1382,28 @@ mod tests {
         ] {
             assert!(!ends_inside_a_tag(whole), "{whole}");
         }
-        // Without one of them the two answers are one.
+        // Without one of them the two answers are one; and a name in a comment, a value or a script,
+        // a longer name, an end tag and an element that is itself the unfinished thing are none.
         for (text, open) in [
             ("<p>x</p><a href=\"/x", true),
             ("a <", true),
             ("<p>x</p><!-- to do", true),
             ("<p>x</p>", false),
+            ("<svg-icon></svg-icon><a href=\"/x", true),
+            ("<math-field></math-field><!-- x", true),
+            ("<selection><a href=\"/x", true),
+            ("<!-- <svg> --><a href=\"/x", true),
+            ("<p title=\"<template>\">x</p><a href=\"/x", true),
+            ("<script>var a = \"<select>\"</script><a href=\"/x", true),
+            ("</svg><a href=\"/x", true),
+            ("<p>x</p><svg width=\"1", true),
+            ("<svg-icon></svg-icon><p>x</p>", false),
         ] {
-            assert_eq!((is_left_open(text), ends_inside_a_tag(text)), (open, open), "{text}");
+            assert_eq!(
+                (left_open(text).is_some(), ends_inside_a_tag(text)),
+                (open, open),
+                "{text}"
+            );
         }
     }
 

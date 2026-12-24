@@ -16,7 +16,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
 use crate::confirm;
-use crate::html::{bare, blank, filter_html, is_left_open};
+use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
@@ -198,6 +198,8 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
 /// to write, scripts and styles included, and it is handed on as typed. Anyone else's goes
 /// through [`filter_html`] first.
 ///
+/// A text whose end is certainly [open](left_open) is refused, whoever typed it.
+///
 /// The length is asked of what was typed before anything reads it, and again of what the filter
 /// wrote, which is what a column has to hold and can be longer: each link is written out with
 /// its `rel`. Control characters are dropped for everyone: text pasted from a word processor
@@ -211,6 +213,14 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect();
+    // Whoever typed it: an open tag at its end would take in whatever a page prints next, and
+    // someone's next text could finish it with a handler of their own. The filter would finish it
+    // by leaving out the open piece, and with it everything after a forgotten quote, unsaid. Asked
+    // before what says nothing is taken for no text: a text that opens with the unfinished thing
+    // says nothing to a reader, and everything its writer typed is in it.
+    if let Some(open) = left_open(&typed) {
+        return Err(unfinished(label, open));
+    }
     let written = if unfiltered { typed } else { filter_html(&typed) };
     // What says nothing is no text: an empty paragraph doesn't fill a required field. Someone
     // who writes any HTML keeps an empty element they wrote something on, which the filter
@@ -218,15 +228,6 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result
     let nothing = if unfiltered { bare(&written) } else { blank(&written) };
     if nothing {
         return Ok(String::new());
-    }
-    // The filter finishes what it writes. What someone who writes any HTML typed is stored as they
-    // typed it, or not at all: an open tag at its end would take in whatever a page prints next,
-    // and someone's next text could finish it with a handler of their own.
-    if unfiltered && is_left_open(&written) {
-        return Err(format!(
-            "{label} was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the very end, \
-             finish or remove what is there, and save again."
-        ));
     }
     if !room.takes(&written) {
         return Err(if room.holds_more() {
@@ -240,6 +241,28 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result
     }
 
     Ok(written)
+}
+
+/// What a person is told of a text that ends inside `open`: where the thing begins that is never
+/// finished, in its own first characters, for it can stand far above the end. A forgotten quote
+/// takes in everything after it.
+fn unfinished(label: &str, open: &str) -> String {
+    const SHOWN: usize = 40;
+
+    let line = open.lines().next().unwrap_or_default();
+    let shown: String = line.chars().take(SHOWN).collect();
+    let more = if shown.len() < open.len() { "…" } else { "" };
+
+    format!(
+        "{label} was not saved: the HTML that begins with “{shown}{more}” is never finished. Find it on the Text tab, \
+         finish it or take it out, and save again."
+    )
+}
+
+/// `text` as a form sends it back: the framework takes white space and the character NUL off both
+/// ends of every text it reads, but a password.
+fn as_sent(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\0')
 }
 
 /// How much a text of a field may hold: the field's limit in characters, or as much as the
@@ -259,7 +282,8 @@ impl Room {
         let held = match field.kind {
             FieldKind::Text | FieldKind::Textarea | FieldKind::RichText => stored
                 .and_then(|stored| stored.get(&field.key))
-                .map_or((0, 0), |held| (held.trim().chars().count(), held.trim().len())),
+                .map(|held| as_sent(held))
+                .map_or((0, 0), |held| (held.chars().count(), held.len())),
             _ => (0, 0),
         };
 
@@ -359,8 +383,8 @@ fn clean_noting(
         // own is what goes on.
         if field.kind == FieldKind::RichText
             && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
-            && !held.trim().is_empty()
-            && held.trim() == typed.trim()
+            && !as_sent(held).is_empty()
+            && as_sent(held) == as_sent(&typed)
         {
             // Someone who writes any HTML could have typed it: only for someone who couldn't
             // does this text rest on what the record held when the request arrived.
@@ -377,8 +401,8 @@ fn clean_noting(
         // what goes on.
         if matches!(field.kind, FieldKind::Select(_) | FieldKind::Lookup(_))
             && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
-            && !held.trim().is_empty()
-            && held.trim() == typed.trim()
+            && !as_sent(held).is_empty()
+            && as_sent(held) == as_sent(&typed)
         {
             values.insert(field.key.clone(), held.clone());
             continue;
@@ -401,7 +425,7 @@ fn clean_noting(
             }
             // What a rich-text field hands on that the record didn't already hold is HTML from
             // someone trusted to write any, or HTML the filter wrote.
-            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered, Room::of(field, stored)) {
+            FieldKind::RichText => match rich_text(field, as_sent(&typed), unfiltered, Room::of(field, stored)) {
                 Ok(text) => {
                     // A formatted text is safe to show only as it was written, whoever wrote
                     // it: noted, for whoever stores it.
@@ -963,10 +987,14 @@ mod tests {
         assert_eq!(said.0["name"], "Name can be at most 20 characters.");
     }
 
+    /// A form's answer with `body` in it and nothing else.
+    fn sent_body(body: &str) -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([("body".to_owned(), Some(body.to_owned()))])
+    }
+
     /// A stored text sent back as stored is handed on as it is stored, whoever sends it and however
     /// it ends: somebody who changes a title is not stopped by an old text's end, and nothing of
-    /// the text is changed. Typed or changed by someone who writes any HTML, a text whose end is
-    /// open is refused; anyone else's is finished by the filter.
+    /// the text is changed. Typed or changed, by anyone, a text whose end is open is refused.
     #[test]
     fn a_text_that_ends_unfinished_is_kept_as_stored_and_refused_as_typed() {
         let fields = [Field::rich_text("body", "Body")];
@@ -994,38 +1022,130 @@ mod tests {
             }
         }
         let old = Values::from([("body".to_owned(), "<p>One</p><p><a href=\"/somewh".to_owned())]);
-        for typed in [
-            "<p>News</p><p><a href=\"/read-more",
-            "<p>x</p><!-- to do",
-            "<p>x</p><style>.a{",
-            "<p>x</p><script>/* t",
-            "if a <",
-            "<p>Two</p><p><a href=\"/somewh",
+        for (typed, open) in [
+            ("<p>News</p><p><a href=\"/read-more", "<a href=\"/read-more"),
+            ("<p>x</p><!-- to do", "<!-- to do"),
+            ("<p>x</p><style>.a{", "<style>.a{"),
+            ("<p>x</p><script>/* t", "<script>/* t"),
+            ("if a <", "<"),
+            ("<p>Two</p><p><a href=\"/somewh", "<a href=\"/somewh"),
+            // Everything a forgotten quote took in is behind it: it is named, and not the end.
+            (
+                "<p>One</p><p><a href=\"/one>one</a></p><p>Two, and three, and much more than that</p>",
+                "<a href=\"/one>one</a></p><p>Two, and thr…",
+            ),
+            ("<p>x</p><!-- a note\nand another", "<!-- a note…"),
+            // Control characters are dropped from what is stored, and it is that text that is judged.
+            ("<p>x</p><\u{1}!-- x", "<!-- x"),
+            ("<p>x</p><sty\u{0}le>.a{", "<style>.a{"),
+            // The unfinished thing comes first, or is all there is: nothing is taken for no text.
+            (
+                "<p class=\"lead>All of it</p><p>And more</p>",
+                "<p class=\"lead>All of it</p><p>And more<…",
+            ),
+            ("<!-- the whole article", "<!-- the whole article"),
+            // One of the five only named, in a comment or a value, or the start of a longer name.
+            ("<p>x</p><!-- <svg> --><a href=\"/x", "<a href=\"/x"),
+            ("<svg-icon name=\"star\"></svg-icon><a href=\"/x", "<a href=\"/x"),
+            ("<p title=\"<select>\">x</p><a href=\"/x", "<a href=\"/x"),
         ] {
-            for (adding, stored) in [(true, None), (false, Some(&old))] {
-                let Err(refused) = clean_noting(&fields, sent(typed), adding, stored, true) else {
+            for (adding, stored, unfiltered) in [
+                (true, None, true),
+                (true, None, false),
+                (false, Some(&old), true),
+                (false, Some(&old), false),
+            ] {
+                let Err(refused) = clean_noting(&fields, sent(typed), adding, stored, unfiltered) else {
                     panic!("{typed} is taken");
                 };
                 assert_eq!(
                     refused.0["body"],
-                    "Body was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the very end, \
-                     finish or remove what is there, and save again."
+                    format!(
+                        "Body was not saved: the HTML that begins with “{open}” is never finished. Find it on the Text \
+                         tab, finish it or take it out, and save again."
+                    )
                 );
-                let Ok(filtered) = clean_noting(&fields, sent(typed), adding, stored, false) else {
-                    panic!("{typed} is refused for the filter to finish");
-                };
-                assert!(!is_left_open(&filtered.values["body"]), "{typed}");
             }
         }
-        // What can't be judged for certain is taken as it is typed.
-        for typed in [
-            "<svg><title/><circle r=\"1\"/></svg><p>x</p>",
-            "<svg></svg><a href=\"/x",
-        ] {
-            let Ok(cleaned) = clean_noting(&fields, sent(typed), true, None, true) else {
-                panic!("{typed} is refused");
+        // White space and a NUL at an end of the stored text are not what the person changed: the
+        // framework takes both off what it reads, and this is what is left.
+        let held = "\0 <p>x</p><script>kept()</script> \0\n";
+        let stored = Values::from([("body".to_owned(), held.to_owned())]);
+        for unfiltered in [false, true] {
+            let Ok(cleaned) = clean_noting(
+                &fields,
+                sent("<p>x</p><script>kept()</script>"),
+                false,
+                Some(&stored),
+                unfiltered,
+            ) else {
+                panic!("the stored text is refused");
             };
-            assert_eq!(cleaned.values["body"], typed);
+            assert_eq!((cleaned.values["body"].as_str(), cleaned.written.len()), (held, 0));
+        }
+        // What can't be judged for certain is taken as it is typed, or as the filter leaves it.
+        for (typed, filtered) in [
+            ("<svg><title/><circle r=\"1\"/></svg><p>x</p>", "<p>x</p>"),
+            ("<p>y</p><svg></svg><a href=\"/x", "<p>y</p>"),
+        ] {
+            for (unfiltered, wanted) in [(true, typed), (false, filtered)] {
+                let Ok(cleaned) = clean_noting(&fields, sent(typed), true, None, unfiltered) else {
+                    panic!("{typed} is refused");
+                };
+                assert_eq!(cleaned.values["body"], wanted);
+            }
+        }
+    }
+
+    /// What people write is taken, whoever they are: a `<` in prose, code shown as text, HTML with
+    /// the end tags a browser adds by itself, and what is pasted from elsewhere.
+    #[test]
+    fn ordinary_writing_is_never_refused_for_its_end() {
+        let fields = [Field::rich_text("body", "Body").max(500_000)];
+        let long = "<p>Long &lt; and 1 < 2, said again and again.</p>".repeat(9_000);
+        for typed in [
+            "5 < 6",
+            "a < b and c > d",
+            "I <3 you",
+            "x <= y",
+            "x <- y",
+            "<<< before",
+            "1 <2",
+            "a <\u{a0}b",
+            "&lt;p",
+            "if a &lt;",
+            "<p>if a &lt; b</p>",
+            "<p>one<p>two",
+            "<ul><li>a<li>b",
+            "<b><i>never closed",
+            "<p>He said \"yes</p>",
+            "<p>it's</p>",
+            "<p title=\"it's\">x</p>",
+            "<p title='a \"b'>x</p>",
+            "<p>a --> b</p>",
+            "<p>x</p><!-- a note -->",
+            "<!--StartFragment--><p class=MsoNormal><o:p></o:p>From a letter</p><!--EndFragment-->",
+            "<p style=\"mso-list:l0 level1\">Word<!--[if !supportLists]--><span>1.</span><!--[endif]--></p>",
+            "<?xml version=\"1.0\"?><p>x</p>",
+            "<pre>fn main() { println!(\"&lt;\"); }</pre>",
+            "<a href=\"/x?a=1&b=<2>\">x</a>",
+            "<br/><hr><img src=\"/x.png\" alt=\"a > b\">",
+            "<style>.a>.b{}</style><p>x</p>",
+            "<script>if (a < b) { f(\"<p\") }</script>",
+            "<textarea><p</textarea>",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} < \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+            "\u{1f600} <\u{1f600}",
+            "<>",
+            "</>",
+            "a </b> c",
+            long.as_str(),
+        ] {
+            for unfiltered in [false, true] {
+                assert!(
+                    clean_noting(&fields, sent_body(typed), true, None, unfiltered).is_ok(),
+                    "{typed:.80}"
+                );
+            }
         }
     }
 

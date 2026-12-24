@@ -984,58 +984,67 @@ async fn a_text_the_row_no_longer_holds_is_written_and_read_back() -> laravel::R
     Ok(())
 }
 
-/// Nobody stores a text whose end is open by typing it: from someone whose HTML is filtered the
-/// filter finishes it, and from someone who writes any HTML it goes back to the form, at an add
-/// and at a save, with nothing stored. What was open under 0.1.0, or was put into the table by
-/// something else, stays as it is until someone finishes it, and then nothing is read into it.
+/// Nobody stores a text whose end is open by typing it, whoever they are: at an add and at a save
+/// it goes back to the form, with nothing stored and the row as it was. What was open under
+/// 0.1.0, or was put into the table by something else, stays as it is until someone finishes it,
+/// and stops nobody from saving something else.
 #[laravel::test]
 async fn a_typed_text_whose_end_is_open_is_not_stored() -> laravel::Result<()> {
-    const UNFINISHED: &str = "Teaser was not saved: its last piece of HTML is unfinished. Open the Text tab, go to the \
-                              very end, finish or remove what is there, and save again.";
+    const UNFINISHED: &str = "Teaser was not saved: the HTML that begins with “<a href=\"/read-more” is never finished. \
+                              Find it on the Text tab, finish it or take it out, and save again.";
     let app = with(&[], Clips::checking());
     app.scope(async || {
         account("Ada", true).await?;
         account_as("Dev", "subscriber").await?;
         let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
         let open = "<p>News</p><p><a href=\"/read-more";
+        for (session, finished) in [
+            (&adas, "<p>More news</p><p><a href=\"/read-more\">here</a></p>"),
+            (
+                &devs,
+                "<p>More news</p><p><a href=\"/read-more\" rel=\"noopener noreferrer\">here</a></p>",
+            ),
+        ] {
+            db::table("clips").delete().await?;
+            let answer = add(&app, session, open, "").await;
+            answer.assert_redirect_to("/admin/clips/new");
+            assert_eq!(problem(&app, &answer, "/admin/clips/new", "teaser").await, UNFINISHED);
+            assert_eq!(teasers().await?, Vec::<String>::new());
 
-        let answer = add(&app, &adas, open, "").await;
-        answer.assert_redirect_to("/admin/clips/new");
-        assert_eq!(problem(&app, &answer, "/admin/clips/new", "teaser").await, UNFINISHED);
-        assert_eq!(teasers().await?, Vec::<String>::new());
-        add(&app, &devs, open, "").await.assert_redirect_to("/admin/clips");
-        assert_eq!(teasers().await?, ["<p>News</p><p></p>"]);
-
-        // An old text with an open end: whole changes to it are refused until its end is finished.
-        let id: i64 = db::table("clips").min("id").await?.expect("the clip");
-        let path = format!("/admin/clips/{id}/edit");
-        let save = async |session: &TestResponse, teaser: &str| {
-            app.put(&path)
-                .with_cookies_from(session)
-                .form([
-                    ("values[title]", "Another title"),
-                    ("values[teaser]", teaser),
-                    ("values[body]", ""),
-                ])
-                .await
-        };
-        db::table("clips").update(db::values! { teaser: open }).await?;
-        let answer = save(&adas, "<p>More news</p><p><a href=\"/read-more").await;
-        assert_eq!(problem(&app, &answer, &path, "teaser").await, UNFINISHED);
-        assert_eq!(teasers().await?, [open]);
-        save(&adas, "<p>More news</p><p><a href=\"/read-more\">here</a></p>")
-            .await
-            .assert_redirect_to(&path);
-        assert_eq!(
-            teasers().await?,
-            ["<p>More news</p><p><a href=\"/read-more\">here</a></p>"]
-        );
-        // Changed by someone whose HTML is filtered, it is finished by the filter.
-        db::table("clips").update(db::values! { teaser: open }).await?;
-        save(&devs, "<p>My news</p><p><a href=\"/read-more")
-            .await
-            .assert_redirect_to(&path);
-        assert_eq!(teasers().await?, ["<p>My news</p><p></p>"]);
+            // An old text with an open end: a title is saved over it, and a change to the text
+            // is refused until its end is finished.
+            let id: i64 = db::table("clips")
+                .insert_get_id(db::values! { title: "Old", teaser: open, body: "" }, "id")
+                .await?;
+            let path = format!("/admin/clips/{id}/edit");
+            let save = async |title: &str, teaser: &str| {
+                app.put(&path)
+                    .with_cookies_from(session)
+                    .form([
+                        ("values[title]", title),
+                        ("values[teaser]", teaser),
+                        ("values[body]", ""),
+                    ])
+                    .await
+            };
+            let titled = async |title: &str| db::table("clips").filter(db::col("title").eq(title)).count().await;
+            save("Another title", open).await.assert_redirect_to(&path);
+            assert_eq!(
+                (titled("Another title").await?, teasers().await?),
+                (1, vec![open.to_owned()])
+            );
+            let answer = save("Not this one", "<p>More news</p><p><a href=\"/read-more").await;
+            assert_eq!(problem(&app, &answer, &path, "teaser").await, UNFINISHED);
+            assert_eq!(
+                (titled("Another title").await?, teasers().await?),
+                (1, vec![open.to_owned()])
+            );
+            save("Finished", finished).await.assert_redirect_to(&path);
+            assert_eq!(
+                (titled("Finished").await?, teasers().await?),
+                (1, vec![finished.to_owned()])
+            );
+        }
 
         Ok(())
     })

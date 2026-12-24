@@ -425,7 +425,7 @@ impl<U: AdminUser> Resource for Users<U> {
             // A user an application gave several roles: the box shows the first, so the form
             // says the others, and what a save does with them. The user was read for this
             // form a moment ago (`find`), which noted them; nothing is asked again.
-            let beside = id.map(|id| access.roles_beside(id)).unwrap_or_default();
+            let beside = id.map(|_| access.roles_beside()).unwrap_or_default();
             fields.push(if beside.is_empty() {
                 role
             } else {
@@ -581,7 +581,7 @@ impl<U: AdminUser> Resource for Users<U> {
         if let Some(person) = &person
             && person.roles.len() > 1
         {
-            access.note_roles_beside(id, person.roles[1..].to_vec());
+            access.note_roles_beside(person.roles[1..].to_vec());
         }
 
         Ok(person.map(|person| person.shown()))
