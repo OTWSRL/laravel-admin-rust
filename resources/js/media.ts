@@ -366,8 +366,9 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             // was signed out meanwhile, and answers at once. What a browser then does with the request differs:
             // one hands the answer on, one reports a lost connection, one never ends the request. So a refusal's
             // status is noted as it arrives, and said if the request then fails, or has not ended a moment later.
-            // (Of the browser tests' three engines only WebKit never ends such a request: the noting and the
-            // ending are held by e2e/places.spec.ts in WebKit alone, which the whole test script runs.)
+            // (Of the browser tests' three engines only WebKit never ends such a request, so the ending is held
+            // by e2e/places.spec.ts in WebKit alone, which the whole test script runs. The noting is held in all
+            // three, by the test of a refusal whose answer is cut short after its status.)
             sent.addEventListener('readystatechange', () => {
                 if (over || early || sent.readyState < 2 || sent.status < 400) return;
                 early = sent.status;

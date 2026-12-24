@@ -336,7 +336,7 @@ test('someone who was signed out meanwhile drops a file of three megabytes, and 
  * What the test's own proxy does with an upload: hands it on, cuts its connection, answers it itself, or lets
  * the application take the file and then says in its place what a proxy says for a copy that went away.
  */
-type Turn = 'on' | 'cut while sending' | 'cut after sent' | '502 while sending' | 'taken, then 502' | 503 | 504;
+type Turn = 'on' | 'cut while sending' | 'cut after sent' | '502 while sending' | '429 cut short' | 'taken, then 502' | 503 | 504;
 
 interface Front {
     /** Where the proxy listens. */
@@ -395,18 +395,27 @@ async function front(baseURL: string, turns: Turn[]): Promise<Front> {
                 client.end(`HTTP/1.1 ${status} From The Proxy\r\nContent-Type: text/html\r\nContent-Length: ${page.length}\r\nConnection: close\r\n\r\n${page}`);
             };
             if (turn === '502 while sending') {
-                // As a proxy does whose copy answered an upload at once and hung up on it: some of the file has
-                // arrived, the rest is on its way, and the proxy says 502 and reads no more.
-                const early = () => {
-                    client.pause();
-                    answer(502);
-                    // And hangs up, with what is still on its way unread.
-                    setTimeout(() => client.destroy(), 300);
+                // As a proxy does whose copy answered an upload at once and hung up on it: the proxy says 502 as
+                // soon as it has the upload's first bytes, reads no more of it, and hangs up. It stops reading
+                // before anything else: what a paused connection can still take in is far less than the file,
+                // so the file can't have been wholly sent when the answer arrives.
+                client.pause();
+                answer(502);
+                setTimeout(() => client.destroy(), 300);
+                return;
+            }
+            if (turn === '429 cut short') {
+                // The application's own refusal, with its answer cut short on the way: the whole file has
+                // arrived, the status and the headers of a 429 go back, and the connection is reset before the
+                // answer's end. The page has the application's word that nothing was taken, and no more.
+                const refuse = () => {
+                    client.write('HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{"error":');
+                    setTimeout(() => client.resetAndDestroy(), 300);
                 };
-                if (arrived > 200_000) return early();
+                if (arrived >= length) return refuse();
                 client.on('data', (more: Buffer) => {
                     arrived += more.length;
-                    if (arrived > 200_000 && !client.isPaused()) early();
+                    if (arrived >= length) refuse();
                 });
                 return;
             }
@@ -545,6 +554,23 @@ test('a proxy\'s 502 that comes while the file is still being sent is tried agai
         } finally {
             await other.close();
         }
+    }
+});
+
+test('a refusal whose answer is cut short after its status is believed: the file is sent again though it had wholly gone', async ({ page, baseURL }) => {
+    test.setTimeout(90_000);
+    // A small file has wholly gone before any answer comes. A lost connection after that is not tried again,
+    // since the file may have been taken. But here the application's own word had arrived first, a 429, which
+    // says that nothing was taken: the page notes a refusal's status as it arrives, and goes by it.
+    const proxy = await front(baseURL!, ['429 cut short', '429 cut short']);
+    try {
+        await throughFront(page, proxy);
+        await drop(page, `cut-short-${run}-${test.info().project.name}.bin`, 1000);
+        await expect(page.locator('.admin-uploads li')).toContainText('Uploaded', { timeout: 60_000 });
+        // Two tries were refused by the proxy in the application's name, and the third was handed on and taken.
+        expect([proxy.uploads(), proxy.handedOn(), proxy.taken()]).toEqual([3, 1, 1]);
+    } finally {
+        await proxy.close();
     }
 });
 
