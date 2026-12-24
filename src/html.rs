@@ -248,8 +248,139 @@ struct Pieces<'a> {
     text: &'a str,
     at: usize,
     /// Whether the text ended inside something a `<` began: a tag, one of its values, a
-    /// comment, or the `<` itself. Known once the last piece has been handed out.
+    /// comment, the `<` itself, or (read [as a browser reads](Pieces::as_a_browser)) the content
+    /// of an element whose content is no markup. Known once the last piece has been handed out.
     unended: bool,
+    /// Where the last `<` that was read stands. Once the text has [ended inside
+    /// something](Pieces::unended), that is where the unfinished thing began.
+    began: usize,
+    /// Whether what stands inside a `<script>`, a `<style>` and the like is passed over as a
+    /// browser passes over it, up to the element's own end tag ([`content_of`]). The filter
+    /// doesn't read so: it writes none of those elements, and shows what stood in one as text.
+    as_a_browser: bool,
+}
+
+/// How a browser reads what stands inside an element, for the elements whose content it doesn't
+/// read as markup. The names are the ones the HTML standard's tree construction switches the
+/// tokenizer for, in a body and in a head ("in body" and "in head" insertion modes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    /// Text up to the element's own end tag: `title` and `textarea` (RCDATA), `style`, `xmp`,
+    /// `iframe`, `noembed`, `noframes`, and `noscript` where scripts run (RAWTEXT).
+    Text,
+    /// A script: text up to `</script`, but for what stands between `<!--` and `-->`, where a
+    /// `<script` hides the next `</script`.
+    Script,
+    /// `plaintext`: everything after it, to the end.
+    Rest,
+}
+
+/// The names [`content_of`] knows, in order.
+const UNREAD: [(&str, Content); 10] = [
+    ("iframe", Content::Text),
+    ("noembed", Content::Text),
+    ("noframes", Content::Text),
+    ("noscript", Content::Text),
+    ("plaintext", Content::Rest),
+    ("script", Content::Script),
+    ("style", Content::Text),
+    ("textarea", Content::Text),
+    ("title", Content::Text),
+    ("xmp", Content::Text),
+];
+
+/// How a browser reads the content of the element `name`, when it is one whose content is no
+/// markup.
+fn content_of(name: &str) -> Option<Content> {
+    UNREAD
+        .iter()
+        .find(|(unread, _)| name.eq_ignore_ascii_case(unread))
+        .map(|(_, content)| *content)
+}
+
+/// Whether `</name` stands at `at`, with what ends a tag's name after it: a space, a `/` or a
+/// `>`. Anything else there (the end of the text too) and a browser reads on.
+fn ends_here(bytes: &[u8], at: usize, name: &str) -> bool {
+    let after = at + 2 + name.len();
+    bytes.get(at) == Some(&b'<')
+        && bytes.get(at + 1) == Some(&b'/')
+        && bytes
+            .get(at + 2..after)
+            .is_some_and(|typed| typed.eq_ignore_ascii_case(name.as_bytes()))
+        && bytes
+            .get(after)
+            .is_some_and(|byte| is_space(*byte) || matches!(byte, b'/' | b'>'))
+}
+
+/// Where the end tag of the element `name` begins, from `from` on, for an element whose content
+/// is text up to that tag.
+fn end_of_text(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
+    (from..bytes.len()).find(|at| bytes[*at] == b'<' && ends_here(bytes, *at, name))
+}
+
+/// Where the `</script` that ends a script begins, from `from` on, as the HTML standard's
+/// tokenizer finds it (its "script data" states). A `<!--` begins a stretch that `-->` ends;
+/// inside it a `<script` begins one more, which the next `</script` ends in place of ending
+/// the script.
+fn end_of_script(bytes: &[u8], from: usize) -> Option<usize> {
+    #[derive(PartialEq, Eq)]
+    enum Within {
+        Script,
+        Comment,
+        ScriptInComment,
+    }
+    let begins = |at: usize| {
+        bytes
+            .get(at + 1..at + 7)
+            .is_some_and(|typed| typed.eq_ignore_ascii_case(b"script"))
+            && bytes
+                .get(at + 7)
+                .is_some_and(|byte| is_space(*byte) || matches!(byte, b'/' | b'>'))
+    };
+    let mut within = Within::Script;
+    // How many `-` stand right before `at`, inside a stretch a `<!--` began.
+    let mut dashes = 0usize;
+    let mut at = from;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match within {
+            Within::Script => {
+                if byte == b'<' && ends_here(bytes, at, "script") {
+                    return Some(at);
+                }
+                if bytes[at..].starts_with(b"<!--") {
+                    within = Within::Comment;
+                    dashes = 2;
+                    at += 4;
+                    continue;
+                }
+            }
+            Within::Comment | Within::ScriptInComment => match byte {
+                b'-' => dashes += 1,
+                b'>' if dashes >= 2 => {
+                    within = Within::Script;
+                    dashes = 0;
+                }
+                b'<' => {
+                    dashes = 0;
+                    if within == Within::Comment {
+                        if ends_here(bytes, at, "script") {
+                            return Some(at);
+                        }
+                        if begins(at) {
+                            within = Within::ScriptInComment;
+                        }
+                    } else if ends_here(bytes, at, "script") {
+                        within = Within::Comment;
+                    }
+                }
+                _ => dashes = 0,
+            },
+        }
+        at += 1;
+    }
+
+    None
 }
 
 impl<'a> Pieces<'a> {
@@ -258,6 +389,37 @@ impl<'a> Pieces<'a> {
             text,
             at: 0,
             unended: false,
+            began: 0,
+            as_a_browser: false,
+        }
+    }
+
+    /// The pieces of `text` as a browser finds them: what stands inside an element whose
+    /// content is no markup ([`content_of`]) is passed over, up to the element's end tag.
+    fn as_a_browser(text: &'a str) -> Self {
+        Self {
+            as_a_browser: true,
+            ..Self::of(text)
+        }
+    }
+
+    /// Moves past the content of the element `name`, whose start tag has just been read, when
+    /// it is one whose content a browser doesn't read as markup: to its end tag, which is read
+    /// next like any other, or to the end of the text, which then ended inside that element.
+    fn past_the_content_of(&mut self, name: &str) {
+        let bytes = self.text.as_bytes();
+        let end = match content_of(name) {
+            None => return,
+            Some(Content::Text) => end_of_text(bytes, self.at, name),
+            Some(Content::Script) => end_of_script(bytes, self.at),
+            Some(Content::Rest) => None,
+        };
+        match end {
+            Some(at) => self.at = at,
+            None => {
+                self.at = bytes.len();
+                self.unended = true;
+            }
         }
     }
 
@@ -359,10 +521,17 @@ impl<'a> Iterator for Pieces<'a> {
                     .map_or(bytes.len(), |found| start + found);
                 return Some(Piece::Text(&self.text[start..self.at]));
             }
+            self.began = self.at;
             match self.byte(self.at + 1) {
                 Some(next) if next.is_ascii_alphabetic() => {
                     self.at += 1;
-                    return self.tag(false);
+                    let tag = self.tag(false);
+                    if self.as_a_browser
+                        && let Some(Piece::Tag { name, .. }) = &tag
+                    {
+                        self.past_the_content_of(name);
+                    }
+                    return tag;
                 }
                 Some(b'/') => match self.byte(self.at + 2) {
                     Some(next) if next.is_ascii_alphabetic() => {
@@ -896,27 +1065,68 @@ fn shows_nothing(character: char) -> bool {
     character.is_whitespace() && character != '\u{1680}'
 }
 
-/// Whether `html` ends inside something a `<` began: a tag, one of its attributes or values, a
-/// comment, or a `<` with nothing after it. It is read by the filter's own reader, the one
-/// [`filter_html`] writes from.
+/// Whether `html` ends unfinished, as a browser reads it: inside something a `<` began (a tag,
+/// one of its attributes or values, a comment, or a `<` with nothing after it), or inside the
+/// content of an element whose content a browser doesn't read as markup (`script`, `style`,
+/// `textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes`, `noscript`, `plaintext`). It is
+/// read by the filter's own reader, the one [`filter_html`] writes from, which for this passes
+/// over the content of those elements as a browser does.
 ///
 /// It is what a text looks like that a database cut short. MySQL and MariaDB outside strict mode
 /// store the beginning of a text that doesn't fit its column, and a formatted text cut inside a
-/// tag leaves that tag open on the page: whatever the page prints next is read as part of it, and
-/// the same person's next text can finish it with a handler of their own. Whoever stores a
-/// filtered text checks what was stored when it is written
+/// tag, or inside a style or a script, leaves it open on the page: whatever the page prints next
+/// is read as part of it, and someone's next text can finish it with a handler of their own.
+/// Whoever stores a formatted text checks what was stored when it is written
 /// ([`stored_as_written`](crate::stored_as_written)); this is for the texts that were stored
 /// before anything checked, and for a package's own look through its tables. A text that ends
-/// so is not safe to print in front of anything else, whoever wrote it; filtered again, it is
-/// (the filter leaves an unfinished tag out).
+/// so is not safe to print in front of anything else, whoever wrote it;
+/// [`without_unfinished_end`] is the same text with that end taken off.
+///
+/// What it does not read as a browser might: markup inside `<svg>` and `<math>`, where a browser
+/// reads the content of a `style`, a `script` and a `title` as markup, and a `<select>` or a
+/// `<template>`, which change what a browser makes of the tags inside them. A text that ends
+/// inside one of those is judged by the rules above.
 ///
 /// One pass over `html`, of any size.
 #[must_use]
 pub fn ends_inside_a_tag(html: &str) -> bool {
-    let mut pieces = Pieces::of(html);
+    unfinished_from(html).is_some()
+}
+
+/// Where the thing `html` ends inside begins, when it [ends unfinished](ends_inside_a_tag).
+fn unfinished_from(html: &str) -> Option<usize> {
+    let mut pieces = Pieces::as_a_browser(html);
     while pieces.next().is_some() {}
 
-    pieces.unended
+    pieces.unended.then_some(pieces.began)
+}
+
+/// `html` without its unfinished end: a text that [ends unfinished](ends_inside_a_tag) with
+/// everything taken off from where the unfinished thing begins (the `<` of the tag or comment
+/// that is never closed, or the start tag of the `style`, `script` or like element that is
+/// never ended). A text that ends finished is handed back as it is, byte for byte.
+///
+/// Nothing else of the text is changed and nothing is filtered: what is left is the beginning
+/// of the same text, read by a browser exactly as it was read before, and it ends finished.
+/// It is what the admin stores when a formatted text that ends unfinished is saved as it is
+/// stored, whoever saves it, and what a package does with such a text in its own tables.
+///
+/// At most a few passes over `html`, of any size.
+#[must_use]
+pub fn without_unfinished_end(html: &str) -> &str {
+    let mut whole = html;
+    // Taking an end off can leave a `<` last that had something after it before: a browser
+    // showed it as a character then, and the next text could make a tag of it now. Those are
+    // taken off with it, which leaves a text whose last piece is a finished one; the passes
+    // are counted all the same, so that no text can ask for more than these.
+    for _ in 0..4 {
+        match unfinished_from(whole) {
+            Some(from) => whole = whole[..from].trim_end_matches('<'),
+            None => break,
+        }
+    }
+
+    whole
 }
 
 /// Whether `html` says nothing: no text but spaces, and no element that shows something by
@@ -994,6 +1204,128 @@ mod tests {
         ] {
             assert!(!HOLDING.contains(&name) && !ALONE.contains(&name), "{name}");
         }
+    }
+
+    /// What stands inside a style, a script and the like is no markup to a browser: a text cut
+    /// there is unfinished, and one that ends them is not, whatever stood inside.
+    #[test]
+    fn a_text_that_ends_inside_a_style_or_a_script_ends_unfinished() {
+        for (text, unfinished) in [
+            ("<p>x</p><style>.lead{color:red}", true),
+            ("<p>x</p><style>.lead{color:red}</style>", false),
+            ("<p>x</p><STYLE type=\"a>b\">p{}</Style >", false),
+            ("<style>.a{}</style", true),
+            ("<style>.a{}</styles>", true),
+            ("<style><!--</style>", false),
+            ("<p>x</p><script>/* tracking", true),
+            ("<script>if (a < b && c > d) alert(\"<p>\")</script>", false),
+            ("<script>var a = \"<!--\";</script><p>y</p>", false),
+            ("<script><!-- x --></script>", false),
+            ("<script><!-- <script> </script>", true),
+            ("<script><!-- <script> </script> --></script>", false),
+            ("<script><!-- <script> </script></script>", false),
+            ("<script><!--<scriptx></script>", false),
+            ("<script><!--></script>", false),
+            ("<script>a</scriptx>", true),
+            ("<script>a</script x", true),
+            ("<script>a</script x>", false),
+            ("<script/>x", true),
+            ("<p>x</p><textarea>", true),
+            ("<textarea><p></textarea>", false),
+            ("<textarea><!--</textarea>y", false),
+            ("<p>x</p><title>", true),
+            ("<title>a</TITLE >", false),
+            ("<xmp><p></xmp>", false),
+            ("<iframe><p>", true),
+            ("<iframe><p></iframe>z", false),
+            ("<noembed><b>", true),
+            ("<noframes><b></noframes>", false),
+            ("<noscript><p>", true),
+            ("<noscript><p></noscript>z", false),
+            ("<plaintext>x</plaintext>", true),
+            ("<styles>.a{}", false),
+        ] {
+            assert_eq!(ends_inside_a_tag(text), unfinished, "{text}");
+        }
+        // The filter reads none of that: it writes none of those elements, and what it writes
+        // ends finished.
+        assert_eq!(filter_html("<style>p{color:red}"), "p{color:red}");
+        assert_eq!(filter_html("<script>a<b>c"), "a<b>c</b>");
+    }
+
+    /// The text without its unfinished end is the beginning of the same text, and ends
+    /// finished; a text that ends finished is handed back as it is, byte for byte.
+    #[test]
+    fn a_text_without_its_unfinished_end_is_its_own_beginning_and_a_whole_text_is_left_alone() {
+        let whole = "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>";
+        for cut in 0..=whole.len() {
+            let text = &whole[..cut];
+            let left = without_unfinished_end(text);
+            assert!(text.starts_with(left) && !ends_inside_a_tag(left), "{text}");
+            assert_eq!(left.len() == text.len(), !ends_inside_a_tag(text), "{text}");
+        }
+        for (text, left) in [
+            ("a <", "a "),
+            ("a <<<", "a "),
+            ("a < b <", "a < b "),
+            ("a <b", "a "),
+            ("a <<b", "a "),
+            ("<p>x</p><style>.lead{color:red}", "<p>x</p>"),
+            ("<p>x</p><script>a</script", "<p>x</p>"),
+            ("<p>x</p><!-- to do", "<p>x</p>"),
+            ("<a href=\"/x", ""),
+            ("<p>x</p><plaintext>y", "<p>x</p>"),
+        ] {
+            assert_eq!(without_unfinished_end(text), left, "{text}");
+        }
+        // Whole texts of every shape a filter and a person who writes any HTML can write.
+        let long = "é".repeat(15_990);
+        let whole = [
+            "",
+            " ",
+            "plain words",
+            "5 < 6 and 7 > 2",
+            "a < ",
+            "<p>One</p>\n",
+            "  <p>spaces round it</p>  ",
+            "<p class=\"lead\">Kept</p><script>if (a < b) { window.hit(\"</p>\") }</script>",
+            "<script>var a = \"<!--\";</script><p>y</p>",
+            "<script><!-- <script> </script> --></script>",
+            "<style>p > a::before { content: \"<\" }</style><p>x</p>",
+            "<textarea><p>not markup</textarea>",
+            "<title>a < b</title>",
+            "<!-- a note --><p>x</p><!---->",
+            "<!-->x",
+            "<a title=\"a > b < c\" href='/x?a=1&amp;b=<2>'>x</a>",
+            "<![CDATA[ x < y ]]>",
+            "<?php echo 1 ?>",
+            "&lt;p&gt; &amp; &#60; &#x3c; &#6",
+            "<p>a\u{0}NUL</p>",
+            "\u{feff}<p>x</p>",
+            "<p>\u{fffe}\u{ffff}\u{10ffff}</p>",
+            "<p>e\u{301}\u{323}</p>",
+            "<p>a\u{2028}b\u{2029}</p>",
+            "<p>\u{200f}\u{202e}abc</p>",
+            "<p>a\tb</p>\r\n<p>c</p>\r\n",
+            "<p>\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}</p>",
+            "<P CLASS=\"X\">Capitals</P>",
+            "<p>\u{2003c}img src=x\u{2003e}</p>",
+            long.as_str(),
+        ];
+        for text in whole {
+            assert!(!ends_inside_a_tag(text), "{text:?}");
+            let left = without_unfinished_end(text);
+            assert_eq!(left, text, "{text:?}");
+            assert_eq!(left.as_ptr(), text.as_ptr());
+            // What the filter makes of it is whole too, and is left alone as well.
+            let filtered = filter_html(text);
+            assert_eq!(without_unfinished_end(&filtered), filtered, "{text:?}");
+        }
+        // However many `<` stand before the unfinished end, it is a few passes and no more.
+        let many = format!("<p>x</p>{}<a href=\"", "<".repeat(200_000));
+        assert_eq!(without_unfinished_end(&many), "<p>x</p>");
+        let nested = "<a ".repeat(100_000);
+        assert_eq!(without_unfinished_end(&nested), "");
     }
 
     /// What a cut leaves: the text ends inside a tag, a value or a comment, or on the `<` that

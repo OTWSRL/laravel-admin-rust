@@ -1,9 +1,9 @@
-//! A formatted text from someone whose HTML is filtered is safe only as the filter wrote it. A
-//! database can store something else: MySQL and MariaDB cut a text that doesn't fit its column
-//! or its character set, outside strict mode and, for some statements, in it; a column in some
-//! character sets keeps another character in place of one it can't hold. So such a text is read
-//! back where it was written (`stored_as_written`), and a resource that doesn't do that is not
-//! handed one at all, on any database.
+//! A formatted text is safe to show only as it was written, whoever wrote it. A database can
+//! store something else: MySQL and MariaDB cut a text that doesn't fit its column or its
+//! character set, outside strict mode and, for some statements, in it; a column in some
+//! character sets keeps another character in place of one it can't hold. So a formatted text is
+//! read back where it was written (`stored_as_written`), and a resource that doesn't do that is
+//! handed none at all, from anyone, on any database.
 
 mod common;
 
@@ -18,8 +18,8 @@ use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{
-    Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Values, filter_html, filtered,
-    stored_as_written,
+    Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Values, filter_html,
+    stored_as_written, without_unfinished_end, written,
 };
 use serde_json::Value;
 
@@ -48,6 +48,8 @@ struct Clips {
     /// while it is used.
     now_and_then: Option<&'static str>,
     saves: Arc<Mutex<usize>>,
+    /// The screen's address, where it is not `clips`: a second screen over the same table.
+    named: Option<&'static str>,
 }
 
 impl Clips {
@@ -58,7 +60,8 @@ impl Clips {
         }
     }
 
-    /// Writes a clip and, where the resource checks, reads each filtered text back.
+    /// Writes a clip and, where the resource checks, reads back each formatted text the save
+    /// writes.
     async fn write(&self, request: &Request, id: Option<i64>, values: &Values) -> laravel::Result<i64> {
         let nth = {
             let mut saves = self.saves.lock().unwrap_or_else(PoisonError::into_inner);
@@ -107,7 +110,7 @@ impl Clips {
             for (key, column, label) in [("teaser", "teaser", "Teaser"), ("body", body_in, "Body")] {
                 if checks
                     && not_kept.is_none()
-                    && filtered(request, key)
+                    && written(request, key)
                     && !stored_as_written(tx, "clips", column, "id", id, &values[key]).await?
                 {
                     not_kept = Some(Invalid::not_as_written(key, label));
@@ -127,7 +130,7 @@ impl Clips {
 
 impl Resource for Clips {
     fn slug(&self) -> &str {
-        "clips"
+        self.named.unwrap_or("clips")
     }
 
     fn label(&self) -> &str {
@@ -236,6 +239,11 @@ fn with(first: &[&'static str], clips: Clips) -> Application {
         })
         .with_services(move |app| {
             app.admin().resource(clips.clone());
+            // A second screen that checks nothing, for what is said of each screen.
+            app.admin().resource(Clips {
+                named: Some("scraps"),
+                ..Clips::default()
+            });
         })
         .create()
 }
@@ -251,7 +259,8 @@ async fn problem(app: &Application, session: &TestResponse, path: &str, field: &
 
 const UNCHECKED: &str = "Teaser can't be saved as formatted text on this screen yet: nothing here checks that the \
                          database stored the text as it was written, and formatted text that is cut short or changed \
-                         isn't safe to show. The site's developer has to add that check.";
+                         isn't safe to show. The site's developer has to add that check (`stored_as_written`, and the \
+                         answer yes in `checks_what_it_stored`).";
 
 fn not_as_written(label: &str) -> String {
     format!(
@@ -344,10 +353,10 @@ async fn at_once<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     answers.into_iter().flatten().collect()
 }
 
-/// The rule asks nothing of any server: a resource that doesn't read back what it wrote is
-/// handed no filtered text, whatever the database.
+/// The rule asks nothing of any server and nothing about the person: a resource that doesn't
+/// read back what it wrote is handed no formatted text, from anyone, whatever the database.
 #[laravel::test]
-async fn a_filtered_text_is_refused_where_nothing_checks_what_was_stored() -> laravel::Result<()> {
+async fn a_formatted_text_is_refused_where_nothing_checks_what_was_stored() -> laravel::Result<()> {
     keep_the_log();
     let app = with(&[], Clips::default());
     app.scope(async || {
@@ -357,55 +366,82 @@ async fn a_filtered_text_is_refused_where_nothing_checks_what_was_stored() -> la
         let statements = Statements::listen();
         logged("");
 
-        // Someone whose HTML is filtered: a long text, and a short one that would fit anywhere.
-        for teaser in [long_teaser(), SHORT.to_owned()] {
-            statements.take();
-            let answer = add(&app, &devs, &teaser, "").await;
-            answer.assert_redirect_to("/admin/clips/new");
-            let ran = statements.take();
-            // The signed-in person and their grants, as for any save: the refusal asks nothing.
-            assert_eq!(ran.len(), 2, "{ran:?}");
-            assert_eq!(problem(&app, &answer, "/admin/clips/new", "teaser").await, UNCHECKED);
+        // Someone whose HTML is filtered and someone who writes any HTML: a long text, and a
+        // short one that would fit anywhere.
+        for session in [&devs, &adas] {
+            for teaser in [long_teaser(), SHORT.to_owned()] {
+                statements.take();
+                let answer = add(&app, session, &teaser, "").await;
+                answer.assert_redirect_to("/admin/clips/new");
+                let ran = statements.take();
+                // The signed-in person and their grants, as for any save: the refusal asks nothing.
+                assert_eq!(ran.len(), 2, "{ran:?}");
+                assert_eq!(problem(&app, &answer, "/admin/clips/new", "teaser").await, UNCHECKED);
+            }
         }
         assert_eq!(teasers().await?, Vec::<String>::new(), "nothing is stored");
-        // The developer is told what to add, once, however many saves met it.
+        // The developer is told what to add, once for the screen, however many saves met it.
         let said = logged("doesn't check what its database stored");
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(
-            said[0].contains("stored_as_written") && said[0].contains("checks_what_it_stored"),
-            "{said:?}"
-        );
+        for word in [
+            "screen=\"clips\"",
+            "stored_as_written(tx, table, column, key, id, text)",
+            "written(request, key)",
+            "Invalid::not_as_written(key, label)",
+            "fn checks_what_it_stored(&self) -> bool { true }",
+        ] {
+            assert!(said[0].contains(word), "{word}: {said:?}");
+        }
+        // Another screen that checks nothing is named too, inside the same minute, and once.
+        for _ in 0..3 {
+            app.post("/admin/scraps")
+                .with_cookies_from(&devs)
+                .form([
+                    ("values[title]", "A scrap"),
+                    ("values[teaser]", SHORT),
+                    ("values[body]", ""),
+                ])
+                .await
+                .assert_redirect_to("/admin/scraps/new");
+        }
+        add(&app, &devs, SHORT, "").await.assert_redirect_to("/admin/clips/new");
+        let said = logged("doesn't check what its database stored");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("screen=\"scraps\""), "{said:?}");
 
-        // Someone who writes any HTML is not held to it: what they write is theirs.
-        add(&app, &adas, "<p>An administrator's</p>", "")
-            .await
-            .assert_redirect_to("/admin/clips");
-        assert_eq!(teasers().await?, ["<p>An administrator's</p>"]);
-        // Nor is a form with no formatted text in it,
+        // A form with no formatted text in it is saved,
         add(&app, &devs, "", "").await.assert_redirect_to("/admin/clips");
-        // nor a text sent back as the record holds it.
+        // and so is a text sent back as the record holds it, by either of them.
         let id: i64 = db::table("clips").min("id").await?.expect("the clip");
+        db::table("clips")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { teaser: "<p>As it was stored</p>" })
+            .await?;
         let path = format!("/admin/clips/{id}/edit");
-        let save = |teaser: &'static str| {
-            app.put(&path).with_cookies_from(&devs).form([
-                ("values[title]", "Another title"),
+        let save = |session: &TestResponse, title: &'static str, teaser: &'static str| {
+            app.put(&path).with_cookies_from(session).form([
+                ("values[title]", title),
                 ("values[teaser]", teaser),
                 ("values[body]", ""),
             ])
         };
-        save("<p>An administrator's</p>").await.assert_redirect_to(&path);
-        assert_eq!(
-            db::table("clips")
-                .filter(db::col("id").eq(id))
-                .value::<String>("title")
-                .await?,
-            Some("Another title".to_owned())
-        );
-        // Changed by someone whose HTML is filtered, it is a filtered text, and refused.
-        let answer = save("<p>Changed</p>").await;
-        answer.assert_redirect_to(&path);
-        assert_eq!(problem(&app, &answer, &path, "teaser").await, UNCHECKED);
-        assert_eq!(teasers().await?[0], "<p>An administrator's</p>");
+        for (session, title) in [(&devs, "Dev's title"), (&adas, "Ada's title")] {
+            save(session, title, "<p>As it was stored</p>")
+                .await
+                .assert_redirect_to(&path);
+            assert_eq!(
+                db::table("clips")
+                    .filter(db::col("id").eq(id))
+                    .value::<String>("title")
+                    .await?,
+                Some(title.to_owned())
+            );
+            // Changed, it is a text the save writes, and refused.
+            let answer = save(session, title, "<p>Changed</p>").await;
+            answer.assert_redirect_to(&path);
+            assert_eq!(problem(&app, &answer, &path, "teaser").await, UNCHECKED);
+            assert_eq!(teasers().await?[0], "<p>As it was stored</p>");
+        }
 
         Ok(())
     })
@@ -413,7 +449,7 @@ async fn a_filtered_text_is_refused_where_nothing_checks_what_was_stored() -> la
 }
 
 #[laravel::test]
-async fn a_resource_that_checks_reads_back_each_filtered_text_it_wrote() -> laravel::Result<()> {
+async fn a_resource_that_checks_reads_back_each_formatted_text_it_wrote() -> laravel::Result<()> {
     let app = with(&[], Clips::checking());
     app.scope(async || {
         account("Ada", true).await?;
@@ -430,29 +466,108 @@ async fn a_resource_that_checks_reads_back_each_filtered_text_it_wrote() -> lara
         assert_eq!(statements.read_back(), 2 * reads_back(), "and one for each of two");
         assert_eq!(teasers().await?, [SHORT, SHORT]);
 
-        // What nobody filtered is not read back: someone who writes any HTML, and no text at all.
+        // Someone who writes any HTML is read back like anyone: what the row holds of their
+        // text is shown beside everyone else's. No text at all is not read back.
         add(&app, &adas, "<p>An administrator's</p>", "")
             .await
             .assert_redirect_to("/admin/clips");
+        assert_eq!(statements.read_back(), reads_back());
         add(&app, &devs, "", "").await.assert_redirect_to("/admin/clips");
         assert_eq!(statements.read_back(), 0);
 
-        // Sent back as it is stored, a text is no new text; changed, it is read back again.
+        // Sent back as it is stored, a text is no text the save writes, for either of them;
+        // changed, it is read back again.
         let id: i64 = db::table("clips").min("id").await?.expect("the clip");
         let path = format!("/admin/clips/{id}/edit");
-        let save = |teaser: &'static str| {
-            app.put(&path).with_cookies_from(&devs).form([
+        let save = |session: &TestResponse, teaser: &'static str| {
+            app.put(&path).with_cookies_from(session).form([
                 ("values[title]", "Another title"),
                 ("values[teaser]", teaser),
                 ("values[body]", ""),
             ])
         };
         statements.take();
-        save(SHORT).await.assert_redirect_to(&path);
-        assert_eq!(statements.read_back(), 0, "a text kept as stored is not read back");
-        save("<p>Changed</p>").await.assert_redirect_to(&path);
+        for session in [&devs, &adas] {
+            save(session, SHORT).await.assert_redirect_to(&path);
+            assert_eq!(statements.read_back(), 0, "a text kept as stored is not read back");
+        }
+        save(&devs, "<p>Changed</p>").await.assert_redirect_to(&path);
         assert_eq!(statements.read_back(), reads_back());
-        assert_eq!(teasers().await?[0], "<p>Changed</p>");
+        save(&adas, "<p>Changed <script>again()</script></p>")
+            .await
+            .assert_redirect_to(&path);
+        assert_eq!(statements.read_back(), reads_back());
+        assert_eq!(teasers().await?[0], "<p>Changed <script>again()</script></p>");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Round five's finding: the rule read back what a filtered person saved and not what an
+/// Editor or an Administrator saved. An editor who changes a filtered person's stored text saves
+/// a text that holds that person's markup; where the database cut it, it ended inside a tag
+/// they wrote, and their next text finished it. Whoever saves, the text is read back.
+#[laravel::test]
+async fn a_change_by_someone_who_writes_any_html_is_read_back_too() -> laravel::Result<()> {
+    let app = with(&[LOOSE], Clips::checking());
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Dev", "subscriber").await?;
+        let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
+
+        // The subscriber's text fits its `varchar(255)`: 250 characters, nearly all of them a tag.
+        let first = format!(
+            "<p>My first post.</p><p><a href=\"/{}\">read on</a></p>",
+            "b".repeat(173)
+        );
+        add(&app, &devs, &first, "").await.assert_redirect_to("/admin/clips");
+        let stored = teasers().await?.remove(0);
+        assert_eq!(stored.chars().count(), 250);
+
+        // The administrator puts a sentence in front of it and saves.
+        let id: i64 = db::table("clips").min("id").await?.expect("the clip");
+        let path = format!("/admin/clips/{id}/edit");
+        let longer = format!("<p>Reviewed by the editor.</p>{stored}");
+        let answer = app
+            .put(&path)
+            .with_cookies_from(&adas)
+            .form([
+                ("values[title]", "Reviewed"),
+                ("values[teaser]", longer.as_str()),
+                ("values[body]", ""),
+            ])
+            .await;
+        if can_shorten() {
+            // The server would keep 255 characters of it, ending inside the link's tag.
+            answer.assert_redirect_to(&path);
+            assert_eq!(problem(&app, &answer, &path, "teaser").await, not_as_written("Teaser"));
+        } else if database().0 == "postgres" {
+            answer.assert_server_error();
+        } else {
+            answer.assert_redirect_to(&path);
+            db::table("clips")
+                .filter(db::col("id").eq(id))
+                .update(db::values! { teaser: stored.clone(), title: "A clip" })
+                .await?;
+        }
+        assert_eq!(teasers().await?, [stored.clone()], "the row is as it was");
+        assert_eq!(
+            db::table("clips").value::<String>("title").await?,
+            Some("A clip".to_owned())
+        );
+
+        // Their own long text is not stored cut either: nobody's is.
+        let own = format!("<p>{}</p><script>mine()</script>", "c".repeat(300));
+        let answer = add(&app, &adas, &own, "").await;
+        if can_shorten() {
+            answer.assert_redirect_to("/admin/clips/new");
+            assert_eq!(
+                problem(&app, &answer, "/admin/clips/new", "teaser").await,
+                not_as_written("Teaser")
+            );
+            assert_eq!(teasers().await?, [stored]);
+        }
 
         Ok(())
     })
@@ -623,12 +738,23 @@ async fn a_column_that_keeps_another_character_is_caught() -> laravel::Result<()
             add(&app, &devs, SHORT, thai).await.assert_redirect_to("/admin/clips");
             assert_eq!(folded().await?, [Some(thai.to_owned())]);
 
-            // That the column does keep another character: the same text from someone nobody
-            // checks is stored as something else (on MySQL and MariaDB, as a tag).
+            // Someone who writes any HTML is refused the same text: the column would make
+            // another text of theirs too. Their Thai is kept.
             let adas = enter(&app, "Ada").await;
-            add(&app, &adas, SHORT, folded_text)
-                .await
-                .assert_redirect_to("/admin/clips");
+            let answer = add(&app, &adas, SHORT, folded_text).await;
+            answer.assert_redirect_to("/admin/clips/new");
+            assert_eq!(
+                problem(&app, &answer, "/admin/clips/new", "body").await,
+                not_as_written("Body")
+            );
+            add(&app, &adas, SHORT, thai).await.assert_redirect_to("/admin/clips");
+            assert_eq!(folded().await?, [Some(thai.to_owned()), Some(thai.to_owned())]);
+
+            // That the column does keep another character: the same text written by a statement
+            // nobody checks is stored as something else (on MySQL and MariaDB, as a tag).
+            db::table("clips")
+                .insert(db::values! { title: "By hand", teaser: "", body: "", folded: folded_text })
+                .await?;
             assert!(
                 folded().await?.contains(&Some(kept_as.to_owned())),
                 "{:?}",
@@ -771,18 +897,62 @@ async fn a_pool_whose_connections_differ_keeps_nothing_cut() -> laravel::Result<
     Ok(())
 }
 
-/// A text that was cut before anything checked is still in its table. Saved by someone whose
-/// HTML is filtered, sent back exactly as it is stored, it is judged again and mended: the tag
-/// the cut left open is left out, and the next text has nothing to finish.
+/// A text that was cut before anything checked is still in its table. Saved as it is stored,
+/// by anyone, it goes on without its unfinished end: the tag the cut left open is taken off,
+/// nothing else of the text is changed, and the next text has nothing to finish.
 #[laravel::test]
 async fn a_text_that_was_stored_cut_is_mended_when_it_is_saved() -> laravel::Result<()> {
     let app = with(&[], Clips::checking());
     app.scope(async || {
+        account("Ada", true).await?;
         account_as("Dev", "subscriber").await?;
-        let devs = enter(&app, "Dev").await;
+        let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
+        let statements = Statements::listen();
         // As a server outside strict mode left it under 0.1.0: the first 255 characters.
         let cut: String = filter_html(&long_teaser()).chars().take(255).collect();
         assert!(otwdesign_admin::ends_inside_a_tag(&cut));
+        let mended = format!("<p>{}</p><p>", "a".repeat(180));
+        assert_eq!(without_unfinished_end(&cut), mended);
+        // What an editor wrote, ending on a comment left open: the script stays.
+        let theirs = "<p class=\"lead\">Kept</p><script>window.kept()</script><!-- to do";
+        for (session, held, left) in [
+            (&devs, cut.as_str(), mended.as_str()),
+            (&adas, cut.as_str(), mended.as_str()),
+            (
+                &devs,
+                theirs,
+                "<p class=\"lead\">Kept</p><script>window.kept()</script>",
+            ),
+            (
+                &adas,
+                theirs,
+                "<p class=\"lead\">Kept</p><script>window.kept()</script>",
+            ),
+        ] {
+            db::table("clips").delete().await?;
+            let id: i64 = db::table("clips")
+                .insert_get_id(db::values! { title: "A clip", teaser: held, body: "" }, "id")
+                .await?;
+            let path = format!("/admin/clips/{id}/edit");
+            statements.take();
+            app.put(&path)
+                .with_cookies_from(session)
+                .form([
+                    ("values[title]", "Another title"),
+                    ("values[teaser]", held),
+                    ("values[body]", ""),
+                ])
+                .await
+                .assert_redirect_to(&path);
+            assert_eq!(teasers().await?, [left]);
+            assert_eq!(
+                statements.read_back(),
+                reads_back(),
+                "the mended text is one the save writes"
+            );
+        }
+        // The same person's next text, the one that finished the tag under 0.1.0.
+        db::table("clips").delete().await?;
         let id: i64 = db::table("clips")
             .insert_get_id(db::values! { title: "A clip", teaser: cut.clone(), body: "" }, "id")
             .await?;
@@ -796,14 +966,65 @@ async fn a_text_that_was_stored_cut_is_mended_when_it_is_saved() -> laravel::Res
             ])
             .await
             .assert_redirect_to(&path);
-        let mended = teasers().await?.remove(0);
-        assert_eq!(mended, format!("<p>{}</p><p></p>", "a".repeat(180)));
-        // The same person's next text, the one that finished the tag under 0.1.0.
         let next = "<p>\" onmouseover=\"window.__hit(8)\" style=\"position:fixed;inset:0\" x=</p>";
         add(&app, &devs, next, "").await.assert_redirect_to("/admin/clips");
         let page = teasers().await?.concat();
         assert!(!otwdesign_admin::ends_inside_a_tag(&teasers().await?[0]));
-        assert!(page.contains("</p><p>\" onmouseover=\"window.__hit(8)\""), "{page}");
+        assert!(page.contains("<p><p>\" onmouseover=\"window.__hit(8)\""), "{page}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A save changes nothing in a stored text that is whole: sent back as stored, by someone whose
+/// HTML is filtered and by someone who writes any HTML, the row holds it byte for byte after.
+#[laravel::test]
+async fn a_whole_text_saved_as_it_is_stored_is_left_byte_for_byte() -> laravel::Result<()> {
+    let app = with(&[], Clips::checking());
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Dev", "subscriber").await?;
+        let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
+        let statements = Statements::listen();
+        let whole = [
+            "plain words",
+            "5 < 6 and 7 > 2",
+            "<p class=\"lead\">Kept</p><script>if (a < b) { window.hit(\"</p>\") }</script>",
+            "<script>var a = \"<!--\";</script><p>y</p>",
+            "<script><!-- <script> </script> --></script>",
+            "<style>p > a::before { content: \"<\" }</style><p>x</p>",
+            "<textarea><p>not markup</textarea>",
+            "<!-- a note --><p>x</p><!---->",
+            "<a title=\"a > b < c\" href='/x?a=1&amp;b=<2>'>x</a>",
+            "<![CDATA[ x < y ]]>",
+            "&lt;p&gt; &amp; &#60; &#x3c; &#6",
+            "<p>e\u{301}\u{323} \u{200f}abc \u{1f468}\u{200d}\u{1f469}</p>",
+            "<P CLASS=\"X\">Capitals</P>",
+            "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>",
+        ];
+        for held in whole {
+            assert_eq!(without_unfinished_end(held), held);
+            db::table("clips").delete().await?;
+            let id: i64 = db::table("clips")
+                .insert_get_id(db::values! { title: "A clip", teaser: "", body: held }, "id")
+                .await?;
+            let path = format!("/admin/clips/{id}/edit");
+            for session in [&devs, &adas] {
+                statements.take();
+                app.put(&path)
+                    .with_cookies_from(session)
+                    .form([
+                        ("values[title]", "Another title"),
+                        ("values[teaser]", ""),
+                        ("values[body]", held),
+                    ])
+                    .await
+                    .assert_redirect_to(&path);
+                assert_eq!(bodies().await?, [held], "{held:?}");
+                assert_eq!(statements.read_back(), 0, "nothing was written: {held:?}");
+            }
+        }
 
         Ok(())
     })

@@ -232,16 +232,23 @@ fn with_jottings(checks: bool) -> Application {
 /// their grants.
 const ADD: usize = 2;
 
-/// A formatted text from someone whose HTML is filtered is safe only as the filter wrote it, and
-/// a database can store something else. Whether one did is for whoever wrote the text to read
-/// back, where it was written (`stored_as_written`: one statement of the RESOURCE's own on
-/// MySQL, MariaDB and PostgreSQL, pinned by `tests/written.rs`). The admin itself asks no server
-/// anything about it, on any save, on any database: for a resource that checks it runs what it
-/// runs for any add, and for one that doesn't it refuses the text with the same two statements.
-/// (Until 0.1.1's last review it asked MySQL and MariaDB for a connection's mode, one statement
-/// on such a save: that statement is gone.)
+/// A formatted text is safe to show only as it was written, whoever wrote it, and a database
+/// can store something else. Whether one did is for whoever wrote the text to read back, where
+/// it was written (`stored_as_written`: one statement of the RESOURCE's own on MySQL, MariaDB
+/// and PostgreSQL for each formatted text a save WRITES, pinned by `tests/written.rs`).
+///
+/// What is pinned, and why: the admin itself asks no server anything about it, on any save, for
+/// any role, on any database. For a resource that checks it runs what it runs for any add, and
+/// for one that doesn't it refuses the text with the same two statements. And the resource's one
+/// statement is only on a write that changes the text: `tests/written.rs`
+/// (`a_resource_that_checks_reads_back_each_formatted_text_it_wrote`,
+/// `a_whole_text_saved_as_it_is_stored_is_left_byte_for_byte`) pins NO statement more on a save
+/// that leaves a formatted text as the record holds it, for someone whose HTML is filtered and
+/// for someone who writes any HTML, and NONE on SQLite for any save. No page view runs it.
+/// (Until 0.1.1's fourth review the admin asked MySQL and MariaDB for a connection's mode, one
+/// statement on such a save: that statement is gone.)
 #[laravel::test]
-async fn a_save_of_filtered_formatted_text_costs_the_admin_no_statement() -> laravel::Result<()> {
+async fn a_save_of_formatted_text_costs_the_admin_no_statement() -> laravel::Result<()> {
     for checks in [true, false] {
         let app = with_jottings(checks);
         app.scope(async || {
@@ -249,21 +256,22 @@ async fn a_save_of_filtered_formatted_text_costs_the_admin_no_statement() -> lar
             account_as("Dev", "subscriber").await?;
             let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
             let queries = Queries::listen();
-            // Where the resource doesn't check, the filtered text goes back to the form.
-            let filtered = if checks {
+            // Where the resource doesn't check, a formatted text goes back to the form,
+            // whoever sent it.
+            let written = if checks {
                 "/admin/jottings"
             } else {
                 "/admin/jottings/new"
             };
             let saves: [(&str, &TestResponse, &str, &str); 4] = [
-                ("a filtered text", &devs, "<p>Filtered</p>", filtered),
+                ("a filtered text", &devs, "<p>Filtered</p>", written),
                 ("no formatted text", &devs, "", "/admin/jottings"),
                 ("a text that says nothing", &devs, "<p> </p>", "/admin/jottings"),
                 (
                     "a text from someone who writes any HTML",
                     &adas,
                     "<p>As written</p>",
-                    "/admin/jottings",
+                    written,
                 ),
             ];
             for (what, session, body, onward) in saves {

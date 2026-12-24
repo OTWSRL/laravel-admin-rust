@@ -16,11 +16,11 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
 use crate::confirm;
-use crate::html::{bare, blank, ends_inside_a_tag, filter_html};
+use crate::html::{bare, blank, filter_html, without_unfinished_end};
 use crate::http::{NOTICE, local, settings};
 use crate::list::resource;
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Filtered, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, fingerprint,
+    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Values, Written, fingerprint,
     is_key, say_unchecked, shown,
 };
 
@@ -311,18 +311,20 @@ pub(crate) fn clean(
 struct Cleaned {
     /// The values the resource is handed.
     values: Values,
-    /// The formatted texts handed on as the record holds them, for someone whose own HTML is
-    /// filtered: what [`kept_as_stored`] answers from.
+    /// The formatted texts handed on as the record holds them (or as it holds them [without an
+    /// unfinished end](without_unfinished_end)), for someone whose own HTML is filtered: what
+    /// [`kept_as_stored`] answers from.
     ///
     /// [`kept_as_stored`]: crate::resource::kept_as_stored
     kept: Vec<String>,
-    /// The formatted texts the filter wrote, each with its field's label: what
-    /// [`filtered`](crate::resource::filtered) answers from.
-    filtered: Vec<(String, String)>,
+    /// The formatted texts this save writes, each with its field's label: every one that says
+    /// something and is not the record's own text sent back, whoever sent it. What
+    /// [`written`](crate::resource::written) answers from.
+    written: Vec<(String, String)>,
 }
 
 /// [`clean`], and beside the values which formatted texts were handed on as the record holds
-/// them and which the filter wrote.
+/// them and which ones this save writes.
 fn clean_noting(
     fields: &[Field],
     mut sent: BTreeMap<String, Option<String>>,
@@ -332,7 +334,7 @@ fn clean_noting(
 ) -> Result<Cleaned, Invalid> {
     let mut values = Values::new();
     let mut kept = Vec::new();
-    let mut filtered = Vec::new();
+    let mut written = Vec::new();
     let mut invalid = Invalid::default();
     for field in fields {
         let typed = sent.remove(&field.key).flatten().unwrap_or_default();
@@ -347,23 +349,31 @@ fn clean_noting(
         // filtered, must not take the scripts out of a body someone else was trusted to write.
         // The framework trims what it reads, so the two are compared trimmed, and the record's
         // own is what goes on.
-        //
-        // A stored text that ends inside a tag is the exception, for someone whose own HTML is
-        // filtered: it is what a database that cut a text left behind, and the next text a page
-        // prints after it is read as part of that tag. It is judged again like a typed one, and
-        // the filter leaves the unfinished tag out.
         if field.kind == FieldKind::RichText
             && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
             && !held.trim().is_empty()
             && held.trim() == typed.trim()
-            && (unfiltered || !ends_inside_a_tag(held.trim()))
         {
-            values.insert(field.key.clone(), held.clone());
             // Someone who writes any HTML could have typed it: only for someone who couldn't
             // does this text rest on what the record held when the request arrived.
             if !unfiltered {
                 kept.push(field.key.clone());
             }
+            // A stored text that ends unfinished is the exception, whoever saves it: it is
+            // what a database that cut a text left behind, and the next text a page prints
+            // after it is read as part of what it left open. It goes on without that end and
+            // otherwise as it is stored; nothing of it is filtered again. That is a text this
+            // save writes, and it is held to what a written one is held to.
+            let whole = without_unfinished_end(held);
+            if whole.len() != held.len() {
+                if let Some(problem) = problem(field, whole, adding, Room::of(field, stored)) {
+                    invalid = invalid.and(&field.key, problem);
+                }
+                if !whole.is_empty() {
+                    written.push((field.key.clone(), field.label.clone()));
+                }
+            }
+            values.insert(field.key.clone(), whole.to_owned());
             continue;
         }
         // A choice sent back as the record holds it is no new choice: a rule on what may be
@@ -398,12 +408,13 @@ fn clean_noting(
             // What a rich-text field hands on that the record didn't already hold is HTML from
             // someone trusted to write any, or HTML the filter wrote.
             FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered, Room::of(field, stored)) {
-                Ok(written) => {
-                    // What the filter wrote is safe only whole: noted, for whoever stores it.
-                    if !unfiltered && !written.is_empty() {
-                        filtered.push((field.key.clone(), field.label.clone()));
+                Ok(text) => {
+                    // A formatted text is safe to show only as it was written, whoever wrote
+                    // it: noted, for whoever stores it.
+                    if !text.is_empty() {
+                        written.push((field.key.clone(), field.label.clone()));
                     }
-                    written
+                    text
                 }
                 Err(problem) => {
                     invalid = invalid.and(&field.key, problem);
@@ -425,28 +436,27 @@ fn clean_noting(
     }
 
     if invalid.0.is_empty() {
-        Ok(Cleaned { values, kept, filtered })
+        Ok(Cleaned { values, kept, written })
     } else {
         Err(invalid)
     }
 }
 
-/// The formatted texts of this save that the filter wrote, as the form's problem with each, for
-/// a resource that doesn't check what its database stored
-/// ([`Resource::checks_what_it_stored`]).
+/// The formatted texts this save writes, as the form's problem with each, for a resource that
+/// doesn't check what its database stored ([`Resource::checks_what_it_stored`]).
 ///
-/// A filtered text is safe only as the filter wrote it, and only whoever writes it can read it
-/// back where it was written. So the rule asks nothing of any server and is the same on each: a
-/// formatted text is checked where it is written, or a filtered person can't save it.
+/// A formatted text is safe to show only as it was written, and only whoever writes it can read
+/// it back where it was written. So the rule asks nothing of any server and nothing about the
+/// person: a formatted text is read back where it is written, or it is not saved.
 ///
 /// [`Resource::checks_what_it_stored`]: crate::Resource::checks_what_it_stored
-fn unchecked(resource: &dyn AnyResource, filtered: &[(String, String)]) -> Option<Invalid> {
-    if filtered.is_empty() || resource.checks_what_it_stored() {
+fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]) -> Option<Invalid> {
+    if written.is_empty() || resource.checks_what_it_stored() {
         return None;
     }
     say_unchecked(resource.slug());
 
-    Some(filtered.iter().fold(Invalid::default(), |invalid, (key, label)| {
+    Some(written.iter().fold(Invalid::default(), |invalid, (key, label)| {
         invalid.and_unchecked(key, label)
     }))
 }
@@ -657,7 +667,7 @@ pub async fn create(Params(slug): Params<String>, mut request: Request) -> larav
     };
     let fields = fields_of(&*resource, &request, None).await?;
     let unfiltered = unfiltered(&request, &fields).await?;
-    let Cleaned { values, filtered, .. } =
+    let Cleaned { values, written, .. } =
         match clean_noting(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
             Ok(cleaned) => cleaned,
             Err(invalid) => return Ok(refuse(form, &invalid)),
@@ -665,11 +675,11 @@ pub async fn create(Params(slug): Params<String>, mut request: Request) -> larav
     if let Some(invalid) = not_a_choice(&*resource, &request, None, &fields, &values, None).await? {
         return Ok(refuse(form, &invalid));
     }
-    if let Some(invalid) = unchecked(&*resource, &filtered) {
+    if let Some(invalid) = unchecked(&*resource, &written) {
         return Ok(refuse(form, &invalid));
     }
-    if !filtered.is_empty() {
-        request.extensions_mut().insert(Filtered(filtered));
+    if !written.is_empty() {
+        request.extensions_mut().insert(Written(written));
     }
     let id = match contained(resource.create(&request, &values).await)? {
         Ok(Ok(id)) => id,
@@ -770,7 +780,7 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         return changed_since(&request, &noun, form);
     }
     let unfiltered = unfiltered(&request, &fields).await?;
-    let Cleaned { values, kept, filtered } = match clean_noting(
+    let Cleaned { values, kept, written } = match clean_noting(
         &fields,
         sent.values.unwrap_or_default(),
         false,
@@ -783,11 +793,11 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
         return Ok(refuse(form, &invalid));
     }
-    if let Some(invalid) = unchecked(&*resource, &filtered) {
+    if let Some(invalid) = unchecked(&*resource, &written) {
         return Ok(refuse(form, &invalid));
     }
-    if !filtered.is_empty() {
-        request.extensions_mut().insert(Filtered(filtered));
+    if !written.is_empty() {
+        request.extensions_mut().insert(Written(written));
     }
     // Handed on, for a resource that looks again once it holds its own lock.
     if let Some(seen) = seen {
@@ -965,34 +975,73 @@ mod tests {
         assert_eq!(said.0["name"], "Name can be at most 20 characters.");
     }
 
-    /// A stored text that ends inside a tag is what a database that cut a text left behind. Sent
-    /// back as stored by someone whose HTML is filtered, it is judged again, and mended.
+    /// A stored text that ends unfinished is what a database that cut a text left behind. Sent
+    /// back as stored, by anyone, it goes on without that end; nothing else of it is changed
+    /// and nothing is filtered again.
     #[test]
-    fn a_stored_text_that_ends_inside_a_tag_is_judged_again() {
+    fn a_stored_text_that_ends_unfinished_is_saved_without_that_end() {
         let fields = [Field::rich_text("body", "Body")];
-        let whole = "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>";
-        let cut = &whole[..30];
-        assert!(ends_inside_a_tag(cut) && !ends_inside_a_tag(whole));
         let saved = |held: &str, unfiltered: bool| {
             let stored = Values::from([("body".to_owned(), held.to_owned())]);
             let sent = BTreeMap::from([("body".to_owned(), Some(held.to_owned()))]);
             match clean_noting(&fields, sent, false, Some(&stored), unfiltered) {
-                Ok(cleaned) => (cleaned.values["body"].clone(), cleaned.kept, cleaned.filtered),
+                Ok(cleaned) => (
+                    cleaned.values["body"].clone(),
+                    cleaned.kept.len(),
+                    cleaned.written.len(),
+                ),
                 Err(_) => panic!("{held} is refused"),
             }
         };
-        // Whole, it is handed on as the record holds it.
-        let (body, kept, filtered) = saved(whole, false);
-        assert_eq!((body.as_str(), kept.len(), filtered.len()), (whole, 1, 0));
-        // Cut, it goes through the filter, which leaves the unfinished tag out; and it is noted
-        // as a text the filter wrote, for whoever stores it.
-        let (body, kept, filtered) = saved(cut, false);
-        assert_eq!(body, "<p>One</p><p></p>");
-        assert!(!ends_inside_a_tag(&body));
-        assert_eq!((kept.len(), filtered.len()), (0, 1));
-        // Someone who writes any HTML keeps what the record holds: it is theirs to mend.
-        let (body, kept, filtered) = saved(cut, true);
-        assert_eq!((body.as_str(), kept.len(), filtered.len()), (cut, 0, 0));
+        let whole = "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>";
+        let cut = &whole[..30];
+        // Whole, it is handed on as the record holds it, and is no text this save writes.
+        assert_eq!(saved(whole, false), (whole.to_owned(), 1, 0));
+        assert_eq!(saved(whole, true), (whole.to_owned(), 0, 0));
+        // Cut, it goes on without the unfinished tag, for someone whose HTML is filtered and
+        // for someone who writes any HTML alike: a text this save writes, for whoever stores it.
+        assert_eq!(saved(cut, false), ("<p>One</p><p>".to_owned(), 1, 1));
+        assert_eq!(saved(cut, true), ("<p>One</p><p>".to_owned(), 0, 1));
+        // What an editor wrote stays as the editor wrote it when someone whose HTML is filtered
+        // saves it: the script and the class are kept, and only the unfinished end goes.
+        for (held, left) in [
+            (
+                "<p class=\"lead\">Kept</p><script>window.hit(4)</script>if a <",
+                "<p class=\"lead\">Kept</p><script>window.hit(4)</script>if a ",
+            ),
+            (
+                "<p>Kept</p><script>window.hit(3)</script><iframe src=\"/x\"></iframe><!-- to do",
+                "<p>Kept</p><script>window.hit(3)</script><iframe src=\"/x\"></iframe>",
+            ),
+            ("<p>Kept</p><style>.lead{color:red}", "<p>Kept</p>"),
+        ] {
+            assert_eq!(saved(held, false), (left.to_owned(), 1, 1), "{held}");
+            assert_eq!(saved(held, true), (left.to_owned(), 0, 1), "{held}");
+        }
+        // Nothing is left of a text that is one unfinished tag: it is stored as no text, and
+        // is nothing this save writes.
+        assert_eq!(saved("<a href=\"/somewh", false), (String::new(), 1, 0));
+        // And where the field has to be filled, the form says so.
+        let required = [Field::rich_text("body", "Body").required()];
+        let stored = Values::from([("body".to_owned(), "<a href=\"/somewh".to_owned())]);
+        let sent = BTreeMap::from([("body".to_owned(), Some("<a href=\"/somewh".to_owned()))]);
+        assert!(clean_noting(&required, sent, false, Some(&stored), true).is_err());
+    }
+
+    /// A formatted text a save writes is noted for whoever stores it, whoever sent it: the
+    /// filter's and an editor's alike. An empty one is not.
+    #[test]
+    fn every_formatted_text_a_save_writes_is_noted() {
+        let fields = [Field::rich_text("body", "Body")];
+        for unfiltered in [false, true] {
+            for (typed, written) in [("<p>Typed</p>", 1), ("", 0), ("plain words", 1)] {
+                let sent = BTreeMap::from([("body".to_owned(), Some(typed.to_owned()))]);
+                let Ok(cleaned) = clean_noting(&fields, sent, true, None, unfiltered) else {
+                    panic!("{typed} is refused");
+                };
+                assert_eq!(cleaned.written.len(), written, "{typed:?} {unfiltered}");
+            }
+        }
     }
 
     #[test]

@@ -43,14 +43,14 @@ use spatie_permission::Role;
 pub use access::{Access, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
-pub use html::{ends_inside_a_tag, filter_html};
+pub use html::{ends_inside_a_tag, filter_html, without_unfinished_end};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin};
 pub use resource::{
     Action, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS,
-    MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Sort, Values, View, filtered, fingerprint, kept_as_stored,
-    searched, seen, shown, stored_as_written,
+    MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Sort, Values, View, fingerprint, kept_as_stored, searched,
+    seen, shown, stored_as_written, written,
 };
 pub use user::{AdminUser, IntegerKey, NewUser, UserChanges, UserColumn};
 
