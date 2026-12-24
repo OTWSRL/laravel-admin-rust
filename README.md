@@ -632,7 +632,8 @@ admin reads of a request for the forms of its lists: adding and editing a record
 fields (signing in and out, the password asked for again, a person's own profile) keep a limit of 64 kB each, and
 a list's bulk action one that fits a full page of ticked rows. And a change whose body is longer than 64 kB, or
 doesn't say how long it is, is taken only from someone who is signed in: from anyone else it is refused with a
-`413` before any of it is read, at every address the admin serves. Someone signed in to the application,
+`413` before any of it is read, at every address the admin serves. (Before the admin reads any of it: a plain form
+the framework has read by then, unless the application limits it, as below.) Someone signed in to the application,
 whatever they may do in the admin, can still have a body read up to the limit the application set before the
 admin refuses it. Someone whose session ended while they wrote a long text meets that `413` when they save, where 0.1.0 sent them to sign in: the refusal is made in front of everything that could draw the sign-in page for them, the check that reads a body among it, and the text is not read either way.
 
