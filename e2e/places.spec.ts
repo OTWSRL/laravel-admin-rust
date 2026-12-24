@@ -260,6 +260,9 @@ test('a file that keeps finding no place is given up after six tries, and the li
         if (await endedWithLook(line, seen)) expect(tries()).toBeLessThanOrEqual(6);
         else expect(tries()).toBe(6);
         expect(seen.filter((answer) => !turnedAway(answer))).toEqual([]);
+        // Where the application's own word reached the page last, the line says that word: the page notes a
+        // refusal's status as it arrives, also in an engine that never ends such a request.
+        if (seen.at(-1) === '429') await expect(line).toContainText('Too many uploads are on their way. Try this file again in a moment.');
         // The places were held all the while: none of the four was answered.
         const still = await Promise.race([Promise.all(held.map((one) => one.answered)), new Promise((resolve) => setTimeout(() => resolve('held'), 500))]);
         expect(still).toBe('held');
@@ -319,6 +322,9 @@ test('someone who was signed out meanwhile drops a file of three megabytes, and 
             /You are signed out\. Sign in again, and upload the file again\.|The connection was lost, or the site had no place for this upload\. Try again\./,
         );
     }
+    // Where the application's own word reached the page, the line says that word, and not what is said of a
+    // connection that was lost: the page notes a refusal's status as it arrives.
+    if (seen.includes('401')) await expect(line).toContainText('You are signed out. Sign in again, and upload the file again.');
     expect(seen.filter((answer) => answer !== '401' && answer !== '502' && !answer.startsWith('failed'))).toEqual([]);
     // A file behind it is not left waiting on it: it is sent, and answered the same.
     await drop(page, `behind-it-${run}.bin`, 1000);
