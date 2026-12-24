@@ -1278,6 +1278,13 @@ not written and is not read back, nor is an empty one.
   no database answers yes in `checks_what_it_stored` once it has made sure, in its own way, that what it keeps is
   what it was handed.
 
+**A text the save leaves as the row holds it is left out of the update.** The row holds it already. Written again,
+it is read again by the connection of the moment, and nobody reads it back: on MariaDB 11.4 a row that held
+U+2003C whole, written again as it stood on a connection whose `collation_connection` was `tis620_thai_ci`, held a
+`<` in its place. Compare the value with the row's own, not with what `written` says: it says no to a text the
+save empties too, and that one is written. Posts and Pages names the body in its update only where the save
+changed it.
+
 What reading a row back does not see, and so what a resource does not do with a formatted text:
 
 - **a copy a trigger makes** into another table or column: the row is read, not the copy;

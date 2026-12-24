@@ -723,7 +723,10 @@ pub(crate) struct Written(pub(crate) Vec<(String, String)>);
 /// transaction that wrote it ([`stored_as_written`]).
 ///
 /// It is `false` for a text sent back as the record holds it and handed on so, for a text that
-/// says nothing, and for any other kind of field. A stored text that
+/// says nothing, and for any other kind of field. **A text the row holds already is left out of
+/// the update**: written again, it is read again by a connection that may not carry it, with
+/// nobody reading it back. (Compare it with the row's own; a text the save empties is `false`
+/// here too, and is written.) A stored text that
 /// [ends unfinished](crate::ends_inside_a_tag) and is sent back as stored goes on
 /// [without that end](crate::without_unfinished_end), and is written.
 #[must_use]
@@ -841,6 +844,8 @@ fn checksum(text: &str) -> String {
 /// - **a row written outside this transaction.** A resource that writes first and opens a
 ///   transaction afterwards to check is answered rightly and has nothing to undo: the row
 ///   stays as it was written. The write and this call are in one transaction.
+/// - **a text the save left as the row holds it, written again.** Nobody reads it back: it is
+///   left out of the update ([`written`]).
 /// - **a key that names another row.** `key` is the column that is the row's own key, and `id`
 ///   the row that was written: the answer is no when no row or more than one has that key.
 ///
