@@ -21,6 +21,8 @@ interface Props {
     unfiltered?: boolean;
     /** The admin's library of files, when a field of this form can use it. */
     library?: Library | null;
+    /** Where the tree of tick boxes and the box of tags are fetched from, when the form has either. */
+    boxes?: string;
     /** What this person may do to the record itself, beside saving it: delete it, say. */
     actions?: ListResource['bulk_actions'];
 }
@@ -404,7 +406,7 @@ export default function Edit(props: Props) {
 }
 
 /** WordPress's form table, one row for each field. */
-function EditForm({ resource, fields, values, id, seen, action, editor, unfiltered, library, actions }: Props) {
+function EditForm({ resource, fields, values, id, seen, action, editor, unfiltered, library, boxes, actions }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -473,6 +475,14 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
                             library,
                             onChange: props.onChange,
                         }}
+                    />
+                ) : boxes && (field.type === 'checklist' || field.type === 'tags') ? (
+                    // Drawn again with what is wrong with it: what it holds is the form's.
+                    <Block
+                        key={error}
+                        src={boxes}
+                        draw={field.type}
+                        options={{ ...field, ...props, root, id: `field-${field.key}` }}
                     />
                 ) : (
                     <Control {...props} />
@@ -712,7 +722,11 @@ function PostScreen({
                                             const { control, problem, helpId } = part(field);
                                             return (
                                                 <div className="misc-pub-section" key={field.key}>
-                                                    <label htmlFor={`field-${field.key}`}>
+                                                    <label
+                                                        htmlFor={`field-${field.key}`}
+                                                        // A box of its own is headed by the field's name already.
+                                                        className={field.label === name ? 'screen-reader-text' : undefined}
+                                                    >
                                                         <Label field={field} />:
                                                     </label>{' '}
                                                     {control}

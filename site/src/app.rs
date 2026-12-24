@@ -4,6 +4,7 @@ use laravel::{Application, model};
 use otwdesign_admin::RegistersAdmin;
 
 use crate::admin::Accounts;
+use crate::bookmarks::{self, Bookmarks};
 use crate::files::{self, Covers, Files, Scans};
 use crate::models::Account;
 use crate::notes::Notes;
@@ -54,6 +55,11 @@ pub fn configure() -> ApplicationBuilder {
                 );
             });
             app.admin().resource(Tasks).icon("posts").order(83);
+            app.admin().resource(Bookmarks).icon("book").order(84);
+            // The names its box of tags suggests.
+            app.admin().routes(|route| {
+                route.get("/bookmarks/names", bookmarks::names);
+            });
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })

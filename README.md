@@ -1626,8 +1626,8 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checkbox`, `date_time`, `rich_text` and
-`attachment` (see "Files" below). `values` holds one entry for each of the
+Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
+`date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
@@ -1720,6 +1720,49 @@ Two things are the resource's to do, because the admin can't do them:
 
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
+
+**Any number of them** has two fields, drawn as WordPress's Categories and Tags boxes are. A form with either loads
+one more file of the admin's, `fields.js` (7 kB; 3 kB gzipped), and no other page does.
+
+```rust
+Field::checklist("topics", "Topics", [("1", "News", 0), ("12", "Local", 1), ("5", "Science", 0)]).side("Topics"),
+Field::tags("tags", "Tags", "clips/names", 50).max(200).side("Tags"),
+```
+
+- `checklist` is a tree of tick boxes: `(value, label, depth)`, in the order they are shown. Its value is the values
+  that are ticked, separated by commas (`12,5`), so a value has no comma in it; the page with one that has is an
+  error. What is handed on holds only values of the list, each once and in the list's order. Every choice goes with
+  the form, so offer only what this person may be shown, and a bounded number of them.
+- `tags` is a line to type names in, with suggestions, and the names used most on request. Its value is the names,
+  separated by a comma and a space (`rust, wasm`). What is handed on holds up to 50 names here, each once, of up to
+  200 characters each, and each a plain line as a lookup's value is. Names that differ in capitals or accents are
+  different names to the admin: the resource says which are one.
+
+The names a box of tags suggests come from an address of the package's own, inside the admin
+(`{admin}/clips/names` here), added with `Admin::routes`. It is asked with `?lookup=tags&s=ru` from the second
+character on, which `searched(&request, "tags")` reads, and without a text for the names used most:
+
+```rust
+app.admin().routes(|route| {
+    route.get("/clips/names", names);
+});
+
+/// `[["rust", 12], ["wasm", 3]]`: each name with how many records it is on.
+async fn names(request: Request) -> laravel::Result<Json<Vec<(String, u64)>>> {
+    // The routes let in whoever may enter the admin. Who may be told these names is asked here.
+    authorize(&request, "edit_clips").await?;
+
+    Ok(Json(match searched(&request, "tags") {
+        Some(typed) => suggested(&typed).await?,
+        None => most_used().await?,
+    }))
+}
+```
+
+Give a bounded number of names, and of no record this person may not see, its count among them. As with a select,
+a value sent back exactly as the record holds it is kept, whatever it holds. Changed, a tick box that is no choice
+any more is refused, a name the record already had is not judged again, and a record that has more names than the
+field takes may be saved with as many as it had, so that they can be taken off one at a time.
 
 > **If your package stores a formatted text, read this first.** A formatted text is safe to show only as it was
 > written, and a database can store something else than it was sent. A resource with a formatted-text field
@@ -2058,8 +2101,8 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
 - The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
-  formatted text) and `media.js` (the building blocks for files), each of the two built on its own so that no
-  other page carries it, and the brand's pictures. All of it is
+  formatted text), `media.js` (the building blocks for files) and `fields.js` (the tree of tick boxes and the box of
+  tags), each of the three built on its own so that no other page carries it, and the brand's pictures. All of it is
   committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
   with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.

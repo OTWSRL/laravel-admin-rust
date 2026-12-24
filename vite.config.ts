@@ -3,8 +3,9 @@ import { build, defineConfig, type Plugin } from 'vite';
 
 /**
  * Builds the files a page fetches only when it needs them, each as a file of its own, after the admin's script:
- * dist/editor.js, the editor for formatted text, and dist/media.js, the grid of a list, the upload screen, the
- * attachment field and the chooser. No other page pays for either. Each is a build of its own and not another
+ * dist/editor.js, the editor for formatted text; dist/media.js, the grid of a list, the upload screen, the
+ * attachment field and the chooser; and dist/fields.js, the tree of tick boxes and the box of tags. No other page pays
+ * for any of them. Each is a build of its own and not another
  * entry of the first: they share nothing, and the admin's script stays one file.
  */
 function onDemand(): Plugin {
@@ -12,7 +13,7 @@ function onDemand(): Plugin {
         name: 'admin-on-demand',
         apply: 'build',
         async closeBundle() {
-            for (const name of ['editor', 'media']) {
+            for (const name of ['editor', 'media', 'fields']) {
                 await build({
                     configFile: false,
                     base: '/vendor/admin/',
@@ -34,7 +35,7 @@ function onDemand(): Plugin {
     };
 }
 
-// One script and one stylesheet with fixed names, and the two files fetched on demand beside them, which the crate
+// One script and one stylesheet with fixed names, and the files fetched on demand beside them, which the crate
 // embeds and serves under /vendor/admin. An application that installs the crate needs no Node.
 export default defineConfig({
     base: '/vendor/admin/',

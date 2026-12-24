@@ -492,6 +492,11 @@ pub enum FieldKind {
     /// One of many choices, found by searching: the `(value, label)` pairs are one page of them,
     /// the ones the resource chose for this request. See [`Field::lookup`].
     Lookup(Vec<(String, String)>),
+    /// Any number of a tree of choices, as tick boxes: `(value, label, depth)`, in the order they
+    /// are shown. See [`Field::checklist`].
+    Checklist(Vec<(String, String, usize)>),
+    /// Any number of names, typed or chosen from suggestions. See [`Field::tags`].
+    Tags(Names),
     /// A tick box. Its value is `1` when ticked and empty when not.
     Checkbox,
     /// A date and a time of day, as `2026-12-22T14:30`: the form a browser's own date-and-time
@@ -514,6 +519,15 @@ pub enum FieldKind {
     /// opens the library to choose another. The admin checks that the value could be an id;
     /// whether it names a record, and one this person may use, is the resource's to judge.
     Attachment,
+}
+
+/// What a box of tags is told: see [`Field::tags`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Names {
+    /// The path inside the admin that answers with names.
+    pub from: String,
+    /// The most names a value takes.
+    pub most: usize,
 }
 
 /// Where a field stands on a screen laid out like WordPress's post screen: see
@@ -670,6 +684,47 @@ impl Field {
         Self::new(key, label, FieldKind::Lookup(options), 255)
     }
 
+    /// Any number of a tree of choices, as tick boxes, such as WordPress's Categories box.
+    ///
+    /// `choices` are `(value, label, depth)`: a choice stands under the last one before it that is
+    /// one less deep, and `0` is the outermost. The field's value is the values that are ticked,
+    /// separated by commas, so a value has no comma in it; an id has none.
+    ///
+    /// The admin accepts only these values, and hands each on once, in the order given here. A
+    /// value the record holds that is none of them any more is kept while the form sends the field
+    /// back unchanged, as a [`select`](Self::select)'s is.
+    pub fn checklist<V: Into<String>, L: Into<String>>(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        choices: impl IntoIterator<Item = (V, L, usize)>,
+    ) -> Self {
+        let choices = choices
+            .into_iter()
+            .map(|(value, label, depth)| (value.into(), label.into(), depth))
+            .collect();
+        Self::new(key, label, FieldKind::Checklist(choices), 255)
+    }
+
+    /// Any number of names, such as WordPress's Tags box: each is typed, or chosen from the names
+    /// the box suggests. The field's value is the names, separated by a comma and a space, so a
+    /// name has no comma in it.
+    ///
+    /// `from` is the path inside the admin of a page that answers with the names to suggest: one
+    /// of the package's own, added with [`Admin::routes`](crate::Admin::routes), which asks for
+    /// itself who may be told them. It is asked while someone types, from the second character on,
+    /// and reads what they typed with [`searched`] and this field's name. It is asked without a
+    /// text for the names used most. The answer is JSON, a list of pairs of a name and how many
+    /// records it is on: `[["rust", 12], ["wasm", 3]]`.
+    ///
+    /// The admin accepts up to `most` names of up to [`max`](Self::max) characters each, 200 unless
+    /// set, each a line of plain text. A name the record holds already is not judged again, and a
+    /// record that holds more than `most` may be saved with as many. Whether a name nobody used
+    /// before may be is the resource's to decide.
+    pub fn tags(key: impl Into<String>, label: impl Into<String>, from: impl Into<String>, most: usize) -> Self {
+        let from = from.into().trim_matches('/').to_owned();
+        Self::new(key, label, FieldKind::Tags(Names { from, most }), 200)
+    }
+
     /// A tick box.
     pub fn checkbox(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::Checkbox, 1)
@@ -724,7 +779,8 @@ impl Field {
         self
     }
 
-    /// Sets the longest value the admin accepts, in characters.
+    /// Sets the longest value the admin accepts, in characters. For a box of [tags](Self::tags)
+    /// that is each name's length.
     ///
     /// The column the value is stored in has to hold that many characters at four bytes each,
     /// which is what a character can take in UTF-8: a `TEXT` on MySQL and MariaDB holds 65,535

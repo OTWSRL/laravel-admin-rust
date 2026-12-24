@@ -79,8 +79,11 @@ export interface Library {
 export interface FormField {
     key: string;
     label: string;
-    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'lookup' | 'checkbox' | 'datetime' | 'richtext' | 'attachment';
-    /** A select's choices, as value and label. A lookup's are one page of many: its search box asks for another. */
+    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'lookup' | 'checkbox' | 'datetime' | 'richtext' | 'attachment' | 'checklist' | 'tags';
+    /**
+     * A select's choices, as value and label. A lookup's are one page of many: its search box asks for another. What
+     * a list of tick boxes and a box of tags are told is for the file that draws them (fields.ts).
+     */
     options?: [string, string][];
     required: boolean;
     max: number;

@@ -3,6 +3,7 @@
 
 mod admin;
 mod app;
+mod bookmarks;
 mod console;
 mod files;
 pub mod models;

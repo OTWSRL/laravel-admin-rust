@@ -5,7 +5,7 @@
 //! that sits inside `values`. So nothing here returns the framework's validation error: every
 //! problem goes back as messages only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::time::Duration;
 
@@ -29,8 +29,8 @@ use crate::http::{NOTICE, local, settings};
 use crate::list::{as_a_document, blocks, pictures, resource};
 use crate::registry::{Admin, Largest};
 use crate::resource::{
-    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Uploads,
-    Values, fingerprint, is_key, say_unchecked, shown,
+    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
+    Uploads, Values, fingerprint, is_key, say_unchecked, shown,
 };
 use crate::user::AdminUser;
 
@@ -74,9 +74,12 @@ fn breaks_line(c: char) -> bool {
 /// part of writing Hebrew and Arabic. Characters that show nothing, a zero-width space or a
 /// byte-order mark, are kept too: nothing is promised about how a line looks.
 pub(crate) fn plain_line(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_control() || breaks_line(c) || reorders(c) || c == char::REPLACEMENT_CHARACTER)
+    text.chars().all(plain)
+}
+
+/// Whether a line of plain text may hold `c`.
+fn plain(c: char) -> bool {
+    !(c.is_control() || breaks_line(c) || reorders(c) || c == char::REPLACEMENT_CHARACTER)
 }
 
 /// The longest an email address may be, and the longest part before its `@`, in bytes.
@@ -272,6 +275,81 @@ fn unfinished(label: &str, open: &str) -> String {
     )
 }
 
+/// The parts of a value that holds several: what stands between its commas.
+fn parts(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|part| !part.is_empty())
+}
+
+/// The value of a list of tick boxes as it is handed on: each choice that was ticked, once, in the
+/// order the list has them. A value that is no choice of the list is refused, whichever it is.
+fn ticked(label: &str, choices: &[(String, String, usize)], typed: &str) -> Result<String, String> {
+    let mut sent: BTreeSet<&str> = parts(typed).collect();
+    let chosen: Vec<&str> = choices
+        .iter()
+        .map(|(value, ..)| value.as_str())
+        .filter(|value| sent.remove(value))
+        .collect();
+    if !sent.is_empty() {
+        return Err(format!("Choose from the options for {label}."));
+    }
+
+    Ok(chosen.join(","))
+}
+
+/// The value of a box of tags as it is handed on: each name once, in the order they were typed, or
+/// what is wrong with it. `held` is the value the record has: a name in it is not judged again.
+fn names(field: &Field, most: usize, typed: &str, held: &str) -> Result<String, String> {
+    const SHOWN: usize = 40;
+
+    let label = &field.label;
+    let too_many = || format!("{label}: at most {most} can be added.");
+    // Asked first, of the length alone: what is longer than every name allowed at four bytes a
+    // character holds more of them, or longer ones, and is not looked through name by name.
+    if typed.len() > (most * (field.max + 2) * 4).max(held.len()) {
+        return Err(too_many());
+    }
+    let held: BTreeSet<&str> = parts(held).collect();
+    // A record that something else gave more of them can still lose one.
+    let room = most.max(held.len());
+    let mut names: Vec<&str> = Vec::new();
+    for name in parts(typed) {
+        if names.contains(&name) {
+            continue;
+        }
+        if names.len() == room {
+            return Err(too_many());
+        }
+        if !held.contains(&name) {
+            let shown: String = name.chars().filter(|c| plain(*c)).take(SHOWN).collect();
+            if !plain_line(name) {
+                return Err(format!("{label}: “{shown}” has characters that can't be used."));
+            }
+            if name.chars().count() > field.max {
+                let more = if shown.len() < name.len() { "…" } else { "" };
+                return Err(format!(
+                    "{label}: a name can be at most {} characters, and “{shown}{more}” is longer.",
+                    field.max
+                ));
+            }
+        }
+        names.push(name);
+    }
+
+    Ok(names.join(", "))
+}
+
+/// The value of a field that holds several things, as it is handed on, or what is wrong with it.
+fn several(field: &Field, typed: &str, stored: Option<&Values>) -> Result<String, String> {
+    match &field.kind {
+        FieldKind::Checklist(choices) => ticked(&field.label, choices, typed),
+        FieldKind::Tags(Names { most, .. }) => {
+            let held = stored.and_then(|stored| stored.get(&field.key));
+            names(field, *most, typed, held.map_or("", String::as_str))
+        }
+        _ => Ok(typed.to_owned()),
+    }
+}
+
 /// `text` as a form sends it back: the framework takes white space and the character NUL off both
 /// ends of every text it reads, but a password.
 fn as_sent(text: &str) -> &str {
@@ -299,8 +377,14 @@ impl Room {
                 .map_or((0, 0), |held| (held.chars().count(), held.len())),
             _ => (0, 0),
         };
+        // A list's own reading holds each of its parts to the field's limit, and their number to
+        // the list's.
+        let limit = match field.kind {
+            FieldKind::Checklist(_) | FieldKind::Tags(_) => usize::MAX,
+            _ => field.max,
+        };
 
-        Self { limit: field.max, held }
+        Self { limit, held }
     }
 
     /// Whether `text` fits. Past the limit it has to be no more than the stored text by both
@@ -412,8 +496,10 @@ fn clean_noting(
         // retired since, or one this person isn't offered), or a lookup's value that something
         // else wrote and that is no plain line; saved untouched, it stays. The record's own is
         // what goes on.
-        if matches!(field.kind, FieldKind::Select(_) | FieldKind::Lookup(_))
-            && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
+        if matches!(
+            field.kind,
+            FieldKind::Select(_) | FieldKind::Lookup(_) | FieldKind::Checklist(_) | FieldKind::Tags(_)
+        ) && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
             && !as_sent(held).is_empty()
             && as_sent(held) == as_sent(&typed)
         {
@@ -447,6 +533,14 @@ fn clean_noting(
                     }
                     text
                 }
+                Err(problem) => {
+                    invalid = invalid.and(&field.key, problem);
+                    values.insert(field.key.clone(), String::new());
+                    continue;
+                }
+            },
+            FieldKind::Checklist(_) | FieldKind::Tags(_) => match several(field, &typed, stored) {
+                Ok(value) => value,
                 Err(problem) => {
                     invalid = invalid.and(&field.key, problem);
                     values.insert(field.key.clone(), String::new());
@@ -579,6 +673,15 @@ fn editor_for(fields: &[Field]) -> Option<String> {
         .then(|| local(&laravel::url::vendor_asset("admin", "editor.js")).to_owned())
 }
 
+/// Where the page loads the tree of tick boxes and the box of tags from, when the form has either:
+/// a file of its own, which no other page fetches, as the editor is.
+fn boxes_for(fields: &[Field]) -> Option<String> {
+    fields
+        .iter()
+        .any(|field| matches!(field.kind, FieldKind::Checklist(_) | FieldKind::Tags(_)))
+        .then(|| local(&laravel::url::vendor_asset("admin", "fields.js")).to_owned())
+}
+
 /// What a form is told of the admin's library, when one of its fields can use it.
 #[derive(Serialize)]
 struct Library {
@@ -703,6 +806,22 @@ async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&st
             field.key
         )));
     }
+    // It would be read as two values, neither of them a choice.
+    let split = fields.iter().find_map(|field| match &field.kind {
+        FieldKind::Checklist(choices) => choices
+            .iter()
+            .find(|(value, ..)| parts(value).next() != Some(value.as_str()))
+            .map(|(value, ..)| (field, value)),
+        _ => None,
+    });
+    if let Some((field, value)) = split {
+        return Err(laravel::Error::msg(format!(
+            "the field `{}` of the admin resource `{}` offers the value `{value}`, but a tick box's value is not empty \
+             and has no comma or outer space in it",
+            field.key,
+            resource.slug(),
+        )));
+    }
 
     Ok(fields)
 }
@@ -805,19 +924,20 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         .collect();
 
     let library = library_for(&request, &fields).await?;
-    let page = inertia::render(
-        "Edit",
-        props! {
-            resource => About::of(&slug, &*resource),
-            editor => editor_for(&fields),
-            unfiltered => unfiltered(&request, &fields).await?,
-            library => library,
-            fields => fields,
-            values => values,
-            id => None::<String>,
-        },
-    )
-    .into_response();
+    let boxes = boxes_for(&fields);
+    let mut props = props! {
+        resource => About::of(&slug, &*resource),
+        editor => editor_for(&fields),
+        unfiltered => unfiltered(&request, &fields).await?,
+        library => library,
+        fields => fields,
+        values => values,
+        id => None::<String>,
+    };
+    if let Some(boxes) = boxes {
+        props.insert("boxes", boxes);
+    }
+    let page = inertia::render("Edit", props).into_response();
 
     pictures(page, &request, &*resource, librarys.as_deref()).await
 }
@@ -901,21 +1021,22 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     let seen = fingerprint(&values);
 
     let library = library_for(&request, &fields).await?;
-    let page = inertia::render(
-        "Edit",
-        props! {
-            resource => About::of(&slug, &*resource),
-            editor => editor_for(&fields),
-            unfiltered => unfiltered(&request, &fields).await?,
-            library => library,
-            actions => row_actions(&*resource, &access).await?,
-            fields => fields,
-            values => values,
-            id => Some(id),
-            seen => seen,
-        },
-    )
-    .into_response();
+    let boxes = boxes_for(&fields);
+    let mut props = props! {
+        resource => About::of(&slug, &*resource),
+        editor => editor_for(&fields),
+        unfiltered => unfiltered(&request, &fields).await?,
+        library => library,
+        actions => row_actions(&*resource, &access).await?,
+        fields => fields,
+        values => values,
+        id => Some(id),
+        seen => seen,
+    };
+    if let Some(boxes) = boxes {
+        props.insert("boxes", boxes);
+    }
+    let page = inertia::render("Edit", props).into_response();
 
     pictures(page, &request, &*resource, librarys.as_deref()).await
 }
