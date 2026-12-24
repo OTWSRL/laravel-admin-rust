@@ -41,11 +41,13 @@ test('an administrator changes a role, and never their own', async ({ page, brow
     await page.getByRole('link', { name: 'Edit Dev Das' }).click();
     await expect(page.locator('#field-role')).toHaveValue('subscriber');
 
-    // Dev is a subscriber: the admin opens for them, with nothing about users or roles in it.
+    // Dev is a subscriber: the admin opens for them, with nothing about users or roles in it. The example's
+    // scans take a file from whoever may enter: their item stands, and leads to the one screen Dev may open.
     const theirs = await browser.newContext();
     const dev = await theirs.newPage();
     await signIn(dev, 'dev@example.test');
-    await expect(menu(dev).getByRole('link')).toHaveText(['Dashboard']);
+    await expect(menu(dev).getByRole('link')).toHaveText(['Dashboard', 'Scans']);
+    await expect(menu(dev).getByRole('link', { name: 'Scans' })).toHaveAttribute('href', /\/admin\/scans\/new$/);
     await dev.goto('/admin/users');
     await expect(dev.getByRole('heading', { name: 'Sorry, you are not allowed to access this page.' })).toBeVisible();
 

@@ -153,18 +153,28 @@ const turnedAway = (answer: string) => answer === '429' || answer === '502' || a
 const LOOK = 'The connection was lost. Look whether this file is there before you send it again.';
 
 /**
+ * Whether this engine tells the page of a lost connection, and of no answer, when an answer comes while the file
+ * is still being sent. Firefox mostly does. So does WebKit on Linux, whose network code is not the one Safari has
+ * on a Mac: there it hands the answer on, as Chromium does everywhere.
+ */
+const losesAnEarlyAnswer = () => {
+    const engine = test.info().project.name;
+
+    return engine === 'firefox' || (engine === 'webkit' && process.platform === 'linux');
+};
+
+/**
  * Whether the line has ended with that word. For an upload that the application turned away it can, in two
- * cases. The browser handed on no answer and only a lost connection, as Firefox mostly does when an answer comes
- * while the file is still being sent. Or, where these tests are run through a proxy, the proxy answered 502 in
- * the application's place, and the whole file had gone by then. The page can't tell either from a copy that took
- * the file and went away, so it sends nothing again. Chromium and WebKit hand the application's own answer on:
- * run straight at it, as ./test-all.sh runs these tests, the line never ends so in them, and this fails if it
- * does.
+ * cases. The browser handed on no answer and only a lost connection: see `losesAnEarlyAnswer`. Or, where these
+ * tests are run through a proxy, the proxy answered 502 in the application's place, and the whole file had gone
+ * by then. The page can't tell either from a copy that took the file and went away, so it sends nothing again.
+ * The other engines hand the application's own answer on: run straight at it, as ./test-all.sh runs these tests,
+ * the line never ends so in them, and this fails if it does.
  */
 async function endedWithLook(line: Locator, seen: string[]): Promise<boolean> {
     if (!((await line.textContent()) ?? '').includes(LOOK)) return false;
     const last = seen.at(-1) ?? '';
-    expect(last === '502' || (test.info().project.name === 'firefox' && last.startsWith('failed'))).toBe(true);
+    expect(last === '502' || (losesAnEarlyAnswer() && last.startsWith('failed'))).toBe(true);
 
     return true;
 }
@@ -558,9 +568,9 @@ test('a proxy\'s 502 that comes while the file is still being sent is tried agai
         const name = `after-502-${run}-${test.info().project.name}.bin`;
         await drop(page, name, STILL_ON_ITS_WAY);
         const line = page.locator('.admin-uploads li');
-        if (test.info().project.name === 'firefox') {
-            // Firefox reports a lost connection here and no answer, which is what it says of a copy that took a
-            // file and went away, too.
+        if (losesAnEarlyAnswer()) {
+            // The page is told of a lost connection here and of no answer, which is what it is told of a copy that
+            // took a file and went away, too.
             await expect(line).toContainText(LOOK, { timeout: 60_000 });
             expect([proxy.uploads(), proxy.handedOn()]).toEqual([1, 0]);
         } else {
