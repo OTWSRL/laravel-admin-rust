@@ -31,6 +31,7 @@ export interface FieldOptions<Extra> {
 
 const STYLE = `
 .categorychecklist .children{margin:6px 0 0 18px;padding:0;list-style:none}
+@media (max-width:782px){.categorychecklist>li:first-child{margin-top:4px}}
 .tagsdiv{position:relative}
 .tagsdiv .ajaxtag{display:flex;gap:6px}
 .tagsdiv .newtag{flex:1;min-width:0;margin:0}

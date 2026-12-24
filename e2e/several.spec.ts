@@ -200,3 +200,19 @@ test('a box takes no more names than its field does, and what is refused is said
     expect(sent.tags).toBe('a, b, c, d, e');
     await expect(page.getByRole('link', { name: `Refused ${run}` })).toBeVisible();
 });
+
+test('on a phone the boxes stand below the title, and the first tick box is whole', async ({ page }) => {
+    await signIn(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/admin/bookmarks/new');
+    const topics = page.getByRole('group', { name: 'Topics' });
+    await expect(topics).toBeVisible();
+    // Covered by a box, the field can't be clicked.
+    await page.getByPlaceholder('Add title').click({ timeout: 3000 });
+    const place = async (what: string) => (await page.locator(what).first().boundingBox())!;
+    const [title, side] = [await place('#post-body-content'), await place('#postbox-container-1')];
+    expect(side.y).toBeGreaterThanOrEqual(title.y + title.height);
+    const [list, first] = [await place('.categorychecklist'), await place('.categorychecklist input')];
+    expect(first.y).toBeGreaterThanOrEqual(list.y);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
