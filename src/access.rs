@@ -249,14 +249,10 @@ impl Access {
     /// The roles noted for the user `id` in this request, when that user was read in it and
     /// holds more than the form shows.
     pub(crate) fn roles_beside(&self, id: &str) -> Vec<String> {
-        self.0
-            .beside
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|(noted, _)| noted == id)
-            .map(|(_, roles)| roles.clone())
-            .unwrap_or_default()
+        noted_for(
+            self.0.beside.lock().unwrap_or_else(PoisonError::into_inner).as_ref(),
+            id,
+        )
     }
 
     /// The signed-in user's access, on any admin route. `None` for a guest.
@@ -655,11 +651,32 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
     }
 }
 
+/// The roles that were noted, when it was for the user `id`, and none when it was for somebody
+/// else.
+fn noted_for(noted: Option<&(String, Vec<String>)>, id: &str) -> Vec<String> {
+    noted
+        .filter(|(user, _)| user == id)
+        .map(|(_, roles)| roles.clone())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use spatie_permission::PermissionConfig;
 
     use super::*;
+
+    /// A request that reads one user and draws another's form says nothing of the first one's
+    /// roles on it.
+    #[test]
+    fn roles_noted_for_one_user_are_said_of_that_user_only() {
+        let noted = ("7".to_owned(), vec!["administrator".to_owned()]);
+        assert_eq!(noted_for(Some(&noted), "7"), ["administrator"]);
+        for other in ["8", "77", "07", " 7", ""] {
+            assert!(noted_for(Some(&noted), other).is_empty(), "{other:?}");
+        }
+        assert!(noted_for(None, "7").is_empty());
+    }
 
     #[test]
     fn only_a_keys_own_spelling_holds_what_the_key_holds() {
