@@ -149,13 +149,16 @@ async function takeEveryPlace(baseURL: string): Promise<Held[]> {
  */
 const turnedAway = (answer: string) => answer === '429' || answer === '502' || answer.startsWith('failed');
 
+/** The largest file the example's scans take: site/src/files.rs. */
+const LARGEST = 16 * 1024 * 1024;
+
 /** What the line says of a file that may have been taken, for all the page knows. */
 const LOOK = 'The connection was lost. Look whether this file is there before you send it again.';
 
 /**
  * Whether this engine tells the page of a lost connection, and of no answer, when an answer comes while the file
- * is still being sent. Firefox mostly does. So does WebKit on Linux, whose network code is not the one Safari has
- * on a Mac: there it hands the answer on, as Chromium does everywhere.
+ * is still being sent. Firefox mostly does. WebKit on Linux, whose network code is not the one Safari has on a Mac,
+ * does at times, and at others hands the answer on, as it does on a Mac and Chromium does everywhere.
  */
 const losesAnEarlyAnswer = () => {
     const engine = test.info().project.name;
@@ -222,7 +225,7 @@ test('a file of three megabytes that finds no place is sent again by the page, a
     await signIn(page);
     await page.goto('/admin/scans/new');
     await expect(page.getByText('Drop files to upload')).toBeVisible();
-    await expect(page.getByText('Maximum upload file size: 4 MB.')).toBeVisible();
+    await expect(page.getByText('Maximum upload file size: 16 MB.')).toBeVisible();
     const seen = uploadsOf(page);
     const tries = triesOf(page);
 
@@ -299,11 +302,11 @@ test('a file larger than the screen takes is said at once, with nothing of it se
         if (asked.url().endsWith('/admin/scans/upload')) sent += 1;
     });
 
-    await drop(page, `too-large-${run}.bin`, 4 * 1024 * 1024 + 1);
+    await drop(page, `too-large-${run}.bin`, LARGEST + 1);
     const line = page.locator('.admin-uploads li');
     await expect(line).toContainText(`too-large-${run}.bin exceeds the maximum upload size for this site.`);
     // And one at the limit is sent, and taken.
-    await drop(page, `at-the-limit-${run}.bin`, 4 * 1024 * 1024);
+    await drop(page, `at-the-limit-${run}.bin`, LARGEST);
     await expect(page.locator('.admin-uploads li').nth(1)).toContainText('Uploaded', { timeout: 30_000 });
     expect(sent).toBe(1);
     expect(seen).toEqual(['201']);
@@ -494,13 +497,13 @@ async function front(baseURL: string, turns: Turn[]): Promise<Front> {
  *
  * A browser says a file is sent once the machine has taken its last byte, and a machine takes bytes in for a
  * connection whose far side reads nothing: into the sender's buffer and the receiver's. How many is the
- * machine's to say. Measured on the Mac these tests were written on, with a far side that read one piece and
- * stopped: a file of 3,000,000 bytes was taken whole in 40 of 380 tries, and one of this size in none of 420 (nor
- * in 40 on Linux). With 3,000,000 the test of a 502 failed twice in the whole script, rightly by the page's
- * rule: the file had wholly gone, so it was not sent again. A machine that takes this file in whole fails these
- * tests the same way, and that says nothing against the page.
+ * machine's to say. On the Mac these tests were written on, a file of 3,000,000 bytes was taken whole in 40 of 380
+ * tries and one of 4 MB in none of 420; on a server with Linux 7, whose sender's buffer alone grows to 4 MB, one of
+ * 4 MB was taken whole in Chromium in 4 of 25. The page then rightly sends nothing again. So it is several times
+ * that. A machine that takes this file in whole fails these tests the same way, and that says nothing against the
+ * page.
  */
-const STILL_ON_ITS_WAY = 4 * 1024 * 1024;
+const STILL_ON_ITS_WAY = LARGEST;
 
 /** The upload screen of the scans, reached through the test's own proxy. */
 async function throughFront(page: Page, proxy: Front) {
@@ -565,16 +568,20 @@ test('a proxy\'s 502 that comes while the file is still being sent is tried agai
     const proxy = await front(baseURL!, ['502 while sending', '502 while sending']);
     try {
         await throughFront(page, proxy);
+        const seen = uploadsOf(page);
         const name = `after-502-${run}-${test.info().project.name}.bin`;
         await drop(page, name, STILL_ON_ITS_WAY);
         const line = page.locator('.admin-uploads li');
-        if (losesAnEarlyAnswer()) {
-            // The page is told of a lost connection here and of no answer, which is what it is told of a copy that
-            // took a file and went away, too.
-            await expect(line).toContainText(LOOK, { timeout: 60_000 });
-            expect([proxy.uploads(), proxy.handedOn()]).toEqual([1, 0]);
+        await expect(line).toHaveCount(1);
+        await expect(line.locator('progress')).toHaveCount(0, { timeout: 60_000 });
+        if (losesAnEarlyAnswer() && seen.at(-1)?.startsWith('failed')) {
+            // The page was told of a lost connection and of no answer, which is what it is told of a copy that took
+            // a file and went away, too.
+            await expect(line).toContainText(LOOK);
+            expect([proxy.uploads(), proxy.handedOn()]).toEqual([seen.length, 0]);
         } else {
-            await expect(line).toContainText('Uploaded', { timeout: 60_000 });
+            await expect(line).toContainText('Uploaded');
+            expect(seen).toEqual(['502', '502', '201']);
             expect([proxy.uploads(), proxy.handedOn(), proxy.taken()]).toEqual([3, 1, 1]);
         }
     } finally {

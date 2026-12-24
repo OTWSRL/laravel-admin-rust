@@ -448,7 +448,7 @@ impl Resource for Scans {
     }
 
     fn uploads(&self) -> Option<Uploads> {
-        Some(Uploads::new(4 * 1024 * 1024))
+        Some(Uploads::new(16 * 1024 * 1024))
     }
 
     async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
