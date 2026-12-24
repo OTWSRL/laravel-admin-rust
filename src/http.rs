@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use crate::access::{Access, LoadAccess};
 use crate::capability::ACCESS_ADMIN;
 use crate::config::AdminConfig;
-use crate::registry::{Admin, MenuItem};
+use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::user::AdminUser;
 
@@ -936,9 +936,8 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
         let mut menu = Vec::new();
         if let Some(access) = &user {
             for item in laravel::resolve::<Admin>().await?.menu_items() {
-                if access.can(&item.capability).await? {
-                    menu.push(item);
-                }
+                let seen = access.can(&item.capability).await?;
+                menu.push((item, seen));
             }
         }
         let notice = match (&user, request.session()) {
@@ -952,7 +951,7 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
                 logo: settings.logo.clone().filter(|_| user.is_none()),
                 footer: settings.footer.clone().filter(|_| user.is_some()),
                 root: settings.root(),
-                menu,
+                menu: menu_seen(menu),
                 user: user.map(|access| SharedUser {
                     name: access.user_name().to_owned(),
                 }),

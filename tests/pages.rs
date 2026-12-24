@@ -62,7 +62,16 @@ fn with_a_page_of_its_own() -> Application {
         })
         .with_services(|app| {
             app.admin().capability("see_reports", "See reports");
-            app.admin().menu("Reports", "reports").capability("see_reports");
+            app.admin().capability("plan_reports", "Plan reports");
+            app.admin()
+                .menu("Reports", "reports")
+                .icon("chart")
+                .capability("see_reports");
+            app.admin()
+                .menu("Schedule", "reports/schedule")
+                .under("reports")
+                .icon("book")
+                .capability("plan_reports");
             app.admin().routes(|route| {
                 route.get("/reports", reports);
                 route.post("/reports", save_report);
@@ -155,6 +164,43 @@ async fn a_page_of_the_applications_own_is_behind_all_that_the_admins_are(app: A
         .as_u16();
     SECOND_FACTOR_PASSED.store(true, Ordering::SeqCst);
     assert_eq!((dashboard, page, change, with_a_file), (451, 451, 451, 415));
+
+    Ok(())
+}
+
+/// An item under another says which, shows no icon of its own, and is told only to those who may
+/// see it.
+#[laravel::test(app = with_a_page_of_its_own)]
+async fn an_item_under_another_is_told_with_the_item_it_is_under(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let planner = account_as("Pat", "subscriber").await?;
+    planner.give_permission_to("plan_reports").await?;
+    let reader = account_as("Rae", "subscriber").await?;
+    reader.give_permission_to("see_reports").await?;
+
+    let mut menus = Vec::new();
+    for person in ["Ada", "Pat", "Rae"] {
+        let page = inertia(&app, &enter(&app, person).await, "/admin").await;
+        menus.push(
+            page["props"]["admin"]["menu"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| ["Reports", "Schedule"].contains(&item["label"].as_str().unwrap()))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
+    let schedule = |under: &str| {
+        serde_json::json!({
+            "label": "Schedule", "path": "reports/schedule", "under": under, "order": 50,
+        })
+    };
+    let reports = |path: &str| serde_json::json!({ "label": "Reports", "path": path, "icon": "chart", "order": 50 });
+    assert_eq!(menus[0], [reports("reports"), schedule("reports")]);
+    assert_eq!(menus[2], [reports("reports")]);
+    // The one item someone may open under an item they may not: the menu leads there, once.
+    assert_eq!(menus[1], [reports("reports/schedule")]);
 
     Ok(())
 }

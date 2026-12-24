@@ -3,7 +3,10 @@ export interface MenuItem {
     label: string;
     /** The path inside the admin; the empty path is the dashboard. */
     path: string;
-    icon: string;
+    /** The path of the item this one stands under. A top item has none. */
+    under?: string;
+    /** A top item's icon. One under another has none. */
+    icon?: string;
     order: number;
 }
 

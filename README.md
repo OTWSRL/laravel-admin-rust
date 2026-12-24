@@ -931,8 +931,20 @@ use otwdesign_admin::RegistersAdmin;
 app.admin().menu("Reports", "reports").icon("settings").order(60).capability("see_reports");
 ```
 
-Without `.capability(..)`, everyone who may enter the admin sees the item. The capability hides the item only. The
-page it points at is added beside it:
+Without `.capability(..)`, everyone who may enter the admin sees the item. The capability hides the item only.
+
+An item can stand under a top item, named by that item's path, as Categories stands under Posts in WordPress:
+
+```rust
+app.admin().menu("Yearly", "reports/yearly").under("reports").capability("see_reports");
+```
+
+The items under another show below it while its section is open, and beside the menu while the pointer or the
+keyboard is on it. The top item's own page is listed among them only when an item under it has the same path, which
+is how WordPress has "All Posts" under Posts. Someone who may not open the top item, but may open something under it,
+is shown it leading to the first of those. The application doesn't start when no top item has the path `under` names.
+
+The page an item points at is added beside it:
 
 ```rust
 app.admin().routes(|route| {

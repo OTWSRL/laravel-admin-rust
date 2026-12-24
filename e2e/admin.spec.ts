@@ -251,6 +251,61 @@ test("the site's own pages are untouched", async ({ page }) => {
     expect(await page.locator('link[rel=stylesheet], script[src]').count()).toBe(0);
 });
 
+test('the items under another are shown beside it, and below it while its section is open', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    const scans = page.locator('#adminmenu > li').filter({ hasText: 'Add Scan' });
+    const inside = scans.locator('.wp-submenu');
+    const add = inside.getByRole('link', { name: 'Add Scan' });
+    await expect(scans).toHaveCount(1);
+
+    // From another section they fly out while the pointer is on the item, or the keyboard is.
+    await expect(inside).toBeHidden();
+    await scans.hover();
+    await expect(add).toBeVisible();
+    await page.getByRole('heading', { name: 'Dashboard', level: 1 }).hover();
+    await expect(inside).toBeHidden();
+    await scans.getByRole('link', { name: 'Scans', exact: true }).focus();
+    await expect(add).toBeVisible();
+    await page.keyboard.press('Tab');
+    await expect(inside.getByRole('link', { name: 'All Scans' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+
+    // On one of them the section is open, the page's own item is the current one, and no other is.
+    await expect(page).toHaveURL('/admin/scans/new');
+    await page.locator('#wpbody-content').hover();
+    await expect(scans).toHaveClass(/wp-has-current-submenu/);
+    await expect(add).toBeVisible();
+    await expect(page.locator('#adminmenu [aria-current="page"]')).toHaveText(['Add Scan']);
+    await inside.getByRole('link', { name: 'All Scans' }).click();
+    await expect(page).toHaveURL('/admin/scans');
+    await expect(page.locator('#adminmenu [aria-current="page"]')).toHaveText(['All Scans']);
+
+    // Folded, the section is an icon, and its items fly out under its name.
+    await page.getByRole('button', { name: 'Collapse Menu' }).click();
+    await page.locator('#wpbody-content').hover();
+    await expect(inside).toBeHidden();
+    await scans.hover();
+    await expect(inside.locator('.wp-submenu-head')).toHaveText('Scans');
+    await expect(add).toBeVisible();
+
+    // Another section has none of it.
+    const users = page.locator('#adminmenu > li').filter({ hasText: 'Users' });
+    await expect(users).not.toHaveClass(/wp-has-submenu/);
+    await expect(users.locator('.wp-submenu a')).toHaveCount(0);
+});
+
+test('someone who may open only a page under an item is led to it', async ({ page }) => {
+    await signIn(page, 'cara@example.test');
+
+    // Cara adds scans and may not see their list: the item stands, and leads to what is hers.
+    const scans = page.locator('#adminmenu').getByRole('link', { name: 'Scans' });
+    await expect(scans).toHaveCount(1);
+    await scans.click();
+    await expect(page).toHaveURL('/admin/scans/new');
+    await expect(scans).toHaveAttribute('aria-current', 'page');
+});
+
 test('a menu icon named after something every object has is drawn as the general icon', async ({ page }) => {
     await signIn(page, 'admin@example.test');
     await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
@@ -259,7 +314,9 @@ test('a menu icon named after something every object has is drawn as the general
     await page.route('**/admin/users', async (route) => {
         const answer = await route.fetch();
         const data = await answer.json();
-        data.props.admin.menu.forEach((item: { icon: string }, index: number) => {
+        // Only the top items show an icon: one under another has none.
+        const top = data.props.admin.menu.filter((item: { under?: string }) => item.under === undefined);
+        top.forEach((item: { icon: string }, index: number) => {
             item.icon = names[index] ?? item.icon;
         });
         await route.fulfill({ response: answer, json: data });

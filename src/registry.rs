@@ -26,7 +26,11 @@ pub struct MenuItem {
     pub label: String,
     /// The path inside the admin, such as `users`. The empty path is the dashboard.
     pub path: String,
-    /// The icon's name in the admin's icon set, such as `users`.
+    /// The path of the item this one stands under, when it is no top item of the menu.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub under: Option<String>,
+    /// The icon's name in the admin's icon set, such as `users`. Only a top item shows one.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub icon: String,
     /// Where the item sits: lower numbers come first, and equal numbers keep the order they
     /// were added in.
@@ -45,9 +49,22 @@ impl MenuItem {
         self
     }
 
-    /// Sets where the item sits in the menu.
+    /// Sets where the item sits in the menu, or among the items it stands with under another.
     pub fn order(&mut self, order: i32) -> &mut Self {
         self.order = order;
+        self
+    }
+
+    /// Puts the item under the top item with the path `parent`, such as `posts`, as WordPress
+    /// puts Categories under Posts. The menu shows it while a page of that item or of anything
+    /// under it is open, and beside the menu while the pointer or the keyboard is on the item.
+    ///
+    /// The top item's own page is not repeated under it by itself. To list it there, as
+    /// WordPress lists "All Posts", add an item with the same path under it.
+    ///
+    /// The application doesn't start when no top item has that path.
+    pub fn under(&mut self, parent: impl Into<String>) -> &mut Self {
+        self.under = Some(parent.into().trim_matches('/').to_owned());
         self
     }
 
@@ -568,6 +585,7 @@ impl Admin {
         self.menu.push(MenuItem {
             label: label.into(),
             path: path.into().trim_matches('/').to_owned(),
+            under: None,
             icon: "admin".to_owned(),
             order: 50,
             capability: ACCESS_ADMIN.to_owned(),
@@ -989,6 +1007,14 @@ impl Admin {
                     item.label, item.capability
                 ));
             }
+            if let Some(parent) = &item.under
+                && !self.menu.iter().any(|top| top.under.is_none() && top.path == *parent)
+            {
+                problems.push(format!(
+                    "the admin menu item `{}` is under `{parent}`, and no top item of the menu has that path",
+                    item.label
+                ));
+            }
         }
         for (index, resource) in self.resources.iter().enumerate() {
             let slug = resource.slug();
@@ -1017,6 +1043,53 @@ impl Admin {
     }
 }
 
+/// The menu of one person: `items`, each with whether that person may see it, in their order.
+///
+/// As in WordPress, a top item that isn't theirs to open still stands when something under it
+/// is, and leads to the first of those: whoever may manage categories and not posts finds them
+/// where everyone else does. And an item under another that leads where that one does is left
+/// out when it is the only one there.
+pub(crate) fn menu_seen(items: Vec<(MenuItem, bool)>) -> Vec<MenuItem> {
+    // The top items this person may open, and the pages they may open under each top item.
+    let mut opens = BTreeSet::new();
+    let mut inside: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (item, _) in items.iter().filter(|(_, seen)| *seen) {
+        match &item.under {
+            None => {
+                opens.insert(item.path.clone());
+            }
+            Some(parent) => inside.entry(parent.clone()).or_default().push(item.path.clone()),
+        }
+    }
+    // Where the top item with this path leads for this person, if they see it at all.
+    let leads = |top: &str| match opens.get(top) {
+        Some(own) => Some(own),
+        None => inside.get(top)?.first(),
+    };
+
+    items
+        .into_iter()
+        .filter_map(|(mut item, seen)| {
+            let Some(parent) = item.under.take() else {
+                if !seen && opens.contains(&item.path) {
+                    return None;
+                }
+                item.path = leads(&item.path)?.clone();
+                return Some(item);
+            };
+            let to = leads(&parent).filter(|_| seen)?;
+            if *to == item.path && inside[&parent].len() == 1 {
+                return None;
+            }
+            // Only a top item shows an icon.
+            item.icon.clear();
+            item.under = Some(to.clone());
+
+            Some(item)
+        })
+        .collect()
+}
+
 fn is_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug
@@ -1039,6 +1112,97 @@ impl RegistersAdmin for Registrar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The menu of someone who holds `held`, each item as its label, its path and what it is under.
+    fn seen_by(admin: &Admin, held: &[&str]) -> Vec<String> {
+        let items = admin
+            .menu_items()
+            .into_iter()
+            .map(|item| {
+                let seen = held.contains(&item.capability.as_str());
+                (item, seen)
+            })
+            .collect();
+
+        menu_seen(items)
+            .into_iter()
+            .map(|item| match item.under {
+                Some(parent) => format!("{} {} < {parent}", item.label, item.path),
+                None => format!("{} {}", item.label, item.path),
+            })
+            .collect()
+    }
+
+    fn with_items_under_another() -> Admin {
+        let mut admin = Admin::default();
+        // Added before the item it stands under, as a package's may be.
+        admin
+            .menu("Tags", "tags")
+            .under("/posts/")
+            .order(16)
+            .capability("manage");
+        admin.menu("Posts", "posts").icon("post").order(5).capability("write");
+        admin
+            .menu("All Posts", "posts")
+            .under("posts")
+            .order(1)
+            .capability("write");
+        admin
+            .menu("Categories", "categories")
+            .under("posts")
+            .order(15)
+            .capability("manage");
+        admin.menu("Settings", "settings").order(80).capability("settle");
+        admin
+            .menu("All Settings", "settings")
+            .under("settings")
+            .capability("settle");
+
+        admin
+    }
+
+    #[test]
+    fn items_under_another_are_shown_with_it_in_their_own_order() {
+        let admin = with_items_under_another();
+        assert_eq!(
+            seen_by(&admin, &["write", "manage"]),
+            [
+                "All Posts posts < posts",
+                "Posts posts",
+                "Categories categories < posts",
+                "Tags tags < posts"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_item_that_leads_where_the_one_it_is_under_leads_is_not_shown_alone() {
+        let admin = with_items_under_another();
+        assert_eq!(seen_by(&admin, &["write"]), ["Posts posts"]);
+        assert_eq!(seen_by(&admin, &["settle"]), ["Settings settings"]);
+    }
+
+    #[test]
+    fn a_top_item_someone_may_not_open_leads_to_the_first_under_it_that_they_may() {
+        let admin = with_items_under_another();
+        assert_eq!(
+            seen_by(&admin, &["manage"]),
+            [
+                "Posts categories",
+                "Categories categories < categories",
+                "Tags tags < categories"
+            ]
+        );
+        assert!(seen_by(&admin, &[]).is_empty());
+    }
+
+    #[test]
+    fn of_two_top_items_with_one_path_each_is_shown_to_those_who_may_see_it() {
+        let mut admin = with_items_under_another();
+        admin.menu("Drafts", "posts").capability("draft");
+        assert_eq!(seen_by(&admin, &["write"]), ["Posts posts"]);
+        assert_eq!(seen_by(&admin, &["draft"]), ["Drafts posts"]);
+    }
 
     #[test]
     fn a_site_or_a_folder_of_one_is_named_from_what_the_address_reads_as() {

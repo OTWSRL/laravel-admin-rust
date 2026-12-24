@@ -38,7 +38,13 @@ pub fn configure() -> ApplicationBuilder {
             // Records that each hold one file of the library, chosen in an attachment field.
             app.admin().resource(Covers).icon("media").order(81);
             // A box for larger files, which keeps nothing: for the tests of uploads without a place.
+            // Its two screens stand under it in the menu.
             app.admin().resource(Scans).icon("media").order(82);
+            app.admin()
+                .menu("All Scans", "scans")
+                .under("scans")
+                .capability("list_accounts");
+            app.admin().menu("Add Scan", "scans/new").under("scans");
             // And a page of the application's own that takes a file, made as the README says.
             app.admin().routes(|route| {
                 otwdesign_admin::takes_files(

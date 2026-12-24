@@ -1501,6 +1501,31 @@ async fn the_application_does_not_start_with_a_capability_nobody_registered() {
         Some("the admin menu item `Secret` asks for the capability `see_secrets`, which isn't registered")
     );
 
+    for parent in ["figures", "nowhere"] {
+        // A path no item has, and the path of an item that stands under another itself.
+        let astray = match parent {
+            "figures" => {
+                problem(|app| {
+                    app.admin().menu("Figures", "figures").under("");
+                    app.admin().menu("Monthly", "figures/monthly").under("figures");
+                })
+                .await
+            }
+            _ => {
+                problem(|app| {
+                    app.admin().menu("Monthly", "figures/monthly").under("nowhere");
+                })
+                .await
+            }
+        };
+        assert_eq!(
+            astray,
+            Some(format!(
+                "the admin menu item `Monthly` is under `{parent}`, and no top item of the menu has that path"
+            ))
+        );
+    }
+
     let named = problem(|app| {
         app.admin().capability("See Figures", "See figures");
     })

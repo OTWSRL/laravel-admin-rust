@@ -192,21 +192,23 @@ export function AdminLayout({ children }: { children: ReactNode }) {
                 <div id="adminmenuwrap">
                     <nav aria-label="Main menu">
                         <ul id="adminmenu">
-                            {menu.map((item, index) => {
-                                const isCurrent = item === current;
+                            {menu.filter((item) => item.under === undefined).map((item, index) => {
+                                const inside = menu.filter((sub) => sub.under === item.path);
+                                const isCurrent = current !== undefined && (current.under ?? current.path) === item.path;
                                 return (
                                     <li
                                         key={item.path}
                                         className={cx(
                                             'menu-top',
                                             index === 1 && 'menu-top-separated',
+                                            inside.length > 0 && 'wp-has-submenu',
                                             isCurrent ? 'wp-has-current-submenu wp-menu-open' : 'wp-not-current-submenu',
                                         )}
                                     >
                                         <Link
                                             href={itemUrl(root, item)}
                                             className="menu-top"
-                                            aria-current={isCurrent ? 'page' : undefined}
+                                            aria-current={isCurrent && inside.length === 0 ? 'page' : undefined}
                                             onClick={() => setMenuOpen(false)}
                                         >
                                             <span className="wp-menu-image">
@@ -218,6 +220,17 @@ export function AdminLayout({ children }: { children: ReactNode }) {
                                             <li className="wp-submenu-head" aria-hidden="true">
                                                 {item.label}
                                             </li>
+                                            {inside.map((sub) => (
+                                                <li key={sub.path} className={sub.path === current?.path ? 'current' : undefined}>
+                                                    <Link
+                                                        href={itemUrl(root, sub)}
+                                                        aria-current={sub.path === current?.path ? 'page' : undefined}
+                                                        onClick={() => setMenuOpen(false)}
+                                                    >
+                                                        {sub.label}
+                                                    </Link>
+                                                </li>
+                                            ))}
                                         </ul>
                                     </li>
                                 );
