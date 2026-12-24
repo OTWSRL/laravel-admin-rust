@@ -241,6 +241,40 @@ async fn a_refused_sign_in_that_names_an_account_is_always_written_and_one_that_
     let [refused, _, more] = lines();
     assert_eq!((refused.len(), more.len()), (10, 1), "{refused:?} {more:?}");
 
+    // On IPv6 a client is its /64: however many of its addresses the tries come from, ten lines
+    // in all, each with the address it came from, and then the one that says there were more, of
+    // the network. An address the admin doesn't take is written once for the network, and so are
+    // tries beyond the five at one account.
+    let of_the_network = |last: usize| format!("2001:db8:9:9::{last:x}");
+    for last in 1..=12 {
+        try_from(
+            &app,
+            &of_the_network(last),
+            &format!("nobody-{last}@example.test"),
+            "a guess",
+        )
+        .await
+        .assert_guest();
+    }
+    let [refused, _, more] = lines();
+    assert_eq!((refused.len(), more.len()), (10, 1), "{refused:?} {more:?}");
+    for (line, last) in refused.iter().zip(1..) {
+        let whose = format!("client=\"{}\"", of_the_network(last));
+        assert!(line.contains(&whose), "{whose}: {line}");
+    }
+    assert!(more[0].contains("client=\"2001:db8:9:9::/64\""), "{}", more[0]);
+    for last in 1..=3 {
+        try_from(&app, &of_the_network(last), "n\u{f6}body@example.test", "a guess").await;
+    }
+    let odd = logged("not an address the admin takes");
+    assert_eq!(odd.len(), 1, "{odd:?}");
+    for last in 1..=8 {
+        try_from(&app, &of_the_network(last), &eve.email, "a guess").await;
+    }
+    let over = logged("too many tries at one account's password from this client");
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("client=\"2001:db8:9:9::/64\""), "{}", over[0]);
+
     // The ten are the limiter's: ten at once, and one more every six seconds after that.
     app.travel(7.seconds());
     for typed in 0..3 {

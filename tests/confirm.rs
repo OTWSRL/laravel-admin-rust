@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::net::IpAddr;
+
 use common::*;
 use laravel::auth::Auth;
 use laravel::prelude::{Json, Params, Redirect, Request, Session};
@@ -300,6 +302,70 @@ async fn a_typed_password_is_a_sign_in_try_counted_before_it_is_looked_at(app: A
         .await
         .assert_redirect_to("/admin/users/new");
     app.get("/admin/users/new").with_cookies_from(&other).await.assert_ok();
+
+    Ok(())
+}
+
+/// The tries at a password are a client's wherever it is asked for: at the confirmation, on the
+/// Profile and at the sign-in page. On IPv6 that client is a whole /64, so a session that is
+/// carried from one of its addresses to the next is given no tries by it.
+#[laravel::test(app = create)]
+async fn an_ipv6_network_has_one_count_wherever_a_password_is_asked_for(app: Application) -> laravel::Result<()> {
+    // Someone the Profile asks for no password first, so that it is the form itself that judges one.
+    let eve = account_as("Eve", EDITOR).await?;
+    let hers = enter(&app, "Eve").await;
+    let from = |request: laravel::testing::TestRequest, address: &str| {
+        let peer: IpAddr = address.parse().expect("an address");
+        request.with_cookies_from(&hers).with_ip(peer)
+    };
+    let at_the_confirmation = async |address: &str, password: &str| {
+        let request = from(app.post(CONFIRM).from(CONFIRM), address);
+        request.form([("password", password)]).await
+    };
+    let on_the_profile = async |address: &str, current: &str| {
+        let form = [
+            ("values[name]", "Eve".to_owned()),
+            ("values[email]", eve.email.clone()),
+            ("values[current_password]", typed(current)),
+            ("values[password]", typed("a password of her own")),
+        ];
+        from(app.put("/admin/profile"), address).form(form).await
+    };
+    let errors =
+        async |response: &TestResponse, path: &str| inertia(&app, response, path).await["props"]["errors"].clone();
+
+    for address in ["2001:db8:5:6::1", "2001:db8:5:6::2", "2001:db8:5:6::3"] {
+        let wrong = at_the_confirmation(address, "a guess").await;
+        assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }), "{address}");
+    }
+    for address in ["2001:db8:5:6::4", "2001:db8:5:6::5"] {
+        let wrong = on_the_profile(address, "a guess").await;
+        assert_eq!(
+            errors(&wrong, "/admin/profile").await,
+            json!({ "current_password": WRONG }),
+            "{address}"
+        );
+    }
+    // The next is the right password each time, from addresses none of the five came from.
+    let over = at_the_confirmation("2001:db8:5:6::6", PASSWORD).await;
+    assert_eq!(said(&app, &over).await, json!({ "password": TOO_MANY }));
+    let over = on_the_profile("2001:db8:5:6::7", PASSWORD).await;
+    assert_eq!(
+        errors(&over, "/admin/profile").await,
+        json!({ "current_password": TOO_MANY })
+    );
+    let at_the_door = app
+        .post("/admin/login")
+        .from("/admin/login")
+        .with_ip("2001:db8:5:6::8".parse::<IpAddr>().expect("an address"))
+        .form([("email", eve.email.as_str()), ("password", PASSWORD)])
+        .await;
+    at_the_door.assert_guest();
+    assert_eq!(named("Eve").await?.password.as_str(), eve.password.as_str());
+    // The network beside it has its own tries.
+    at_the_confirmation("2001:db8:5:7::1", PASSWORD)
+        .await
+        .assert_redirect_to("/admin");
 
     Ok(())
 }

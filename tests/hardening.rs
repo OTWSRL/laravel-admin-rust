@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::net::IpAddr;
+
 use common::*;
 use laravel::http::{Middleware, Next};
 use laravel::model::create;
@@ -319,45 +321,107 @@ async fn a_right_password_starts_the_count_again(app: Application) -> laravel::R
     Ok(())
 }
 
-/// A client is its address, as Laravel's own sign-in counts it, on IPv6 as on IPv4. A neighbour,
-/// in the same /64, the same /48 or behind the same translator, is another client: no range is
-/// one count, because whoever shares it could use up another's tries.
+/// How a sign-in try says which client it comes from: on a connection of its own, or in the
+/// header that a proxy the application has named writes.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Straight,
+    ThroughTheProxy,
+}
+
+impl Way {
+    async fn try_from(self, app: &Application, address: &str, email: &str, password: &str) -> TestResponse {
+        match self {
+            Self::Straight => {
+                let peer: IpAddr = address.parse().expect("an address");
+                app.post("/admin/login")
+                    .from("/admin/login")
+                    .with_ip(peer)
+                    .form(login_form(email, password))
+                    .await
+            }
+            Self::ThroughTheProxy => try_from(app, address, email, password).await,
+        }
+    }
+}
+
+/// On IPv6 a client is its /64, as Laravel's own sign-in counts it. One line holds a whole /64,
+/// so whoever counts single addresses gives it five tries at each of them: it is held here
+/// though every try comes from another address. On IPv4 a client is its address.
 #[laravel::test(app = behind_a_proxy)]
-async fn a_neighbours_tries_are_not_held_against_anyone_else(app: Application) -> laravel::Result<()> {
+async fn an_ipv6_network_has_one_count_of_tries_and_an_ipv4_address_has_its_own(
+    app: Application,
+) -> laravel::Result<()> {
+    for (way, name) in [(Way::Straight, "Ada"), (Way::ThroughTheProxy, "Eve")] {
+        let theirs = account(name, true).await?;
+        // Five tries, each from its own spelling of one client; one more by the same client; and
+        // clients beside it, whose tries are untouched.
+        for (tries, sixth, others) in [
+            (
+                [
+                    "2001:db8:7:1::1",
+                    "2001:db8:7:1::2",
+                    "2001:db8:7:1:a:b:c:d",
+                    "2001:db8:7:1:8000::",
+                    "2001:db8:7:1::cb00:7132",
+                ],
+                "2001:db8:7:1:ffff:ffff:ffff:ffff",
+                ["2001:db8:7:2::1", "2001:db8:7::1"],
+            ),
+            (
+                // An IPv4 address is one client however it is written.
+                [
+                    "203.0.113.60",
+                    "::ffff:203.0.113.60",
+                    "203.0.113.60",
+                    "::ffff:cb00:713c",
+                    "203.0.113.60",
+                ],
+                "::ffff:203.0.113.60",
+                ["203.0.113.61", "::ffff:203.0.113.59"],
+            ),
+        ] {
+            for from in tries {
+                let wrong = way.try_from(&app, from, &theirs.email, "a guess").await;
+                wrong.assert_guest();
+                assert!(
+                    refusal(&wrong).contains(LOOKED_AT),
+                    "{way:?}, {from}: {}",
+                    refusal(&wrong)
+                );
+            }
+            let over = way.try_from(&app, sixth, &theirs.email, PASSWORD).await;
+            over.assert_guest();
+            assert!(
+                refusal(&over).contains(TOO_MANY),
+                "{way:?}, {sixth}: {}",
+                refusal(&over)
+            );
+            for other in others {
+                way.try_from(&app, other, &theirs.email, PASSWORD)
+                    .await
+                    .assert_redirect_to("/admin")
+                    .assert_authenticated_as(&theirs);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// What the README says of a server that has IPv6 only and gets its IPv4 visitors through a
+/// translator: all of them arrive in one /64, and so they are one client.
+#[laravel::test(app = behind_a_proxy)]
+async fn visitors_behind_one_translator_are_one_client(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
 
-    for near in [
-        "2001:db8:7:1::1",
-        "64:ff9b::cb00:7132",
-        "2001:db8:64::cb00:7132",
-        "::ffff:203.0.113.60",
-    ] {
-        for attempt in 0..5 {
-            let wrong = try_from(&app, near, &ada.email, "a guess").await;
-            assert!(
-                refusal(&wrong).contains(LOOKED_AT),
-                "{near}, try {attempt}: {}",
-                refusal(&wrong)
-            );
-        }
-        let sixth = try_from(&app, near, &ada.email, PASSWORD).await;
-        sixth.assert_guest();
-        assert!(refusal(&sixth).contains(TOO_MANY), "{near}: {}", refusal(&sixth));
+    for last in 1..=5 {
+        let wrong = try_from(&app, &format!("64:ff9b::203.0.113.{last}"), &ada.email, "a guess").await;
+        assert!(refusal(&wrong).contains(LOOKED_AT), "{}", refusal(&wrong));
     }
-    // The address next to each of those is nobody's but its own.
-    for next in [
-        "2001:db8:7:1::2",
-        "2001:db8:7:2::1",
-        "64:ff9b::cb00:7133",
-        "2001:db8:64::cb00:7133",
-    ] {
-        let signed_in = try_from(&app, next, &ada.email, PASSWORD).await;
-        signed_in.assert_redirect_to("/admin").assert_authenticated_as(&ada);
-    }
-    // An IPv4 address is one client however it is written.
-    let same = try_from(&app, "203.0.113.60", &ada.email, PASSWORD).await;
-    same.assert_guest();
-    assert!(refusal(&same).contains(TOO_MANY), "{}", refusal(&same));
+    let another = try_from(&app, "64:ff9b::198.51.100.9", &ada.email, PASSWORD).await;
+    another.assert_guest();
+    assert!(refusal(&another).contains(TOO_MANY), "{}", refusal(&another));
 
     Ok(())
 }

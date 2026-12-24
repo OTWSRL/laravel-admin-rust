@@ -42,9 +42,10 @@ pub(crate) const NOTICE: &str = "admin.notice";
 const MAX_INTENDED: usize = 512;
 
 /// How many sign-ins one client may try in a minute on one address. It is the limit Laravel's own
-/// sign-in has, and the only one here. A count for a client whatever it types, or for an address
-/// whoever types it, is shared by people who have nothing to do with each other: everyone behind
-/// one address, or everyone who knows an address. Either lets one of them shut the others out.
+/// sign-in has, counted for the same client ([`password_try`]), and the only one here. A count for
+/// a client whatever it types, or for an address whoever types it, is shared by people who have
+/// nothing to do with each other: everyone behind one address, or everyone who knows an address.
+/// Either lets one of them shut the others out.
 const ACCOUNT_TRIES: u32 = 5;
 
 /// What a sign-in over either limit is told.
@@ -1096,17 +1097,6 @@ pub(crate) fn inside_admin(path: &str, settings: &AdminConfig) -> bool {
         && (rest.is_empty() || rest.strip_prefix('/').is_some_and(|rest| rest.split('/').all(plain)))
 }
 
-/// The client a sign-in comes from, as its tries are counted: its address, as Laravel's own
-/// sign-in counts it. An IPv4 address that arrives written as IPv6 is that IPv4 address.
-///
-/// Nothing wider is taken for one client. A range of addresses, however it is drawn, holds people
-/// who have nothing to do with each other, and a count they share lets one of them use up the
-/// others' tries. The other side of that is stated in the README: a client that can pick a new
-/// address for each try, as most can on IPv6, is not held by this count.
-fn client(address: IpAddr) -> String {
-    address.to_canonical().to_string()
-}
-
 /// Whether the address is one a visitor from the internet has. A loopback, private or carrier
 /// address is this machine, its own network, or a proxy the application hasn't named, which then
 /// stands for every visitor at once.
@@ -1128,17 +1118,20 @@ fn public(address: IpAddr) -> bool {
 /// its account's password than the sign-in page gives everyone. Taken first, a try is counted
 /// whether or not others arrive beside it, so a thousand sent together are five looked at.
 ///
-/// `login` is the account's address as it is stored: one account, one count.
+/// `login` is the account's address as it is stored: one account, one count. `client` is who
+/// tries, as [`Request::ip_network`] names it and as Laravel's own sign-in counts it: an IPv4
+/// address, or the /64 an IPv6 address is in. One line holds a whole /64, so a count of single
+/// addresses would hold nobody on IPv6. Nothing wider is taken for one client: a count that
+/// people with nothing to do with each other share lets one of them use up the others' tries.
 ///
 /// `Ok` carries the count's name, for [`rate_limit::clear`] once the password was right. `Err`
 /// says how long until there is a try again.
-pub(crate) async fn password_try(login: &str, address: IpAddr) -> laravel::Result<Result<String, ExactDuration>> {
-    let client = client(address);
+pub(crate) async fn password_try(login: &str, client: &str) -> laravel::Result<Result<String, ExactDuration>> {
     let key = format!("admin-login:{login}|{client}");
     let tries = within(
         &key,
         Limit::per_minute(ACCOUNT_TRIES),
-        &client,
+        client,
         "Admin: too many tries at one account's password from this client",
     )
     .await?;
@@ -1294,7 +1287,9 @@ pub async fn login<U: AdminUser>(
 ) -> laravel::Result<Response> {
     let (form, request) = form.into_parts();
     let address = request.ip();
-    let client = client(address);
+    // The lines about one try name the address it came from. What is counted is its network.
+    let client = address.to_string();
+    let network = request.ip_network();
     if !public(address) {
         static SAID: Once = Once::new();
         SAID.call_once(|| {
@@ -1311,7 +1306,7 @@ pub async fn login<U: AdminUser>(
     if !crate::form::looks_like_email(&form.email) {
         // Nothing was looked up or hashed for this, so nothing bounds how often it is sent: it
         // is written down once a minute for a client.
-        if rate_limit::attempt(&format!("admin-login-odd:{client}:said"), Limit::per_minute(1))
+        if rate_limit::attempt(&format!("admin-login-odd:{network}:said"), Limit::per_minute(1))
             .await?
             .is_ok()
         {
@@ -1320,7 +1315,7 @@ pub async fn login<U: AdminUser>(
         return Err(refused::<U>(REFUSED));
     }
     let login = stored_spelling::<U>(&form.email).await?;
-    let key = match password_try(&login, address).await? {
+    let key = match password_try(&login, &network).await? {
         Ok(key) => key,
         Err(retry_after) => {
             emit(LoginThrottled {
@@ -1349,14 +1344,14 @@ pub async fn login<U: AdminUser>(
                 // refusals run as many statements, and how long this one takes doesn't tell
                 // whoever typed the password that it was the account's.
                 Some(user) => {
-                    within_its_lines(&client).await;
+                    within_its_lines(&network).await;
                     tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
                 }
                 // The same work whether or not the address is an account's: the account is
                 // looked for and the refusal is counted either way.
                 None => {
                     let account = account_id::<U>(&login).await?;
-                    let within = within_its_lines(&client).await;
+                    let within = within_its_lines(&network).await;
                     if within || account != "unknown" {
                         tracing::warn!(client, user = account, "Admin sign-in refused");
                     }
@@ -1539,21 +1534,6 @@ mod tests {
         ] {
             assert!(!plain_path(other), "{other:?}");
         }
-    }
-
-    #[test]
-    fn a_client_is_its_address() {
-        let client = |address: &str| client(address.parse().unwrap());
-
-        assert_eq!(client("203.0.113.7"), "203.0.113.7");
-        assert_ne!(client("203.0.113.7"), client("203.0.113.8"));
-        // An IPv4 address written as IPv6 is that IPv4 address.
-        assert_eq!(client("::ffff:203.0.113.7"), "203.0.113.7");
-        // Neighbours are not each other: not in one /64, not in one /48, not behind one translator.
-        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:1:2::2"));
-        assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:1:3::1"));
-        assert_ne!(client("64:ff9b::cb00:7107"), client("64:ff9b::cb00:7108"));
-        assert_ne!(client("2001:db8:64::cb00:7107"), client("2001:db8:64::cb00:7108"));
     }
 
     #[test]

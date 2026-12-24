@@ -8,7 +8,7 @@ It is early: a sign-in page, the admin frame with its menu, a dashboard, a Users
 a Roles screen, a Packages screen, and list, add and edit screens for any records the application or a package
 registers, with the building blocks a library of files is made of: a list shown as a grid, an upload screen, a
 form's attachment field and the editor's "Add Media". Laravel Rust
-is itself in beta (0.4), so expect changes.
+is itself in beta (0.5), so expect changes.
 
 Roles and permissions are [Spatie's](https://github.com/spatie/laravel-permission-rust)
 (`spatie-laravel-permission`): the admin keeps nothing of its own. A role is a Spatie role, a capability is a Spatie
@@ -17,8 +17,8 @@ Spatie, the admin honours, and the other way round.
 
 ## Installing
 
-The admin is built on `laravel-rust` 0.4, with its `database`, `inertia` and `minijinja` features, which it
-asks for itself. An application on a later framework can't use this version of it.
+The admin is built on `laravel-rust` 0.5, with its `database`, `inertia` and `minijinja` features, which it
+asks for itself. An application on an earlier or a later framework can't use this version of it.
 
 Add the crate, and Spatie's permission crate beside it:
 
@@ -28,17 +28,18 @@ otwdesign-laravel-admin = "0.2"
 spatie-laravel-permission = "0.1.7"
 ```
 
-Spatie's crates take any `laravel-rust` from 0.3 up, so in a lock file Cargo writes today they get 0.5 while the
-application and the admin are on 0.4: two frameworks in one build, which does not compile. Put Spatie's crates on
-the application's framework:
+The lock file has to hold one `laravel-rust`. Spatie's crates take any from 0.3 up, so there can be two in it: 0.5 for
+the application and the admin, and another for Spatie's crates. That does not compile, with errors that name
+neither. A new application gets one, and has nothing to do, for as long as 0.5 is the newest. An application that
+moves to 0.5 keeps the 0.4 of its lock file for Spatie's crates until they are moved too:
 
 ```sh
-cargo update -p laravel-rust@0.5.0 --precise 0.4.0
+cargo update -p laravel-rust@0.4.0 --precise 0.5.0
 ```
 
-`cargo tree -d` then no longer lists `laravel-rust`. Commit `Cargo.lock`: whatever has Cargo choose versions
-afresh (`cargo generate-lockfile`, a lock file thrown away) brings the second framework back, and the step with
-it. When a later framework is out, the first number is the one `cargo tree -d` shows beside 0.4.
+Once a later framework is out, a lock file that Cargo writes afresh gives Spatie's crates that one, and the same step
+brings them back, with the later version in the place of `0.4.0`. `cargo tree -d` lists `laravel-rust` when the lock
+file holds two, and shows which. Commit `Cargo.lock`.
 
 Tell the admin about the application's user model. For a model of the usual shape, with a `name`, an `email` and a
 `PasswordHash` `password`, that is one line:
@@ -267,8 +268,11 @@ cache.
 ## Upgrading from 0.1
 
 What changes for an application that ran 0.1.0. Everything else works as it did. One that runs 0.1.1 has done all of
-this but one thing: a page of its own that takes a file is made with `takes_files` now (the third point).
+this but three things: the first two, and that a page of its own that takes a file is made with `takes_files` now
+(the fifth point).
 
+- **The application is on `laravel-rust` 0.5.** Its own `laravel-rust` line says `0.5`, and Spatie's crates are moved to it with the step under "Installing". The framework's upgrade guide says what else 0.5 changes. Two things of it reach the admin's pages: a request that comes after more than a second of quiet asks its database connection whether it is still there, one round trip more, and a statement outside a transaction whose connection is lost is sent once more on a new one. The admin's own changes are made in transactions, which are not: one whose connection is lost is answered with an error, as before. What can count twice is a try at a password, whose count is such a statement: one of the five is then gone.
+- **On IPv6 a client is its `/64` network.** The tries at a password, and the lines the log keeps of refused sign-ins, were counted for each single address, so that a line with a whole `/64` had five tries at each of its addresses. Now it has five in all, as with Laravel's own sign-in from 0.5 on. On IPv4 nothing changes.
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
 - **A page of the application's own under the admin that takes a file is made with `takes_files`.** `otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports")` names the largest form in megabytes and the capability that is asked before the form is read (see "Adding to the menu"). Everywhere else under the admin's path a form with a file in it is answered `415` from its headers. 0.1.1 took one at a route that named a limit (`LimitUploads`), and up to 64 kB of one anywhere; 0.1.0 took 16 MB at every address, from anyone. A route that only names a limit takes none now.
@@ -346,8 +350,8 @@ to people who may do anything to any user.
   between, has typed nothing and is asked for its own. A password typed there is a try at the account's password like one typed at the sign-in page, and is
   counted with those: five a minute for an account from one client, each counted before it is looked at, so tries
   sent together are five looked at and not more. Nobody is signed out for wrong ones. The other side of one count:
-  once a client's five tries at an account are used, by anyone at that client's address, the account's owner at
-  the same address is refused there for the rest of the minute, with the right password too, as at the sign-in
+  once a client's five tries at an account are used, by anyone at that client's address (on IPv6 in its `/64`), the
+  account's owner at the same one is refused there for the rest of the minute, with the right password too, as at the sign-in
   page. And whoever holds a session of an account has these five a minute at its password. Where the admin's own
   sign-in page is in use that is what the sign-in page gives everyone. With a sign-in page of the application's own
   (`ADMIN_LOGIN`) it is a way to try passwords that the application's sign-in doesn't see or count: such an
@@ -498,7 +502,7 @@ use otwdesign_admin::RegistersAdmin;
 ```
 
 In a workspace the lock file sits higher up: `packages!("../Cargo.lock")`. Without this line the screen is empty.
-Laravel Rust 0.4 gives a package no way to read the application's list of service providers, so the screen shows
+Laravel Rust 0.5 gives a package no way to read the application's list of service providers, so the screen shows
 dependencies, not providers.
 
 ## Settings
@@ -696,12 +700,17 @@ them: five a minute for each address typed from each client, right passwords tha
 framework's limiter that is five tries at once and then one more every twelve seconds: never six at once, five
 more in each minute that the client keeps trying, and all five at once again after a minute left alone. A try
 that is refused spends nothing. A client is
-one address, on IPv6 as on IPv4. There is no limit for a range of addresses, none for one client across the
-addresses it types, and none for one account across all clients: each would be a count shared by people who have
-nothing to do with each other, neighbours on a network or everyone who knows an address, and would let any of them
-shut the others out. So one client can try a password on many accounts, many clients can try many passwords on
-one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. That is a
-decision, and it stands in this version: the admin's limit is Laravel's own and no more, and it adds no count that
+one address on IPv4, and on IPv6 one `/64` network, as to Laravel's own sign-in (`Request::ip_network()`): a single
+line is given a whole `/64`, and could otherwise try from another address each time. So people whose addresses are
+in one `/64` share their tries at an account, as people behind one IPv4 address do: a household or an office, and
+the customers of a hosting company that gives each a few addresses out of one `/64`. A line that is given more than
+one `/64` (a `/56` is 256 of them) has its tries in each. And where a server has IPv6 alone and its IPv4 visitors
+come through a translator, as addresses in `64:ff9b::/96`, all of them are in one `/64` and are one client: there,
+have the proxy in front hand on the IPv4 address itself. There is no limit for anything wider, none for one client across
+the addresses it types, and none for one account across all clients: each would be a count shared by people who have
+nothing to do with each other, a provider's customers or everyone who knows an address, and would let any of them
+shut the others out. So one client can try a password on many accounts, and many clients can try many passwords on
+one. That is a decision, and it stands in this version: the admin's limit is Laravel's own and no more, and it adds no count that
 would cost a query on every try and shut honest people out. What slows guessing across accounts or across clients
 is the operator's to put in front of the admin: a rate limit on `POST {admin}/login` at the proxy or the load
 balancer, which sees every client and every copy of the application, written for that exact path (in nginx,
@@ -710,7 +719,9 @@ with a slash after it is answered `404` before a password is looked at, so a rul
 every way to the form; more than a password, asked in the
 middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A sign-in
-that is looked at and refused leaves a line with the client's address and the account's id, or `unknown`. A line
+that is looked at and refused leaves a line with the address it came from and the account's id, or `unknown`. (On
+IPv6 too that is the address and not the network. The lines that say a count is used up name what is counted, such
+as `2001:db8:7:1::/64`.) A line
 that names an account is always written, for a wrong password and for the right password of an account that may
 not enter the admin: the count of tries bounds those, five at once and then one more every twelve seconds at one
 account from one client, and nothing a client sends first keeps the account it then tries out of the log. A line
@@ -721,7 +732,7 @@ written down. Every such refusal is counted and looked up in the same way, wheth
 account's, so how long a refusal takes tells nobody which addresses have accounts. The right password of an
 account that may not enter is one of the client's ten as well, and its refusal runs as many statements as a
 wrong password's (the account's grants are read where a wrong password has the account looked for). Everyone
-the application sees under one address (a proxy that isn't named, a shared network) is one client and shares
+the application sees under one address or in one `/64` (a proxy that isn't named, a shared network) is one client and shares
 those ten. Only the lines that name nobody are held to it, never the refusal, the count of tries or the
 `LoginFailed` event the application's own listeners are told. What a client can still fill the log with is the
 lines of its tries at accounts, five at once and one more every twelve seconds for each account it tries, its

@@ -43,7 +43,7 @@ http-body-util = "0.1"
 # Every feature of the framework the admin's own code needs, asked for here: `minijinja` draws
 # the document its pages are loaded in. An application that switches the framework's default
 # features off would otherwise start, and answer every admin page with an error.
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = [
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
     "database",
     "inertia",
     "minijinja",
@@ -54,7 +54,7 @@ laravel = { package = "laravel-rust", version = "0.4", default-features = false,
 # Held to the exact release, as the Spatie crate below is: `form::proves_origin` asks the
 # headers what that release's own check asks them, so that whatever the admin lets through
 # that check lets through without reading the form. A later release may take other proof.
-laravel_http = { package = "laravel-rust-http", version = "=0.4.0", default-features = false }
+laravel_http = { package = "laravel-rust-http", version = "=0.5.0", default-features = false }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -77,7 +77,7 @@ url = "2"
 
 [dev-dependencies]
 # Every driver, so that the same tests run on each database: `ADMIN_TEST_DATABASE_URL` picks one.
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = [
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
     "inertia",
     "minijinja",
     "database-sqlite",

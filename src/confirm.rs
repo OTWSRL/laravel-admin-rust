@@ -7,8 +7,6 @@
 //! ([`Resource::confirms_password`](crate::Resource::confirms_password)) shows its forms and
 //! takes its changes only from someone who typed their password a short while ago.
 
-use std::net::IpAddr;
-
 use laravel::auth::Auth;
 use laravel::hash::Password;
 use laravel::inertia::{self, Page};
@@ -200,13 +198,13 @@ pub(crate) enum Typed {
 /// without its password has the guesses everyone has, and no more.
 pub(crate) async fn typed_password<U: AdminUser>(
     auth: &Auth<U>,
-    address: IpAddr,
+    client: &str,
     password: &Password,
 ) -> laravel::Result<Typed> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(403);
     };
-    let Ok(tries) = password_try(&user.admin_email(), address).await? else {
+    let Ok(tries) = password_try(&user.admin_email(), client).await? else {
         return Ok(Typed::TooMany);
     };
     if auth.check_password(password).await? {
@@ -238,7 +236,7 @@ pub async fn confirm<U: AdminUser>(
         laravel::abort!(404);
     }
     let (form, request) = form.into_parts();
-    match typed_password(&auth, request.ip(), &form.password).await? {
+    match typed_password(&auth, &request.ip_network(), &form.password).await? {
         Typed::Right => {}
         Typed::Wrong => return Err(refused(WRONG)),
         Typed::TooMany => return Err(refused(TOO_MANY)),

@@ -2,8 +2,9 @@
 # Checks the look ./test-all.sh takes at the lock file before it builds: ./tests/one-framework.sh
 #
 # The repository's own lock file passes; a copy of it with a second version of the framework
-# beside the first is refused with the README's step; so is one with no framework in it, and a
-# path with no file.
+# beside the first, an earlier one or a later one, is refused with the README's step for those
+# two; so is one that holds two and neither of them the crate's, one with no framework in it,
+# and a path with no file.
 set -eu
 unset CDPATH
 cd "$(dirname "$0")/.."
@@ -15,18 +16,46 @@ if ! ./tools/one-framework.sh; then
     echo "The repository's own lock file was refused." >&2
     exit 1
 fi
+own=$(awk '$0 == "name = \"laravel-rust\"" { getline; print }' Cargo.lock | sed 's/^version = "\(.*\)"$/\1/')
 
-# A second version, written as Cargo writes a package.
-cp Cargo.lock "$work/two.lock"
-printf '\n[[package]]\nname = "laravel-rust"\nversion = "0.5.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >>"$work/two.lock"
-if said=$(./tools/one-framework.sh "$work/two.lock" 2>&1); then
-    echo "A lock file with two versions of the framework was let through." >&2
+# Writes $work/$1.lock: the repository's lock file with laravel-rust in version $2 beside the
+# first, written as Cargo writes a package.
+beside() {
+    cp Cargo.lock "$work/$1.lock"
+    printf '\n[[package]]\nname = "laravel-rust"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' "$2" >>"$work/$1.lock"
+}
+
+# What an application that comes from 0.4 has, and what a new one gets once a later one is out.
+for other in 0.4.0 0.99.0; do
+    beside two "$other"
+    if said=$(./tools/one-framework.sh "$work/two.lock" 2>&1); then
+        echo "A lock file with $own and $other of the framework was let through." >&2
+        exit 1
+    fi
+    case "$said" in
+        *"holds 2 versions of laravel-rust"*"cargo update -p laravel-rust@$other --precise $own"*) ;;
+        *)
+            echo "Two versions of the framework were refused without the README's step for them: $said" >&2
+            exit 1
+            ;;
+    esac
+    # One step for the one that is too many, and none that would move the crate's own.
+    if [ "$(printf '%s\n' "$said" | grep -c 'cargo update')" -ne 1 ]; then
+        echo "Two versions of the framework were refused with more than one step: $said" >&2
+        exit 1
+    fi
+done
+
+# Two that are both not the crate's: nothing in the lock file says what to move them to.
+beside neither 0.99.0
+sed "s/^version = \"$own\"\$/version = \"0.98.0\"/" "$work/neither.lock" >"$work/neither.of.them"
+if said=$(./tools/one-framework.sh "$work/neither.of.them" 2>&1); then
+    echo "A lock file with two versions, neither the crate's, was let through." >&2
     exit 1
 fi
 case "$said" in
-    *"holds 2 versions of laravel-rust"*"cargo update -p laravel-rust@0.5.0 --precise 0.4.0"*) ;;
-    *)
-        echo "Two versions of the framework were refused without the README's step: $said" >&2
+    *"cargo update"*)
+        echo "A step was named that leaves the framework on a version the crate isn't built on: $said" >&2
         exit 1
         ;;
 esac

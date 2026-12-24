@@ -823,7 +823,7 @@ mod tests {
     /// This reads the function and nothing else, and it is the one test that holds the guard:
     /// taken out of `still_stored`, where it is used, the guard fails no test. No test through
     /// the server can hold it, because nothing a client sends or an operator sets gets that
-    /// far. In the framework release this crate is held to (`laravel-rust-http` 0.4.0,
+    /// far. In the framework release this crate is held to (`laravel-rust-http` 0.5.0,
     /// `session/middleware.rs` and `session/mod.rs`) a session's id is made in three places and
     /// no other: the cookie's value, taken only when it is forty letters and digits; the
     /// framework's own random letters and digits when it is not; and the same again when a
