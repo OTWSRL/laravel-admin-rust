@@ -8,8 +8,12 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use std::sync::{Mutex, PoisonError};
+
+use laravel::db::{self, AssertSqlSafe, Driver, Transaction};
 use laravel::http::UploadedFile;
 use laravel::prelude::Request;
+use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
 /// The most rows one page of a list may hold, whatever a resource asks for.
@@ -419,6 +423,14 @@ impl Row {
         self.cells.insert(key.into(), value.to_string());
         self
     }
+
+    /// The row with the cells of `columns` and no others. A page's data can be read by whoever
+    /// is sent the page, so a cell no column shows is not sent with it.
+    pub(crate) fn showing(mut self, columns: &[Column]) -> Self {
+        self.cells
+            .retain(|key, _| columns.iter().any(|column| column.key == *key));
+        self
+    }
 }
 
 /// One page of a list, and how many rows the whole list has.
@@ -477,6 +489,9 @@ pub enum FieldKind {
     Textarea,
     /// One of a few choices, as `(value, label)` pairs. The admin accepts only these values.
     Select(Vec<(String, String)>),
+    /// One of many choices, found by searching: the `(value, label)` pairs are one page of them,
+    /// the ones the resource chose for this request. See [`Field::lookup`].
+    Lookup(Vec<(String, String)>),
     /// A tick box. Its value is `1` when ticked and empty when not.
     Checkbox,
     /// A date and a time of day, as `2026-12-22T14:30`: the form a browser's own date-and-time
@@ -546,10 +561,13 @@ pub struct Field {
     pub max: usize,
     /// A line of help shown under the field.
     pub help: Option<String>,
-    /// Shown but not changeable. The admin never reads a disabled field from the form: its
-    /// value reaches the resource empty.
+    /// Shown but not changeable. The admin never reads a disabled field from the form, and
+    /// hands the resource nothing under its key.
     pub disabled: bool,
-    /// The value the add screen starts with.
+    /// The value the add screen starts with. It reaches the page as the field's value on that
+    /// screen and in no other way: a field is sent without it, so an edit screen carries
+    /// nothing of it. A password has none.
+    #[serde(skip)]
     pub initial: String,
     /// Where it stands on a screen laid out like WordPress's post screen.
     pub place: Place,
@@ -605,6 +623,9 @@ impl Field {
     }
 
     /// One of a few choices, as `(value, label)` pairs.
+    ///
+    /// A value the record holds that is none of them is shown as itself and kept while the form
+    /// sends it back unchanged; another value has to be one of the choices.
     pub fn select<V: Into<String>, L: Into<String>>(
         key: impl Into<String>,
         label: impl Into<String>,
@@ -617,6 +638,38 @@ impl Field {
         Self::new(key, label, FieldKind::Select(options), 255)
     }
 
+    /// One of many choices, found by searching, such as a page's parent among every page there
+    /// is. Where a [`select`](Self::select) lists every choice, a lookup is sent one page of
+    /// them, and the form has a search box that asks for another.
+    ///
+    /// `options` are the `(value, label)` choices for THIS request, in the order they are shown:
+    /// what [`searched`] says the person typed into this field's box, or with nothing typed
+    /// whatever the resource shows first. The record's current choice has to be among them, or
+    /// the form can't show it by its label. Only the first [`MAX_LOOKUP_OPTIONS`] are kept, so
+    /// put the current choice first and ask the database for no more than that many.
+    ///
+    /// Two things are the resource's to do, because the admin can't:
+    ///
+    /// - **The choices are sent to whoever opened the form.** [`fields`](Resource::fields) is
+    ///   given their request: offer only what that person may be shown, by value and by label.
+    /// - **The value that comes back is not held to the choices that were sent**: they were one
+    ///   page of many, and the form may have searched since. The admin holds it to a line of
+    ///   plain text within [`max`](Self::max) characters, 255 unless set, and then asks the
+    ///   resource, in [`allows_choice`](Resource::allows_choice), whether it is a choice of this
+    ///   person's. Until the resource answers that, every value is refused.
+    pub fn lookup<V: Into<String>, L: Into<String>>(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        options: impl IntoIterator<Item = (V, L)>,
+    ) -> Self {
+        let options = options
+            .into_iter()
+            .take(MAX_LOOKUP_OPTIONS)
+            .map(|(value, label)| (value.into(), label.into()))
+            .collect();
+        Self::new(key, label, FieldKind::Lookup(options), 255)
+    }
+
     /// A tick box.
     pub fn checkbox(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::Checkbox, 1)
@@ -627,11 +680,27 @@ impl Field {
         Self::new(key, label, FieldKind::DateTime, 16)
     }
 
-    /// Formatted text, stored as HTML that the admin has cleaned. Up to 200,000 characters of
-    /// HTML unless [`max`](Self::max) says otherwise, which needs a column that holds as much:
-    /// on MySQL a `MEDIUMTEXT`, since a `TEXT` holds 65,535 bytes.
+    /// Formatted text, stored as HTML that the admin has cleaned. Up to 16,000 characters of
+    /// HTML unless [`max`](Self::max) says otherwise, as a [`textarea`](Self::textarea) takes
+    /// and for the same reason: that many fit a MySQL `TEXT` column, which holds 65,535 bytes,
+    /// whatever the characters.
+    ///
+    /// It matters more here than for plain text. A formatted text is safe to show only whole.
+    /// MySQL and MariaDB, outside strict mode, cut a value that doesn't fit its column where
+    /// other servers refuse it, and a formatted text cut inside one of its tags leaves that
+    /// tag open on the page: someone's next text, printed after it, can finish the tag with a
+    /// handler of their own, which is a script on the page. So raise the limit only for a
+    /// column that holds it: see [`max`](Self::max). And because a column smaller than a
+    /// `TEXT`, or a character set that can't hold a character, changes a text under any limit,
+    /// a formatted text is kept only where it was read back as it was written.
+    ///
+    /// **A resource that stores this field's value calls [`stored_as_written`] after it has
+    /// written, inside the transaction that wrote**, and answers yes in
+    /// [`Resource::checks_what_it_stored`]. **A resource without the call takes no formatted
+    /// text from anyone**: the field's text is refused for it, whoever sends it, on every
+    /// database.
     pub fn rich_text(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Self::new(key, label, FieldKind::RichText, 200_000)
+        Self::new(key, label, FieldKind::RichText, 16_000)
     }
 
     /// A file of the admin's library, by its record's id: a picture or any other file. Disabled,
@@ -656,6 +725,20 @@ impl Field {
     }
 
     /// Sets the longest value the admin accepts, in characters.
+    ///
+    /// The column the value is stored in has to hold that many characters at four bytes each,
+    /// which is what a character can take in UTF-8: a `TEXT` on MySQL and MariaDB holds 65,535
+    /// bytes, so 16,000 characters; a `MEDIUMTEXT` sixteen million bytes. The admin doesn't
+    /// know the column and can't look. For a [formatted text](Self::rich_text) a limit past
+    /// what the column holds is not only a lost ending: on a server that cuts, it ends in
+    /// someone's script on the page, which is why a formatted text is read back once it is
+    /// written ([`stored_as_written`]) and the save undone where the row holds something else.
+    /// In strict mode a text past its column is the server's error, and the person's save
+    /// fails.
+    ///
+    /// A record may hold a longer text than this, from before the limit or from outside the
+    /// admin. Sent back as it is, it is kept; changed, it may be as long as the stored one, in
+    /// characters and in bytes, and no longer, so that it can be cut down a part at a time.
     #[must_use]
     pub const fn max(mut self, characters: usize) -> Self {
         self.max = characters;
@@ -683,10 +766,13 @@ impl Field {
         self
     }
 
-    /// Sets the value the add screen starts with.
+    /// Sets the value the add screen starts with. A password field starts empty whatever is
+    /// given here: a password's value is never sent to a browser, a suggested one included.
     #[must_use]
     pub fn initial(mut self, value: impl Into<String>) -> Self {
-        self.initial = value.into();
+        if self.kind != FieldKind::Password {
+            self.initial = value.into();
+        }
         self
     }
 
@@ -743,7 +829,8 @@ impl Field {
 
 /// The values of a record's fields, by field key. A resource receives only the fields it gave
 /// for this request, each already checked against the field's kind, and a value for every one
-/// of them. A disabled field's value is always empty.
+/// of them that is read. A disabled field is not read and has no key here: a resource writes
+/// what it is handed and leaves the rest of its record as it is.
 pub type Values = BTreeMap<String, String>;
 
 /// What is wrong with the values that were sent, by field key, in words for the person filling
@@ -772,6 +859,283 @@ pub(crate) struct Seen(pub(crate) String);
 #[must_use]
 pub fn seen(request: &Request) -> Option<&str> {
     request.extension::<Seen>().map(|seen| seen.0.as_str())
+}
+
+/// The formatted texts of this save that were handed on as the record holds them, for someone
+/// whose own HTML is filtered.
+#[derive(Debug, Clone)]
+pub(crate) struct KeptAsStored(pub(crate) Vec<String>);
+
+/// Whether the formatted text `key` of this save was handed to the resource unfiltered because
+/// it was sent back exactly as the record held it, by someone who may not write any HTML.
+///
+/// Such a text is not judged again: someone else was trusted to write it, and a save of
+/// something else on the form must not take its scripts out. So it rests on what the record held
+/// when the request arrived. A resource that reads the record again inside its change, once it
+/// holds its rows, compares the text with the row it holds there and refuses the change when
+/// they differ: between the admin's look and the resource's lock someone may have cleaned the
+/// record, and this save would put back what they took out.
+///
+/// ```ignore
+/// // Inside the transaction, with the row held:
+/// if kept_as_stored(request, "body") && held.body != values["body"] {
+///     return Ok(Some(Err(Invalid::stale())));
+/// }
+/// ```
+///
+/// It is `false` for a text the filter wrote, for a text from someone who writes any HTML
+/// ([`Access::writes_any_html`](crate::Access::writes_any_html), which such a resource asks again
+/// too), for any other kind of field, and on an add.
+#[must_use]
+pub fn kept_as_stored(request: &Request, key: &str) -> bool {
+    request
+        .extension::<KeptAsStored>()
+        .is_some_and(|kept| kept.0.iter().any(|kept| kept == key))
+}
+
+/// When this process last said each thing the log is told once a minute at most, in seconds.
+/// Nothing is decided by it. What is said here is said of a screen the application registered or
+/// of a column the program names, never of anything a request sent, so it holds as many entries
+/// as the application has of the two.
+static SAID: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+
+/// Whether `what` has not been said in the log for a minute; it is taken as said then.
+fn is_due(what: String) -> bool {
+    let now = laravel::now().timestamp().as_second();
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = said.get(&what).is_none_or(|last| now - last >= 60);
+    if due {
+        said.insert(what, now);
+    }
+
+    due
+}
+
+/// Says in the log, once a minute at most for each screen, that the screen `slug` was sent a
+/// formatted text it could not take, and what its resource has to add.
+pub(crate) fn say_unchecked(slug: &str) {
+    if is_due(format!("the screen {slug}")) {
+        tracing::error!(
+            screen = slug,
+            "A formatted text was not saved: this screen's resource doesn't check what its database stored. A \
+             formatted text is safe to show only as it was written, and a database can store less of a text, or \
+             other characters, than it was sent. Add two things to the resource: after a statement that writes a \
+             formatted text, inside its transaction, `stored_as_written(tx, table, column, key, id, text)` for each \
+             formatted text the statement names, ending the transaction with `Invalid::not_as_written(key, label)` \
+             where the answer is no; and `fn checks_what_it_stored(&self) -> bool {{ true }}`. Until then every \
+             formatted text is refused on this screen, whoever sends it."
+        );
+    }
+}
+
+/// Says in the log, once a minute at most for each column, that a row did not hold the text that
+/// had just been written there. The person who wrote it is told on the form; the site's owner
+/// learns it here. Nothing of the text or of the row is said.
+fn say_not_as_written(table: &str, column: &str) {
+    if is_due(format!("the column {table}.{column}")) {
+        tracing::error!(
+            table,
+            column,
+            "A text was not stored as it was written: read back, the row held something else than it was sent. The \
+             column is too short for the text, or the column or the connection has a character set that can't hold \
+             its characters. Saves like it are refused, whoever makes them, until that is changed."
+        );
+    }
+}
+
+/// Whether `name` is a plain name of a table or a column: ASCII letters, digits and `_`, not
+/// starting with a digit, and no longer than every supported server takes.
+fn plain_name(name: &str) -> bool {
+    name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// SHA-256 of `text`'s bytes, as sixty-four small hexadecimal digits: what the servers' own
+/// functions answer.
+fn checksum(text: &str) -> String {
+    use std::fmt::Write;
+
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes());
+    let mut written = String::with_capacity(64);
+    for byte in digest {
+        // Writing into a `String` can't fail.
+        let _ = write!(written, "{byte:02x}");
+    }
+
+    written
+}
+
+/// Whether the row `id` of `table` holds, in `column`, exactly the `text` that was just written
+/// there: the database's own answer about this text, read back on the connection that wrote it.
+///
+/// **A resource that stores a formatted text calls this after each statement that writes one,
+/// inside the transaction of that statement, for each formatted text the statement names. It
+/// ends the transaction with an error when the answer is no, and answers yes in
+/// [`Resource::checks_what_it_stored`]. A resource without the call takes no formatted text
+/// from anyone: until it makes it, the admin refuses every formatted text for that resource,
+/// whoever sends it, on every database.**
+///
+/// The look goes by the statement: what an update names is read back, and what it leaves out is
+/// not. So an update leaves out a text the row holds already, as the row is **behind the lock**:
+/// then a save that changes a title costs no look, and a text somebody else changed meanwhile is
+/// written and read back like any other.
+///
+/// A formatted text is safe to show only as it was written: everything a browser makes of it is
+/// a tag someone wrote and closed. A database can store something else than it was sent. MySQL
+/// and MariaDB cut a text that doesn't fit its column or its character set outside strict mode,
+/// and in strict mode too for a statement with `IGNORE`; a column in some character sets stores
+/// another character in place of one it can't hold, and that character can be a `<`. A text
+/// cut inside a tag leaves the tag open on the page, and whatever the page prints next is read
+/// as part of it. That is so whoever saved the text: what an Editor saves is shown beside
+/// everyone else's, and holds what others wrote. Nothing a server says about its settings
+/// answers for one text, so the text itself is read back:
+///
+/// ```ignore
+/// // In `create`:
+/// db::transaction(async |tx| {
+///     let id = /* ... write the row ... */;
+///     if !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+///         // An error ends the transaction, and with it the row that was written.
+///         return Err(Invalid::not_as_written("body", "Body").into());
+///     }
+///     Ok(Ok(id.to_string()))
+/// })
+/// .await
+///
+/// // In `update`, inside its transaction:
+/// let held = /* ... the row, held (`for update`) ... */;
+/// let changed = values["body"] != held.body;
+/// /* ... the update names `body` only when it has `changed` ... */
+/// if changed && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+///     return Err(Invalid::not_as_written("body", "Body").into());
+/// }
+/// ```
+///
+/// An [`Invalid`] handed back as the error of [`Resource::create`] or [`Resource::update`] is
+/// what the person is told, on the form, with nothing stored.
+///
+/// What is compared is a checksum, and the application compares it. The server is asked for the
+/// SHA-256 of what the row holds, as UTF-8 (`sha2(convert(column using utf8mb4), 256)` on MySQL
+/// and MariaDB, `encode(sha256(convert_to(column, 'UTF8')), 'hex')` on PostgreSQL): sixty-four
+/// plain characters whatever the text, so nothing on the way back can change the answer, and
+/// no comparison is left to a collation. One statement on MySQL, MariaDB and PostgreSQL, and none
+/// for an empty text, of which there is nothing to cut or to change. None on SQLite, which has
+/// one encoding and no length to a column: it stores the text it is handed in every way the
+/// others don't (`tests/written.rs` runs each of them). Where the answer is no the log says so,
+/// once a minute for each column.
+///
+/// What it does not see, and what a resource therefore does not do with a formatted text:
+/// - **a copy a trigger makes.** The row is read, not what a trigger wrote elsewhere from it.
+/// - **other rows of the same statement.** One call answers for one row.
+/// - **a table that undoes nothing** (MyISAM, Aria without transactions). The answer is still
+///   right, but ending the transaction leaves the row as it was written: the resource removes
+///   it, or writes back what it held, before it ends the transaction.
+/// - **a row written outside this transaction.** A resource that writes first and opens a
+///   transaction afterwards to check is answered rightly and has nothing to undo: the row
+///   stays as it was written. The write and this call are in one transaction.
+/// - **a text that is written and not asked about.** The row's own text written again is read
+///   again by the connection of the moment, which may not carry it: what the statement names is
+///   read back, and what the row holds already is left out of the statement.
+/// - **a key that names another row.** `key` is the column that is the row's own key, and `id`
+///   the row that was written: the answer is no when no row or more than one has that key.
+///
+/// `table`, `column` and `key` are names written in the program, never text a request sent: a
+/// name that is not plain letters, digits and `_` is an error. `id` is bound as the type the key
+/// column has.
+///
+/// # Errors
+///
+/// Returns the database's error when the row can't be read, and an error for a name that is not
+/// a plain one; the change is then not made.
+pub async fn stored_as_written<'a>(
+    tx: &mut Transaction<'_>,
+    table: &'static str,
+    column: &'static str,
+    key: &'static str,
+    id: impl Into<db::Value<'a>>,
+    text: &str,
+) -> laravel::Result<bool> {
+    for name in [table, column, key] {
+        if !plain_name(name) {
+            return Err(laravel::Error::msg(format!(
+                "stored_as_written takes plain names of a table and its columns, and was given {name:?}"
+            )));
+        }
+    }
+    if text.is_empty() {
+        return Ok(true);
+    }
+    // Each name is plain, so there is nothing in one to write another way inside its quotes.
+    let sql = match tx.driver() {
+        // One encoding, no length to a column, and no mode in which a statement stores less than
+        // it was handed: `tests/written.rs` (`sqlite_keeps_a_text_as_it_was_written`) hands it a
+        // text longer than its column says, every kind of character, a trigger's copy into a
+        // smaller column and an `insert or ignore`, and reads each back whole.
+        Driver::Sqlite => return Ok(true),
+        Driver::MySql | Driver::MariaDb => {
+            format!("select sha2(convert(`{column}` using utf8mb4), 256) from `{table}` where `{key}` = ? limit 2")
+        }
+        Driver::Postgres => format!(
+            "select encode(sha256(convert_to(\"{column}\", 'UTF8')), 'hex') from \"{table}\" where \"{key}\" = $1 limit 2"
+        ),
+    };
+    let held: Vec<(Option<String>,)> = tx.query(AssertSqlSafe(sql)).bind(id).select_as().await?;
+
+    let as_written = matches!(held.as_slice(), [(Some(held),)] if held.eq_ignore_ascii_case(&checksum(text)));
+    if !as_written {
+        say_not_as_written(table, column);
+    }
+
+    Ok(as_written)
+}
+
+/// The most choices a [lookup](Field::lookup) sends with a form.
+pub const MAX_LOOKUP_OPTIONS: usize = 100;
+
+/// The longest text a lookup's search box hands a resource, in characters.
+const MAX_SEARCHED: usize = 100;
+
+/// What the person typed into the search box of the [lookup](Field::lookup) field `key`, when
+/// this request is that box asking the form for its choices again.
+///
+/// The box asks the form's own address, `{admin}/{resource}/new` or `…/{id}/edit`, with two
+/// values in the query string: `lookup`, the field's key, and `s`, the text.
+/// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`.
+///
+/// The text is handed on trimmed, and only when it is one to a hundred characters of a plain
+/// line, by the rule a lookup's own value is held to. That refuses a control character (a line
+/// feed and a tab among them), the line and paragraph separators (U+2028, U+2029), the
+/// characters that embed, override or isolate a direction of reading (U+202A to U+202E, U+2066
+/// to U+2069), and the replacement character (U+FFFD), which is also what bytes that are no
+/// text are read as. Everything else is kept: the marks that set a text's direction (U+200E,
+/// U+200F, U+061C), which are part of writing Hebrew and Arabic, and characters that show
+/// nothing, such as a zero-width space. For a text that is refused, for another field's search,
+/// and where `lookup` or `s` is given more than once, the answer is `None`, which is also what
+/// an ordinary visit to the form gives: show the first page of choices.
+///
+/// It is still what someone typed. Match it as text (in a `LIKE`, escape `%`, `_` and the escape
+/// character), and search only among what [`fields`](Resource::fields)' request may be shown.
+#[must_use]
+pub fn searched(request: &Request, key: &str) -> Option<String> {
+    let query = request.uri().query()?;
+    let (mut field, mut text) = (None, None);
+    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+        let said = match &*name {
+            "lookup" => &mut field,
+            "s" => &mut text,
+            _ => continue,
+        };
+        // Said twice, neither is the one that was meant.
+        if said.replace(value).is_some() {
+            return None;
+        }
+    }
+    let text = text.filter(|_| field.as_deref() == Some(key))?;
+    let text = text.trim();
+    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && crate::form::plain_line(text);
+
+    typed.then(|| text.to_owned())
 }
 
 /// What an edit form shows of a record: a value for each of the `fields` this person was given,
@@ -809,6 +1173,20 @@ pub fn fingerprint(values: &Values) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// A refusal as an error: what ends a transaction that has already written, so that the database
+/// undoes it. Handed back from [`Resource::create`] or [`Resource::update`], it is shown on the
+/// form like any other refusal.
+impl From<Invalid> for laravel::Error {
+    fn from(invalid: Invalid) -> Self {
+        let mut errors = InvalidInput::new();
+        for (key, message) in &invalid.0 {
+            errors.add(key, message);
+        }
+
+        errors.into()
+    }
+}
+
 impl Invalid {
     /// A problem with the whole form, shown above it.
     pub fn form(message: impl Into<String>) -> Self {
@@ -825,6 +1203,41 @@ impl Invalid {
 
     pub(crate) fn is_stale(&self) -> bool {
         self.0.contains_key(STALE)
+    }
+
+    /// The formatted text `key`, shown as `label`, was not saved because the database did not
+    /// hold it as it was written ([`stored_as_written`]). The words are the same wherever a save
+    /// meets this, so the person and the site's owner can name it to each other.
+    pub fn not_as_written(key: impl Into<String>, label: &str) -> Self {
+        Self::default().and_not_as_written(key, label)
+    }
+
+    /// Adds another formatted text that was not saved for that reason.
+    #[must_use]
+    pub fn and_not_as_written(self, key: impl Into<String>, label: &str) -> Self {
+        self.and(
+            key,
+            format!(
+                "{label} was not saved: the database could not store this text as it was written. It is too long \
+                 for where it is kept, or has a character that can't be kept there, and formatted text that is cut \
+                 short or changed isn't safe to show."
+            ),
+        )
+    }
+
+    /// The formatted text `key`, shown as `label`, is not saved because the screen's resource
+    /// doesn't check what its database stored ([`Resource::checks_what_it_stored`]).
+    #[must_use]
+    pub(crate) fn and_unchecked(self, key: impl Into<String>, label: &str) -> Self {
+        self.and(
+            key,
+            format!(
+                "{label} can't be saved as formatted text on this screen yet: nothing here checks that the \
+                 database stored the text as it was written, and formatted text that is cut short or changed isn't \
+                 safe to show. The site's developer has to add that check (`stored_as_written`, and the answer yes \
+                 in `checks_what_it_stored`)."
+            ),
+        )
     }
 
     /// One field's problem.
@@ -1015,6 +1428,34 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether this resource checks, after each statement that writes a formatted text and inside
+    /// its transaction, that its database holds the text as it was written
+    /// ([`stored_as_written`], for each formatted text the statement names), and undoes the save
+    /// where it doesn't.
+    ///
+    /// **The answer is no until the resource says otherwise, and then every formatted text is
+    /// refused for this resource, whoever sends it**, on every database, before
+    /// [`create`](Self::create) or [`update`](Self::update) is called: the text goes back to the
+    /// form with nothing stored, and a line in the log says what the resource has to add. One
+    /// rule, whatever the server and whoever saves: a formatted text is read back where it is
+    /// written, or it is not saved. The admin looks at no connection for it and runs no
+    /// statement: only the resource knows where it writes.
+    ///
+    /// A text sent back as the record holds it is not held to it (nothing is written), nor is
+    /// an empty one. A resource that keeps its records somewhere that is no database answers
+    /// yes once it has made sure, in its own way, that what it keeps is what it was handed.
+    fn checks_what_it_stored(&self) -> bool {
+        false
+    }
+
+    /// Whether the screen's forms and changes are for someone who manages users and roles and
+    /// for nobody else, whatever capabilities a person holds: the admin's own Users and Roles
+    /// screens. Such a person is refused before they are asked for a password.
+    #[doc(hidden)]
+    fn managers_only(&self) -> bool {
+        false
+    }
+
     /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
     /// who is looking.
     fn list(&self, request: &Request, query: &ListQuery) -> impl Future<Output = laravel::Result<Listing>> + Send;
@@ -1041,6 +1482,41 @@ pub trait Resource: Send + Sync + 'static {
     fn find(&self, request: &Request, id: &str) -> impl Future<Output = laravel::Result<Option<Values>>> + Send {
         let _ = (request, id);
         async { Ok(None) }
+    }
+
+    /// Whether `value` is a choice this person may make in the [lookup](Field::lookup) field
+    /// `key`: of the record `id` on an edit form, of a new record otherwise.
+    ///
+    /// A lookup's form is sent one page of choices, so the admin can't hold the value that
+    /// comes back to them as it holds a select's. It asks here instead, before
+    /// [`create`](Self::create) and before [`update`](Self::update), for every lookup that is
+    /// not disabled and holds a value, and a no goes back to the form as that field's error
+    /// with nothing stored. **The answer is no until the resource says otherwise**: a resource
+    /// that gives a lookup and leaves this out can store no choice at all, which shows the
+    /// first time its form is saved.
+    ///
+    /// Answer from what [`fields`](Self::fields) would offer this person: look the value up
+    /// with the same condition, as this request, by its exact value. `value` is a line of plain
+    /// text within the field's length and nothing more is known about it.
+    ///
+    /// It is not asked for a value an edit form sends back exactly as [`find`](Self::find)
+    /// gave it: nothing would change, and a record may hold a choice its editor wouldn't be
+    /// offered today.
+    ///
+    /// The answer is for the moment the admin asks: before the resource's change, and outside
+    /// any transaction of the resource's, whose rows the admin doesn't hold. A choice can stop
+    /// being one before the change is written. A resource whose choices can be taken away looks
+    /// again inside its change, behind the rows it holds, and answers [`Invalid::field`] for the
+    /// same field when the choice is gone.
+    fn allows_choice(
+        &self,
+        request: &Request,
+        id: Option<&str>,
+        key: &str,
+        value: &str,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let _ = (request, id, key, value);
+        async { Ok(false) }
     }
 
     /// Adds a record from `values` and returns its id, or says which values it can't accept.
@@ -1090,9 +1566,18 @@ pub(crate) trait AnyResource: Send + Sync {
     fn grid(&self) -> bool;
     fn uploads(&self) -> Option<Uploads>;
     fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
+    fn checks_what_it_stored(&self) -> bool;
+    fn managers_only(&self) -> bool;
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
+    fn allows_choice<'a>(
+        &'a self,
+        request: &'a Request,
+        id: Option<&'a str>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Pending<'a, bool>;
     fn create<'a>(&'a self, request: &'a Request, values: &'a Values) -> Pending<'a, Result<String, Invalid>>;
     fn update<'a>(
         &'a self,
@@ -1175,12 +1660,30 @@ impl<R: Resource> AnyResource for R {
         Box::pin(Resource::upload(self, request, file))
     }
 
+    fn checks_what_it_stored(&self) -> bool {
+        Resource::checks_what_it_stored(self)
+    }
+
+    fn managers_only(&self) -> bool {
+        Resource::managers_only(self)
+    }
+
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {
         Box::pin(Resource::list(self, request, query))
     }
 
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>> {
         Box::pin(Resource::find(self, request, id))
+    }
+
+    fn allows_choice<'a>(
+        &'a self,
+        request: &'a Request,
+        id: Option<&'a str>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(Resource::allows_choice(self, request, id, key, value))
     }
 
     fn create<'a>(&'a self, request: &'a Request, values: &'a Values) -> Pending<'a, Result<String, Invalid>> {
@@ -1209,7 +1712,53 @@ impl fmt::Debug for dyn AnyResource {
 
 #[cfg(test)]
 mod tests {
-    use super::{Field, is_key};
+    use super::{Field, checksum, is_key, plain_name};
+
+    #[test]
+    fn only_a_plain_name_goes_into_the_statement_that_reads_a_text_back() {
+        for plain in ["clips", "content_entries", "_x", "Body2", &"a".repeat(63)] {
+            assert!(plain_name(plain), "{plain}");
+        }
+        for other in [
+            "",
+            "2clips",
+            "clips ",
+            "public.clips",
+            "clips`",
+            "cl\"ips",
+            "clips;",
+            "clips--",
+            "clïps",
+            "a b",
+            &"a".repeat(64),
+        ] {
+            assert!(!plain_name(other), "{other}");
+        }
+    }
+
+    /// The checksum is spelled as the servers spell theirs: SHA-256, in small hexadecimal digits.
+    #[test]
+    fn a_text_s_checksum_is_the_one_a_server_makes() {
+        assert_eq!(
+            checksum("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            checksum(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_ne!(checksum("<p>é</p>"), checksum("<p>e</p>"));
+    }
+
+    #[test]
+    fn a_password_field_starts_empty_whatever_it_is_given_to_start_with() {
+        assert_eq!(Field::password("pin", "PIN").initial("1234").initial, "");
+        assert_eq!(Field::password("pin", "PIN").optional().initial("1234").initial, "");
+        assert_eq!(Field::text("name", "Name").initial("Untitled").initial, "Untitled");
+        // And what any field starts with is no part of what a page is sent of the field.
+        let sent = serde_json::to_value(Field::text("name", "Name").initial("Untitled")).expect("a field");
+        assert!(sent.get("initial").is_none(), "{sent}");
+    }
 
     #[test]
     fn a_field_says_where_it_stands_on_a_post_screen() {

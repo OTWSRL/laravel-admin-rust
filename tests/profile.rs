@@ -287,7 +287,7 @@ async fn the_profile_takes_what_the_users_screen_takes_and_nothing_more(app: App
         email: "Evé@Example.test"
     })
     .await?;
-    let typed_now = json!({ "admin.confirmed_at": laravel::now().timestamp().as_second() });
+    let typed_now = typed_by(&stored);
     app.put(PROFILE)
         .acting_as(&stored)
         .with_session(typed_now)
@@ -523,7 +523,7 @@ async fn a_save_let_in_before_a_password_reset_changes_nothing_after_it(app: App
     account("Ada", true).await?;
     let before = account_as("Eve", EDITOR).await?;
     let adas = enter(&app, "Ada").await;
-    let typed_lately = json!({ "admin.confirmed_at": laravel::now().timestamp().as_second() });
+    let typed_lately = typed_by(&before);
 
     // A manager resets her password, on the Users screen.
     let users_form = [
@@ -574,7 +574,7 @@ async fn a_manager_let_in_before_their_password_was_reset_changes_nothing_after_
     account("Dan", true).await?;
     let bob = account_as("Bob", EDITOR).await?;
     let dans = enter(&app, "Dan").await;
-    let typed_lately = json!({ "admin.confirmed_at": laravel::now().timestamp().as_second() });
+    let typed_lately = typed_by(&before);
 
     // Another manager resets Ada's password.
     let reset_form = |name: &str, password: &str, role: &str| {

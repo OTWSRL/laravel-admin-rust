@@ -16,6 +16,7 @@ mod brand;
 pub mod capability;
 mod config;
 pub mod confirm;
+mod first_admin;
 mod form;
 mod html;
 pub mod http;
@@ -31,6 +32,7 @@ mod users;
 
 use std::marker::PhantomData;
 
+use laravel::config::cache::{Cache, StoreConfig};
 use laravel::config::session::{Driver, Session};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
@@ -43,15 +45,16 @@ pub use access::{Access, authorize};
 pub use capability::Capability;
 pub use config::AdminConfig;
 pub use form::takes_files;
-pub use html::filter_html;
+pub use html::{ends_inside_a_tag, filter_html};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin, Unfit, UploadPlace};
 pub use resource::{
-    Action, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_PER_PAGE,
-    Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values, View, fingerprint, seen, shown,
+    Action, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS,
+    MAX_PER_PAGE, Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values, View, fingerprint,
+    kept_as_stored, searched, seen, shown, stored_as_written,
 };
-pub use user::{AdminUser, NewUser, UserChanges, UserColumn};
+pub use user::{AdminUser, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
 #[doc(hidden)]
@@ -81,7 +84,9 @@ pub fn service_provider<U: AdminUser>() -> AdminServiceProvider<U> {
 }
 
 impl<U> AdminServiceProvider<U> {
-    /// Runs the application's own middleware on every admin route, the sign-in page included.
+    /// Runs the application's own middleware on every admin route but the one that signs out,
+    /// the sign-in page included. Signing out is answered in front of it, so that someone it
+    /// turns away can still end their session.
     ///
     /// The admin's routes sit outside the `web` group, so nothing added to `web` runs for them.
     /// Whatever the application asks of its own pages and wants asked of the admin goes here: a
@@ -107,6 +112,9 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+        // Before anything the application's own code sets, which comes after this and stands.
+        let nothing = config.section_mut::<AdminConfig>().close_what_is_set_to_nothing(env);
+        config.set(nothing);
         // What the site set stays; the rest is the brand's. A brand that can't be read is
         // reported by `boot`, which can refuse to start.
         if let Ok(brand) = brand::Brand::shipped() {
@@ -140,6 +148,8 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         admin.resource(roles::Roles::<U>::new()).icon("groups").order(71);
         admin.resource(packages::Screen).icon("plugins").order(65);
         app.discover(env!("CARGO_CRATE_NAME"));
+        // The one command that has to know the application's user type.
+        app.commands().add::<first_admin::FirstAdmin<U>>();
         app.views().namespace("admin", laravel::embed!("resources/views"));
         app.routing().assets("admin", laravel::embed!("dist"));
         // A path that isn't plain would be read as a route pattern. `boot` reports it, so no
@@ -147,7 +157,20 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         if !settings.has_plain_path() {
             return;
         }
-        let stack = http::stack::<U>(&self.middleware);
+        // One door for every stack: the cache store is asked by one asking at a time, and that it
+        // keeps is remembered in one place.
+        let counts = counts(app.config());
+        let off = !sessions_end(app.config()) || matches!(counts.kept, Kept::Nowhere);
+        let door = http::Door::new(
+            off,
+            counts.leaves.clone(),
+            first_lines(app.config(), &settings, &counts),
+        );
+        let stack = http::stack::<U>(&self.middleware, &door);
+        // Signing out is answered in front of what the application gave the admin to ask of
+        // everyone: someone its rule turns away, with a second factor not yet given or an
+        // account that is suspended, must still be able to end the session it turns away.
+        let leaving = http::stack::<U>(&MiddlewareGroup::new(), &door);
         let pages = app.admin().pages();
         let largest = app.admin().largest_upload();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
@@ -161,7 +184,14 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             // route wins. It stays as a second layer: should a form with files ever reach a
             // handler here, the framework, which takes 16 MB of one unless told otherwise,
             // reads no more of it than a form's text needs.
-            let form = LimitUploads::bytes(registry::Largest::FORM);
+            let form = http::FORM_WITH_FILES;
+            route
+                .prefix(&root)
+                .middleware(leaving.clone())
+                .middleware(form)
+                .group(|route| {
+                    route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
+                });
             route
                 .prefix(&root)
                 .middleware(stack.clone())
@@ -169,9 +199,11 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 .group(|route| {
                     if own_sign_in {
                         route.get("/login", http::show_login);
-                        route.post("/login", http::login::<U>);
+                        route
+                            .post("/login", http::login::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage("login"));
                     }
-                    route.post("/logout", http::logout::<U>);
                     // An address asked for by a method it isn't served by is the framework's to
                     // answer, with its bare `405`. Routes of the admin's own for every other method
                     // would take those addresses from an application that serves a page of its own
@@ -179,14 +211,17 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                     route.middleware(http::RequireAdmin).group(|route| {
                         route.get("/", http::dashboard);
                         route.get("/confirm", confirm::show);
-                        route.post("/confirm", confirm::confirm::<U>);
+                        route
+                            .post("/confirm", confirm::confirm::<U>)
+                            .middleware(http::OnItsOwnPage("confirm"))
+                            .middleware(http::SMALL_FORM);
                         route.get("/profile", profile::show::<U>);
-                        route.put("/profile", profile::update::<U>);
+                        route.put("/profile", profile::update::<U>).middleware(http::SMALL_FORM);
                         // The application's own pages, behind all that the admin's are behind.
                         pages.register(route);
                         route.get("/{resource}", list::index);
                         route.post("/{resource}", form::create);
-                        route.post("/{resource}/bulk", list::bulk);
+                        route.post("/{resource}/bulk", list::bulk).middleware(http::BULK_FORM);
                         route.get("/{resource}/pick", list::pick);
                         // One address shape for every resource's uploads, and one limit on it,
                         // the largest any resource takes: the framework answers a length that is
@@ -217,11 +252,20 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         brand::Brand::shipped()?;
         let settings = app.config().section::<AdminConfig>();
+        // A switch the environment set to nothing was read as its closed side: said here, where
+        // there is a log to say it in.
+        if let Some(nothing) = app.config().get::<config::SetToNothing>() {
+            for said in settings.said_of(nothing) {
+                tracing::warn!("{said}");
+            }
+        }
         if !settings.has_plain_path() {
             return Err(laravel::Error::msg(format!(
-                "ADMIN_PATH is `{}`, but it must be a plain path such as `admin` or `site/admin`, and not under \
-                 `vendor`, where the admin's own files are served",
-                settings.path
+                "ADMIN_PATH is `{}`, but it must be a plain path such as `admin` or `site/admin`, and its first \
+                 segment none that the framework serves addresses of its own under: {}. The admin's own files \
+                 are served under `vendor`.",
+                settings.path,
+                config::RESERVED.map(|reserved| format!("`{reserved}`")).join(", ")
             )));
         }
         if !settings.has_plain_login() {
@@ -265,19 +309,30 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             )));
         }
         // Signing out has to end the session, and a cookie session can't be ended: a copy of the
-        // cookie keeps working until it expires or the password changes.
-        if app.config().section::<Session>().driver == Driver::Cookie {
-            if !settings.cookie_sessions {
-                return Err(laravel::Error::msg(
-                    "The admin needs sessions that signing out can end, and SESSION_DRIVER is `cookie`, the \
-                     framework's default. Set SESSION_DRIVER to `database`, `redis` or `file`. To run on cookie \
-                     sessions anyway, and accept that a copied cookie outlives sign-out, set \
-                     ADMIN_COOKIE_SESSIONS=true.",
-                ));
-            }
-            tracing::warn!(
-                "The admin runs on cookie sessions, as ADMIN_COOKIE_SESSIONS allows: a copied session cookie keeps \
-                 working after sign-out."
+        // cookie keeps working until it expires or the password changes. On such sessions the
+        // admin answers nothing ([`http::stack`]). It can't refuse to start instead: the framework
+        // boots every provider before it knows which command was asked for, so a refusal here
+        // stops `key:generate` and `migrate` too, on the driver a new application starts with.
+        if !sessions_end(app.config()) {
+            tracing::error!(
+                "The admin is switched off: it answers `503` at every address it serves. It needs sessions that \
+                 signing out can end, and SESSION_DRIVER is `cookie`, the framework's default. Set SESSION_DRIVER \
+                 to `database`, `redis` or `file`. To run on cookie sessions anyway, and accept that a copied \
+                 cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true."
+            );
+        }
+        // The tries at a password are counted in the application's cache store, and so are the
+        // lines the admin holds to a few a minute. A store the settings themselves call one that keeps nothing is said here, at every
+        // start. What a store does that the settings call a keeping one is asked of the store,
+        // by the first request ([`http::Door`]).
+        let counts = counts(app.config());
+        if matches!(counts.kept, Kept::Nowhere) {
+            tracing::error!(
+                "The admin is switched off: it answers `503` at every address it serves. It counts the tries at a \
+                 password in the application's cache store, the one CACHE_STORE names: {} a store that keeps \
+                 nothing, or one of a kind the admin doesn't know, so any number of wrong passwords would be \
+                 looked at. Set CACHE_STORE to a store that keeps what it is given, such as `database`.",
+                counts.named()
             );
         }
         if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
@@ -286,4 +341,207 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 
         Ok(())
     }
+}
+
+/// What becomes of what the admin counts in a cache store, from the best to the worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kept {
+    /// It is kept in a store that outlives a process and that every copy can share.
+    Shared,
+    /// It is kept by a driver of the application's own, which the settings say nothing of:
+    /// in a store every copy shares, or in each process's memory.
+    TheDriverKnows,
+    /// It is kept in the memory of each process.
+    EachCopy,
+    /// It is kept nowhere: the store keeps nothing, so every count stays at nothing.
+    Nowhere,
+}
+
+/// Where the application's default cache store keeps what the admin counts, by its settings.
+struct Counts {
+    /// The worst that any store behind the default one does.
+    kept: Kept,
+    /// Whether the default store is a list of stores tried in turn.
+    listed: bool,
+    /// The stores behind such a list, however deep a list in a list goes: each may come to
+    /// hold the counts while the ones before it are down, so each is asked what it keeps.
+    leaves: Vec<String>,
+    /// The stores among them all that a driver of the application's own keeps.
+    own: Vec<String>,
+}
+
+impl Counts {
+    /// How a line names the store: the one CACHE_STORE names, or one of its list.
+    const fn named(&self) -> &'static str {
+        if self.listed {
+            "a list of stores tried in turn, and one of them is"
+        } else {
+            "it is"
+        }
+    }
+}
+
+/// Asks the framework's own settings which store its rate limiter counts in, the default one,
+/// and what the settings say that store does with a count.
+///
+/// The settings say two things for sure: a store of the kind that keeps nothing keeps nothing,
+/// and a store in a process's memory is that process's own. What a store of any other kind
+/// does they can't say, because an application may put a driver of its own under any name: the
+/// store itself is asked that, when the first request arrives ([`http::Door`]). Whether every
+/// copy shares a store no asking can tell, so a store the settings give to a driver of the
+/// application's own is said by name ([`first_lines`]).
+///
+/// A list of stores tried in turn counts in whichever of them answers, so it is as good as the
+/// worst of them, however deep a list in a list goes: while the stores before a store that
+/// keeps nothing are down, nothing is counted, and whoever wants a password guessed can wait
+/// for that or bring it about.
+fn counts(config: &Config) -> Counts {
+    let cache = config.section::<Cache>();
+    let listed = matches!(cache.stores.get(&cache.default), Some(StoreConfig::Failover(_)));
+    let mut leaves = Vec::new();
+    let kept = judged(cache, &cache.default, &mut Vec::new(), &mut leaves);
+    let own = leaves
+        .iter()
+        .filter(|name| matches!(cache.stores.get(*name), Some(StoreConfig::Custom(_))))
+        .cloned()
+        .collect();
+    if !listed {
+        // The default store is asked itself: nothing stands behind it.
+        leaves.clear();
+    }
+
+    Counts {
+        kept,
+        listed,
+        leaves,
+        own,
+    }
+}
+
+/// What the settings say the store `name` does with a count. `above` holds the lists this one
+/// was reached through: the framework refuses a list that leads back to itself, and should
+/// that ever get here it is a store that keeps nothing. `leaves` gathers the stores that are
+/// no lists.
+fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, leaves: &mut Vec<String>) -> Kept {
+    let leaf = |leaves: &mut Vec<String>| {
+        if !leaves.iter().any(|known| known == name) {
+            leaves.push(name.to_owned());
+        }
+    };
+    match cache.stores.get(name) {
+        Some(StoreConfig::Database(_) | StoreConfig::Redis(_)) => {
+            leaf(leaves);
+            Kept::Shared
+        }
+        Some(StoreConfig::Custom(_)) => {
+            leaf(leaves);
+            Kept::TheDriverKnows
+        }
+        Some(StoreConfig::Memory) => {
+            leaf(leaves);
+            Kept::EachCopy
+        }
+        Some(StoreConfig::Failover(list)) if !above.contains(&name) => {
+            above.push(name);
+            let worst = list
+                .stores
+                .iter()
+                .map(|member| judged(cache, member, above, leaves))
+                .max()
+                // A list of no stores has nowhere to keep anything.
+                .unwrap_or(Kept::Nowhere);
+            above.pop();
+            worst
+        }
+        // A store that keeps nothing, a name no store has, a list that leads back to itself; and
+        // a kind of store a later framework adds, which this version can't read: the safe side.
+        Some(StoreConfig::Discard | StoreConfig::Failover(_) | _) | None => Kept::Nowhere,
+    }
+}
+
+/// What a process that serves says once, when the first request to the admin arrives: what an
+/// operator should know about the setup the admin runs on, and can still be served on.
+fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<http::Said> {
+    use http::Said::{Info, Warn};
+
+    let mut lines = Vec::new();
+    match &config.section::<Session>().driver {
+        // Only with the application's word that it accepts them: without it the admin is off.
+        Driver::Cookie => lines.push(Warn(
+            "The admin runs on cookie sessions, as ADMIN_COOKIE_SESSIONS allows: a copied session cookie keeps \
+             working after sign-out, and for what is left of the fifteen minutes it also counts as having typed \
+             the password that the Users and Roles screens ask for."
+                .to_owned(),
+        )),
+        // Sessions in a process's own memory end at sign-out as they should, and are each
+        // copy's own, as the counts are on such a store: said the same way.
+        Driver::Memory => lines.push(Warn(
+            "The admin's sessions are kept by each copy of the application for itself: SESSION_DRIVER is \
+             `memory`. Where more than one copy runs, someone signed in at one copy is a guest at the next, \
+             and a copy that starts again has signed everyone out. Set SESSION_DRIVER to a store every copy \
+             shares, such as `database`."
+                .to_owned(),
+        )),
+        Driver::Custom(driver) => lines.push(Warn(format!(
+            "The admin can't tell whether signing out ends a session here: SESSION_DRIVER is `{driver}`, a \
+             driver of the application's own. The admin takes it for one that forgets a session when it is \
+             told to. If it doesn't, a copy of a session's cookie keeps working after sign-out."
+        ))),
+        _ => {}
+    }
+    // Which sign-in is on, with the setting as it was read. The admin's own page signs people
+    // in to the whole site on a password alone, and nothing an application gives the admin as
+    // middleware stands in front of that: an application whose own sign-in asks more has to
+    // know that this is a second one. So it is a warning, and the other is not.
+    lines.push(match &settings.login {
+        None => Warn(format!(
+            "Admin: people sign in at the admin's own page, `{}`, with a password and nothing else, and that \
+             signs them in to the whole site. An application whose own sign-in asks more than a password (a \
+             second factor, a confirmed address) or turns some accounts away sets ADMIN_LOGIN to that page, \
+             such as ADMIN_LOGIN=/login; the admin then has no sign-in page of its own.",
+            settings.sign_in()
+        )),
+        Some(login) => Info(format!(
+            "Admin: people sign in at the application's own page, `{login}`, as ADMIN_LOGIN says. The admin \
+             has no sign-in page of its own."
+        )),
+    });
+    // The tries at a password are counted in the application's cache store, and so are the
+    // lines the admin holds to a few a minute.
+    match counts.kept {
+        Kept::EachCopy => lines.push(Warn(format!(
+            "The admin's counts are kept by each copy of the application for itself: they live in the store \
+             CACHE_STORE names, and {} a store in the process's own memory. Where more than one copy runs, \
+             each gives a client its own five tries a minute at a password, and a copy that starts again has \
+             forgotten them. Set CACHE_STORE to a store every copy shares, such as `database`.",
+            counts.named()
+        ))),
+        // Whether a store is shared can't be asked of it: a value read back from a process's
+        // own memory and one read back from a server every copy shares look the same. So the
+        // admin says what it can't know, by the store's name, and serves.
+        Kept::TheDriverKnows => {
+            let own: Vec<String> = counts.own.iter().map(|name| format!("`{name}`")).collect();
+            lines.push(Warn(format!(
+                "The admin can't tell whether every copy of the application shares its counts. They live in the \
+                 store CACHE_STORE names: it is {} a driver of the application's own keeps. Each copy counts for \
+                 itself unless this store is one every copy shares: where the driver keeps what it is given in the \
+                 process's own memory and more than one copy runs, each gives a client its own five tries a minute \
+                 at a password, and a copy that starts again has forgotten them.",
+                if counts.listed {
+                    format!("a list of stores tried in turn, and of them {}", own.join(", "))
+                } else {
+                    format!("{}, which", own.join(", "))
+                }
+            )));
+        }
+        Kept::Shared | Kept::Nowhere => {}
+    }
+
+    lines
+}
+
+/// Whether the admin may be served on the sessions the application is set up with: any that
+/// signing out can end, or cookie sessions once the application has said it accepts them.
+fn sessions_end(config: &Config) -> bool {
+    config.section::<Session>().driver != Driver::Cookie || config.section::<AdminConfig>().cookie_sessions
 }

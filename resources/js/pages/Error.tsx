@@ -13,7 +13,7 @@ const TITLES: Record<number, string> = {
 /** WordPress's wp_die() box. Inside the admin's frame it sits where the screen would. */
 export default function Error({ error }: Props) {
     const { name, root, user } = usePage<SharedProps>().props.admin;
-    const title = TITLES[error.status] ?? 'Something went wrong.';
+    const title = Object.prototype.hasOwnProperty.call(TITLES, error.status) ? TITLES[error.status] : 'Something went wrong.';
     const box = (
         <div className="cms-die">
             <Head title={`${error.status} · ${name}`} />

@@ -89,6 +89,9 @@ site key:generate
 site migrate:fresh --force
 site e2e:seed
 
+# Whoever started this script can ask whether what listens on the port is the application it
+# started: the script ends by becoming the application, so this is the application's own id.
+echo $$ > "$run/site.pid"
 # The application under its other name is another site to a browser: the example library serves
 # some of its pictures from there, for the tests of pictures that come from elsewhere.
 exec env -i PATH="$PATH" HOME="$HOME" FILES_ELSEWHERE=http://localhost:8765 "$bin" serve --host 127.0.0.1 --port 8765

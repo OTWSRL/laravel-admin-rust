@@ -437,3 +437,221 @@ test('the editor arriving late goes on under the writer\'s hands', async ({ page
     await page.keyboard.type('there ');
     await expect(source).toHaveValue('Hello there <stro');
 });
+
+/** The owner's choices as the form shows them, without the empty one. */
+const ownersOf = (page: Page) => page.locator('#field-owner option:not([value=""])');
+
+test('an owner is found by searching, and the search asks for nothing else and loses nothing', async ({ page }) => {
+    const asked: URL[] = [];
+    const documents: string[] = [];
+    page.on('request', (request) => {
+        const url = new URL(request.url());
+        if (url.searchParams.has('lookup')) asked.push(url);
+        if (request.isNavigationRequest()) documents.push(url.pathname + url.search);
+    });
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    await expect(page.getByRole('heading', { name: 'Add Note', level: 1 })).toBeVisible();
+    const title = `Owned ${run}`;
+    await page.getByPlaceholder('Add title').fill(title);
+    // The form came with one page of the three hundred people, and nobody chosen.
+    await expect(ownersOf(page)).toHaveCount(100);
+    await expect(page.locator('#field-owner')).toHaveValue('');
+    const steps = await page.evaluate(() => history.length);
+
+    const search = page.getByRole('searchbox', { name: 'Search Owner' });
+    await search.fill('hop');
+    await expect(ownersOf(page)).toHaveCount(20);
+    await expect(ownersOf(page).first()).toHaveText('Ada Hopper');
+    await expect(page.locator('.admin-lookup-said')).toHaveText('20 found.');
+    // One request, for the form's own address, with the field and the text and nothing else in it.
+    expect(asked.map((url) => url.pathname + url.search)).toEqual(['/admin/notes/new?lookup=owner&s=hop']);
+    // The page is where it was: the same address, the same step of the history, the title as typed.
+    await expect(page).toHaveURL('/admin/notes/new');
+    expect(await page.evaluate(() => history.length)).toBe(steps);
+    await expect(page.getByPlaceholder('Add title')).toHaveValue(title);
+
+    await page.locator('#field-owner').selectOption({ label: 'Grace Hopper' });
+    // Searching on keeps the choice that was made, by its name, at the top of what is found next.
+    await search.fill('kay');
+    await expect(ownersOf(page)).toHaveCount(21);
+    await expect(page.locator('#field-owner option:checked')).toHaveText('Grace Hopper');
+    await expect(ownersOf(page).nth(1)).toHaveText('Ada Kay');
+    // A name nobody has, with characters a search pattern would read: nothing found, and nothing broken.
+    await search.fill('100%_\'"<b>');
+    await expect(page.locator('.admin-lookup-said')).toHaveText('Nothing found.');
+    await expect(page.locator('#field-owner option:checked')).toHaveText('Grace Hopper');
+    expect(await page.locator('.admin-lookup b').count()).toBe(0);
+    // Enter in the box searches. It doesn't save the form.
+    await search.fill('perl');
+    await search.press('Enter');
+    await expect(ownersOf(page)).toHaveCount(21);
+    await expect(page).toHaveURL('/admin/notes/new');
+
+    await save(page, 'Save Draft');
+    await expect(page).toHaveURL('/admin/notes');
+    await page.getByRole('link', { name: `Edit ${title}` }).click();
+    await expect(page.getByRole('heading', { name: 'Edit Note', level: 1 })).toBeVisible();
+    // The record's own owner is the first choice the form came with, and the one shown.
+    await expect(page.locator('#field-owner option:checked')).toHaveText('Grace Hopper');
+    await expect(page.getByPlaceholder('Add title')).toHaveValue(title);
+
+    // On the edit screen a search and a save leave the form's address as it was.
+    const form = new URL(page.url()).pathname;
+    await page.getByRole('searchbox', { name: 'Search Owner' }).fill('lamarr');
+    await expect(ownersOf(page)).toHaveCount(21);
+    await page.locator('#field-owner').selectOption({ label: 'Hedy Lamarr' });
+    await save(page, 'Save Draft');
+    await expect(page).toHaveURL(form);
+    await expect(page.locator('#field-owner option:checked')).toHaveText('Hedy Lamarr');
+    // No document was ever asked for with a search in its address.
+    expect(documents.filter((address) => address.includes('lookup'))).toEqual([]);
+    expect(asked.every((url) => [...url.searchParams.keys()].join() === 'lookup,s')).toBe(true);
+});
+
+test('an older search that is answered late does not replace a newer one', async ({ page }) => {
+    await signIn(page);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    let late: Promise<unknown> = Promise.resolve();
+    // The first search's answer is kept back until the second one's has been shown.
+    await page.route(/lookup=owner/, async (route) => {
+        if (new URL(route.request().url()).searchParams.get('s') !== 'al') return route.continue();
+        const answer = await route.fetch();
+        late = held.then(() => route.fulfill({ response: answer })).catch(() => undefined);
+    });
+    // The form's address carries a query of its own this time. None of it goes with a search.
+    await page.goto('/admin/notes/new?s=stray&lookup=title&next=1');
+    const search = page.getByRole('searchbox', { name: 'Search Owner' });
+    const asked: string[] = [];
+    page.on('request', (request) => {
+        const url = new URL(request.url());
+        if (request.resourceType() !== 'document' && url.searchParams.has('lookup')) asked.push(url.pathname + url.search);
+    });
+    const first = page.waitForRequest((request) => request.url().includes('s=al') && !request.url().includes('s=alan'));
+    await search.fill('al');
+    await search.press('Enter');
+    await first;
+    await search.fill('alan');
+    await search.press('Enter');
+    await expect(ownersOf(page)).toHaveCount(15);
+    await expect(page.locator('.admin-lookup-said')).toHaveText('15 found.');
+
+    release();
+    await late;
+    // Long enough for a late answer to have been drawn, had it been taken.
+    await page.waitForTimeout(300);
+    await expect(ownersOf(page)).toHaveCount(15);
+    await expect(ownersOf(page).first()).toHaveText('Alan Allen');
+    await expect(page.locator('.admin-lookup-said')).toHaveText('15 found.');
+    expect(asked).toEqual(['/admin/notes/new?lookup=owner&s=al', '/admin/notes/new?lookup=owner&s=alan']);
+});
+
+test('a disabled choice is shown without a search box', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes');
+    // The form's data says the owner can't be changed, as a resource's `.disabled()` would.
+    await page.route('**/admin/notes/new', async (route) => {
+        const answer = await route.fetch();
+        const data = await answer.json();
+        for (const field of data.props.fields) if (field.key === 'owner') field.disabled = true;
+        await route.fulfill({ response: answer, json: data });
+    });
+    const asked: string[] = [];
+    page.on('request', (request) => {
+        if (new URL(request.url()).searchParams.has('lookup')) asked.push(request.url());
+    });
+    await page.getByRole('link', { name: 'Add Note' }).first().click();
+    await expect(page.getByRole('heading', { name: 'Add Note', level: 1 })).toBeVisible();
+
+    await expect(page.locator('#field-owner')).toBeDisabled();
+    await expect(page.getByRole('searchbox')).toHaveCount(0);
+    expect(asked).toEqual([]);
+});
+
+test('a search that cannot be answered says so and leaves the choices as they were', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    await expect(ownersOf(page)).toHaveCount(100);
+    const search = page.getByRole('searchbox', { name: 'Search Owner' });
+    const said = page.locator('.admin-lookup-said');
+    // Whatever answers in the server's place, only this form's own fields, shaped as choices, are shown.
+    let answer = '';
+    await page.route(/lookup=owner/, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: answer }));
+    const choices = (component: string, key: string, type: string, options: unknown) =>
+        JSON.stringify({ component, props: { fields: [{ key, type, options }] } });
+    // The control: an answer of the right shape is shown.
+    answer = choices('Edit', 'owner', 'lookup', [['7', 'Only One']]);
+    await search.fill('control');
+    await expect(ownersOf(page)).toHaveText(['Only One']);
+    await expect(said).toHaveText('1 found.');
+    const wrong = [
+        choices('Login', 'owner', 'lookup', [['1', 'A']]),
+        choices('Edit', 'owner', 'select', [['1', 'A']]),
+        choices('Edit', 'title', 'lookup', [['1', 'A']]),
+        choices('Edit', 'owner', 'lookup', [['1', { toString: 'x' }]]),
+        choices('Edit', 'owner', 'lookup', [['1']]),
+        choices('Edit', 'owner', 'lookup', [['1', 'A', 'B']]),
+        choices('Edit', 'owner', 'lookup', [[1, 'A']]),
+        choices('Edit', 'owner', 'lookup', { 0: ['1', 'A'], length: 1 }),
+        JSON.stringify({ component: 'Edit', props: { fields: { 0: { key: 'owner', type: 'lookup', options: [] } } } }),
+        JSON.stringify({ component: 'Edit', props: null }),
+        '[]',
+        'null',
+        '"choices"',
+        'not an answer at all',
+    ];
+    for (const [index, body] of wrong.entries()) {
+        answer = body;
+        const answered = page.waitForResponse((response) => response.url().includes(`s=wrong${index}`));
+        await search.fill(`wrong${index}`);
+        await (await answered).finished();
+        await expect(said, body).toHaveText('The search could not be run. Reload the page and try again.');
+        // Long enough for the answer to have been drawn, had it been taken.
+        await page.waitForTimeout(100);
+        await expect(ownersOf(page), body).toHaveText(['Only One']);
+        // The message of the one before is not taken for this one's.
+        answer = choices('Edit', 'owner', 'lookup', [['7', 'Only One']]);
+        await search.fill(`right${index}`);
+        await expect(said).toHaveText('1 found.');
+    }
+    await page.unroute(/lookup=owner/);
+    await search.fill('');
+    await expect(ownersOf(page)).toHaveCount(100);
+    // The session ends in another tab. The search is answered with the way to the sign-in page, not with choices.
+    await page.context().clearCookies();
+    await search.fill('hop');
+    await expect(page.locator('.admin-lookup-said')).toHaveText(
+        'The search could not be run. Reload the page and try again.',
+    );
+    await expect(ownersOf(page)).toHaveCount(100);
+    await expect(page).toHaveURL('/admin/notes/new');
+});
+
+test('a long text is saved through the form, which says how long its body is', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    const title = `Long ${run}`;
+    await page.getByPlaceholder('Add title').fill(title);
+    await page.getByRole('tab', { name: 'Text' }).click();
+    // 150,000 characters: more than twice what the admin reads of a change from someone not signed in.
+    const body = `<p>${'long text '.repeat(14_999)}end</p>`;
+    expect(body.length).toBe(150_000);
+    await sourceOf(page).fill(body);
+
+    const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/admin/notes'));
+    await save(page, 'Save Draft');
+    const request = await sent;
+    // The page's own save states its length, as a browser's requests do: the admin reads no body of unknown length.
+    const headers = await request.allHeaders();
+    expect(Number(headers['content-length'])).toBeGreaterThan(150_000);
+    expect(headers['transfer-encoding']).toBeUndefined();
+    await expect(page).toHaveURL('/admin/notes');
+    await expect(page.getByRole('status')).toHaveText('Note added.');
+
+    await page.getByRole('link', { name: `Edit ${title}` }).click();
+    await page.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(page)).toHaveValue(body);
+});

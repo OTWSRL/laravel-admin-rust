@@ -6,7 +6,6 @@ use std::marker::PhantomData;
 use laravel::db::{self, Builder};
 use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
-use serde_json::Value;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
 use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
@@ -47,12 +46,12 @@ const COLUMNS: [(UserColumn, &str, &str); 2] = [
     (UserColumn::Email, "email", "Email"),
 ];
 
-/// The key that the text `id` stands for, when it is one: a number for a numeric key, or the
-/// text itself for a key such as a UUID.
+/// The key that the text `id` is the spelling of, when it is one. A user's key is an integer, and
+/// only the digits it is written with stand for it: `07`, `+7` and `7.0` are nobody's key, where
+/// a looser reading would make each of them user `7`'s. (White space round a value never gets
+/// here from a request: the framework takes it off first, and ` 7` arrives as `7`.)
 pub(crate) fn key<U: AdminUser>(id: &str) -> Option<U::Key> {
-    serde_json::from_str(id)
-        .ok()
-        .or_else(|| serde_json::from_value(Value::String(id.to_owned())).ok())
+    <U::Key as crate::user::IntegerKey>::spelled(id)
 }
 
 /// A user with the roles they have and the capabilities given to them directly.
@@ -197,7 +196,7 @@ pub(crate) const NOBODY_LEFT: &str =
 /// Takes away every role and direct grant kept under the user's key, in every guard. A new user
 /// starts with nothing: rows left behind by a user who was deleted without Spatie's knowledge
 /// are not inherited, whichever guard they were given in.
-async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()> {
+pub(crate) async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()> {
     let registrar = registrar().await?;
     let mut guards: BTreeSet<String> = <Role as GrantModel>::query()
         .distinct()
@@ -271,7 +270,7 @@ pub(crate) fn password(values: &Values) -> Result<Option<Password>, Invalid> {
 /// The address to store for a new user, or for one whose address is being changed: plain ASCII,
 /// in lowercase. Sign-in looks an address up in lowercase when the typed spelling isn't stored,
 /// and takes plain addresses only.
-fn email(values: &Values) -> Result<String, Invalid> {
+pub(crate) fn email(values: &Values) -> Result<String, Invalid> {
     let typed = values.get("email").map(String::as_str).unwrap_or_default();
     if !crate::form::looks_like_email(typed) {
         return Err(Invalid::field(
@@ -380,6 +379,11 @@ impl<U: AdminUser> Resource for Users<U> {
         true
     }
 
+    /// Only a manager uses this screen's forms and actions, and is asked for a password for them.
+    fn managers_only(&self) -> bool {
+        true
+    }
+
     /// One view for each role.
     async fn views(&self, request: &Request) -> laravel::Result<Vec<View>> {
         let Some(access) = Access::of(request) else {
@@ -417,7 +421,21 @@ impl<U: AdminUser> Resource for Users<U> {
                     .filter(|known| known.name() != NO_ROLE)
                     .map(|known| (known.name().to_owned(), known.label().to_owned())),
             );
-            fields.push(Field::select("role", "Role", options).required().initial(initial));
+            let role = Field::select("role", "Role", options).required().initial(initial);
+            // A user an application gave several roles: the box shows the first, so the form
+            // says the others, and what a save does with them. The user was read for this
+            // form a moment ago (`find`), which noted them; nothing is asked again.
+            let beside = id.map(|_| access.roles_beside()).unwrap_or_default();
+            fields.push(if beside.is_empty() {
+                role
+            } else {
+                let beside: Vec<&str> = beside.iter().map(|role| role_label(role)).collect();
+                role.help(format!(
+                    "This user also holds: {}. Left as it is, a save changes none of their roles. Another role \
+                     chosen here is the one role the user is left with.",
+                    beside.join(", ")
+                ))
+            });
         }
         if id.is_some() {
             fields.push(Field::text(DIRECT, "Capabilities given directly").disabled().help(
@@ -494,7 +512,7 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         // Everything that decides is read here, behind the lock, and nowhere before it.
-        let outcome = to_the_end(Room::Managers, async move {
+        let outcome = to_the_end(Room::Managers(access.clone()), async move {
             let outcome = db::transaction(async |_| {
                 lock_management().await?;
                 let (actor, now) = manager_now::<U>(&access).await?;
@@ -560,6 +578,11 @@ impl<U: AdminUser> Resource for Users<U> {
             laravel::abort!(403);
         }
         let person: Option<Person<U>> = find(id).await?;
+        if let Some(person) = &person
+            && person.roles.len() > 1
+        {
+            access.note_roles_beside(person.roles[1..].to_vec());
+        }
 
         Ok(person.map(|person| person.shown()))
     }
@@ -584,7 +607,7 @@ impl<U: AdminUser> Resource for Users<U> {
             email,
             password,
         };
-        let created = to_the_end(Room::Managers, async move {
+        let created = to_the_end(Room::Managers(access.clone()), async move {
             let role = role.as_deref();
             let created = db::transaction(async |_| {
                 lock_management().await?;
@@ -637,7 +660,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
-        let saved = to_the_end(Room::Managers, async move {
+        let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
             let saved = db::transaction(async |_| {
                 lock_management().await?;
@@ -658,8 +681,12 @@ impl<U: AdminUser> Resource for Users<U> {
                 // Nobody's own form has that field, or the tick box below: `fields` leaves both out
                 // for one's own account, and a value for a field the form doesn't have never
                 // arrives here. So nobody changes their own role or takes away their own grants.
+                //
+                // The form shows the first of the roles a user holds. Left as it was shown, it
+                // asks for nothing, and a user an application gave several roles keeps them all;
+                // another role chosen is the one role the user is left with.
                 let current = person.roles.first().map(String::as_str);
-                let role = asked_role(values).filter(|asked| *asked != current || person.roles.len() > 1);
+                let role = asked_role(values).filter(|asked| *asked != current);
                 if let Some(Some(asked)) = role
                     && !now.roles().await?.iter().any(|known| known.name() == asked)
                 {

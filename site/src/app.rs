@@ -6,6 +6,7 @@ use crate::admin::Accounts;
 use crate::files::{self, Covers, Files, Scans};
 use crate::models::Account;
 use crate::notes::Notes;
+use crate::tasks::Tasks;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -38,6 +39,7 @@ pub fn configure() -> ApplicationBuilder {
                     otwdesign_admin::capability::ACCESS_ADMIN,
                 );
             });
+            app.admin().resource(Tasks).icon("posts").order(83);
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })

@@ -1,6 +1,6 @@
 //! The admin's settings.
 
-use laravel::config::Section;
+use laravel::config::{Env, Section};
 
 /// The admin's settings, which an application overrides with environment variables or with
 /// `config.section_mut::<AdminConfig>()` in `with_config`.
@@ -33,8 +33,8 @@ pub struct AdminConfig {
     #[env("ADMIN_LOGIN")]
     pub login: Option<String>,
     /// Lets the admin run on cookie sessions. A cookie session lives in the browser alone, so
-    /// signing out can't end a copy of it. The admin refuses to start on them unless this is
-    /// set.
+    /// signing out can't end a copy of it, and a copy carries what is left of the password
+    /// confirmation too. The admin answers nothing on them unless this is set.
     #[env("ADMIN_COOKIE_SESSIONS", default = false)]
     pub cookie_sessions: bool,
     /// Whether the Users and Roles screens, and any screen that asks for it, take changes only
@@ -57,9 +57,12 @@ pub struct AdminConfig {
     pub uploads_at_once: String,
 }
 
-/// First segments the framework serves itself. An admin under one of them would be hidden
-/// behind it, or hide it.
-const RESERVED: [&str; 1] = ["vendor"];
+/// First segments the framework serves itself, as its 0.4 does: packages' files under `vendor`,
+/// the admin's own among them; its workflows, its page reload and its Inertia tools under the
+/// three that begin with `_`; the address browsers ask for a private channel; and the public
+/// disk's files under `storage`, where the framework puts them unless told otherwise. An admin
+/// under one of them would be hidden behind it, or hide it.
+pub(crate) const RESERVED: [&str; 6] = ["vendor", "_workflow", "_laravel", "_inertia", "broadcasting", "storage"];
 
 fn plain(part: &str) -> bool {
     !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -81,6 +84,110 @@ fn file_here(path: &str) -> bool {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             })
         })
+}
+
+/// The admin's switches: the variable, its default, and the side it is read as when the
+/// variable is set to nothing, which is the side that asks more of people.
+const SWITCHES: [(&str, bool, bool); 3] = [
+    ("ADMIN_COOKIE_SESSIONS", false, false),
+    ("ADMIN_CONFIRM_PASSWORD", true, true),
+    ("ADMIN_UNFILTERED_HTML", true, false),
+];
+
+/// The switches that were read as their closed side for want of a value, by their variables:
+/// what the admin's provider keeps from the moment the settings are read until the application
+/// starts and can say so.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SetToNothing {
+    variables: Vec<&'static str>,
+    /// Whether the framework said which variables are set. When it didn't, the ones here may
+    /// not have been set at all.
+    told: bool,
+}
+
+/// Whether the environment the framework read names `variable`, whatever it is set to.
+///
+/// The framework says which names it holds in one way only, its debug text, which lists the
+/// names and never a value. [`says_names`] checks that it still does.
+fn names(env: &Env, variable: &str) -> bool {
+    format!("{env:?}").contains(&format!("{variable:?}"))
+}
+
+/// Whether the framework's environment still lists the names it holds: asked with a name made
+/// here, set and not set.
+fn says_names() -> bool {
+    const MADE_UP: &str = "ADMIN_SWITCH_PROBE";
+
+    names(&Env::from_iter([(MADE_UP, "")]), MADE_UP) && !names(&Env::default(), MADE_UP)
+}
+
+impl AdminConfig {
+    /// Reads again the switches the environment sets to nothing, and returns which they were.
+    ///
+    /// The framework takes a variable set to an empty value, or to a word it reads as none
+    /// (`null` is one), for a variable that isn't set, and gives the setting its default. For a
+    /// switch whose default is the open side that is the wrong way round: whoever writes
+    /// `ADMIN_UNFILTERED_HTML=` or `=null` means to close it, and other tools read those as no.
+    /// So a switch that is named and has no value is read as its closed side.
+    ///
+    /// Which values are none is the framework's to say and is asked of it, not listed here.
+    pub(crate) fn close_what_is_set_to_nothing(&mut self, env: &Env) -> SetToNothing {
+        self.close_without_a_value(env, says_names())
+    }
+
+    /// `told` is whether the framework says which variables are set. Should it stop, a switch
+    /// without a value can't be told from one that isn't set, and each is read as its closed
+    /// side: `true` and `false`, written out, go on meaning what they say.
+    fn close_without_a_value(&mut self, env: &Env, told: bool) -> SetToNothing {
+        let mut variables = Vec::new();
+        for (variable, default, closed) in SWITCHES {
+            if env.get::<bool>(variable).is_some() || (told && !names(env, variable)) {
+                continue;
+            }
+            *self.switch(variable) = closed;
+            // Not told which are set, only a switch this changed is worth a line at every start.
+            if told || default != closed {
+                variables.push(variable);
+            }
+        }
+
+        SetToNothing { variables, told }
+    }
+
+    fn switch(&mut self, variable: &str) -> &mut bool {
+        match variable {
+            "ADMIN_COOKIE_SESSIONS" => &mut self.cookie_sessions,
+            "ADMIN_CONFIRM_PASSWORD" => &mut self.confirm_password,
+            _ => &mut self.unfiltered_html,
+        }
+    }
+
+    /// What the start says of each switch in `nothing` that is still on its closed side: one
+    /// the application then set in its own code is the application's word, and isn't spoken of.
+    pub(crate) fn said_of(&self, nothing: &SetToNothing) -> Vec<String> {
+        let mut settings = self.clone();
+
+        nothing
+            .variables
+            .iter()
+            .filter_map(|variable| {
+                let closed = SWITCHES.iter().find(|(name, ..)| name == variable)?.2;
+                (*settings.switch(variable) == closed).then(|| {
+                    if nothing.told {
+                        format!(
+                            "{variable} is set to nothing, which is read as `{closed}`. Write `true` or `false`, or \
+                             take the line out to have the default."
+                        )
+                    } else {
+                        format!(
+                            "{variable} has no value, and this version of the framework doesn't say whether it is \
+                             set to nothing or not set at all, so it is read as `{closed}`. Write `true` or `false`."
+                        )
+                    }
+                })
+            })
+            .collect()
+    }
 }
 
 impl AdminConfig {
@@ -244,6 +351,68 @@ mod tests {
     }
 
     #[test]
+    fn the_framework_says_which_variables_are_set() {
+        // What `close_what_is_set_to_nothing` rests on, held against the framework the crate is
+        // built with: a variable is named whatever its value, and no other variable is taken for it.
+        assert!(says_names());
+        for value in ["", "null", "true", "anything"] {
+            assert!(names(
+                &Env::from_iter([("ADMIN_UNFILTERED_HTML", value)]),
+                "ADMIN_UNFILTERED_HTML"
+            ));
+        }
+        for other in [
+            "ADMIN_UNFILTERED_HTML_TOO",
+            "XADMIN_UNFILTERED_HTML",
+            "admin_unfiltered_html",
+        ] {
+            assert!(
+                !names(&Env::from_iter([(other, "")]), "ADMIN_UNFILTERED_HTML"),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_without_a_value_is_closed_when_the_framework_no_longer_says_which_are_set() {
+        // Nothing is set: not told, that can't be told from set to nothing.
+        let mut named = settings("admin", None);
+        let nothing = named.close_without_a_value(&Env::default(), false);
+        assert!(!named.unfiltered_html && named.confirm_password && !named.cookie_sessions);
+        // Only the switch this changed is spoken of.
+        let said = named.said_of(&nothing);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("ADMIN_UNFILTERED_HTML") && said[0].contains("`false`"),
+            "{}",
+            said[0]
+        );
+        // Written out, each switch still means what it says.
+        let mut named = settings("admin", None);
+        let written = Env::from_iter([
+            ("ADMIN_UNFILTERED_HTML", "true"),
+            ("ADMIN_CONFIRM_PASSWORD", "false"),
+            ("ADMIN_COOKIE_SESSIONS", "true"),
+        ]);
+        named.unfiltered_html = true;
+        named.confirm_password = false;
+        named.cookie_sessions = true;
+        let nothing = named.close_without_a_value(&written, false);
+        assert!(named.unfiltered_html && !named.confirm_password && named.cookie_sessions);
+        assert!(named.said_of(&nothing).is_empty());
+        // Told, a switch that isn't set keeps its default and one set to nothing is closed.
+        let mut named = settings("admin", None);
+        assert!(
+            named
+                .said_of(&named.clone().close_without_a_value(&Env::default(), true))
+                .is_empty()
+        );
+        let nothing = named.close_without_a_value(&Env::from_iter([("ADMIN_UNFILTERED_HTML", "null")]), true);
+        assert!(!named.unfiltered_html);
+        assert_eq!(named.said_of(&nothing).len(), 1);
+    }
+
+    #[test]
     fn a_picture_is_a_file_on_this_site() {
         for here in [
             "/logo.svg",
@@ -367,6 +536,26 @@ mod tests {
         assert!(!settings("vendor/admin", None).has_plain_path());
         assert!(settings("my/vendor", None).has_plain_path());
         assert!(settings("vendors", None).has_plain_path());
+        // Spelled out here, and not read from the list: a name that falls out of the list fails.
+        let reserved = ["vendor", "_workflow", "_laravel", "_inertia", "broadcasting", "storage"];
+        assert_eq!(RESERVED, reserved);
+        for reserved in reserved {
+            assert!(!settings(reserved, None).has_plain_path(), "{reserved}");
+            assert!(
+                !settings(&format!("{reserved}/admin"), None).has_plain_path(),
+                "{reserved}/admin"
+            );
+            // Deeper down, or as part of a longer name, it is nobody's but the application's.
+            assert!(
+                settings(&format!("site/{reserved}"), None).has_plain_path(),
+                "site/{reserved}"
+            );
+            assert!(settings(&format!("{reserved}s"), None).has_plain_path(), "{reserved}s");
+        }
+        // The names are compared as they are written: these are other names.
+        for other in ["Vendor", "_admin", "workflow", "laravel", "broadcast"] {
+            assert!(settings(other, None).has_plain_path(), "{other}");
+        }
     }
 
     #[test]

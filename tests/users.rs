@@ -452,6 +452,7 @@ async fn a_user_that_does_not_exist_cannot_be_edited(app: Application) -> larave
         format!("+{real}"),
         format!("0{real}"),
         format!("{real}.0"),
+        format!("0x{real}"),
         format!("{real}%0a"),
     ];
 
@@ -481,6 +482,62 @@ async fn a_user_that_does_not_exist_cannot_be_edited(app: Application) -> larave
         .with_cookies_from(&session)
         .await
         .assert_ok();
+
+    Ok(())
+}
+
+/// A bulk action names its users by their keys' own spellings too. The users below are other
+/// people's, so nothing but the reading of the key stands between each spelling and the delete:
+/// the rule about one's own account plays no part.
+///
+/// White space is another matter, and is no spelling of a key at all: the framework takes it
+/// off the ends of every value of a request before the admin reads one, so ` 7` arrives as `7`.
+/// The last lines hold that as it is.
+#[laravel::test(app = create)]
+async fn only_a_keys_own_spelling_names_a_user_in_a_bulk_action(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let (eve, bob) = (by_name("Eve").await?.id, by_name("Bob").await?.id);
+    let before = Account::query().count().await?;
+
+    for spelled in [
+        format!("0{eve}"),
+        format!("+{eve}"),
+        format!("{eve}.0"),
+        format!("0x{eve}"),
+        format!("{eve}e0"),
+        format!("\u{ff10}{eve}"),
+    ] {
+        let form = app
+            .post("/admin/users/bulk")
+            .with_cookies_from(&session)
+            .form([("action", "delete"), ("ids[]", spelled.as_str())])
+            .await;
+        form.assert_redirect_to("/admin/users");
+        let json = app
+            .post("/admin/users/bulk")
+            .with_cookies_from(&session)
+            .json(json!({"action": "delete", "ids": [spelled]}))
+            .await;
+        json.assert_redirect_to("/admin/users");
+        assert_eq!(Account::query().count().await?, before, "{spelled}");
+    }
+
+    // The control, and what is true of white space: the key's own spelling deletes, with or
+    // without spaces round it.
+    for (spelled, gone) in [(format!(" {eve}\t"), eve), (bob.to_string(), bob)] {
+        app.post("/admin/users/bulk")
+            .with_cookies_from(&session)
+            .json(json!({"action": "delete", "ids": [spelled]}))
+            .await
+            .assert_redirect_to("/admin/users");
+        assert_eq!(
+            Account::query().filter(Account::id.eq(gone)).count().await?,
+            0,
+            "{spelled:?}"
+        );
+    }
+    assert_eq!(Account::query().count().await?, before - 2);
 
     Ok(())
 }
@@ -763,6 +820,74 @@ async fn a_new_user_holds_the_role_chosen_and_nothing_left_under_their_key(app: 
             "{name} holds the role chosen and nothing else, in any guard"
         );
     }
+
+    Ok(())
+}
+
+/// Roles are Spatie's, and an application may give a user more than one: the form shows the
+/// first. A save that leaves the role as the form showed it changes no role; a save that chooses
+/// another leaves the user with that one.
+#[laravel::test(app = create)]
+async fn a_save_that_leaves_the_role_alone_takes_no_role_away(app: Application) -> laravel::Result<()> {
+    people().await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let eve = by_name("Eve").await?;
+    eve.assign_role(EDITOR).await?;
+    eve.assign_role(SUBSCRIBER).await?;
+    let mut held = eve.get_role_names().await?;
+    held.sort();
+    assert_eq!(held, [EDITOR, SUBSCRIBER]);
+
+    let path = format!("/admin/users/{}/edit", eve.id);
+    let page = visit(&app, &session, &path).await;
+    let shown = page["props"]["values"]["role"].as_str().expect("a role").to_owned();
+    assert!([EDITOR, SUBSCRIBER].contains(&shown.as_str()), "{shown}");
+    // The box shows one role: the form says the other, and what a save does with it.
+    let other_label = if shown == EDITOR { "Subscriber" } else { "Editor" };
+    let role = |page: &serde_json::Value| {
+        page["props"]["fields"]
+            .as_array()
+            .and_then(|fields| fields.iter().find(|field| field["key"] == "role"))
+            .cloned()
+            .expect("the role field")
+    };
+    assert_eq!(
+        role(&page)["help"],
+        format!(
+            "This user also holds: {other_label}. Left as it is, a save changes none of their roles. Another role \
+             chosen here is the one role the user is left with."
+        )
+    );
+    // A user with one role is told nothing more than before.
+    let bob = by_name("Bob").await?;
+    let bobs = visit(&app, &session, &format!("/admin/users/{}/edit", bob.id)).await;
+    assert!(role(&bobs)["help"].is_null(), "{}", role(&bobs));
+    app.put(&path)
+        .with_cookies_from(&session)
+        .form(with(
+            user_form("Eve Again", "eve@example.test", ""),
+            "values[role]",
+            &shown,
+        ))
+        .await
+        .assert_redirect_to(&path);
+    let eve = by_name("Eve Again").await?;
+    let mut held = eve.get_role_names().await?;
+    held.sort();
+    assert_eq!(held, [EDITOR, SUBSCRIBER], "nothing was asked of the role");
+
+    // Another role chosen is the one role the user is left with.
+    let other = if shown == EDITOR { SUBSCRIBER } else { EDITOR };
+    app.put(&path)
+        .with_cookies_from(&session)
+        .form(with(
+            user_form("Eve Again", "eve@example.test", ""),
+            "values[role]",
+            other,
+        ))
+        .await
+        .assert_redirect_to(&path);
+    assert_eq!(eve.get_role_names().await?, [other]);
 
     Ok(())
 }

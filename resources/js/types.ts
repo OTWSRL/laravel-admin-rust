@@ -76,8 +76,8 @@ export interface Library {
 export interface FormField {
     key: string;
     label: string;
-    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'checkbox' | 'datetime' | 'richtext' | 'attachment';
-    /** A select's choices, as value and label. */
+    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'lookup' | 'checkbox' | 'datetime' | 'richtext' | 'attachment';
+    /** A select's choices, as value and label. A lookup's are one page of many: its search box asks for another. */
     options?: [string, string][];
     required: boolean;
     max: number;

@@ -3,72 +3,14 @@
 
 mod common;
 
-use std::fmt::{Debug, Write};
 use std::future::{Future, IntoFuture, poll_fn};
 use std::pin::pin;
-use std::sync::{Mutex, Once};
 use std::task::Poll;
 
 use common::*;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::capability::{ADMINISTRATOR, EDITOR};
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
-
-/// Every line the admin logged, as `field=value` pairs.
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Keeps the admin's log lines, for the whole test binary: a change is recorded by a task of its
-/// own, on whichever thread runs it.
-struct Kept;
-
-struct Line<'a>(&'a mut String);
-
-impl Visit for Line<'_> {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        let _ = write!(self.0, "{}={value:?} ", field.name());
-    }
-}
-
-impl Subscriber for Kept {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target().starts_with("otwdesign_admin")
-    }
-
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-
-    fn record(&self, _: &Id, _: &Record<'_>) {}
-
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let mut line = String::new();
-        event.record(&mut Line(&mut line));
-        LINES.lock().unwrap().push(line);
-    }
-
-    fn enter(&self, _: &Id) {}
-
-    fn exit(&self, _: &Id) {}
-}
-
-fn keep_the_log() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
-}
-
-/// The lines logged since the last call that say `what`.
-fn logged(what: &str) -> Vec<String> {
-    let mut lines = LINES.lock().unwrap();
-    let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
-    lines.clear();
-
-    said
-}
 
 fn typed(password: &str) -> String {
     serde_json::to_string(password).unwrap()
@@ -109,48 +51,110 @@ async fn cut_after<F: Future>(waits: usize, request: F) -> Option<F::Output> {
     .await
 }
 
-/// Gives a change that is on its way the time to end, and says whether its line was logged.
+/// Sends a request and leaves at the moment its change is on its way: the first time the request
+/// has to wait while the admin says a change is being made. That is the cut that matters, the
+/// one a client could use to change something and leave no line. The admin says when a change
+/// is on its way, so nothing here guesses after how many waits that is: on a busy machine it is
+/// not the same twice. `None` when it was cut.
+async fn cut_on_its_way<F: Future>(admin: &otwdesign_admin::Admin, request: F) -> Option<F::Output> {
+    let mut request = pin!(request);
+
+    poll_fn(|context| {
+        if let Poll::Ready(answer) = request.as_mut().poll(context) {
+            return Poll::Ready(Some(answer));
+        }
+        if admin.changes_on_their_way() > 0 {
+            return Poll::Ready(None);
+        }
+
+        Poll::Pending
+    })
+    .await
+}
+
+/// Waits for a change that is on its way to end, and says whether it was made and how often its
+/// line was logged. A change that a cut request began goes on as a task of its own, its line
+/// with it; the admin says how many such changes are on their way, so nothing here guesses how
+/// long one takes on a busy machine.
 async fn line_after(what: &str, changed: impl AsyncFn() -> laravel::Result<bool>) -> laravel::Result<(bool, usize)> {
-    let mut lines = 0;
-    for _ in 0..60 {
+    let admin = laravel::resolve::<otwdesign_admin::Admin>().await?;
+    for _ in 0..12_000 {
         laravel::task::sleep(5.milliseconds()).await;
-        lines += logged(what).len();
-        if lines > 0 {
+        if admin.changes_on_their_way() == 0 {
             break;
         }
     }
+    assert_eq!(
+        admin.changes_on_their_way(),
+        0,
+        "a change was still on its way after a minute"
+    );
 
-    Ok((changed().await?, lines))
+    Ok((changed().await?, logged(what).len()))
 }
 
 /// A client that leaves: the save is cut after one wait, after two, and so on until one is let
-/// through. Wherever it was cut, the change was made and logged, or not made at all. Returns how
-/// many saves were made and how many were cut.
+/// through. Wherever it was cut, the change was made and logged, or not made at all. Then two
+/// more are cut at the moment their change is on its way: each of those is made and logged all
+/// the same. Returns how many saves were made and how many were cut.
+///
+/// Each save has a name of its own, the tag and a number below [`SPARE`].
 async fn cut_everywhere(
     what: &str,
     tag: &str,
     send: impl Fn(String) -> laravel::testing::TestRequest,
     holds: impl AsyncFn(String) -> laravel::Result<bool>,
 ) -> laravel::Result<(usize, usize)> {
+    let admin = laravel::resolve::<otwdesign_admin::Admin>().await?;
     let (mut made, mut left) = (0, 0);
-    for waits in 0..400 {
-        // A name no other save here gives, so that it says this save was made.
-        let name = format!("{tag}-{waits}");
-        let answered = cut_after(waits, send(name.clone()).into_future()).await.is_some();
+    let mut number = 0;
+    // What became of a save that was cut or answered: made and logged, or neither.
+    let after = async |how: &str, name: String, answered: bool| -> laravel::Result<bool> {
         let (changed, lines) = line_after(what, async || holds(name.clone()).await).await?;
         assert_eq!(
             usize::from(changed),
             lines,
-            "cut after {waits} waits: changed {changed}, logged {lines} times ({what})"
+            "{how}: changed {changed}, logged {lines} times ({what})"
         );
+        if answered {
+            assert!(changed, "a save that was answered was made");
+        }
+
+        Ok(changed)
+    };
+    let mut was_answered = false;
+    for waits in 0..SPARE - 10 {
+        // A name no other save here gives, so that it says this save was made.
+        let name = format!("{tag}-{number}");
+        number += 1;
+        let answered = cut_after(waits, send(name.clone()).into_future()).await.is_some();
+        let changed = after(&format!("cut after {waits} waits"), name, answered).await?;
         made += usize::from(changed);
         left += usize::from(!answered);
         if answered {
-            assert!(changed, "a save that was answered was made");
-            return Ok((made, left));
+            was_answered = true;
+            break;
         }
     }
-    panic!("the save was never answered ({what})");
+    assert!(was_answered, "the save was never answered ({what})");
+    for _ in 0..2 {
+        let name = format!("{tag}-{number}");
+        number += 1;
+        let answered = cut_on_its_way(&admin, send(name.clone()).into_future()).await.is_some();
+        assert!(
+            !answered,
+            "the save was answered before it ever waited for its change ({what})"
+        );
+        let changed = after("cut while its change was on its way", name, false).await?;
+        assert!(
+            changed,
+            "a change that was on its way when its client left was made ({what})"
+        );
+        made += 1;
+        left += 1;
+    }
+
+    Ok((made, left))
 }
 
 /// How many users and roles are made to be deleted, one for each cut of a deletion.
@@ -399,7 +403,7 @@ async fn every_change_leaves_its_line_and_a_client_that_leaves_cannot_take_it_aw
         ("role deleted", role_deleted),
     ] {
         assert!(left > 2, "{what}: {left} saves were cut");
-        assert!(made > 1, "{what}: {made} saves were made, one of them the answered one");
+        assert!(made > 2, "{what}: {made} saves were made, one of them the answered one");
     }
 
     Ok(())

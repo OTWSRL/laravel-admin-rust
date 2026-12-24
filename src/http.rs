@@ -2,7 +2,9 @@
 
 use std::marker::PhantomData;
 use std::net::IpAddr;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::auth::Auth;
 use laravel::auth::events::{AttemptingLogin, LoginFailed, LoginThrottled};
@@ -10,15 +12,17 @@ use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
 use laravel::http::header::{self, HeaderValue};
-use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::middleware::{LimitBody, LimitUploads, PreventRequestForgery};
 use laravel::http::{Middleware, MiddlewareGroup, Next};
 use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::StartSession;
-use laravel::time::ExactDuration;
+use laravel::time::{ExactDuration, ToSpan};
 use laravel::validation::{InvalidInput, ValidRequest};
 use laravel::view::Html;
+
+use tokio::sync::watch;
 
 use crate::access::{Access, LoadAccess};
 use crate::capability::ACCESS_ADMIN;
@@ -85,7 +89,7 @@ fn look(settings: &AdminConfig) -> String {
     head
 }
 
-/// The middleware every admin route runs: the `web` group's own, then the admin's Inertia.
+/// The middleware an admin route runs: the `web` group's own, then the admin's Inertia.
 ///
 /// The admin's routes sit outside the `web` group. An application that runs its own Inertia
 /// middleware there would otherwise judge the admin's visits by its own asset version and answer
@@ -94,28 +98,550 @@ fn look(settings: &AdminConfig) -> String {
 /// `extra` is the application's own middleware for the admin, from
 /// [`AdminServiceProvider::middleware`](crate::AdminServiceProvider::middleware). It runs once
 /// the session is there and before the admin reads who is signed in, so it can refuse a request
-/// or send it elsewhere: a second factor, an address list, a check for suspended accounts.
-pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup) -> MiddlewareGroup {
-    let mut stack = MiddlewareGroup::new()
+/// or send it elsewhere: a second factor, an address list, a check for suspended accounts. The
+/// route that signs out is given a stack with none of it.
+///
+/// `door` stands in front of everything but the headers: see [`Door`].
+pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door) -> MiddlewareGroup {
+    let stack = MiddlewareGroup::new()
         .with(Headers)
+        .with(door.clone())
+        .with(OneSpelling)
         // In front of the session: a form with files sent where none is taken is refused from
         // its headers, and nothing is stored for whoever sent it. A route that takes files
         // takes this one off itself.
-        .with(crate::form::NoFormsWithFiles)
+        .with(crate::form::NoFormsWithFiles);
+    let mut stack = stack
         .with(EncryptCookies::default())
         .with(StartSession)
-        // In front of the check below, which would read a whole form with files in it to look
-        // for its token. It is asked at the routes that take files; nothing else gets this far
-        // with such a form.
+        // In front of the two below. The forgery check would read a whole form with files in it
+        // to look for its token. It is asked at the routes that take files; nothing else gets
+        // this far with such a form.
         .with(crate::form::FormsWithFilesProveOrigin)
+        // In front of the forgery check, which reads a request's body to look for a token in it.
+        .with(LongBodies::<U>(PhantomData))
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
 
     stack
         // Read once, here, so the pages' shared values and every check below see one answer.
         .with(LoadAccess::<U>::new())
+        .with(Refusals)
         .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
         .with(History)
+}
+
+/// The first thing a request to the admin meets after the headers. No cookie is read, no session
+/// is started and nobody is signed in or looked up before it.
+///
+/// It answers `503` at every address the admin serves where the application is set up with
+/// something the admin can't be served on: sessions that signing out can't end, or a cache store
+/// that keeps no count, so that any number of wrong passwords would be looked at. A request says
+/// nothing of that: the answer is made here and is no error for the framework to report, so
+/// nobody fills the log by asking.
+///
+/// What the settings say is read when the application starts ([`Door::new`]'s `off`). What the
+/// cache store does with what it is given the settings can't say: they name a kind of store, and
+/// the framework lets an application put a driver of its own under any name, the built-in ones
+/// included. So the store itself is asked, by the first request, and of what it answered one
+/// thing is kept: that it keeps. See [`Door::handle`](Middleware::handle).
+///
+/// It is also where a process that serves says, once, what an operator should know about the
+/// setup the admin runs on. The framework boots every provider for every console command and
+/// has no place only a server passes, so lines written at the start are written by `migrate`
+/// and by a scheduler's every run: said that often, they are read by nobody.
+#[derive(Clone)]
+pub(crate) struct Door(Arc<Behind>);
+
+struct Behind {
+    /// Whether the settings alone switch the admin off.
+    off: bool,
+    /// What the first request under the admin's path says in the log.
+    lines: Vec<Said>,
+    said: Once,
+    /// Whether the cache store has answered that it keeps what it is given. It is the one
+    /// answer that is remembered: "it kept nothing" and "no answer" are true of the moment
+    /// they were seen in, and the next request asks again.
+    kept: AtomicBool,
+    /// The asking that is on its way, or the last one there was. There is one at a time.
+    asking: Mutex<Option<Asking>>,
+    /// When the log was last told each thing that makes the admin answer `503`, in seconds
+    /// since 1970: one clock for each [`Seen`], so that a line that is written often doesn't keep
+    /// one that says more from being written at all.
+    told: [AtomicU64; 4],
+    /// The stores behind a list of stores tried in turn, by name: each of them may come to
+    /// hold the counts, so each is asked.
+    leaves: Vec<String>,
+    /// The ones among them that couldn't be asked yet.
+    waiting: Mutex<Vec<String>>,
+    some_wait: AtomicBool,
+    /// When a store that is waited for is asked again, in seconds since 1970.
+    look_again: AtomicU64,
+}
+
+/// A line for the log, at the level it is written at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Said {
+    Warn(String),
+    Info(String),
+}
+
+/// One asking of the cache store, which runs by itself: no request carries it, so none that
+/// gives up or is hung up on leaves an operation of the store half done. It has an end of its
+/// own ([`ASKING_ENDS`]): a store that never answers holds it for that long and no longer.
+#[derive(Clone)]
+struct Asking {
+    began: Instant,
+    /// Whether the admin can be served, once that is known.
+    answer: watch::Receiver<Option<bool>>,
+}
+
+impl Asking {
+    /// Whether it is still on its way: no answer yet, and the task that gives one is there.
+    fn goes_on(&self) -> bool {
+        self.answer.borrow().is_none() && self.answer.has_changed().is_ok()
+    }
+}
+
+/// Which stores an asking asks.
+#[derive(Clone, Copy)]
+enum Ask {
+    /// The default store, and every store behind it when it is a list.
+    All,
+    /// The stores of a list that couldn't be asked before.
+    TheWaiting,
+}
+
+/// What was seen that makes the admin answer `503` for now. Each is a line of its own in the
+/// log, once a minute.
+#[derive(Clone, Copy)]
+enum Seen {
+    /// A store was given a value and didn't have it when it was read.
+    Lost,
+    /// A store answered with an error.
+    CannotAsk,
+    /// A request waited its [`ANSWER_WAIT`] and the asking had no answer yet.
+    NoAnswerYet,
+    /// An asking had no answer when its [`ASKING_ENDS`] was over, and was given up.
+    GivenUp,
+}
+
+/// What a store did with the value it was given to keep.
+enum Store {
+    Keeps,
+    /// The value was not there when it was read, this long after the asking began.
+    Lost(Duration),
+}
+
+/// How long a store that couldn't be asked is left alone, in seconds. It is the time the
+/// framework's own list of stores leaves a store that failed.
+const LOOK_AGAIN: u64 = 10;
+
+/// How long a request waits for the store's answer, counted from when the asking began. It is
+/// far more than a store that works takes, and the wait the admin gives a save of someone's
+/// own profile.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// How long one asking lives. A store operation that has no answer by then never has one as
+/// far as the admin can tell (a connection that was lost without being closed gives none), so
+/// the asking is given up with what it held, and the next request begins another, on whatever
+/// connection the store gives it then. It is six times what a request waits, so no request
+/// waits for an asking that is about to be given up, and a write that waits behind a lock on
+/// the cache's table for less than this is still that asking's own.
+const ASKING_ENDS: Duration = Duration::from_secs(30);
+
+/// How long the store is asked to keep the value it is asked with, in minutes. The value is
+/// read back at once and then taken away, so it has to outlive only the asking that wrote it
+/// ([`ASKING_ENDS`]), with room. It is also how long the one thing an asking can leave behind
+/// stays: the value of an asking that was given up while its write waited at the server, or
+/// whose store answered the taking away with an error.
+const KEPT_FOR: i64 = 5;
+
+/// How often the log is told why the admin answers `503` for now, in seconds.
+const TOLD_EVERY: u64 = 60;
+
+/// What a browser is shown while the admin is switched off.
+const SWITCHED_OFF: &str = "The admin is switched off on this site. The application's log says why.";
+
+/// What a browser is shown while the cache store keeps nothing or gives no answer: it may be
+/// served a moment later.
+const NOT_NOW: &str = "The admin can't be served right now. The application's log says why.";
+
+fn switched_off() -> Response {
+    unavailable(SWITCHED_OFF)
+}
+
+fn unavailable(said: &'static str) -> Response {
+    said.into_response()
+        .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// The time in seconds, by the application's own clock.
+fn now() -> u64 {
+    u64::try_from(laravel::now().timestamp().as_second()).unwrap_or(0)
+}
+
+/// The key this process asks every store under, and nothing else counts or keeps under. Every
+/// count the admin keeps for a person begins with another word before its first colon
+/// (`admin-login:`, `admin-refused:`), so nothing a person types makes one of theirs this one.
+///
+/// It is one key for the life of the process, and each asking writes over it: whatever an
+/// asking leaves behind (see [`KEPT_FOR`]) is one value under one key for a process, however
+/// often the store is asked. Another copy of the application has another key, by the moment it
+/// first asked, so two copies don't read each other's value.
+fn own_key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+
+    KEY.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+
+        format!("admin-asks-its-store:{}:{nanos}", std::process::id())
+    })
+}
+
+/// The value one asking gives the store to keep: no other asking's, so a value an earlier one
+/// left under the key is not taken for this one's.
+fn own_value() -> String {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+
+    format!("{}:{}", own_key(), ASKED.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Asks the cache store `name` whether it keeps what it is given: a value of the admin's own,
+/// written under a key of the admin's own, read back, compared and taken away again. It is the
+/// one way a store is asked, the default one and each store behind a list.
+///
+/// Nothing in it reads a clock. The store is told to keep the value for [`KEPT_FOR`], so a
+/// store that takes its time over the write, because something else holds a lock on its
+/// table, still has it when it is read.
+async fn keeps(name: &str) -> laravel::Result<Store> {
+    let began = Instant::now();
+    let store = laravel::cache::store(name)?;
+    let (key, value) = (own_key(), own_value());
+    store.put(key, &value, KEPT_FOR.minutes()).await?;
+    let back = store.get::<String>(key).await;
+    let gone = store.forget(key).await;
+    let back = back?;
+    gone?;
+
+    Ok(if back.as_deref() == Some(value.as_str()) {
+        Store::Keeps
+    } else {
+        Store::Lost(began.elapsed())
+    })
+}
+
+impl Door {
+    /// `off` is what the settings say: whether the admin can't be served on them. `leaves` are
+    /// the stores behind the default cache store when that is a list of stores tried in turn.
+    /// `lines` are said by the first request.
+    pub(crate) fn new(off: bool, leaves: Vec<String>, lines: Vec<Said>) -> Self {
+        Self(Arc::new(Behind {
+            off,
+            lines,
+            said: Once::new(),
+            kept: AtomicBool::new(false),
+            asking: Mutex::default(),
+            told: std::array::from_fn(|_| AtomicU64::new(0)),
+            leaves,
+            waiting: Mutex::default(),
+            some_wait: AtomicBool::new(false),
+            look_again: AtomicU64::new(0),
+        }))
+    }
+
+    /// The asking that is on its way. When none is, one begins here, of `ask`.
+    ///
+    /// There is one at a time in a process, however many requests arrive: it holds one
+    /// connection of the store while the store answers, and the requests hold none. One that
+    /// has no answer after [`ASKING_ENDS`] is given up, so that a store operation that never
+    /// answers takes the admin away for that long and not for the life of the process.
+    fn asking(&self, ask: Ask) -> Asking {
+        let mut last = self.0.asking.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(asking) = last.as_ref().filter(|asking| asking.goes_on()) {
+            return asking.clone();
+        }
+        let (tell, answer) = watch::channel(None);
+        let asking = Asking {
+            began: Instant::now(),
+            answer,
+        };
+        *last = Some(asking.clone());
+        let behind = Arc::clone(&self.0);
+        // Not waited for by the server when it stops: a store that gives no answer would hold
+        // the stop.
+        drop(laravel::task::spawn(async move {
+            let asked = async {
+                match ask {
+                    Ask::All => behind.ask().await,
+                    Ask::TheWaiting => behind.ask_the_waiting().await,
+                }
+            };
+            // Given up, the asking is dropped here with the operation it waited for, and it
+            // has changed nothing it remembers: the next request begins another.
+            let kept = laravel::task::timeout(ASKING_ENDS, asked).await.unwrap_or_else(|_| {
+                behind.given_up();
+                false
+            });
+            // Nobody may be waiting any more.
+            let _ = tell.send(Some(kept));
+        }));
+
+        asking
+    }
+
+    /// Whether the store keeps, as the asking on its way finds: the request waits for that
+    /// answer until [`ANSWER_WAIT`] after the asking began, and no longer.
+    async fn kept(&self) -> bool {
+        let mut asking = self.asking(Ask::All);
+        let left = ANSWER_WAIT.saturating_sub(asking.began.elapsed());
+        let Ok(answer) = laravel::task::timeout(left, asking.answer.wait_for(Option::is_some)).await else {
+            self.0.no_answer(asking.began.elapsed());
+            return false;
+        };
+
+        // An asking that ended without an answer is one the next request begins again.
+        answer.is_ok_and(|kept| *kept == Some(true))
+    }
+}
+
+impl Behind {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the log is told now that `seen` makes the admin answer `503`: once in
+    /// [`TOLD_EVERY`] seconds in a process for each thing seen, however many ask.
+    fn tells(&self, seen: Seen) -> bool {
+        let told = &self.told[seen as usize];
+        let now = now().max(1);
+        let last = told.load(Ordering::SeqCst);
+
+        (last == 0 || now.abs_diff(last) >= TOLD_EVERY)
+            && told
+                .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
+    /// The store `name` was given a value and didn't have it when it was read.
+    fn lost(&self, name: &str, after: Duration) {
+        if self.tells(Seen::Lost) {
+            tracing::error!(
+                "The admin answers `503` for now. It counts the tries at a password in the application's cache \
+                 store, the one CACHE_STORE names, and gave the store `{name}` a value to keep for {KEPT_FOR} \
+                 minutes: read back {:.1} seconds later, it was not there. On a store that keeps nothing any \
+                 number of wrong passwords would be looked at. Set CACHE_STORE to a store that keeps what it is \
+                 given, such as `database`. The next request to the admin asks the store again.",
+                after.as_secs_f64()
+            );
+        }
+    }
+
+    /// The store `name` couldn't be asked. What it answered is not written: a driver's error
+    /// may quote the address it connects to.
+    fn cannot_ask(&self, name: &str) {
+        if self.tells(Seen::CannotAsk) {
+            tracing::error!(
+                "The admin answers `503` for now. It counts the tries at a password in the application's cache \
+                 store, the one CACHE_STORE names, and the store `{name}` answered with an error when it was \
+                 given a value to keep. The next request to the admin asks the store again."
+            );
+        }
+    }
+
+    /// The store has not answered in the time a request waits.
+    fn no_answer(&self, after: Duration) {
+        if self.tells(Seen::NoAnswerYet) {
+            tracing::error!(
+                "The admin answers `503` for now. It counts the tries at a password in the application's cache \
+                 store, the one CACHE_STORE names, gave that store a value to keep {:.0} seconds ago and has no \
+                 answer yet. It answers `503` until the store has answered, and is served from then on if the \
+                 store kept the value. A question that has no answer after {} seconds is given up, and the next \
+                 request to the admin asks the store again.",
+                after.as_secs_f64(),
+                ASKING_ENDS.as_secs()
+            );
+        }
+    }
+
+    /// An asking had no answer when its time was over.
+    fn given_up(&self) {
+        if self.tells(Seen::GivenUp) {
+            tracing::error!(
+                "The admin answers `503` for now. It counts the tries at a password in the application's cache \
+                 store, the one CACHE_STORE names, and that store gave no answer in {} seconds to a value it was \
+                 given to keep. The admin has given that question up. The next request to the admin asks the \
+                 store again.",
+                ASKING_ENDS.as_secs()
+            );
+        }
+    }
+
+    /// Asks the store, and every store behind it when it is a list. Whether the admin can be
+    /// served on them; what stands against it has been said.
+    async fn ask(&self) -> bool {
+        let default = laravel::cache::manager().default_store_name().to_owned();
+        match keeps(&default).await {
+            Ok(Store::Keeps) => {}
+            Ok(Store::Lost(after)) => {
+                self.lost(&default, after);
+                return false;
+            }
+            Err(_) => {
+                self.cannot_ask(&default);
+                return false;
+            }
+        }
+        let mut waiting = Vec::new();
+        for leaf in &self.leaves {
+            match keeps(leaf).await {
+                Ok(Store::Keeps) => {}
+                Ok(Store::Lost(after)) => {
+                    self.lost(leaf, after);
+                    return false;
+                }
+                // A store of the list that is down now is one the list passes over now. It is
+                // asked again before long, and until it answers nothing is held against it.
+                Err(_) => waiting.push(leaf.clone()),
+            }
+        }
+        self.look_again.store(now() + LOOK_AGAIN, Ordering::SeqCst);
+        self.some_wait.store(!waiting.is_empty(), Ordering::SeqCst);
+        *self.waiting() = waiting;
+        self.kept.store(true, Ordering::SeqCst);
+
+        true
+    }
+
+    /// Whether it is time to ask the stores of a list that couldn't be asked before: for one
+    /// request in [`LOOK_AGAIN`] seconds it is.
+    fn is_time(&self) -> bool {
+        let due = self.look_again.load(Ordering::SeqCst);
+        let now = now();
+
+        now >= due
+            && self
+                .look_again
+                .compare_exchange(due, now + LOOK_AGAIN, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
+    /// Asks the stores of a list that couldn't be asked before. One that keeps nothing takes
+    /// back what the admin remembered: the next request asks every store again.
+    async fn ask_the_waiting(&self) -> bool {
+        let waiting = self.waiting().clone();
+        for leaf in waiting {
+            match keeps(&leaf).await {
+                Ok(Store::Keeps) => self.waiting().retain(|name| *name != leaf),
+                Ok(Store::Lost(after)) => {
+                    self.lost(&leaf, after);
+                    self.kept.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                Err(_) => {}
+            }
+        }
+        if self.waiting().is_empty() {
+            self.some_wait.store(false, Ordering::SeqCst);
+        }
+
+        true
+    }
+}
+
+impl Middleware for Door {
+    /// Lets a request through when the admin can be served.
+    ///
+    /// The first request asks the cache store whether it keeps what it is given. A store that
+    /// does is remembered as one for the life of the process, and nothing is asked again:
+    /// asking on every request would be cache operations on every page. Nothing else is
+    /// remembered. A store that kept nothing, one that answered with an error and one that has
+    /// given no answer in five seconds each give the request a `503`, and the next request
+    /// asks again: so a store that was slow or locked while it was asked is served on from the
+    /// moment it keeps, with no new start, and the log says what was seen, each thing once a
+    /// minute.
+    ///
+    /// The asking runs by itself, one at a time, and requests wait for its answer: a hundred
+    /// that arrive together are three operations of the store, and a store that gives no
+    /// answer holds one operation and no request. An asking that has no answer after thirty
+    /// seconds is given up, and the next request begins another: an operation that never
+    /// answers, as on a connection that was lost without being closed, takes the admin away
+    /// for those thirty seconds and no longer.
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let door = &self.0;
+        if door.off {
+            return Ok(switched_off());
+        }
+        door.said.call_once(|| {
+            for line in &door.lines {
+                match line {
+                    Said::Warn(line) => tracing::warn!("{line}"),
+                    Said::Info(line) => tracing::info!("{line}"),
+                }
+            }
+        });
+        if !door.kept.load(Ordering::SeqCst) {
+            if !self.kept().await {
+                return Ok(unavailable(NOT_NOW));
+            }
+        } else if door.some_wait.load(Ordering::SeqCst) && door.is_time() {
+            // Beside this request, which waits for nothing: until such a store answers,
+            // nothing is held against it.
+            drop(self.asking(Ask::TheWaiting));
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// Serves each address of the admin under one spelling.
+///
+/// The framework's router takes an address with slashes after it for the address itself:
+/// `/admin/login/` is served as `/admin/login`. A rule someone puts in front of the site for
+/// one address, such as a proxy's limit on the sign-in form, is written for the address as it
+/// is named, and the other spelling would walk past it. So a path that ends in a slash is not
+/// served: a page that is asked for is sent to its one spelling, and anything else, a form
+/// among them, is answered `404` here, before a session is started or a password is looked at.
+///
+/// The path is compared as the framework hands it over, with its own ending taken off: nothing
+/// is decoded or read apart here. Every other spelling was run against the router (an empty
+/// segment, a dot segment, an encoded or a capital letter, `;x`): each is another address to
+/// it, and none is the sign-in form.
+pub(crate) struct OneSpelling;
+
+impl Middleware for OneSpelling {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let path = request.path();
+        let one = path.trim_end_matches('/');
+        if one == path {
+            return Ok(next.run(request).await);
+        }
+        let asked_for = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD
+        );
+        // The one spelling is what was asked for less its ending, so it is a path under the
+        // admin as this one was, and names no host.
+        if asked_for && inside(one, &settings()) {
+            let onward = match request.uri().query() {
+                Some(query) => format!("{one}?{query}"),
+                None => one.to_owned(),
+            };
+            return Ok(Redirect::to(onward).into_response());
+        }
+
+        Ok("Not Found"
+            .into_response()
+            .with_status(laravel::http::StatusCode::NOT_FOUND))
+    }
+}
+
+/// Whether `path` is the admin's root or lies under it.
+fn inside(path: &str, settings: &AdminConfig) -> bool {
+    path.strip_prefix(&settings.root())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Sets, on every answer from the admin, the headers that keep its pages out of caches, out of
@@ -164,6 +690,189 @@ impl Middleware for Headers {
             .and_then(|path| HeaderValue::from_str(if path.is_empty() { "/" } else { path }).ok());
         if let Some(onward) = onward {
             headers.insert(header::LOCATION, onward);
+        }
+
+        Ok(response)
+    }
+}
+
+/// Marks the answer one of the admin's two password forms gives when it has done what it was
+/// asked: signed someone in, or taken their password again. [`OnItsOwnPage`] lets that answer
+/// lead where the form sends it, and no other.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Made;
+
+/// `to` as the answer of a form that did what it was asked.
+pub(crate) fn made(to: String) -> Response {
+    let mut response = Redirect::to(to).into_response();
+    response.extensions_mut().insert(Made);
+
+    response
+}
+
+/// Answers the sign-in form, and the form that asks for the password again, on the page the
+/// form belongs to, whenever the form did not do what it was asked.
+///
+/// A form the framework refuses, and a password the admin does, are sent "back": to the page
+/// the request names as where it came from when that is on this site, else to the last page
+/// the session saw, else to the site's home page. For a form posted from its own page that is
+/// its own page. For one that names no page, or another one, it is somewhere else, inside the
+/// admin or outside it, with the refusal's words kept for whatever is shown there: a wrong
+/// password at the confirmation could land on the dashboard and say nothing. So every answer
+/// of these two forms but the one that says the form was taken ([`Made`]) leads to the form's
+/// own page, by its name, where the words are shown.
+pub(crate) struct OnItsOwnPage(pub(crate) &'static str);
+
+impl Middleware for OnItsOwnPage {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let mut response = next.run(request).await;
+        if response.status().is_redirection()
+            && response.extensions().get::<Made>().is_none()
+            && let Ok(page) = HeaderValue::from_str(&settings().url(self.0))
+        {
+            response.headers_mut().insert(header::LOCATION, page);
+        }
+
+        Ok(response)
+    }
+}
+
+/// The most the admin reads of a request to one of its own forms of a few fields: signing in and
+/// out, the password asked for again, and a person's own profile. A list's bulk action has a
+/// limit of its own, [`BULK_FORM`].
+///
+/// An application whose lists take long texts raises the framework's limit for the admin, with
+/// a `LimitBody` among the middleware it gives it. That limit is for the forms of those lists.
+/// These routes each carry this one, and the framework goes by the limit nearest the route: so
+/// the sign-in form, which anyone can post to, is held to this whatever the application raised.
+/// A longer body is refused by its length, before it is read.
+pub(crate) const SMALL_FORM: LimitBody = LimitBody::bytes(SMALL_FORM_BYTES);
+
+/// [`SMALL_FORM`] in bytes.
+const SMALL_FORM_BYTES: usize = 64 * 1024;
+
+/// The most the admin takes of a form with files in it, at every address under its path: what
+/// such a form's text needs, and too little for anyone to fill a temporary folder with.
+///
+/// The framework writes the files of such a form to the temporary folder while the form is
+/// read, which the forgery check does to look for its token, and takes 16 MB unless a route
+/// says otherwise. That is before the admin knows who is asking, so [`LongBodies`] alone would
+/// leave it to anyone who is signed in to the application. No form of the admin's has a file in
+/// it. A longer one is answered `413`: at once when the length it states is also over the
+/// limit on a body, and else once this much of it has been read. What was written of it goes
+/// when the request does.
+pub(crate) const FORM_WITH_FILES: LimitUploads = LimitUploads::bytes(SMALL_FORM_BYTES);
+
+/// The most the admin reads of a list's bulk action: room for every row of the fullest page,
+/// each named by the longest id there is, written as a form writes it at its longest (three
+/// characters to the byte, and its field's name before each), and a little for the action.
+pub(crate) const BULK_FORM: LimitBody =
+    LimitBody::bytes(crate::resource::MAX_PER_PAGE as usize * (crate::resource::MAX_ID * 3 + 16) + 1024);
+
+/// Refuses a change with a long body from anyone who isn't signed in, before any of it is read.
+///
+/// The forgery check reads the whole body of a change to look for a token in it, up to the
+/// route's limit, and it runs before the admin knows who is asking: it has to, since it guards
+/// the sign-in form too. At the framework's own limit that is what any page of the application
+/// costs. But an application whose lists take long texts raises that limit for the admin, and
+/// then megabytes from anyone at all, sent to any address under the admin's path, would be
+/// read into memory before they were refused. Nobody who isn't signed in has a long form to
+/// send here, so a body over [`SMALL_FORM`], or one that doesn't say its length, is taken only
+/// from someone who is.
+///
+/// It costs a request with a long body nothing more: the framework keeps who is signed in for
+/// the rest of the request, so the admin's own look, further on, is answered from this one. A
+/// guest costs no query. Every other request passes without a look.
+pub(crate) struct LongBodies<U>(PhantomData<fn() -> U>);
+
+impl<U: AdminUser> Middleware for LongBodies<U> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let reads = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
+        );
+        // Short only when it says so, in a length that reads as one number and nothing beside it.
+        let short = request.header("transfer-encoding").is_none()
+            && request
+                .header("content-length")
+                .and_then(|length| length.parse::<usize>().ok())
+                .is_some_and(|length| length <= SMALL_FORM_BYTES);
+        // A form with files gets here only at an address made for them and once a header proved
+        // where it comes from ([`FormsWithFilesProveOrigin`](crate::form::FormsWithFilesProveOrigin)):
+        // the forgery check reads nothing of it, and the address itself says from the headers who
+        // may send it, with words of its own. A guest's is refused there unread, as `401`.
+        if !reads && !short && !crate::form::says_multipart(request.headers()) {
+            let user: Option<U> = request.user().await?;
+            if user.is_none() {
+                laravel::abort!(413);
+            }
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// How many refused changes one person leaves a line for in a minute.
+const REFUSALS_SAID: u32 = 10;
+
+/// The longest path a refusal's line quotes, in characters.
+const MAX_SAID_PATH: usize = 200;
+
+/// Writes down a change that a signed-in person asked for and was not let make: who, by which
+/// method and at which path. A change that is made leaves its own line, which names the person
+/// too; without this one, someone trying each door in turn would leave nothing but the
+/// framework's list of answers, which names nobody.
+///
+/// A refusal is a `403`, which is also what a screen the person isn't shown answers. Reading a
+/// page leaves no line, refused or not. Nor does a request the application's own middleware or
+/// the forgery check turned away: both come before the admin has read who is signed in.
+///
+/// It stands where every such answer passes on its way out, so no handler has to remember it.
+/// It costs nothing for a change that is let through: the count of lines, which keeps one
+/// person to ten a minute, is asked only once a change was refused. What is refused after the
+/// tenth leaves one line more, which says that more were refused than are written.
+pub(crate) struct Refusals;
+
+impl Middleware for Refusals {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let reads = matches!(
+            *request.method(),
+            laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
+        );
+        let Some(user) = Access::of(&request)
+            .filter(|_| !reads)
+            .map(|access| access.user_id().to_owned())
+        else {
+            return Ok(next.run(request).await);
+        };
+        let method = request.method().to_string();
+        // What was typed into the address, cut to a length and written as quoted text.
+        let path: String = request.path().chars().take(MAX_SAID_PATH).collect();
+        let response = next.run(request).await;
+        if response.status().as_u16() == 403 {
+            let said =
+                rate_limit::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
+            match said {
+                Ok(Ok(_)) => {
+                    tracing::warn!(user = %user, method = %method, path = ?path, "Admin: a change was refused");
+                }
+                // Over ten this minute: this person's refusals are on record, and one line says
+                // that there were more than are written, so that the doors tried after the tenth
+                // are not passed over without a word.
+                Ok(Err(_)) => {
+                    let more = rate_limit::attempt(&format!("admin-refused:{user}:more"), Limit::per_minute(1)).await;
+                    if matches!(more, Ok(Ok(_))) {
+                        tracing::warn!(
+                            user = %user,
+                            "Admin: more of this person's changes were refused than are written down this minute"
+                        );
+                    }
+                }
+                // The count can't be kept. The line is what matters, so it is written.
+                Err(error) => {
+                    tracing::warn!(user = %user, method = %method, path = ?path, %error, "Admin: a change was refused, and the count of such lines can't be kept");
+                }
+            }
         }
 
         Ok(response)
@@ -453,6 +1162,51 @@ async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::R
     Ok(Err(over.retry_after()))
 }
 
+/// How many sign-ins refused for their password one client is counted for at once before the
+/// lines that name nobody stop being written. The framework's limiter gives them back one at
+/// a time, each a tenth of a minute after the last: ten at once, then one more every six
+/// seconds.
+const SIGN_INS_SAID: u32 = 10;
+
+/// Counts a sign-in from `client` that was refused for its password, and says whether the
+/// client is within its ten.
+///
+/// A try at one account's password is one of five a minute from one client, and each that is
+/// looked at leaves a line that names the account: those lines are bounded by the tries, and
+/// are always written, whatever this answers. But a client may type any number of addresses
+/// nobody has, and each would be a line: so a line that names nobody is written only while the
+/// client is within its ten, and what is refused beyond that leaves one line a minute which
+/// says so. A client can therefore not use its ten up to keep the account it then tries out of
+/// the log.
+///
+/// It is counted for every such refusal, whether or not the address is an account's, so that a
+/// refusal does the same work either way: how long one takes tells nobody which addresses have
+/// accounts. The right password of an account that may not enter is counted as well, so that
+/// its refusal runs as many statements as a wrong password's.
+///
+/// It costs a sign-in that is made nothing: it is asked once a sign-in was refused. Nothing
+/// but lines is bounded by it. The refusal, the count of tries and the event the application
+/// is told are as they were.
+async fn within_its_lines(client: &str) -> bool {
+    let said = format!("admin-login-refused:{client}:said");
+    match rate_limit::attempt(&said, Limit::per_minute(SIGN_INS_SAID)).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(_)) => {
+            let once = rate_limit::attempt(&format!("admin-login-refused:{client}:more"), Limit::per_minute(1)).await;
+            if matches!(once, Ok(Ok(_))) {
+                tracing::warn!(
+                    client,
+                    "Admin: more sign-ins were refused from this client than ten at once: of those beyond, only \
+                     the ones that name an account are written down this minute"
+                );
+            }
+            false
+        }
+        // The count can't be kept. The line is what matters, so it is written.
+        Err(_) => true,
+    }
+}
+
 /// Whether the account may enter the admin. When that can't be read the answer is no, and the
 /// reason goes to the log: an error here would tell whoever typed the password that it was right.
 async fn may_enter<U: AdminUser>(user: &U) -> bool {
@@ -537,7 +1291,7 @@ pub async fn login<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
     form: ValidRequest<Login>,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
     let (form, request) = form.into_parts();
     let address = request.ip();
     let client = client(address);
@@ -588,12 +1342,24 @@ pub async fn login<U: AdminUser>(
         Some(user) if may_enter(&user).await => user,
         user => {
             match &user {
+                // A line that names an account is always written. The count of tries bounds
+                // them: five a minute at one account from one client. The refusal is counted
+                // for the client all the same, as a wrong password's is: the account's grants
+                // were read where a wrong password has the account looked for, so the two
+                // refusals run as many statements, and how long this one takes doesn't tell
+                // whoever typed the password that it was the account's.
                 Some(user) => {
+                    within_its_lines(&client).await;
                     tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
                 }
+                // The same work whether or not the address is an account's: the account is
+                // looked for and the refusal is counted either way.
                 None => {
                     let account = account_id::<U>(&login).await?;
-                    tracing::warn!(client, user = account, "Admin sign-in refused");
+                    let within = within_its_lines(&client).await;
+                    if within || account != "unknown" {
+                        tracing::warn!(client, user = account, "Admin sign-in refused");
+                    }
                 }
             }
             emit(LoginFailed { user, login }).await;
@@ -603,7 +1369,7 @@ pub async fn login<U: AdminUser>(
     auth.login(&user).remember(form.remember).await?;
     rate_limit::clear(&key).await?;
     // Signing in here is typing the password: the screens that ask for it again don't, for a while.
-    crate::confirm::typed_now(&session);
+    crate::confirm::typed_now(&session, &user);
     tracing::info!(client, user = %user.auth_id().to_string(), "Admin sign-in");
 
     let settings = settings();
@@ -611,7 +1377,7 @@ pub async fn login<U: AdminUser>(
         .pull::<String>(INTENDED)
         .filter(|path| inside_admin(path, &settings));
 
-    Ok(Redirect::to(intended.unwrap_or_else(|| settings.root())))
+    Ok(made(intended.unwrap_or_else(|| settings.root())))
 }
 
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.

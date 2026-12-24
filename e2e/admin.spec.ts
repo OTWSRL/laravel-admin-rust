@@ -250,3 +250,32 @@ test("the site's own pages are untouched", async ({ page }) => {
     await expect(page.locator('body')).toHaveText("The site's own home page.");
     expect(await page.locator('link[rel=stylesheet], script[src]').count()).toBe(0);
 });
+
+test('a menu icon named after something every object has is drawn as the general icon', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    // The next page's data names icons that are no icon of the admin's, as a package's menu item could.
+    const names = ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'no-such-icon'];
+    await page.route('**/admin/users', async (route) => {
+        const answer = await route.fetch();
+        const data = await answer.json();
+        data.props.admin.menu.forEach((item: { icon: string }, index: number) => {
+            item.icon = names[index] ?? item.icon;
+        });
+        await route.fulfill({ response: answer, json: data });
+    });
+    const problems: string[] = [];
+    page.on('pageerror', (error) => problems.push(error.message));
+    await page.locator('#adminmenu').getByRole('link', { name: 'Users', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+
+    const drawn = await page
+        .locator('#adminmenu .wp-menu-image svg path')
+        .evaluateAll((paths) => paths.map((path) => path.getAttribute('d')));
+    expect(drawn.length).toBeGreaterThanOrEqual(names.length);
+    // The last of the five is a name nothing has: its shape is the general icon's, and so is each of the others'.
+    const general = drawn[names.length - 1];
+    expect(general).toBeTruthy();
+    expect(drawn.slice(0, names.length)).toEqual(names.map(() => general));
+    expect(problems).toEqual([]);
+});

@@ -23,15 +23,14 @@ use subtle::ConstantTimeEq;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
-use crate::capability::UNFILTERED_HTML;
 use crate::confirm;
-use crate::html::{blank, filter_html};
+use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, local, settings};
 use crate::list::{as_a_document, blocks, pictures, resource};
 use crate::registry::{Admin, Largest};
 use crate::resource::{
-    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, MAX_ID, Notice, Seen, Uploads, Values,
-    fingerprint, is_key, shown,
+    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Notice, Seen, Uploads,
+    Values, fingerprint, is_key, say_unchecked, shown,
 };
 use crate::user::AdminUser;
 
@@ -61,6 +60,23 @@ fn reorders(c: char) -> bool {
 /// The line and paragraph separators, which break a line as a line feed does.
 fn breaks_line(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Whether `text` is a line of plain text: what a [lookup](Field::lookup)'s value may be, and
+/// what is taken from its search box. One rule for both, here.
+///
+/// Refused: a control character (a line feed and a tab among them), the line and paragraph
+/// separators (U+2028, U+2029), the characters that embed, override or isolate a direction of
+/// reading (U+202A to U+202E, U+2066 to U+2069), and the replacement character (U+FFFD), which
+/// is what bytes that are no text arrive as.
+///
+/// Kept: everything else. The marks that set a text's direction (U+200E, U+200F, U+061C) are
+/// part of writing Hebrew and Arabic. Characters that show nothing, a zero-width space or a
+/// byte-order mark, are kept too: nothing is promised about how a line looks.
+pub(crate) fn plain_line(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() || breaks_line(c) || reorders(c) || c == char::REPLACEMENT_CHARACTER)
 }
 
 /// The longest an email address may be, and the longest part before its `@`, in bytes.
@@ -143,15 +159,18 @@ pub(crate) fn date_time(value: &str) -> Option<String> {
 }
 
 /// What is wrong with `value` as the field's value, if anything.
-fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
+///
+/// `room` is how much the value may hold: the field's own limit, or what the record holds now
+/// where that is more ([`Room`]).
+fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<String> {
     let label = &field.label;
     if value.is_empty() {
         // A password is asked for when adding. An edit screen leaves it empty to keep it.
         let needed = field.required && (adding || field.kind != FieldKind::Password);
         return needed.then(|| format!("{label} is required."));
     }
-    if value.chars().count() > field.max {
-        return Some(format!("{label} can be at most {} characters.", field.max));
+    if !room.takes(value) {
+        return Some(room.refusal(label));
     }
     match &field.kind {
         FieldKind::Textarea if has_control(value, &['\n', '\r', '\t']) => {
@@ -178,6 +197,10 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
         // The id of a record of the library: what an id in an address may be, and no more is
         // known of it here.
         FieldKind::Attachment if !bounded(value) => Some(format!("Choose a file for {label} from the library.")),
+        // A lookup's choices are one page of many, so its value isn't held to them here: whether
+        // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
+        // is held to what a choice's value can be, a line of plain text.
+        FieldKind::Lookup(_) if !plain_line(value) => Some(format!("Choose one of the options for {label}.")),
         _ => None,
     }
 }
@@ -188,31 +211,127 @@ fn problem(field: &Field, value: &str, adding: bool) -> Option<String> {
 /// to write, scripts and styles included, and it is handed on as typed. Anyone else's goes
 /// through [`filter_html`] first.
 ///
+/// A text whose end is certainly [open](left_open) is refused, whoever typed it.
+///
 /// The length is asked of what was typed before anything reads it, and again of what the filter
 /// wrote, which is what a column has to hold and can be longer: each link is written out with
 /// its `rel`. Control characters are dropped for everyone: text pasted from a word processor
 /// carries them, a database refuses some of them, and nothing is lost with them.
-fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, String> {
+fn rich_text(field: &Field, typed: &str, unfiltered: bool, room: Room) -> Result<String, String> {
     let label = &field.label;
-    if typed.chars().count() > field.max {
-        return Err(format!("{label} can be at most {} characters.", field.max));
+    if !room.takes(typed) {
+        return Err(room.refusal(label));
     }
     let typed: String = typed
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect();
+    // Whoever typed it: an open tag at its end would take in whatever a page prints next, and
+    // someone's next text could finish it with a handler of their own. The filter would finish it
+    // by leaving out the open piece, and with it everything after a forgotten quote, unsaid. Asked
+    // before what says nothing is taken for no text: a text that opens with the unfinished thing
+    // says nothing to a reader, and everything its writer typed is in it.
+    if let Some(open) = left_open(&typed) {
+        return Err(unfinished(label, open));
+    }
     let written = if unfiltered { typed } else { filter_html(&typed) };
-    if blank(&written) {
+    // What says nothing is no text: an empty paragraph doesn't fill a required field. Someone
+    // who writes any HTML keeps an empty element they wrote something on, which the filter
+    // would have left bare for anyone else.
+    let nothing = if unfiltered { bare(&written) } else { blank(&written) };
+    if nothing {
         return Ok(String::new());
     }
-    if written.chars().count() > field.max {
-        return Err(format!(
-            "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
-            field.max
-        ));
+    if !room.takes(&written) {
+        return Err(if room.holds_more() {
+            room.refusal(label)
+        } else {
+            format!(
+                "{label} is too long once its links and formatting are written out: at most {} characters of HTML.",
+                field.max
+            )
+        });
     }
 
     Ok(written)
+}
+
+/// What a person is told of a text that ends inside `open`: where the thing begins that is never
+/// finished, in its own first characters, for it can stand far above the end. A forgotten quote
+/// takes in everything after it.
+fn unfinished(label: &str, open: &str) -> String {
+    const SHOWN: usize = 40;
+
+    let line = open.lines().next().unwrap_or_default();
+    let shown: String = line.chars().take(SHOWN).collect();
+    let more = if shown.len() < open.len() { "…" } else { "" };
+
+    format!(
+        "{label} was not saved: the HTML that begins with “{shown}{more}” is never finished. Find it on the Text tab, \
+         finish it or take it out, and save again."
+    )
+}
+
+/// `text` as a form sends it back: the framework takes white space and the character NUL off both
+/// ends of every text it reads, but a password.
+fn as_sent(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+}
+
+/// How much a text of a field may hold: the field's limit in characters, or as much as the
+/// text the record holds now where that is longer. A record from before the limit, or from
+/// outside the admin, may hold a longer text than its field takes; changed, it must not grow,
+/// and it can be made shorter a part at a time, which a plain "at most" would refuse until one
+/// save cut it down all at once.
+#[derive(Clone, Copy)]
+struct Room {
+    limit: usize,
+    /// The characters and the bytes of the text the record holds.
+    held: (usize, usize),
+}
+
+impl Room {
+    fn of(field: &Field, stored: Option<&Values>) -> Self {
+        let held = match field.kind {
+            FieldKind::Text | FieldKind::Textarea | FieldKind::RichText => stored
+                .and_then(|stored| stored.get(&field.key))
+                .map(|held| as_sent(held))
+                .map_or((0, 0), |held| (held.chars().count(), held.len())),
+            _ => (0, 0),
+        };
+
+        Self { limit: field.max, held }
+    }
+
+    /// Whether `text` fits. Past the limit it has to be no more than the stored text by both
+    /// counts: some columns count characters and others bytes, and all that is known of this
+    /// one is that it held the stored text. As many characters of four bytes each would not
+    /// fit a column that held that many of one.
+    fn takes(self, text: &str) -> bool {
+        let characters = text.chars().count();
+
+        characters <= self.limit || (characters <= self.held.0 && text.len() <= self.held.1)
+    }
+
+    /// Whether the record holds a longer text than the field takes.
+    fn holds_more(self) -> bool {
+        self.held.0 > self.limit
+    }
+
+    /// What a person is told about a text of `label` that doesn't fit: the field's limit, or,
+    /// where the record already holds more than that, the rule that then decides.
+    fn refusal(self, label: &str) -> String {
+        if self.holds_more() {
+            format!(
+                "{label} is already longer than the {} characters this field takes. It can be saved shorter than \
+                 it is now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes \
+                 more bytes than a plain letter.",
+                self.limit
+            )
+        } else {
+            format!("{label} can be at most {} characters.", self.limit)
+        }
+    }
 }
 
 /// The values a resource is given: one for each of its fields and for nothing else, each within
@@ -226,18 +345,48 @@ fn rich_text(field: &Field, typed: &str, unfiltered: bool) -> Result<String, Str
 /// `unfiltered` is whether the person saving may write any HTML into a formatted text.
 pub(crate) fn clean(
     fields: &[Field],
-    mut sent: BTreeMap<String, Option<String>>,
+    sent: BTreeMap<String, Option<String>>,
     adding: bool,
     stored: Option<&Values>,
     unfiltered: bool,
 ) -> Result<Values, Invalid> {
+    clean_noting(fields, sent, adding, stored, unfiltered).map(|cleaned| cleaned.values)
+}
+
+/// What [`clean_noting`] makes of a form.
+struct Cleaned {
+    /// The values the resource is handed.
+    values: Values,
+    /// The formatted texts handed on as the record holds them, for someone whose own HTML is
+    /// filtered: what [`kept_as_stored`] answers from.
+    ///
+    /// [`kept_as_stored`]: crate::resource::kept_as_stored
+    kept: Vec<String>,
+    /// The formatted texts this save writes, each with its field's label: every one that says
+    /// something and is not the record's own text sent back, whoever sent it. They are refused
+    /// for a resource that doesn't check what its database stored ([`unchecked`]).
+    written: Vec<(String, String)>,
+}
+
+/// [`clean`], and beside the values which formatted texts were handed on as the record holds
+/// them and which ones this save writes.
+fn clean_noting(
+    fields: &[Field],
+    mut sent: BTreeMap<String, Option<String>>,
+    adding: bool,
+    stored: Option<&Values>,
+    unfiltered: bool,
+) -> Result<Cleaned, Invalid> {
     let mut values = Values::new();
+    let mut kept = Vec::new();
+    let mut written = Vec::new();
     let mut invalid = Invalid::default();
     for field in fields {
         let typed = sent.remove(&field.key).flatten().unwrap_or_default();
-        // A disabled field is shown, never read: whatever the browser sent for it is dropped.
+        // A disabled field is shown, never read: whatever the browser sent for it is dropped,
+        // and the resource is handed nothing under its key. Handed an empty value, a resource
+        // that writes back what it is given would empty what it stored.
         if field.disabled {
-            values.insert(field.key.clone(), String::new());
             continue;
         }
         // Sent back as the record holds it, a formatted text is passed on untouched, like any
@@ -247,8 +396,26 @@ pub(crate) fn clean(
         // own is what goes on.
         if field.kind == FieldKind::RichText
             && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
-            && !held.trim().is_empty()
-            && held.trim() == typed.trim()
+            && !as_sent(held).is_empty()
+            && as_sent(held) == as_sent(&typed)
+        {
+            // Someone who writes any HTML could have typed it: only for someone who couldn't
+            // does this text rest on what the record held when the request arrived.
+            if !unfiltered {
+                kept.push(field.key.clone());
+            }
+            values.insert(field.key.clone(), held.clone());
+            continue;
+        }
+        // A choice sent back as the record holds it is no new choice: a rule on what may be
+        // chosen is for what is chosen. A record may hold a value that is no option today (one
+        // retired since, or one this person isn't offered), or a lookup's value that something
+        // else wrote and that is no plain line; saved untouched, it stays. The record's own is
+        // what goes on.
+        if matches!(field.kind, FieldKind::Select(_) | FieldKind::Lookup(_))
+            && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
+            && !as_sent(held).is_empty()
+            && as_sent(held) == as_sent(&typed)
         {
             values.insert(field.key.clone(), held.clone());
             continue;
@@ -271,8 +438,15 @@ pub(crate) fn clean(
             }
             // What a rich-text field hands on that the record didn't already hold is HTML from
             // someone trusted to write any, or HTML the filter wrote.
-            FieldKind::RichText => match rich_text(field, typed.trim(), unfiltered) {
-                Ok(written) => written,
+            FieldKind::RichText => match rich_text(field, as_sent(&typed), unfiltered, Room::of(field, stored)) {
+                Ok(text) => {
+                    // A formatted text is safe to show only as it was written, whoever wrote
+                    // it: noted, for whoever stores it.
+                    if !text.is_empty() {
+                        written.push((field.key.clone(), field.label.clone()));
+                    }
+                    text
+                }
                 Err(problem) => {
                     invalid = invalid.and(&field.key, problem);
                     values.insert(field.key.clone(), String::new());
@@ -286,13 +460,72 @@ pub(crate) fn clean(
         let as_stored = !value.is_empty()
             && matches!(field.kind, FieldKind::Text | FieldKind::Textarea | FieldKind::Email)
             && stored.and_then(|stored| stored.get(&field.key)) == Some(&value);
-        if !as_stored && let Some(problem) = problem(field, &value, adding) {
+        if !as_stored && let Some(problem) = problem(field, &value, adding, Room::of(field, stored)) {
             invalid = invalid.and(&field.key, problem);
         }
         values.insert(field.key.clone(), value);
     }
 
-    if invalid.0.is_empty() { Ok(values) } else { Err(invalid) }
+    if invalid.0.is_empty() {
+        Ok(Cleaned { values, kept, written })
+    } else {
+        Err(invalid)
+    }
+}
+
+/// The formatted texts this save writes, as the form's problem with each, for a resource that
+/// doesn't check what its database stored ([`Resource::checks_what_it_stored`]).
+///
+/// A formatted text is safe to show only as it was written, and only whoever writes it can read
+/// it back where it was written. So the rule asks nothing of any server and nothing about the
+/// person: a formatted text is read back where it is written, or it is not saved.
+///
+/// [`Resource::checks_what_it_stored`]: crate::Resource::checks_what_it_stored
+fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]) -> Option<Invalid> {
+    if written.is_empty() || resource.checks_what_it_stored() {
+        return None;
+    }
+    say_unchecked(resource.slug());
+
+    Some(written.iter().fold(Invalid::default(), |invalid, (key, label)| {
+        invalid.and_unchecked(key, label)
+    }))
+}
+
+/// A lookup's value that its resource doesn't say is this person's to choose, as the form's
+/// problem with that field. A lookup's choices are one page of many, so the admin can't hold
+/// the value to them: the resource is asked, for each lookup that is read and holds something.
+///
+/// `stored` is the record an edit form was drawn from. A value sent back exactly as the record
+/// holds it is not asked about: nothing would change, and a rule on what may be chosen is for
+/// what is chosen.
+async fn not_a_choice(
+    resource: &dyn AnyResource,
+    request: &Request,
+    id: Option<&str>,
+    fields: &[Field],
+    values: &Values,
+    stored: Option<&Values>,
+) -> laravel::Result<Option<Invalid>> {
+    let mut invalid = Invalid::default();
+    for field in fields {
+        if !matches!(field.kind, FieldKind::Lookup(_)) {
+            continue;
+        }
+        // A disabled field is handed on under no key, whatever was sent: there is nothing to ask.
+        let Some(value) = values.get(&field.key).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if stored.and_then(|stored| stored.get(&field.key)) == Some(value) {
+            continue;
+        }
+        if !resource.allows_choice(request, id, &field.key, value).await? {
+            // The words a value of the wrong shape gets: the answer doesn't say which it was.
+            invalid = invalid.and(&field.key, format!("Choose one of the options for {}.", field.label));
+        }
+    }
+
+    Ok((!invalid.0.is_empty()).then_some(invalid))
 }
 
 /// What the form screen knows about its resource.
@@ -446,16 +679,16 @@ async fn row_actions(resource: &dyn AnyResource, access: &Access) -> laravel::Re
     Ok(actions)
 }
 
-/// Whether the person asking may save any HTML they write into a formatted text: they hold
-/// `unfiltered_html`, and the application hasn't switched that off for everyone. Asked only for
-/// a form that has such a field, and answered from what the request already knows of them.
+/// Whether the person asking may save any HTML they write into a formatted text
+/// ([`Access::writes_any_html`], the one place that says). Asked only for a form that has such
+/// a field, and answered from what the request already knows of them.
 async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool> {
-    if !fields.iter().any(|field| field.kind == FieldKind::RichText) || !settings().unfiltered_html {
+    if !fields.iter().any(|field| field.kind == FieldKind::RichText) {
         return Ok(false);
     }
 
     match Access::of(request) {
-        Some(access) => access.can(UNFILTERED_HTML).await,
+        Some(access) => access.writes_any_html().await,
         None => Ok(false),
     }
 }
@@ -519,7 +752,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     let access = authorize(&request, resource.capability(Action::Create)).await?;
     // A resource that takes uploads adds its records there, not from a form.
     if let Some(uploads) = resource.uploads() {
-        if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+        if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
             return Ok(confirm.into_response());
         }
         if let Some(document) = as_a_document(&request, &*resource).await? {
@@ -545,7 +778,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     if !resource.creatable() {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
     if let Some(document) = as_a_document(&request, &*resource).await? {
@@ -597,7 +830,7 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
         laravel::abort!(404);
     }
     let form = settings().url(&format!("{slug}/new"));
-    if let Some(confirm) = confirm::needed(&*resource, &request, &form)? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, &form).await? {
         return Ok(confirm);
     }
     let Ok(sent) = request.parse::<Save>() else {
@@ -605,10 +838,17 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
     };
     let fields = fields_of(&*resource, &request, None).await?;
     let unfiltered = unfiltered(&request, &fields).await?;
-    let values = match clean(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
-        Ok(values) => values,
-        Err(invalid) => return Ok(refuse(form, &invalid)),
-    };
+    let Cleaned { values, written, .. } =
+        match clean_noting(&fields, sent.values.unwrap_or_default(), true, None, unfiltered) {
+            Ok(cleaned) => cleaned,
+            Err(invalid) => return Ok(refuse(form, &invalid)),
+        };
+    if let Some(invalid) = not_a_choice(&*resource, &request, None, &fields, &values, None).await? {
+        return Ok(refuse(form, &invalid));
+    }
+    if let Some(invalid) = unchecked(&*resource, &written) {
+        return Ok(refuse(form, &invalid));
+    }
     let id = match contained(resource.create(&request, &values).await)? {
         Ok(Ok(id)) => id,
         Ok(Err(invalid)) | Err(invalid) => return Ok(refuse(form, &invalid)),
@@ -636,7 +876,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, request.path())? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
     if let Some(document) = as_a_document(&request, &*resource).await? {
@@ -701,7 +941,7 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, &edit_address(&slug, &id))? {
+    if let Some(confirm) = confirm::needed(&*resource, &request, &edit_address(&slug, &id)).await? {
         return Ok(confirm);
     }
     // Whether the record is there, and this person's to edit, comes before anything is said
@@ -724,19 +964,28 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         return changed_since(&request, &noun, form);
     }
     let unfiltered = unfiltered(&request, &fields).await?;
-    let values = match clean(
+    let Cleaned { values, kept, written } = match clean_noting(
         &fields,
         sent.values.unwrap_or_default(),
         false,
         Some(&found),
         unfiltered,
     ) {
-        Ok(values) => values,
+        Ok(cleaned) => cleaned,
         Err(invalid) => return Ok(refuse(form, &invalid)),
     };
+    if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
+        return Ok(refuse(form, &invalid));
+    }
+    if let Some(invalid) = unchecked(&*resource, &written) {
+        return Ok(refuse(form, &invalid));
+    }
     // Handed on, for a resource that looks again once it holds its own lock.
     if let Some(seen) = seen {
         request.extensions_mut().insert(Seen(seen));
+    }
+    if !kept.is_empty() {
+        request.extensions_mut().insert(KeptAsStored(kept));
     }
     match contained(resource.update(&request, &id, &values).await)? {
         Ok(Some(Ok(()))) => {}
@@ -840,7 +1089,7 @@ impl Door<'_> {
         // too long ago: said here, in front of the handler, and asked again by the handler, since
         // the time may run out while the body arrives.
         if let Some((resource, form)) = &self.confirms
-            && confirm::needed(*resource, &request, form)?.is_some()
+            && confirm::needed(*resource, &request, form).await?.is_some()
         {
             return Ok(refused(403, UNCONFIRMED));
         }
@@ -1004,7 +1253,7 @@ const UNPROVEN: &str = "This form has a file in it and doesn't prove that it com
 /// is `multipart/form-data` in any capitals. This takes it for one on less: the word
 /// `multipart` anywhere in any of them, read as bytes, so that nothing the framework would
 /// read as a form with files is read here as something else.
-fn says_multipart(headers: &HeaderMap) -> bool {
+pub(crate) fn says_multipart(headers: &HeaderMap) -> bool {
     const WORD: &[u8] = b"multipart";
 
     headers.get_all(header::CONTENT_TYPE).iter().any(|kind| {
@@ -1101,7 +1350,10 @@ pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request
     let Some(uploads) = resource.uploads() else {
         laravel::abort!(404);
     };
-    if confirm::needed(&*resource, &request, &settings().url(&format!("{slug}/new")))?.is_some() {
+    if confirm::needed(&*resource, &request, &settings().url(&format!("{slug}/new")))
+        .await?
+        .is_some()
+    {
         return Ok(refused(403, UNCONFIRMED));
     }
     let file = match request.validate::<Sent>().await {
@@ -1315,6 +1567,225 @@ mod tests {
         assert_eq!(with("bio", Box::leak(more.into_boxed_str())), ["bio"]);
     }
 
+    /// Past its field's limit a changed text is held to the stored one by both counts. More
+    /// characters in fewer bytes is a longer text to a column that counts characters; as many
+    /// characters in more bytes is one to a column that counts bytes.
+    #[test]
+    fn a_text_past_its_limit_is_held_to_the_stored_one_in_characters_and_in_bytes() {
+        let field = Field::text("name", "Name").max(20);
+        let stored = Values::from([("name".to_owned(), "é".repeat(30))]);
+        let room = Room::of(&field, Some(&stored));
+        assert!(room.takes(&"é".repeat(30)) && room.takes(&"é".repeat(29)) && room.takes(&"e".repeat(30)));
+        assert!(!room.takes(&"e".repeat(40)), "more characters, in fewer bytes");
+        assert!(
+            !room.takes(&"\u{1F600}".repeat(30)),
+            "as many characters, in more bytes"
+        );
+        // And at the use: the form refuses both, and says the rule that refused them.
+        let saved = |typed: String| {
+            let sent = BTreeMap::from([("name".to_owned(), Some(typed))]);
+            clean(std::slice::from_ref(&field), sent, false, Some(&stored), false).map_err(|invalid| invalid.0)
+        };
+        assert!(saved("é".repeat(29)).is_ok());
+        for longer in ["e".repeat(40), "\u{1F600}".repeat(30)] {
+            let said = saved(longer).expect_err("a longer text");
+            assert_eq!(
+                said["name"],
+                "Name is already longer than the 20 characters this field takes. It can be saved shorter than it is \
+                 now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more \
+                 bytes than a plain letter."
+            );
+        }
+        // A record that holds no more than the field takes is told the field's limit.
+        let said = clean(
+            std::slice::from_ref(&field),
+            BTreeMap::from([("name".to_owned(), Some("e".repeat(21)))]),
+            true,
+            None,
+            false,
+        )
+        .expect_err("a longer text");
+        assert_eq!(said.0["name"], "Name can be at most 20 characters.");
+    }
+
+    /// A form's answer with `body` in it and nothing else.
+    fn sent_body(body: &str) -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([("body".to_owned(), Some(body.to_owned()))])
+    }
+
+    /// A stored text sent back as stored is handed on as it is stored, whoever sends it and however
+    /// it ends: somebody who changes a title is not stopped by an old text's end, and nothing of
+    /// the text is changed. Typed or changed, by anyone, a text whose end is open is refused.
+    #[test]
+    fn a_text_that_ends_unfinished_is_kept_as_stored_and_refused_as_typed() {
+        let fields = [Field::rich_text("body", "Body")];
+        let sent = |body: &str| BTreeMap::from([("body".to_owned(), Some(body.to_owned()))]);
+        for held in [
+            "<p>One</p><p><a href=\"/somewhere\" rel=\"noopener noreferrer\">read on</a></p>",
+            "<p>One</p><p><a href=\"/somewh",
+            "<p class=\"lead\">Kept</p><script>window.hit(4)</script>if a <",
+            "<p>Kept</p><iframe src=\"/x\"></iframe><!-- to do",
+            "<p>Kept</p><style>.lead{color:red}",
+            "<svg data-icons=/img/><script href=\"/a.js\"/></svg><p>The rest</p>",
+        ] {
+            let stored = Values::from([("body".to_owned(), held.to_owned())]);
+            for unfiltered in [false, true] {
+                let Ok(cleaned) = clean_noting(&fields, sent(held), false, Some(&stored), unfiltered) else {
+                    panic!("{held} is refused");
+                };
+                assert_eq!(cleaned.values["body"], held);
+                // Its own text again is nothing this save writes.
+                assert_eq!(
+                    (cleaned.kept.len(), cleaned.written.len()),
+                    (usize::from(!unfiltered), 0),
+                    "{held}"
+                );
+            }
+        }
+        let old = Values::from([("body".to_owned(), "<p>One</p><p><a href=\"/somewh".to_owned())]);
+        for (typed, open) in [
+            ("<p>News</p><p><a href=\"/read-more", "<a href=\"/read-more"),
+            ("<p>x</p><!-- to do", "<!-- to do"),
+            ("<p>x</p><style>.a{", "<style>.a{"),
+            ("<p>x</p><script>/* t", "<script>/* t"),
+            ("if a <", "<"),
+            ("<p>Two</p><p><a href=\"/somewh", "<a href=\"/somewh"),
+            // Everything a forgotten quote took in is behind it: it is named, and not the end.
+            (
+                "<p>One</p><p><a href=\"/one>one</a></p><p>Two, and three, and much more than that</p>",
+                "<a href=\"/one>one</a></p><p>Two, and thr…",
+            ),
+            ("<p>x</p><!-- a note\nand another", "<!-- a note…"),
+            // Control characters are dropped from what is stored, and it is that text that is judged.
+            ("<p>x</p><\u{1}!-- x", "<!-- x"),
+            ("<p>x</p><sty\u{0}le>.a{", "<style>.a{"),
+            // The unfinished thing comes first, or is all there is: nothing is taken for no text.
+            (
+                "<p class=\"lead>All of it</p><p>And more</p>",
+                "<p class=\"lead>All of it</p><p>And more<…",
+            ),
+            ("<!-- the whole article", "<!-- the whole article"),
+            // One of the five only named, in a comment or a value, or the start of a longer name.
+            ("<p>x</p><!-- <svg> --><a href=\"/x", "<a href=\"/x"),
+            ("<svg-icon name=\"star\"></svg-icon><a href=\"/x", "<a href=\"/x"),
+            ("<p title=\"<select>\">x</p><a href=\"/x", "<a href=\"/x"),
+        ] {
+            for (adding, stored, unfiltered) in [
+                (true, None, true),
+                (true, None, false),
+                (false, Some(&old), true),
+                (false, Some(&old), false),
+            ] {
+                let Err(refused) = clean_noting(&fields, sent(typed), adding, stored, unfiltered) else {
+                    panic!("{typed} is taken");
+                };
+                assert_eq!(
+                    refused.0["body"],
+                    format!(
+                        "Body was not saved: the HTML that begins with “{open}” is never finished. Find it on the Text \
+                         tab, finish it or take it out, and save again."
+                    )
+                );
+            }
+        }
+        // White space and a NUL at an end of the stored text are not what the person changed: the
+        // framework takes both off what it reads, and this is what is left.
+        let held = "\0 <p>x</p><script>kept()</script> \0\n";
+        let stored = Values::from([("body".to_owned(), held.to_owned())]);
+        for unfiltered in [false, true] {
+            let Ok(cleaned) = clean_noting(
+                &fields,
+                sent("<p>x</p><script>kept()</script>"),
+                false,
+                Some(&stored),
+                unfiltered,
+            ) else {
+                panic!("the stored text is refused");
+            };
+            assert_eq!((cleaned.values["body"].as_str(), cleaned.written.len()), (held, 0));
+        }
+        // What can't be judged for certain is taken as it is typed, or as the filter leaves it.
+        for (typed, filtered) in [
+            ("<svg><title/><circle r=\"1\"/></svg><p>x</p>", "<p>x</p>"),
+            ("<p>y</p><svg></svg><a href=\"/x", "<p>y</p>"),
+        ] {
+            for (unfiltered, wanted) in [(true, typed), (false, filtered)] {
+                let Ok(cleaned) = clean_noting(&fields, sent(typed), true, None, unfiltered) else {
+                    panic!("{typed} is refused");
+                };
+                assert_eq!(cleaned.values["body"], wanted);
+            }
+        }
+    }
+
+    /// What people write is taken, whoever they are: a `<` in prose, code shown as text, HTML with
+    /// the end tags a browser adds by itself, and what is pasted from elsewhere.
+    #[test]
+    fn ordinary_writing_is_never_refused_for_its_end() {
+        let fields = [Field::rich_text("body", "Body").max(500_000)];
+        let long = "<p>Long &lt; and 1 < 2, said again and again.</p>".repeat(9_000);
+        for typed in [
+            "5 < 6",
+            "a < b and c > d",
+            "I <3 you",
+            "x <= y",
+            "x <- y",
+            "<<< before",
+            "1 <2",
+            "a <\u{a0}b",
+            "&lt;p",
+            "if a &lt;",
+            "<p>if a &lt; b</p>",
+            "<p>one<p>two",
+            "<ul><li>a<li>b",
+            "<b><i>never closed",
+            "<p>He said \"yes</p>",
+            "<p>it's</p>",
+            "<p title=\"it's\">x</p>",
+            "<p title='a \"b'>x</p>",
+            "<p>a --> b</p>",
+            "<p>x</p><!-- a note -->",
+            "<!--StartFragment--><p class=MsoNormal><o:p></o:p>From a letter</p><!--EndFragment-->",
+            "<p style=\"mso-list:l0 level1\">Word<!--[if !supportLists]--><span>1.</span><!--[endif]--></p>",
+            "<?xml version=\"1.0\"?><p>x</p>",
+            "<pre>fn main() { println!(\"&lt;\"); }</pre>",
+            "<a href=\"/x?a=1&b=<2>\">x</a>",
+            "<br/><hr><img src=\"/x.png\" alt=\"a > b\">",
+            "<style>.a>.b{}</style><p>x</p>",
+            "<script>if (a < b) { f(\"<p\") }</script>",
+            "<textarea><p</textarea>",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} < \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+            "\u{1f600} <\u{1f600}",
+            "<>",
+            "</>",
+            "a </b> c",
+            long.as_str(),
+        ] {
+            for unfiltered in [false, true] {
+                assert!(
+                    clean_noting(&fields, sent_body(typed), true, None, unfiltered).is_ok(),
+                    "{typed:.80}"
+                );
+            }
+        }
+    }
+
+    /// A formatted text a save writes is noted for whoever stores it, whoever sent it: the
+    /// filter's and an editor's alike. An empty one is not.
+    #[test]
+    fn every_formatted_text_a_save_writes_is_noted() {
+        let fields = [Field::rich_text("body", "Body")];
+        for unfiltered in [false, true] {
+            for (typed, written) in [("<p>Typed</p>", 1), ("", 0), ("plain words", 1)] {
+                let sent = BTreeMap::from([("body".to_owned(), Some(typed.to_owned()))]);
+                let Ok(cleaned) = clean_noting(&fields, sent, true, None, unfiltered) else {
+                    panic!("{typed} is refused");
+                };
+                assert_eq!(cleaned.written.len(), written, "{typed:?} {unfiltered}");
+            }
+        }
+    }
+
     #[test]
     fn text_sent_back_as_it_is_stored_is_not_judged_again() {
         let stored = Values::from([
@@ -1351,12 +1822,20 @@ mod tests {
             pairs.push((key, typed));
             assert_eq!(saved(&pairs), [key], "{typed:?}");
         }
-        // A choice is one of the options there are now, stored or not; and a record being
-        // added has nothing stored to be left as.
+        // A choice the record holds stays too, though it is no option any more: nothing was
+        // chosen. Another value that is no option is a choice, and is refused; and a record
+        // being added has nothing stored to be left as.
         let mut pairs = as_stored.to_vec();
         pairs.push(("plan", "gone"));
+        assert!(saved(&pairs).is_empty());
+        pairs.pop();
+        pairs.push(("plan", "also gone"));
         assert_eq!(saved(&pairs), ["plan"]);
         assert_eq!(problems(&as_stored, true), ["bio", "email", "name", "password"]);
+        assert_eq!(
+            problems(&[("plan", "gone")], true),
+            ["email", "name", "password", "plan"]
+        );
         // What one field stores says nothing for another: the bio's text, typed as a name, is
         // held to the name's rule.
         let mut pairs = as_stored.to_vec();
@@ -1492,8 +1971,56 @@ mod tests {
                 };
                 assert_eq!(invalid.0["body"], "Body is required.", "{empty:?}");
             }
+            // White space is nothing however it is written: as itself, whichever of Unicode's
+            // it is, or as a numbered reference to one, or as `&nbsp;`.
+            for empty in [
+                "&#0160;",
+                "&#x00a0;",
+                "<p>&#160;&#xA0;&#Xa0;</p>",
+                "\u{2003}",
+                "<p>\u{3000}\u{202f}\u{2009}</p>",
+                "&#8195; &#x2003;&#32;&#9;&#10;",
+                "<p>&nbsp;&#160;\u{a0} </p>",
+            ] {
+                let Err(invalid) = saved(empty, unfiltered) else {
+                    panic!("{empty:?} filled a required field");
+                };
+                assert_eq!(invalid.0["body"], "Body is required.", "{empty:?}");
+            }
+            // What is not white space is text, though it shows nothing: nothing is promised
+            // about such characters. So is a name the filter doesn't read as a space, and a
+            // reference to a letter.
+            for text in [
+                "&#8203;",
+                "\u{200b}",
+                "<p>&ZeroWidthSpace;</p>",
+                "\u{2060}",
+                "&#x2800;",
+                "&NonBreakingSpace;",
+                "&amp;nbsp;",
+                "&#x41;",
+                "&nbsp",
+                "&#160",
+            ] {
+                assert!(saved(text, unfiltered).is_ok(), "{text:?} was taken for nothing");
+            }
             // A line across the page is something.
             assert_eq!(saved("<hr>", unfiltered).unwrap()["body"], "<hr>");
+        }
+        // An empty element with something written on it, for a script or a stylesheet to fill
+        // or to be linked to, is something to whoever may write any HTML, and is kept as they
+        // wrote it. To anyone else it is what the filter makes of it: nothing.
+        for theirs in [
+            "<div id=\"map\"></div>",
+            "<i class=\"fa fa-star\"></i>",
+            "<a name=\"top\"></a>",
+            "<div class=\"widget\" data-id=\"7\"></div><!-- filled by the theme's script -->",
+        ] {
+            assert_eq!(saved(theirs, true).unwrap()["body"], theirs);
+            let Err(invalid) = saved(theirs, false) else {
+                panic!("{theirs:?} filled a required field for someone whose HTML is filtered");
+            };
+            assert_eq!(invalid.0["body"], "Body is required.", "{theirs:?}");
         }
         // A script and nothing else is something to whoever may write one.
         assert_eq!(
@@ -1540,6 +2067,24 @@ mod tests {
         // And a record being added has nothing stored to be left as.
         let added = clean(&field, sent([("body", held.trim())]), true, None, false).unwrap();
         assert_eq!(added["body"], "track()\n<table><tr><td>A1</td></tr></table>");
+    }
+
+    #[test]
+    fn a_formatted_text_takes_what_fits_a_text_column_unless_the_field_says_more() {
+        // 16,000 characters at four bytes each fit the 65,535 bytes of a MySQL `TEXT`, the
+        // column a migration's `table.text(..)` makes. A longer text is for a field that says
+        // so, whose author has then looked at the column.
+        let field = [Field::rich_text("body", "Body")];
+        assert_eq!(field[0].max, 16_000);
+        let most = format!("<p>{}</p>", "\u{1f600}".repeat(16_000 - 7));
+        let saved = clean(&field, sent([("body", most.as_str())]), true, None, false).unwrap();
+        assert_eq!(saved["body"], most);
+        assert!(saved["body"].len() <= 65_535, "{} bytes", saved["body"].len());
+        let more = format!("<p>{}</p>", "a".repeat(16_000 - 6));
+        assert!(clean(&field, sent([("body", more.as_str())]), true, None, false).is_err());
+
+        let raised = [Field::rich_text("body", "Body").max(200_000)];
+        assert!(clean(&raised, sent([("body", more.as_str())]), true, None, false).is_ok());
     }
 
     #[test]
@@ -1687,8 +2232,9 @@ mod tests {
         ];
         let values = clean(&fields, sent([("name", "Mallory"), ("on", "1")]), false, None, false).unwrap();
 
-        assert_eq!(values["name"], "");
-        assert_eq!(values["on"], "");
+        // Under no key at all: a resource that writes back what it is handed has nothing to
+        // write over what it stored.
+        assert!(values.is_empty(), "{values:?}");
     }
 
     #[test]

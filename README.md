@@ -17,6 +17,9 @@ Spatie, the admin honours, and the other way round.
 
 ## Installing
 
+The admin is built on `laravel-rust` 0.4, with its `database`, `inertia` and `minijinja` features, which it
+asks for itself. An application on a later framework can't use this version of it.
+
 Add the crate, and Spatie's permission crate beside it:
 
 ```toml
@@ -24,6 +27,18 @@ Add the crate, and Spatie's permission crate beside it:
 otwdesign-laravel-admin = "0.2"
 spatie-laravel-permission = "0.1.7"
 ```
+
+Spatie's crates take any `laravel-rust` from 0.3 up, so in a lock file Cargo writes today they get 0.5 while the
+application and the admin are on 0.4: two frameworks in one build, which does not compile. Put Spatie's crates on
+the application's framework:
+
+```sh
+cargo update -p laravel-rust@0.5.0 --precise 0.4.0
+```
+
+`cargo tree -d` then no longer lists `laravel-rust`. Commit `Cargo.lock`: whatever has Cargo choose versions
+afresh (`cargo generate-lockfile`, a lock file thrown away) brings the second framework back, and the step with
+it. When a later framework is out, the first number is the one `cargo tree -d` shows beside 0.4.
 
 Tell the admin about the application's user model. For a model of the usual shape, with a `name`, an `email` and a
 `PasswordHash` `password`, that is one line:
@@ -97,8 +112,18 @@ The Users screen relies on three things in the application:
 - Laravel's session guard, which signs each session with the user's password hash: a new password ends that user's
   sessions.
 
-The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key: Spatie's
-own tables keep a user's key as a number.
+The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key (`i16`,
+`i32`, `i64`, `u16`, `u32` or `u64`): Spatie's own tables keep a user's key as a number. A model whose key is text,
+a UUID or a ULID is refused when the application is compiled ("the admin needs a user model whose key is an
+integer"): a text key that reads as another user's number, `07` for `7`, would hold that user's roles.
+The id a user is signed in under has to be that key. A model may name another column for it (`#[auth(id)]`), and
+where that column holds another number, one user's id is another user's key: the admin lets such a user in
+nowhere (the sign-in page refuses them as it refuses a wrong password, every admin page answers an error and says
+why in the log), and `admin:first-admin` makes none.
+At the admin's own doors a user is named by the key's own spelling and by nothing else: `/admin/users/07/edit` is
+nobody's page, and `07`, `+7` or `7.0` in a bulk action name nobody. White space is no spelling of a key: the
+framework takes it off the ends of every value in a form or a JSON body before the admin reads one, so ` 7` there
+arrives as `7`.
 
 Register the provider in `src/app.rs`. It brings Spatie's provider along; an application that already adds
 `spatie_permission::service_provider::<User, Role>()` keeps doing so, and it runs once.
@@ -119,16 +144,84 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 }
 ```
 
-Then, once:
+The application needs its `APP_KEY`, as every Laravel application does: `cargo run -- key:generate` writes one into
+`.env`, and where there is no `.env`, a container say, it is set in the environment. Without it the application
+starts and its health address answers, and every page of the admin is a `500`. Every copy of the application
+needs the same key.
+
+Two more of the framework's own settings stop a new application that leaves them out, and neither is the admin's
+to mend. `APP_URL` is the address the site is reached at: where the application runs as production, the
+framework answers every request made under another host name with a bare `400`, the admin's sign-in page
+included, and writes no line about it. Left unset it is `http://localhost`, so a site reached by its name or its
+address answers `400` to everything until `APP_URL` says that name. And `DB_CONNECTION` names the database
+driver the application was built with (`sqlite`, `postgres`, `mysql` or `mariadb`): the framework's default is
+`postgres`, and with another driver compiled in nothing connects until it is set.
+
+Then, once (where the application runs as production, which it does unless `APP_ENV` says otherwise, `migrate`
+asks before it goes on: `migrate --force` answers for a deploy that nobody watches):
 
 ```sh
 cargo run -- migrate
-cargo run -- admin:install                               # the roles and capabilities, written to Spatie's tables
-cargo run -- permission:assign-role administrator 1      # Spatie's own command: role, then the user's id
+cargo run -- admin:install        # the roles and capabilities, written to Spatie's tables
+cargo run -- admin:first-admin    # the first administrator: asks for a name, an address and a password
 ```
 
 `admin:install` can run any number of times, and after a first install it says the third line itself. Run it again
 after adding a package that brings capabilities.
+
+`admin:first-admin` makes the one user a new site needs before anyone can sign in, and gives them the
+Administrator role. On a terminal it asks for their name, their email address and a password, which is typed
+twice; the terminal draws a mark for each character typed and never the character, and the two rows of marks stay
+on the screen, so the password's length can be read off it afterwards. Where there is no terminal, a
+container's one-off run say, it reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD` from the
+environment, and with one of them missing it makes nobody and says which. The password is the person's own: the
+command makes none up, takes none on its command line, and prints and logs none; the line it leaves in the log
+names the new user by id. Take `ADMIN_FIRST_PASSWORD` out of the deploy's settings once the run is done: the
+command doesn't need it again, and a setting that stays is read by everything that can read the application's
+environment. The name, the address and the password are held to the rules the Users screen holds a new user to.
+
+A password set in the environment is taken as it is set, character for character: quotes around it are part of
+it, and so is a word such as `null`, which the framework reads as nothing in a setting and which here is a
+password of four characters, too short. A `.env` file is not the environment. The framework reads that file by
+its own rules before the command sees a value: it takes a pair of quotes off, puts another setting's value, or
+nothing, in the place of `$NAME` and `${NAME}`, ends an unquoted value at ` #`, and takes a file with a space in
+an unquoted value for invalid, so that nothing starts. A password with `$`, `#` or a quote in it comes out of a
+`.env` file as something else, unless the whole of it stands in single quotes, and the command stores what came
+out and says "created". Give the password in the environment itself, or type it.
+
+It is a way in for a site that has none, and no second one. Once any user of the application holds the
+Administrator role, whether or not the application's `admin_users()` shows them, it changes nothing and says
+so, whatever it is given, and of several runs at the same moment one makes the administrator. Both of those
+outcomes exit with 0, so that the command can stay in a deploy; what it prints tells them apart: "The
+administrator was created" or "There is already an administrator". It changes no user who is already there:
+where the address is someone's already it stops, with 1. The database's own answer decides that, to one statement
+that asks two things: whether a stored address is the one asked about in whatever capitals of the plain letters
+(the statement names the rule it folds by, so a Turkish locale, a Turkish or a binary column, and a MariaDB server
+whose default collation for utf8mb4 is set to a Turkish one all find the same user, and it reads a `char` or a
+`binary` column without its padding), and whether the column's own comparison, which is the application's
+sign-in's, reads a stored address as the one asked about (an address stored with a space after it where the
+column takes no notice of one, or with an accent where the column ignores accents). Either is an address taken.
+Where a database reads more addresses as one than that, the command stops on those too: it changes nothing
+rather than make a second person at an address the database reads as someone's. It stops the same way
+where `admin:install` has not been run, or stopped on roles of the application's own. And what it makes has to
+be a way in: the new user is read back through the application's `admin_users()` and asked whether they manage
+users and roles, and where the answer is no (an `admin_users()` that leaves out the user `admin_create` makes,
+an Administrator role that holds nothing) the user is taken back and nothing is kept. To make an administrator
+of a user the application already has, Spatie's own command gives the role:
+`cargo run -- permission:assign-role administrator <the user's id>`. When the only administrator's password is
+lost, or the application no longer lets the holder in, nothing here gives a way back: set a new hash on their
+row in the database by hand, or give another user the role with Spatie's command.
+
+**Where people sign in.** Unless `ADMIN_LOGIN` is set, the admin has a sign-in page of its own, at
+`{admin}/login`, and it is a sign-in to the whole site: it takes an email address and a password, asks for nothing
+else, and opens the session the application's own pages share. An application that already has a sign-in, and
+asks more there than a password (a second factor, a confirmed address) or turns some accounts away (suspended
+ones), must set `ADMIN_LOGIN` to that page, such as `ADMIN_LOGIN=/login`. The admin then has no sign-in page and
+sends guests to the application's. Left unset on such a site, the admin's page is a second way in that asks
+none of it: anyone with the password of an account that may enter the admin, every role the installer makes
+among them, is signed in to the site. The admin's own page asks for a password and nothing else. The application
+says which of the two is on in its log, once, when the first request to the admin arrives after a start: as a
+warning while it is the admin's own page.
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`
@@ -140,7 +233,10 @@ The installer knows what it made by a mark it leaves: a permission named `admin_
 holds and no screen shows. Without the mark, nothing in the tables can say whose a role is: an application can
 have every role and permission an install makes. So there is no flag that takes them for an earlier install's.
 `--adopt-existing` is the one way to use what is there, and it gives each capability to the roles it is registered
-for, as a first install does: look over the Roles screen afterwards.
+for, as a first install does: look over the Roles screen afterwards. The mark is a row like any other: whoever
+can write to the database, or run the application's console, can make it, and gets from an install with it what
+`--adopt-existing` gives them and no more. `admin:first-admin` goes by the same mark: with one made by hand it
+takes a role named `administrator` for the admin's own, as the installer then does.
 
 After an install, a permission that the Administrator role holds is the admin's. Give that role nothing of the
 application's own that might one day be a capability's name.
@@ -167,6 +263,39 @@ A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name t
 
 The layer compresses the admin's files and pages alike, on each request that isn't answered from the browser's
 cache.
+
+## Upgrading from 0.1.0
+
+What changes for an application that ran 0.1.0. Everything else works as it did.
+
+- **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
+- **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
+- **A page of the application's own under the admin that takes a file names a limit on its route.** `.middleware(LimitUploads::megabytes(5))` on the route, or it answers `413` to a form with files of more than 64 kB. 0.1.0 took 16 MB at every address under the admin's path, from anyone.
+- **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing. It makes nobody under an address the users table already reads as someone's: in other capitals, padded by a `char` or `binary` column, or told apart only by what the column's own comparison ignores (a space after it, an accent).
+- **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
+- **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
+- **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. A question the store has not answered after thirty seconds is given up, and the next request asks again. 0.1.0 counted nothing there and said nothing.
+- **A cache store whose settings name a driver of the application's own gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done. A driver registered under one of the framework's own names (`database`, `redis`) gets no such line: the settings don't show it.
+- **A refused sign-in at an address no account has leaves a line only while its client is within ten refused sign-ins at once (one more every six seconds), and one line a minute says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. A refused sign-in that names an account is always written, as in 0.1.0: the count of tries bounds those. The refusals, the count of tries and the `LoginFailed` event are as they were.
+- **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
+- **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
+- **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
+- **A change with a body over 64 kB from someone who is not signed in is answered `413`.** 0.1.0 read it and sent them to sign in. It matters to someone whose session ended while they wrote a long text: the save is refused by its length.
+- **Signing out is answered in front of the middleware an application gives the admin.** In 0.1.0 `POST {admin}/logout` passed through it like every other admin route, so someone it refused could not sign out there.
+- **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and a form or any other change the admin serves at the address is answered `404` when it is sent there. Two answers stay the framework's own at such an address, as they are at the address without the slash, because it makes them before anything of the admin's runs: `405` for a method the address isn't served by (`DELETE /admin/users/`), and `200` with the list of methods for `OPTIONS`.
+- **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
+- **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
+- **A formatted text is read back where it is written, or it is not saved.** One rule, for everyone, on every database: a resource without the call takes no formatted text from anyone. After each statement that writes a formatted text, inside its transaction, the resource calls `stored_as_written(tx, table, column, key, id, text)` for each one the statement names, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, a formatted text goes back to the form with "… can't be saved as formatted text on this screen yet …", whoever sent it, and a line in the log names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on a save that writes a formatted text and on no other: an update leaves out a text the row holds already. The admin itself runs none. Where a row doesn't hold what was written, the log says which column, once a minute. A database can store less of a text than it was sent, or other characters, and a formatted text is safe to show only as it was written: an Editor's change to a text holds what a Contributor wrote in it. Nothing changes in how a text is stored, searched or counted.
+- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. Posts and Pages has a command for its own entries. No save changes such a text by itself.
+- **A formatted text that ends unfinished is refused where it is typed, whoever saves.** 0.1.0 stored it as it was from someone who writes any HTML, or as no text at all where the open piece came first; from anyone else the filter left out the open piece, and with it everything after a forgotten quote, and the form said it was saved. Now it goes back to the form with everything that was typed: "… was not saved: the HTML that begins with “…” is never finished. Find it on the Text tab, finish it or take it out, and save again." A stored text sent back unchanged is never refused, and a text with an SVG picture, a formula, a select, a template or a frameset in it is taken as it is typed.
+- **A user who holds several roles keeps them when the form's role is left as it was.** The Users form shows the first role and says the others beside it ("This user also holds: …"); saved untouched, it took the others away before. Another role chosen is still the one role the user is left with.
+- **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
+- **A stored text longer than its field takes can be made shorter.** Changed, it may be as long as the record's own and no longer, in characters and in bytes; it could only be sent back whole before. A change that is refused says so: "… is already longer than the … characters this field takes. It can be saved shorter than it is now, in characters and in bytes, and not longer …". A new record takes the field's limit.
+- **`&#133;` and the other numbered references from 128 to 159, and the ogham space mark (U+1680), are text.** A formatted text made only of those was stored as no text; a browser draws each of them, so it is stored and fills a required field.
+- **A user's id is read in its own spelling.** `/admin/users/07/edit` and a bulk action's `07` or `+7` named user 7 to 0.1.0's looser reading; they name nobody now. A value with white space round it is still that value: the framework takes the white space off before the admin reads it.
+- **`confirm::required` is for a route of the admin's.** On a page added with `routes` it works as it did. Called on a route outside the admin, where 0.1.0 read the session alone and let a password typed lately count, it now sends the person to the confirmation every time.
+- **The id a user is signed in under is their key.** A user model whose `#[auth(id)]` is another column than its key, holding another number, worked in 0.1.0 until one user's id was another user's key, and then the admin read the wrong person's row. Such a user is now let in nowhere, and `admin:first-admin` makes none.
+- **A change by a guard of the application's own is held to 64 kB.** Where the middleware an application gives the admin signs requests in by a key or a token, a change with a longer body is answered `413`, as a guest's is; 0.1.0 read it. With a session it is taken as before.
 
 ## Roles and capabilities
 
@@ -211,7 +340,9 @@ to people who may do anything to any user.
   before this was added, is taken as it is.
 - The forms of both screens, and every change they make, ask for your password again when you haven't typed it in
   the last fifteen minutes (signing in at the admin counts). An open session alone reads; it changes no user and
-  no role. A password typed there is a try at the account's password like one typed at the sign-in page, and is
+  no role. The typed password is kept for the account that typed it, with the password it had then: an account
+  that the application signs in to the same session afterwards, by a link or another service and with no sign-out
+  between, has typed nothing and is asked for its own. A password typed there is a try at the account's password like one typed at the sign-in page, and is
   counted with those: five a minute for an account from one client, each counted before it is looked at, so tries
   sent together are five looked at and not more. Nobody is signed out for wrong ones. The other side of one count:
   once a client's five tries at an account are used, by anyone at that client's address, the account's owner at
@@ -380,10 +511,25 @@ dependencies, not providers.
 | `ADMIN_COLOR` | the brand's | The colour of buttons, links and the current menu item, as `#rrggbb`. In a `.env` file put it in quotes: `"#0a7d5c"`. |
 | `ADMIN_FOOTER` | the brand's | The line at the foot of every screen, in place of "Thank you for creating with …". |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
-| `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin start on cookie sessions, which signing out can't end. |
+| `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin run on cookie sessions, which signing out can't end. Without it the admin answers `503` on them. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
 | `ADMIN_UPLOADS_AT_ONCE` | `4` | How many uploads may be on their way at once in one copy, for everyone together: a whole number from 1 up (see "Files"). |
+
+The last three are switches: `true`, `1`, `on` and `yes` switch one on, `false`, `0`, `off` and `no` switch it off,
+and any other word stops the application from starting. A switch that is set to nothing (`ADMIN_UNFILTERED_HTML=`,
+or a word the framework reads as no value, such as `null`) is not read as its default, as the framework's own
+settings are: it is read as the side that asks more of people, which is `false` for `ADMIN_COOKIE_SESSIONS` and
+`ADMIN_UNFILTERED_HTML` and `true` for `ADMIN_CONFIRM_PASSWORD`, and the start says so in the log. A line that is
+taken out gives the default. What an application sets in its own code, with `config.section_mut::<AdminConfig>()`
+in `with_config`, comes after the environment and stands.
+
+The first segment of `ADMIN_PATH` can't be one the framework serves addresses of its own under: `vendor`,
+`_workflow`, `_laravel`, `_inertia`, `broadcasting` or `storage`. The application doesn't start on one. The admin
+can't see the application's own routes when it starts, so a path that nothing else in the application uses is the
+application's to choose. Where the application serves an address of its own under the admin's path, the
+framework's router decides: an address spelled out, such as `/panel/logo.svg` beside an admin at `panel`, is the
+application's, and a route of a shape the admin serves by the same method stops the application from starting.
 
 The brand is the folder `brand/` the crate was built with: see "Under another name". This crate's brand has a name,
 "OTW Admin", a sign-in picture and a tab icon.
@@ -429,51 +575,153 @@ Nothing else a person sees, a browser receives or a database keeps says whose th
 The company is named in three places only: the crate's name, this README with the notices, and `brand/`. The
 crate's macros refer to it as `$crate`, so an application may bring it in under a name of its own
 (`desk = { package = "otwdesign-laravel-admin", … }`, then `desk::service_provider`). The Packages screen lists
-what the application is built from by Cargo's names, with one difference: this publisher's crates are shown without
-the publisher's mark, `laravel-admin` for `otwdesign-laravel-admin`. `tests/white_label.rs` holds all of this.
+what the application is built from by Cargo's names, with one difference: a crate whose name begins with this
+publisher's mark is shown without it, `laravel-admin` for `otwdesign-laravel-admin`. Anyone can publish a crate
+under that mark, so the screen says what the lock file names and vouches for nobody: two crates may stand there
+under one name, each on a row of its own. `tests/white_label.rs` holds all of this.
 
 A package that adds to the admin keeps the same rule: no company's name in a table, an index, a capability, a
 class name or a storage key.
 
 ## Security
 
-**Sessions.** Signing out has to end the session, so the admin refuses to start on `SESSION_DRIVER=cookie`, the
-framework's default: a cookie session lives in the browser alone, and a copy of the cookie keeps working until it
-expires or the password changes. Use `database`, `redis` or `file`. Signing out ends the session it is done from;
-a user's other sessions end when their password changes. The framework starts a session for every visitor, so a
+**Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, the
+admin is switched off: it answers `503` at every address it serves, with a line that says the admin is off, and
+every start says why in the log: a request leaves no line there. A cookie
+session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
+changes. Use `database`, `redis` or `file`. On `memory` signing out ends a session too, and each copy of the
+application keeps its sessions for itself, gone when it starts again: the log says so, as a warning. A driver of
+the application's own (any other name in `SESSION_DRIVER`) is one the admin can't judge: it takes it for a store
+that forgets a session when it is told to, and the log says that it did. The application itself starts on the default, and the rest of it is
+served: the framework's console commands, `key:generate` and `migrate` among them, have to run in a new
+application before anyone has chosen a driver. `ADMIN_COOKIE_SESSIONS=true` runs the admin on cookie sessions all
+the same. A copy of the cookie made before signing out then stays signed in, and for what is left of the fifteen
+minutes it also counts as having typed the password that the Users and Roles screens ask for: until those run
+out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the
+session it is done from;
+a user's other sessions end when their password changes, and when the framework makes their stored hash again
+(see "Sign-in"). The framework starts a session for every visitor, so a
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 
 **The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
-to `web` runs for them. Give the admin what it should ask of everyone, such as a second factor, a list of allowed
-addresses or a check for suspended accounts:
+to `web` runs for them. Give the admin what every request to it must pass, such as a list of allowed addresses,
+or a second factor that is asked again inside the admin:
 
 ```rust
 providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSecondFactor));
 ```
 
-It runs on every admin route, the sign-in page included, once the session has started. Or set `ADMIN_LOGIN=/login`
-to send guests to the application's own sign-in page; the admin then has none. The page is outside the admin's
-path.
+It runs on every admin route but one, the sign-in page included, once the session has started, and it guards the
+admin's pages and nothing else. The one is signing out (`POST {admin}/logout`), which is answered in front of it:
+whoever the rule turns away can still end the session it turns away. Signing out runs with none of what the
+application gave the admin, a middleware that sets something up included: one that chooses a tenant's database,
+or signs a request in by a guard of its own, has not run when the session is ended, and the framework's sign-out
+works on the session's own user and the default connection. It is not a rule about who may sign in. The admin's own sign-in page opens the
+session of the whole site once the password is right: a middleware that then refuses the account every admin
+page does so in a session that is already open, and the application's own pages take that session. So an
+application that has a sign-in of its own, a second factor, or accounts that must not sign in sets
+`ADMIN_LOGIN=/login`, its own page, which is outside the admin's path: the admin then has no sign-in page, and
+no address of the admin opens a session. One thing in the admin still takes a password then: the page that asks
+a signed-in person for theirs again (`{admin}/confirm`), which signs nobody in and counts its tries as the
+sign-in page would, five a minute for an account from one client; see "Roles and capabilities" for switching it
+off.
+
+A limit given the same way, such as `LimitBody::megabytes(8)` for lists that take long texts, raises what the
+admin reads of a request for the forms of its lists: adding and editing a record. The admin's own forms of a few
+fields (signing in and out, the password asked for again, a person's own profile) keep a limit of 64 kB each, and
+a list's bulk action one that fits a full page of ticked rows. And a change whose body is longer than 64 kB, or
+doesn't say how long it is, is taken only from someone who is signed in: from anyone else it is refused with a
+`413` before any of it is read, at every address the admin serves. Someone signed in to the application,
+whatever they may do in the admin, can still have a body read up to the limit the application set before the
+admin refuses it. Someone whose session ended while they wrote a long text meets that `413` when they save, where 0.1.0 sent them to sign in: the refusal is made in front of everything that could draw the sign-in page for them, the check that reads a body among it, and the text is not read either way.
+
+"Signed in" there means signed in by the session. An application that signs admin requests in by a guard of its
+own, in the middleware it gives the admin (a key or a token in a header, say), has done so behind that refusal,
+which stands in front of the check that a change comes from this site: such a request is nobody yet where a long
+body is refused, and its changes are taken up to 64 kB and answered `413` beyond. Send long changes with a
+session, or keep such a client's changes short.
+
+**Forms with files.** The framework writes the files of a form to the application's temporary folder while the
+form is read, and the check that a change comes from this site reads a form to look for its token: before the
+admin knows who is asking, and up to 16 MB unless a route says otherwise. No form of the admin's has a file in it,
+so no address under the admin's path takes more than 64 kB of such a form, whoever sends it: the answer is `413`,
+at once when the length the form states is also over the limit on a body, and otherwise once 64 kB of it have
+been read. What was written of a form is removed when its request ends. Up to 0.1.0 the admin set no such limit,
+and a stranger could have the site write up to 16 MB for each request sent to the sign-in address, or to any
+other address of the admin. A page of the application's own under the admin that takes a file now has to say how
+large on its route (see "Adding to the menu"): one that says nothing answers `413` to a form with files of more
+than 64 kB, where 0.1.0 took 16 MB.
 
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
-answer. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
+answer the admin makes. One thing is the framework's and comes first: its check of a password
+(`Auth::validate`) stores a new hash for an account whose stored hash was made under other hashing settings
+than the site has now, as soon as the password is right, whoever the account is. So after `BCRYPT_ROUNDS` or
+the hasher is changed, the first right password typed for an account that may not enter takes one hash longer
+to refuse than a wrong one, and rewrites that account's stored hash: within its five tries, someone timing the
+answers can tell that first right password from a wrong one. The framework gives a package no way to check a
+password without that. And a hash made again is a changed password to the framework's sessions: after the
+hashing settings change, a person's next sign-in, anywhere on the site, ends the sessions they had open in other
+browsers, once (seen: signed in at one browser at cost 4, the site started again at cost 5, signed in at a second:
+the first was a guest at its next request). A sign-in that is refused, and a password asked for again that is, come back to their own page with what
+was wrong, wherever the request says it came from and whatever page the session saw last; so does a form the admin can't read, at every address it
+serves, on the page that form belongs to. Only a plain ASCII address is looked up, as it is stored or in lowercase; an application whose users sign in
 with other addresses names its own sign-in page in `ADMIN_LOGIN`. Tries are limited as Laravel's own sign-in limits
-them: five a minute for each address typed from each client, right passwords that are refused included. A client is
+them: five a minute for each address typed from each client, right passwords that are refused included. With the
+framework's limiter that is five tries at once and then one more every twelve seconds: never six at once, five
+more in each minute that the client keeps trying, and all five at once again after a minute left alone. A try
+that is refused spends nothing. A client is
 one address, on IPv6 as on IPv4. There is no limit for a range of addresses, none for one client across the
 addresses it types, and none for one account across all clients: each would be a count shared by people who have
 nothing to do with each other, neighbours on a network or everyone who knows an address, and would let any of them
 shut the others out. So one client can try a password on many accounts, many clients can try many passwords on
-one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. Where that
-matters, put a rate limit in front of the site, or more than a password in the middleware above. Sign-ins, refusals and
-every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A change
+one, and a client that picks a new address for each try, as most can on IPv6, is not held at all. That is a
+decision, and it stands in this version: the admin's limit is Laravel's own and no more, and it adds no count that
+would cost a query on every try and shut honest people out. What slows guessing across accounts or across clients
+is the operator's to put in front of the admin: a rate limit on `POST {admin}/login` at the proxy or the load
+balancer, which sees every client and every copy of the application, written for that exact path (in nginx,
+`location = /admin/login`): the sign-in form answers at that one spelling and at no other, and the same address
+with a slash after it is answered `404` before a password is looked at, so a rule on the exact path is a rule on
+every way to the form; more than a password, asked in the
+middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
+every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A sign-in
+that is looked at and refused leaves a line with the client's address and the account's id, or `unknown`. A line
+that names an account is always written, for a wrong password and for the right password of an account that may
+not enter the admin: the count of tries bounds those, five at once and then one more every twelve seconds at one
+account from one client, and nothing a client sends first keeps the account it then tries out of the log. A line
+that names nobody, for an address no account has, is written while the client is within ten sign-ins refused for
+their password at once, and one more every six seconds after that; what is refused beyond leaves one line a
+minute, which says that more were refused from that client and that only the ones that name an account are
+written down. Every such refusal is counted and looked up in the same way, whether or not its address is an
+account's, so how long a refusal takes tells nobody which addresses have accounts. The right password of an
+account that may not enter is one of the client's ten as well, and its refusal runs as many statements as a
+wrong password's (the account's grants are read where a wrong password has the account looked for). Everyone
+the application sees under one address (a proxy that isn't named, a shared network) is one client and shares
+those ten. Only the lines that name nobody are held to it, never the refusal, the count of tries or the
+`LoginFailed` event the application's own listeners are told. What a client can still fill the log with is the
+lines of its tries at accounts, five at once and one more every twelve seconds for each account it tries, its
+own accounts included.
+A change
+that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
+path, for ten refusals a minute from one person; what is refused after the tenth leaves one line more, which
+says that more of that person's changes were refused than are written down. A request that the forgery check or the
+application's own middleware turned away leaves none: both come before the admin has read who is signed in. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
-client that hangs up while its save is on its way stops neither. Changes to users and roles go one after another,
+client that hangs up while its save is on its way stops neither, and an application that is told to stop
+(`SIGTERM`, a deployment's way) finishes such a change first, whether its client is still there or not. It waits as
+long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
+waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
 and a change waits for a lock someone else holds as long as the database makes it wait: while something outside
 the admin holds a user's row for long (an application's slow transaction, a migration), such changes wait behind
 it. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
-roles and two saves of people's own profiles at once. One that finds no room is answered `503` at once and has
-changed nothing, and the rest of the application keeps its connections. A change that outwaits the time the
+roles and two saves of people's own profiles at once, and the rest of the application keeps its connections. A
+change to users or roles takes one of its three places only for someone who manages users and roles, which is
+asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
+Anyone who may enter the admin saves their own profile, so those two places are shared out: one person's saves
+go one after another, and the one whose turn it is waits for a place in the order it arrived, holding no
+connection. A save that has waited five seconds for its turn and a place is answered `503` and has changed
+nothing. Someone who sends saves without end is one in that line, on however many connections, and so delays
+other people's saves by one of theirs at a time. A change that outwaits the time the
 framework gives a request is answered `503` too, and what becomes of it is the database's to say: PostgreSQL
 goes on waiting and the change is made once the lock is free; MySQL and MariaDB give up after their own limit
 (`innodb_lock_wait_timeout`, fifty seconds unless set) and the change is not made. After a `503` that came late,
@@ -489,11 +737,98 @@ application whose provider finds a user in some other way (capitals read alike o
 minute. On PostgreSQL and SQLite, which count a try in other capitals is charged to also tells whoever keeps
 count whether an address stored with capitals has an account.
 
+**Where the counts are kept.** Every count the admin keeps lives in the application's default cache store, through
+the framework's rate limiter: the tries at a password, at the sign-in page and wherever a password is asked for
+again, and the lines it holds to a few a minute (a client over its tries, a sign-in with an address the admin
+doesn't take, a person's refused changes). The framework's default store, `CACHE_STORE=memory`, is each process's
+own memory. One copy of the application counts as said above. Where several copies run behind a load balancer,
+each counts for itself, so a client has five tries a minute at each copy; and a copy that starts again has
+forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
+says so in the log, as a warning, while the store is a process's own. Of a store whose settings name a driver of
+the application's own it can't tell, and says that instead, by the store's name: each copy counts for itself
+unless that store is one every copy shares. That line goes by the settings, and so it is not written for a driver
+an application registers under one of the framework's own names (`database`, `redis`): the framework doesn't say
+which driver made a store, and a store that is asked can show that it keeps, never who shares it. Whoever puts a
+driver of their own under such a name has to know for themselves that every copy shares it. On a store that keeps
+nothing no try
+would ever be counted, so there the admin answers as it does on cookie sessions: `503` at every address it
+serves, and the reason in the log.
+
+What a store keeps is asked of the store, not read off its name. The settings name a kind of store, and the
+framework lets an application, or a package it installs, put a driver of its own under any name, `database` and
+`redis` included. So the first request to the admin after a start asks: the store is given a value of the admin's
+own to keep for five minutes, under a key of the admin's own, and the value is read back, compared and taken away
+again. A store that has it keeps, and that one answer is remembered for the life of the process: three cache
+operations at the first request, and none after. Nothing else is remembered. A store that didn't have the value,
+one that answered with an error and one that has given no answer after five seconds each give the request a
+`503`, and the next request asks again: the admin is served from the moment the store keeps, with no new start.
+The log says what was seen, as an error, each thing once a minute for as long as it lasts: that a store, by its
+name, did not have the value, and how long after the asking began it was read; that a store, by its name,
+answered with an error; that there is no answer yet; that a question was given up.
+
+One asking is on its way at a time in a process, and it runs by itself: the requests that arrive meanwhile wait
+for its answer, five seconds at most from when it began, and ask the store nothing themselves. A hundred first
+requests at once are three cache operations. While something holds a lock on the cache's table that makes a write
+wait (a dump taken with table locks, a migration), the asking waits behind it on one connection, a request that
+comes in its first five seconds waits until they are over, every later one is answered `503` at once, and the
+application's own pages are served beside them; when the lock is gone the asking ends and the admin is served.
+
+An asking has an end of its own: one that has no answer after thirty seconds is given up, and the next request
+begins another. So a store operation that never answers, as on a connection that was lost without being closed,
+takes the admin away for thirty seconds and not until the application is started again; the same holds for a
+store of a list that is asked again. What an asking can leave behind is small and counted. In the store: one
+value under one key for each process, with five minutes to live, written over by every asking (an asking that was
+given up while its write waited at the server, or a store that answers the taking away with an error). At a
+database server, while something holds a lock on the cache's table for longer than thirty seconds and requests
+to the admin keep arriving: one session that waits behind the lock for each asking that was given up, two a
+minute at most, until the lock is gone and each of them has written the one value; the application's own pool of
+connections is not held by them. That ends when the store has once answered that it keeps.
+
+What the asking sees is a store that keeps nothing at the moment it is asked. Two things it can't see. One is
+whether every copy shares the store: said above. The other is a store that keeps a count when it is asked and
+drops it later, which a Redis at its memory limit does when its `maxmemory-policy` is one that evicts. Every count
+is a key with a time to live, and each try at another address makes a new one, so on such a store whoever sends
+enough tries at other addresses pushes the count of the account they are after out of it, and has five tries at
+that account again. Run on Redis 7 with `volatile-lru` and room for about 150 counts: with 400 tries at other
+addresses after every seven at one account, 15 of 28 tries at that account were looked at in 23 seconds, where the
+limit gives 6; with 60 between, the count held and 5 were. This version does not close that: the counts are the
+framework's limiter's, which keeps them in the cache store and nowhere else. So keep them where a key stays until
+its time is up: the `database` store; a Redis set to `noeviction`, where a write to a full store is answered with
+an error, and a sign-in try is then answered `500` and not looked at; or a Redis with far more room than the
+counts of a minute take, used for nothing that fills it.
+
+Two things the settings do say are taken from them when the application starts. `CACHE_STORE=discard` is the
+framework's own store that keeps nothing: the admin is off from the start, and every start says so. And a store
+that is a list of stores tried in turn (the framework's `failover` kind, lists inside lists included) is as good
+as the worst store in it: while the stores before a store are down, that one counts. So a list that holds
+`discard` anywhere switches the admin off, and one that holds `memory`, as the framework's own `failover` store
+does, gets the line about each copy. Every other store behind a list is asked by name, in the same way, when the
+list itself is asked: with one that keeps nothing the admin answers `503` though the list counts in another store
+today. One that is down at that moment is asked again when it may be back, once in ten
+seconds, beside the request that found it was time, and nothing is held against it until it answers (an asking of
+it that gets no answer is given up after thirty seconds like any other, and the store is asked again); one that
+keeps nothing when it is back takes the admin's answer back, and the next request asks every store again. What
+the admin learnt is true of the stores as they were asked: a store an application swaps for another while it runs
+is not asked again before the next start.
+
+**What the log says, and when.** A setup the admin is switched off on is said at every start, as an error. A cache
+store that kept nothing when it was asked, answered with an error or gave no answer is said as an error too, by
+the process that asked, once a minute while the admin answers `503` for it. What an
+operator should know about a setup it is served on is said once in the life of a process that serves, as a
+warning, when the first request to the admin arrives: that the admin's own sign-in page is on, that sessions or
+counts are each copy's own, that it can't tell whether a cache store of the application's own driver is shared,
+that it runs on cookie sessions by `ADMIN_COOKIE_SESSIONS`, that it can't judge a
+session driver of the application's own. The framework starts the whole application for every console command
+and has no place that only a server passes, so a line written at start would be written by `migrate` and by a
+scheduler's every run. A site that logs warnings and errors only (`LOG_LEVEL=warn`) gets each of these lines.
+
 **Behind a proxy.** The limit above counts by the client's address, which the framework takes from the proxy only
 when the proxy is trusted. Name your proxies exactly in the framework's `trust_proxies`; trusting every address
 lets a visitor choose the address they are counted under. The proxy itself must write the visitor's address at the
 end of the forwarded list, as proxies do: one that passes on a list a visitor sent, unchanged, lets that visitor
-choose too. Until a proxy is named, every visitor arrives from the
+choose too. An entry of that list that isn't an address, such as `unknown` or an address with a zone
+(`fe80::1%en0`), is passed over by the framework's reader, which takes the entry before it: a proxy that writes
+such an entry for a visitor lets that visitor choose as well, so have the proxy write addresses only. Until a proxy is named, every visitor arrives from the
 proxy's own address and is one client: five wrong passwords for an address by anyone keep its owner out for that
 minute. The admin says so in the log the first time a sign-in comes from a loopback, private or carrier address.
 The scheme comes from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for
@@ -501,13 +836,29 @@ plain HTTP.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own
-files and nothing else, but for pictures from a site that was named for them ("Pictures from another site", under "Files"). The framework answers three things itself, with a bare status and none of these headers: a
-change sent to a page that isn't there, a method an address isn't served by (a `405`, on the admin's addresses as on
-a page an application added with `routes`), and so tells a guest that an address exists under some other method.
-A fourth is a body that declares a length over its limit, whatever its kind: a form with files over its route's
-limit and over the framework's limit for a body (2 MB unless set), and a JSON or urlencoded body over that 2 MB.
-The framework answers `413` before the admin's middleware has run, with its own headers and not these, without
-starting a session, and with nothing of the body read.
+files and nothing else, but for pictures from a site that was named for them ("Pictures from another site", under "Files"). The framework answers four things itself, in front of the admin's middleware, with a bare
+status and none of these headers: a change sent to a page that isn't there; a method an address isn't served by (a
+`405`, on the admin's addresses as on a page an application added with `routes`); a body, or a form with files,
+whose stated length is over the limit of the route it is sent to (a `413`: the admin's own forms of a few fields
+take 64 kB, sign-in included; a guest's long body that the admin itself refuses, at an address with a larger
+limit, does carry the headers); and `OPTIONS`, which it answers
+`200` with the list of methods an address is served by, or `404` for an address of a shape nothing serves. The
+`405` and the `OPTIONS` answer tell anyone, a guest included, which shapes of address exist under the admin's path
+and by which methods. For the admin's own addresses that is what this crate's source says of every site, and any
+one name under the path is answered as a list's address is, whether or not there is such a list. A page an
+application added with `routes`, by a method the admin doesn't use on that shape, shows in those lists too. The
+admin adds no routes of its own for `OPTIONS` or the other methods: they would take those addresses from an
+application that serves pages of its own there. The framework takes an address with a slash after it for the
+address, so it gives these two answers there too, where the admin itself serves nothing (see "Sign-in").
+One more answer is the framework's own, and it does carry the admin's headers: a body that doesn't parse as what
+its content type says, such as `{"action":` sent as JSON, is answered `400` before any handler of the admin's is
+given the request. Signed in, that is every such body. For a guest it is every request the forgery check has to
+read to look for its token, which is before the admin has asked who is asking; a guest's request that says it
+comes from the site's own page is sent to sign in instead. So the `400` tells anyone that an address under the
+admin's path reads a body before it asks for a session, and nothing else: nothing of the body is used.
+A `POST` that names another method, in a form's `_method` field or in an `X-HTTP-Method-Override` header, is
+served as that method, as the framework serves every route; a JSON body's `_method` names none. What it is served
+as passes everything a change by that method passes, the forgery check included.
 The admin's script and stylesheet under `/vendor/admin` are the framework's to serve, with its headers.
 
 **The browser afterwards.** Signing out, a session that has ended and a person who is no longer let in each load
@@ -528,7 +879,10 @@ deleted for Spatie to hear of; delete users as models.
 
 **What is compiled in.** `packages!` reads the whole `Cargo.lock` into the application's binary, where the
 Packages screen's list is made from it. Whoever can read the binary can read the lock file: the names, versions
-and sources of everything the application is built from, private registries and repositories included.
+and sources of everything the application is built from, private registries and repositories included. A credential
+written into a registry's or a repository's address in `Cargo.toml` (`https://user:token@…`) is in the lock file
+as it was written, and so in the binary too: keep credentials in Cargo's own credential store, where no lock
+file sees them.
 
 ## Adding to the menu
 
@@ -600,6 +954,10 @@ if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/repo
     return Ok(confirm.into_response());   // back to /admin/reports once the password is typed
 }
 ```
+
+That call is for a page added with `routes`, behind the admin's door, and for no other: on a route of the
+application's own outside the admin (in its `web` group, say) it asks for the password every time, because what a
+typed password is held against is the account the admin's door let the request in as.
 
 ## Adding a list of records
 
@@ -1215,21 +1573,30 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `checkbox`, `date_time`, `rich_text` and
+Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checkbox`, `date_time`, `rich_text` and
 `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
-marked `.disabled()` is shown and never read: its value arrives empty. `.initial(value)` sets what the add screen
+marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
 of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
-too: it starts with a letter or digit, and its host ends in a name), text holds no character that changes the
-direction it is read in, a select is one of its options, a tick box is `1` or empty. A textarea takes 16,000
+too: it starts with a letter or digit, and its host ends in a name), text holds none of the characters that
+embed, override or isolate a direction of reading (U+202A to U+202E, U+2066 to U+2069; the marks U+200E, U+200F
+and U+061C, which are part of writing Hebrew and Arabic, are kept), a select is one of its options, a lookup is a line of plain text that the resource checks
+(below), a tick box is `1` or empty. A textarea takes 16,000
 characters unless `.max(..)` says otherwise. An address in another script goes in a text field, and the resource
-judges it. Text that comes back from an edit form exactly as the record holds it is not judged again, so a record
-from before a rule, or from outside the admin, can still be saved when something else on its form changes. The
+judges it. What comes back from an edit form exactly as the record holds it is not judged again, a text or a
+choice, so a record from before a rule, or from outside the admin, can still be saved when something else on its
+form changes: a select keeps a value that is no option any more (its box shows that value, as itself) until
+another is chosen, and a lookup keeps what it held. Changed, each is held to its rule. A text that is longer than
+its field takes may be made shorter and may not grow: changed, it can be as long as the record's own and no
+longer, in characters and in bytes (a column may count either), so a long text from before a limit is cut down
+a part at a time. A new record takes the field's limit. The
 admin doesn't try to tell apart two texts that look alike: a name or a title is for people to read, and a resource
 that goes by one, as a key, holds it to plain ASCII itself. A password field is required when adding and
 may stay empty when editing; its value is never sent to the browser, in no form, and a refused form goes back with
-messages only, never with what was typed.
+messages only, never with what was typed. `.initial(..)` on a password field does nothing: there is no suggested
+password. What any other field starts with reaches the page as that field's value on the add screen and in no
+other way, so an edit screen carries none of it.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
@@ -1237,15 +1604,225 @@ reads it in the zone it keeps its times in. Years 1000 to 9999 are taken, which 
 database; a MySQL or MariaDB `TIMESTAMP` column holds 1970 to 2038 only, and a resource that stores into one
 checks the year itself.
 
+**One of many, by searching** (`Field::lookup`) is for a choice among more than a form should carry: a page's
+parent among every page, an owner among every user. A select sends every choice with the form. A lookup sends one
+page of them, a hundred at most (`MAX_LOOKUP_OPTIONS`), under a search box, and typing in the box asks the form's
+own address again for its fields, with the field's key and the text in the query string
+(`{admin}/posts/7/edit?lookup=owner&s=ada`). `searched(request, "owner")` gives the resource that text: trimmed,
+a hundred characters at most, and a plain line by the rule the field's own value is held to (below). It gives
+`None` on an ordinary visit, for another field's search, where `lookup` or `s` is given twice, and for a text
+the rule refuses. What was typed elsewhere in the form stays as
+it is, the address in the browser doesn't change, and the choice made so far stays on the list whatever is searched
+for next.
+
+```rust
+use otwdesign_admin::{searched, Field};
+
+async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+    // One bounded query: the record's own owner first, then up to a hundred people this person
+    // may be shown, narrowed by what was typed. `%`, `_` and the escape character are escaped.
+    let people = self.people_for(request, id, searched(request, "owner").as_deref()).await?;
+
+    Ok(vec![Field::lookup("owner", "Owner", people).required()])
+}
+
+async fn allows_choice(&self, request: &Request, id: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
+    // The value is whatever the browser sent. One query by key: is it someone this person
+    // would have been offered? The same condition `people_for` searches under.
+    Ok(key == "owner" && self.is_offered(request, id, value).await?)
+}
+```
+
+Two things are the resource's to do, because the admin can't do them:
+
+- **The choices go to whoever opened the form.** `fields` is given that person's request. Offer only what they may
+  be shown, the label as much as the value: a title they aren't shown elsewhere must not be a choice's name here.
+  The record's current choice has to be among the choices, first, or the form can't show it by its name.
+- **The value that comes back is not held to the choices that were sent.** They were one page of many, and the
+  form may have searched since. The admin holds a lookup's value to a line of plain text within the field's
+  length (255 characters unless `.max(..)` says otherwise). A plain line, for the value and for the search text
+  alike, has no control character (a line feed and a tab are two), no line or paragraph separator (U+2028,
+  U+2029), none of the characters that embed, override or isolate a direction of reading (U+202A to U+202E,
+  U+2066 to U+2069), and no replacement character (U+FFFD), which is also what bytes that are no text arrive
+  as. Everything else is kept, the marks that set a text's direction among them (U+200E, U+200F, U+061C: part
+  of writing Hebrew and Arabic), and characters that show nothing, such as a zero-width space. Then the admin
+  asks the resource whether the value is a choice,
+  and one this person may make: `allows_choice`, before `create` and before `update`, for every lookup that is
+  read and holds a value. **Its answer is no until the resource writes it**, and a no sends the form back with
+  "Choose one of the options for …" and stores nothing. So a resource that gives a lookup and leaves the
+  question unanswered can store no choice at all, which its author sees the first time the form is saved; it
+  can't store what was never offered. Answer from what `fields` would offer that person, by the value as it is
+  spelled: `07` is not `7`. On an edit form a value sent back exactly as `find` gave it is not asked about,
+  because nothing would change: a record may hold a choice its editor wouldn't be offered today, and keeps it.
+  The answer is for the moment the admin asks, which is before the resource's own change and outside it: the
+  admin holds none of the resource's rows. A choice can stop being one between the question and the write (an
+  owner removed, a page this person may no longer see): run with an add that took three seconds and a choice
+  taken away one second in, the add stored it. A resource whose choices can be taken away looks again inside its
+  change, behind the rows it holds, as it does for `writes_any_html` and `kept_as_stored` below, and answers with
+  the same field's error. The same holds for a select or a lookup whose value came back as the record held it:
+  what is handed on is the value the admin read when the request arrived, and run with a save that took three
+  seconds and someone else's change of that value one second in, the save put the old value back. A resource
+  that holds its row compares it there with what the form was drawn from (`seen`, below) and answers
+  `Invalid::stale()`.
+
+A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
+read), `.help(..)`, and the form's fingerprint all treat it the same way.
+
+> **If your package stores a formatted text, read this first.** A formatted text is safe to show only as it was
+> written, and a database can store something else than it was sent. A resource with a formatted-text field
+> reads back what it wrote, inside the transaction that wrote it, with `stored_as_written(..)`, and says so in
+> `checks_what_it_stored` (the code is a few lines below, under "Checking what was stored"). **Until it does,
+> every formatted text is refused for that resource, whoever sends it, on every database.** Posts and Pages
+> checks on its own transaction.
+
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
 headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
-value is HTML, up to 200,000 characters unless `.max(..)` says otherwise (on MySQL that needs a `MEDIUMTEXT`
-column).
+value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
+that many fit a MySQL `TEXT` column (65,535 bytes), the column a migration's `table.text(..)` makes, whatever the
+characters. Raise it with `.max(..)` only for a column that holds that many characters at four bytes each, such as
+a `MEDIUMTEXT`. The admin doesn't know the column and can't look.
+
+This is about more than a lost ending. A filtered text is safe only whole: everything a browser makes of it is a
+tag the filter wrote and closed. MySQL and MariaDB, outside strict mode, shorten a value that doesn't fit where
+other servers refuse it, and a formatted text cut inside a tag leaves that tag open on the page: the same author's
+next text, printed after it, can finish the tag with a handler of their own, which is a script on the page, for
+whoever opens it, from someone whose HTML is filtered. A server outside strict mode shortens a text three ways,
+and each was run to that script on MySQL 8.4 or MariaDB 11.4:
+
+- a text longer than its column: a limit raised past a `TEXT` (65,863 characters, cut at 65,535 bytes);
+- a column smaller than the field's limit: a formatted text at the default limit in a `table.string(..)` column,
+  which holds 255 characters;
+- a character the connection's or the column's character set can't hold: on MySQL, a connection the application
+  set to `utf8mb3` ends a text at its first four-byte character, an emoji for one, whatever the limit and the
+  column.
+
+Strict mode (`STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES` in the connection's `sql_mode`, which both servers
+start with) makes a plain statement fail for each of those three. It is not an answer about a text, and two
+things were run past it on MySQL 8.4 and MariaDB 11.4 in strict mode:
+
+- a statement with `IGNORE`, which the framework's `insert_or_ignore` is on those servers, stores the text cut
+  all the same;
+- a column in the character set `tis620` stores a character above U+FFFF as the character its low sixteen bits
+  name, without an error or a warning: U+2003C is stored as `<`. One filtered text is then a tag of its
+  writer's own, with no cut and no second text.
+
+So nothing a server says about its settings answers for one text, and the admin asks no server anything. There is
+one rule, the same on every database and for everyone: **a formatted text is read back where it is written, or
+it is not saved.** It asks nothing about who saves. A text that someone who holds `unfiltered_html` saves is
+shown beside everyone else's, and it holds what others wrote: an Editor's change to a Contributor's stored text
+was run to the same script (MariaDB 11.4 outside strict mode: the text fitted its `varchar(255)` at 250
+characters, the Editor put one sentence in front of it, the server kept 255 characters, ending inside the
+Contributor's link, and the Contributor's next text finished the tag). A text sent back as the record holds it is
+not written and is not read back, nor is an empty one.
+
+**Checking what was stored.**
+
+- **A resource that stores a formatted text reads it back**, after each statement that writes one and inside the
+  transaction of that statement, for each formatted text the statement names, and says that it checks in
+  `checks_what_it_stored`:
+
+  ```rust
+  fn checks_what_it_stored(&self) -> bool {
+      true
+  }
+
+  // In `create`, inside the transaction that wrote the row `id`:
+  if !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+      // An error ends the transaction, and the database undoes what it wrote.
+      return Err(Invalid::not_as_written("body", "Body").into());
+  }
+
+  // In `update`, inside its transaction, with the row held (`for update`) as `held`:
+  let changed = values["body"] != held.body;
+  // ... the update names `body` only when it has `changed`, and then it is read back:
+  if changed && !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+      return Err(Invalid::not_as_written("body", "Body").into());
+  }
+  ```
+
+  `stored_as_written(tx, table, column, key, id, text)` asks the server for the SHA-256 of what the row holds,
+  as UTF-8, and the application holds it against the SHA-256 of the text it was handed: sixty-four plain
+  characters come back whatever the text, and no comparison is left to a collation. An `Invalid` handed back as
+  the error of `create` or `update` goes to the form like any other refusal: "… was not saved: the database
+  could not store this text as it was written …". That is **one statement for each formatted text a
+  statement writes, whoever saves, on MySQL, MariaDB and PostgreSQL**, in the resource's own transaction, and
+  nothing on any page, nothing for an empty text, nothing on a save that leaves the text out because the row holds
+  it already, and nothing on SQLite
+  (`tests/written.rs` and `tests/queries.rs` pin each). PostgreSQL is read back too: in a database whose encoding is one of
+  the Japanese ones it stores some characters as others (U+00A6 comes back as U+FFE4 in `EUC_JP`). SQLite is
+  not: it has one encoding and no length to a column, and `tests/written.rs` hands it each of the cases above.
+  The table, column and key are names written in the program: anything but letters, digits and `_` is an
+  error.
+- **For every other resource the admin refuses the text, whoever sent it**, before `create` and `update`, with
+  nothing stored: "… can't be saved as formatted text on this screen yet …", and one line a minute for each such
+  screen in the log, at `error`, that names the screen and the two things to add. It runs no statement for that, on any database (`tests/queries.rs` pins it), and looks
+  at no connection: only the resource knows where it writes. A resource that keeps its records somewhere that is
+  no database answers yes in `checks_what_it_stored` once it has made sure, in its own way, that what it keeps is
+  what it was handed.
+
+**The look goes by the statement, and the statement by the row as it is held.** A text the row holds already is left
+out of the update: written again, it is read again by the connection of the moment. On MariaDB 11.4 a row that held
+U+2003C whole, written again as it stood on a connection whose `collation_connection` was `tis620_thai_ci`, held a
+`<` in its place. And a text the update does name is read back, whatever the request sent: somebody else may have
+changed the row since the form was drawn, and then the record's own text of a moment ago is a text this save writes.
+Posts and Pages does both.
+
+Where the row doesn't hold what was written, the log says so too, at `error`, once a minute for each table and column:
+the person who wrote is told on the form, and whoever runs the site learns that a column is too short or that a
+connection can't carry a character.
+
+What reading a row back does not see, and so what a resource does not do with a formatted text:
+
+- **a copy a trigger makes** into another table or column: the row is read, not the copy;
+- **other rows of the same statement**: one call answers for one row;
+- **a table whose engine undoes nothing** (MyISAM): the answer is right, but ending the transaction leaves the
+  row as it was written. The resource deletes it, or writes back what it held, before it ends the transaction;
+- **a row written outside the transaction that reads it**: a resource that writes first and then opens a
+  transaction to check is answered rightly, tells the person the text was not saved, and has nothing to undo:
+  the cut row stays. The write and the call are in one transaction.
+
+In strict mode a plain statement with a text that doesn't fit is the server's error before anything is read
+back (MySQL's and MariaDB's 1406 for a text too long, 1366 for a character the column can't hold), and the
+save fails with that error unless the resource answers it.
+
+A text that reaches a table by any other way than a form of the admin's (an import, a page of the application's
+own) is checked by nobody unless whatever writes it does: filter it with `filter_html`, write it, and call
+`stored_as_written` in the same transaction.
+
+**A text that ends unfinished** leaves its last tag, comment, style or script open on the page, and whatever the page
+prints next is read as part of it: someone's next text can finish it with a handler of their own. So such a text is
+refused where it is typed or changed, whoever saves, at an add and at a save, with nothing stored and the text still
+in the form: "… was not saved: the HTML that begins with “…” is never finished. Find it on the Text tab, finish it or
+take it out, and save again." It names the first characters of what is open, which can stand far above the end: a
+forgotten quote takes in everything after it. (The
+Visual tab shows such a text without the open piece and everything that piece took in, as a browser does, and once
+something is changed there it sends the text that way: finished, and without them. An old text with an open end is
+finished on the Text tab.) Three things are taken as they are:
+
+- **a stored text sent back as the record holds it**, however it ends: nobody is kept from changing a title by an
+  old text's end, and no save changes such a text by itself;
+- **a text with an `<svg>`, a `<math>`, a `<template>`, a `<select>` or a `<frameset>` element in it** (not the name in a
+  comment or a value, and not a longer name such as `<svg-icon>`). A browser reads some of what stands inside those
+  another way, so its end can't be judged for certain here, and a wrong judgment would keep a whole text out. From someone who writes any HTML it is stored as typed, for its writer to finish; from
+  anyone else the filter leaves those elements out, and the open piece with them;
+- what reaches the table by another way than a form.
+
+`otwdesign_admin::ends_inside_a_tag(html)` says of any text whether it may end unfinished, as a browser reads it:
+inside a tag, an attribute or a comment, on a `<` with nothing after it, or inside the content of an element whose
+content a browser doesn't read as markup (`script`, `style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`,
+`noframes`, `noscript`, `plaintext`). A text with one of the five elements above in it is read both ways a browser may
+read it and named when it ends unfinished in either, so a whole one can be named too: a yes is for a person to look
+at, and never a reason to change a text by. (Held against Chromium, WebKit and Firefox on some 245,000 texts
+made to be odd: without one of the five, the same answer for each; with one, about 1 in 400 of those a browser
+reads on from is not named, and about 1 in 4 of the whole ones is.)
+
+**Texts stored before 0.1.1** were checked by nobody: a package goes through its own tables with that function once
+after the update, and a person finishes what it names. Posts and Pages has a command for its entries.
 
 Who may save what follows WordPress:
 
 - **Whoever holds `unfiltered_html` saves the HTML they wrote, as they wrote it**: scripts, styles, frames,
-  forms, classes, handlers, anything. `admin:install` gives the capability to the Administrator and Editor
+  forms, classes, handlers, anything, as long as its end is finished (above). `admin:install` gives the capability to the Administrator and Editor
   roles, and the Roles screen can give it to another role or take it away. These are people the application
   trusts with its pages: a script one of them saves runs for every visitor of a page that prints the text, an
   administrator signed in to the same site included. Give the capability to nobody you wouldn't give the site to.
@@ -1263,8 +1840,71 @@ Who may save what follows WordPress:
   a class is a hook for a page's styles and scripts, so no other name is ever written. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
+- **A part of a list or of a table is kept only right inside what holds such parts**, as the filter itself wrote
+  it: `li` right inside its own `ul` or `ol`, `dt` and `dd` right inside its own `dl`, `tr` right inside its own
+  `table`, `thead`, `tbody` or `tfoot`, `th` and `td` right inside its own `tr`, and `caption`, `thead`, `tbody`
+  and `tfoot` right inside its own `table`. Anywhere else the tag is left out and its text stays: what was sent to
+  add items to a page's list, or cells and rows to its table, by writing them bare, adds none. For someone who
+  typed items with no list round them it means their texts are stored run together, with nothing put between
+  them: `<li>one</li><li>two</li>` is stored as `onetwo` (0.1.0 kept the two items). Put the list round them,
+  `<ul><li>one</li><li>two</li></ul>`, as the editor's list button does. Right inside a
+  table, a section or a row nothing but such a part is kept, a second `table` included; inside a cell or a caption
+  anything is again.
+- **What a browser would end by itself, the filter ends first.** A browser ends an item where the next item
+  starts, a cell where the next cell or row starts, a paragraph where a block starts, and a heading where the next
+  heading starts right inside it. The filter writes those ends itself, so a list or a table typed by hand with its
+  end tags left out keeps every item (`<ul><li>a<li>b` is stored as `<ul><li>a</li><li>b</li></ul>`), and
+  `<p>a<div>b</div></p>` is stored as `<p>a</p><div>b</div>`. A link inside a link, which a browser ends the same
+  way, is left out. So every end tag in a filtered text ends the element the filter wrote it for, and none ends an
+  element of the page the text is printed in. That was run in Chromium on 1,200,000 generated texts and in WebKit on 200,000, each
+  printed inside a page's own `div`, list item, numbered item, table cell and term's meaning: none changed the
+  page's block, list or table. It is a run, not a proof, and it is a promise about a filtered text printed as a block:
+  in a `div`, a list item or a cell. Printed inside a page's own paragraph, heading or link, a block in the text
+  still ends that element, as it would in any HTML.
+- **A text that says nothing is stored as no text**, and doesn't fill a required field: white space, empty
+  paragraphs and comments, which is what an editor leaves in an empty text. White space is what Unicode calls
+  white space (a space, a no-break space, a line end, an em space and the rest), written as itself, as a numbered
+  reference with its `;` (`&#160;`, `&#x00A0;`) or as `&nbsp;`. Two things Unicode calls white space are text all
+  the same, because a browser draws them: the ogham space mark (U+1680), which is a stroke (at the very ends
+  of a value it is trimmed with all other white space before the admin reads it), and a numbered
+  reference from 128 to 159, which HTML reads as Windows-1252 (`&#133;` is an ellipsis in every browser). That is
+  all that is promised. A character that shows nothing and isn't white space, such as a zero-width space, is text
+  to the admin, and so is any other named reference: a text made of those fills a required field and is stored. For someone who holds `unfiltered_html`, an empty
+  element with something written on it is something, and is stored as written: `<div id="map"></div>` for a script
+  to fill, `<a name="top"></a>` to link to.
 - `ADMIN_UNFILTERED_HTML=false` filters everyone's, the Administrator's included, as WordPress's
   `DISALLOW_UNFILTERED_HTML` does. What is already stored stays as it is.
+- **The admin asks who may save any HTML when a form arrives**, of what the request carries, and hands the
+  resource a finished text. A resource that reads the person again inside its change, once it holds its rows,
+  because a role may have been taken from them while the change waited, asks this again too.
+  `Access::writes_any_html()` is that one question, the capability and the setting together. Where it was yes
+  when the request arrived and is no now, the text came through on a right the person no longer holds, and the
+  change is one to refuse, like a change by someone who has lost the screen's own capability:
+
+  ```rust
+  let Some(arrived) = Access::of(request) else {
+      laravel::abort!(403);
+  };
+  let was = arrived.writes_any_html().await?;
+  // Inside the transaction, once the rows are held and the user is read again:
+  let now = Access::for_user(&user).await?;
+  if was && !now.writes_any_html().await? {
+      laravel::abort!(403);
+  }
+  ```
+- **A text sent back as the record holds it is handed on untouched**, whoever saves, so that a save of
+  something else on the form doesn't take the scripts out of a text someone else was trusted to write. For
+  someone whose own HTML is filtered, such a text rests on what the record held when the request arrived, and
+  `kept_as_stored(request, "body")` says so. A resource that reads the record again inside its change compares
+  that text with the row it holds there and answers `Invalid::stale()` when they differ: someone may have cleaned
+  the record while the change waited, and this save would put back what they took out.
+
+  ```rust
+  // Inside the transaction, with the row held:
+  if kept_as_stored(request, "body") && held.body != values["body"] {
+      return Ok(Some(Err(Invalid::stale())));
+  }
+  ```
 - An application installed before this capability existed gets it at its next `admin:install`. Until then nobody
   holds it and everyone's HTML is filtered. A role made to hold everything the Administrator role holds needs it
   too, to go on managing users and roles.
@@ -1285,7 +1925,9 @@ or written by the filter. Print the title beside it escaped, like any text.
   HTML is filtered can change a title without taking the scripts out of a body an editor wrote. Once they change
   the body, what they save is theirs, and filtered.
 - `otwdesign_admin::filter_html(html)` is the same filter, for HTML a package takes from somewhere it doesn't
-  trust, such as an import or a comment form. It is safe to call on text of any size.
+  trust, such as an import or a comment form. It is safe to call on text of any size. Its answer is safe only
+  as it was written, like any formatted text: whatever stores it calls `stored_as_written` after the write, in
+  the same transaction, as a resource does ("Checking what was stored" above).
 - **The editor is a file of its own**, `editor.js` (1.55 MB; 457 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
@@ -1336,8 +1978,15 @@ What the admin checks before a resource is asked anything:
   and `query.per_page` is the resource's own, at most 200. A page past the end redirects to the last page.
 - A bulk request names one of the resource's bulk actions, which the visitor may run, and carries between 1 and
   200 ids, each at most 191 bytes with no control character. The ids come from the browser: the resource decides
-  which of them may be acted on, and does what `action` says and nothing else.
+  which of them may be acted on, and does what `action` says and nothing else. Who may run the action is asked
+  before anything is said about the request: an action the resource doesn't have and one the visitor may not run
+  are answered alike, `403`, whatever rows are ticked. A request the framework can read that isn't the bulk
+  controls' form (an action that is a list, ids that are one text) is answered on the list as a selection that
+  can't be used. A body the framework itself can't read is its own `400`: see "Headers".
 - An id in an address is at most 191 bytes, has no control character, and isn't `.` or `..`.
+- A row is sent to the page with the cells of the list's columns and no others. A cell no column shows is left
+  out, so what a resource puts in a row for its own use doesn't reach a browser; a column is shown to everyone who
+  may see the list, so what only some of them may read is not put in a cell at all.
 
 An id is what the browser sent, not what the record is called. MySQL and MariaDB find the record `home` for the ids
 `HOME` and `hómé` too, and MariaDB for `home` with a space after it. A resource keyed by text that has a rule about
@@ -1391,6 +2040,28 @@ format, lint, the Rust tests on SQLite, the other brand and the packed crate. Ru
 script before a release. The three servers are containers from
 `tests/databases.yml`, so Docker has to be running, with the three started as said below: the script itself
 never starts or stops them.
+
+Before it builds anything, the script, its quick part too, checks that this repository's `Cargo.lock` holds one
+version of the framework (`tools/one-framework.sh`; `tests/one-framework.sh` holds that look), and stops with the
+step from "Installing" when it holds two.
+
+The script and the browser tests each start the application on port 8765 themselves, and ask nothing of that port
+until its one listener is the process they started: `e2e/serve.sh` leaves its process id in `e2e/.run/site.pid`
+before it becomes the application, the browser tests hold the port's listener against it before the first test
+(`e2e/site-listens.ts`), and the script does the same with the process it started (`tests/listener.sh` holds that
+look). The check of two administrators (`tests/concurrency.py`) gives nothing a head start by the clock: the session
+that holds a lock says when it has it, and the server is asked whether the request has come to wait for it.
+
+SQLite lets one writer in at a time, so the quick part can't show what a lock does. Of `admin:first-admin`: that of
+several runs at the same moment one makes the administrator is held on PostgreSQL, MySQL and MariaDB by
+`runs_at_the_same_moment_make_one_administrator` (`site/tests/first_admin.rs`, the real program eight at once), which
+the whole script runs on each server; the quick part holds only that the command sends the lock's statement, in its
+place (`the_command_takes_the_lock_that_changes_to_users_and_roles_take`, `tests/first_admin.rs`). That a taken
+address is found whatever the database's way with capitals is held by
+`a_taken_address_is_found_whatever_the_databases_way_with_capitals` on the three servers, where there is a collation
+to set: a Turkish column on each, under which a look that leaned on the column's own small letters finds nothing;
+a binary column on MySQL and MariaDB; and on MariaDB a Turkish default for utf8mb4, set for the test's connection
+(`character_set_collations`). On SQLite the same test only runs the statement.
 
 A plain `cargo test` runs on SQLite in memory. To run it on a server, name a database on it:
 

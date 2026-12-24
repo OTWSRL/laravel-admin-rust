@@ -12,7 +12,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{
     Access, Action, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, RegistersAdmin, Resource,
-    Row, Values,
+    Row, Values, kept_as_stored,
 };
 use serde_json::{Value, json};
 use spatie_permission::PermissionRegistrar;
@@ -25,6 +25,12 @@ struct Notes {
     asked: Arc<Mutex<Vec<ListQuery>>>,
     /// How often the admin asked what there is to filter by.
     offered: Arc<Mutex<usize>>,
+    /// A role that loses `unfiltered_html` while a save of a note waits for its rows, when one
+    /// is named: the save then reads the person again, as a resource over a database does.
+    taken_meanwhile: Arc<Mutex<Option<String>>>,
+    /// What the admin said of each save's body: whether it was handed on as the record held it,
+    /// for someone whose own HTML is filtered.
+    kept: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Notes {
@@ -95,9 +101,15 @@ impl Resource for Notes {
     async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
         Ok(vec![
             Field::text("title", "Title").required(),
-            Field::rich_text("body", "Body"),
+            // Kept in memory here, so a long text meets no column: see `Field::max`.
+            Field::rich_text("body", "Body").max(200_000),
             Field::date_time("at", "Publish on"),
         ])
+    }
+
+    /// Kept in memory, which holds what it is handed: there is no database to read back.
+    fn checks_what_it_stored(&self) -> bool {
+        true
     }
 
     fn creatable(&self) -> bool {
@@ -140,6 +152,7 @@ impl Resource for Notes {
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
         };
+        self.kept.lock().unwrap().push(kept_as_stored(request, "body"));
         let mut notes = self.notes.lock().unwrap();
         notes.push((access.user_id().to_owned(), values.clone()));
 
@@ -155,6 +168,29 @@ impl Resource for Notes {
         let Some(index) = self.theirs(request, id)? else {
             return Ok(None);
         };
+        self.kept.lock().unwrap().push(kept_as_stored(request, "body"));
+        let taken = self.taken_meanwhile.lock().unwrap().clone();
+        if let Some(role) = taken {
+            // What the README tells a resource that reads the person again inside its change.
+            let Some(arrived) = Access::of(request) else {
+                laravel::abort!(403);
+            };
+            let was = arrived.writes_any_html().await?;
+            let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+            let role = registrar.find_role(role.as_str(), "web", None).await?;
+            registrar
+                .role(&role)
+                .await?
+                .revoke_permission_to("unfiltered_html")
+                .await?;
+            let Some(user) = Account::query().find(arrived.user_id().parse::<i64>()?).await? else {
+                laravel::abort!(403);
+            };
+            let now = Access::for_user(&user).await?;
+            if was && !now.writes_any_html().await? {
+                laravel::abort!(403);
+            }
+        }
         self.notes.lock().unwrap()[index].1 = values.clone();
 
         Ok(Some(Ok(())))
@@ -316,6 +352,84 @@ async fn filters_are_asked_for_only_once_the_person_is_let_in() -> laravel::Resu
     .await
 }
 
+/// A text that is already stored and longer than its field now takes, as a record from before a
+/// limit was lowered is, or one something else wrote: its form opens with the whole text, and
+/// a save that sends it back as it is stored keeps it, to the character. Changed, it is typed
+/// text, held to the limit, and the person is told the limit.
+#[laravel::test]
+async fn a_stored_text_longer_than_its_field_takes_opens_and_is_saved_as_it_is() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        let con = account_as("Con", "contributor").await?;
+        let cons = enter(&app, "Con").await;
+        // The body's field takes 200,000 characters here and a title 255.
+        let long_body = format!("<p>{}</p>", "a".repeat(200_100));
+        let long_title = "t".repeat(300);
+        notes.notes.lock().unwrap().push((
+            con.id.to_string(),
+            Values::from([
+                ("title".to_owned(), long_title.clone()),
+                ("body".to_owned(), long_body.clone()),
+                ("at".to_owned(), String::new()),
+            ]),
+        ));
+        let stored = || notes.notes.lock().unwrap()[0].1.clone();
+
+        let page = inertia(&app, &cons, "/admin/notes/0/edit").await;
+        assert_eq!(page["props"]["values"]["body"], long_body.as_str());
+        assert_eq!(page["props"]["values"]["title"], long_title.as_str());
+
+        // Sent back as stored, with something else on the form changed: saved, and both kept.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
+            .form(note_form(&long_title, &long_body, "2026-12-24T09:00"))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored()["at"], "2026-12-24T09:00");
+        assert_eq!(stored()["body"], long_body);
+        assert_eq!(stored()["title"], long_title);
+
+        // Changed and still too long: nothing is saved, and each field says what it takes.
+        let refused = app
+            .put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
+            .form(note_form(
+                &format!("{long_title}!"),
+                &format!("{long_body}<p>more</p>"),
+                "",
+            ))
+            .await;
+        refused.assert_redirect_to("/admin/notes/0/edit");
+        let said = inertia(&app, &refused, "/admin/notes/0/edit").await;
+        // The words name the rule that refused it: the record holds more than the field takes.
+        assert_eq!(
+            said["props"]["errors"]["body"],
+            "Body is already longer than the 200000 characters this field takes. It can be saved shorter than it is \
+             now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more bytes \
+             than a plain letter."
+        );
+        assert_eq!(
+            said["props"]["errors"]["title"],
+            "Title is already longer than the 255 characters this field takes. It can be saved shorter than it is \
+             now, in characters and in bytes, and not longer: a letter with an accent or an emoji takes more bytes \
+             than a plain letter."
+        );
+        assert_eq!(stored()["body"], long_body);
+        assert_eq!(stored()["at"], "2026-12-24T09:00");
+
+        // Cut to what the field takes, it is saved.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&cons)
+            .form(note_form("Short", "<p>short</p>", ""))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(stored()["body"], "<p>short</p>");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 /// A record's formatted text that comes back from the form as it is stored is left exactly as
 /// it is, whoever saves: a contributor who changes a title doesn't take the scripts out of a body
 /// someone trusted wrote. Changed, it is their typed text, and filtered.
@@ -359,7 +473,9 @@ async fn a_stored_text_is_left_alone_until_it_is_changed() -> laravel::Result<()
         );
 
         // A text built to cost a reader its time is read like any other: once.
-        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(40_000));
+        // Each paragraph ends the one before it, so the answer is twice as long as what was
+        // typed: as many of them as still fit the field.
+        let costly = format!("<p>{}x{}", "<b>".repeat(40), "<p>y".repeat(20_000));
         let began = std::time::Instant::now();
         app.put("/admin/notes/0/edit")
             .with_cookies_from(&cons)
@@ -590,6 +706,127 @@ async fn what_a_formatted_text_keeps_goes_by_who_saves_it() -> laravel::Result<(
         assert_eq!(notes.notes.lock().unwrap()[0].1["body"], FILTERED);
         let page = inertia(&app, &adas, "/admin/notes/new").await;
         assert_eq!(page["props"]["unfiltered"], false);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Who may save any HTML is one question, asked in one place, and a resource can ask it again
+/// when it reads the person again: of the Editor it is yes, and no once the capability has
+/// been taken or the application has switched unfiltered HTML off.
+#[laravel::test]
+async fn a_resource_can_ask_again_who_writes_any_html() -> laravel::Result<()> {
+    const WRITTEN: &str = "<p>a</p><script>steal()</script>";
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let bob = account_as("Bob", "editor").await?;
+        let amy = account_as("Amy", "author").await?;
+        // The public answer is the one the form gives the page.
+        for (user, name, writes) in [(&ada, "Ada", true), (&bob, "Bob", true), (&amy, "Amy", false)] {
+            assert_eq!(Access::for_user(user).await?.writes_any_html().await?, writes, "{name}");
+            let session = enter(&app, name).await;
+            let page = inertia(&app, &session, "/admin/notes/new").await;
+            assert_eq!(page["props"]["unfiltered"], writes, "{name}");
+        }
+
+        // Bob's save arrives with a script, while he holds the capability. It is taken from his
+        // role while the save waits: read again, he no longer writes any HTML, and the save,
+        // whose text was let through unfiltered, is refused. Nothing of it is stored.
+        let bobs = enter(&app, "Bob").await;
+        add(&app, &bobs, "Bob's", "<p>before</p>", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        *notes.taken_meanwhile.lock().unwrap() = Some("editor".to_owned());
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&bobs)
+            .form(note_form("Bob's", WRITTEN, ""))
+            .await
+            .assert_forbidden();
+        assert_eq!(notes.notes.lock().unwrap()[0].1["body"], "<p>before</p>");
+        // Sent again, it arrives from someone whose HTML is filtered, and is saved filtered.
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&bobs)
+            .form(note_form("Bob's", WRITTEN, ""))
+            .await
+            .assert_redirect_to("/admin/notes/0/edit");
+        assert_eq!(notes.notes.lock().unwrap()[0].1["body"], "<p>a</p>steal()");
+        assert!(!Access::for_user(&bob).await?.writes_any_html().await?);
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // Switched off for everyone, the answer is no for the Administrator too.
+    let app = bare().with_env("ADMIN_UNFILTERED_HTML", "false").create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        assert!(!Access::for_user(&ada).await?.writes_any_html().await?);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The admin tells a resource which formatted text it handed on unfiltered because it was sent
+/// back as the record held it, by someone whose own HTML is filtered. A resource that reads the
+/// record again inside its change holds that text against the row it holds there.
+#[laravel::test]
+async fn a_resource_is_told_which_text_was_kept_as_it_is_stored() -> laravel::Result<()> {
+    const WRITTEN: &str = "<p>a</p><script>steal()</script>";
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Amy", "author").await?;
+        let last = || notes.kept.lock().unwrap().last().copied();
+        let body = |index: usize| notes.notes.lock().unwrap()[index].1["body"].clone();
+
+        // Amy's own note. Her HTML is filtered: what she adds was written by the filter.
+        let amys = enter(&app, "Amy").await;
+        add(&app, &amys, "Amy's", WRITTEN, "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(body(0), "<p>a</p>steal()");
+        assert_eq!(last(), Some(false), "an add has no record to be kept from");
+        // Someone trusted with any HTML put a script into it since.
+        notes.notes.lock().unwrap()[0]
+            .1
+            .insert("body".to_owned(), WRITTEN.to_owned());
+
+        // Sent back as it is stored, it is handed on untouched, and the resource is told so.
+        let save = async |title: &str, text: &str| {
+            app.put("/admin/notes/0/edit")
+                .with_cookies_from(&amys)
+                .form(note_form(title, text, ""))
+                .await
+                .assert_redirect_to("/admin/notes/0/edit");
+        };
+        save("Amy's, renamed", WRITTEN).await;
+        assert_eq!(body(0), WRITTEN);
+        assert_eq!(last(), Some(true));
+        // Changed by her, it goes through the filter, and nothing was kept.
+        save("Amy's", "<p>b</p><script>steal()</script>").await;
+        assert_eq!(body(0), "<p>b</p>steal()");
+        assert_eq!(last(), Some(false));
+        // A text the filter wrote, sent back as it is: kept as stored, which changes nothing.
+        save("Amy's", "<p>b</p>steal()").await;
+        assert_eq!(last(), Some(true));
+
+        // Ada writes any HTML: her script, sent back as it is stored, rests on her own right
+        // and not on the record's.
+        let adas = enter(&app, "Ada").await;
+        add(&app, &adas, "Ada's", WRITTEN, "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(body(1), WRITTEN);
+        app.put("/admin/notes/1/edit")
+            .with_cookies_from(&adas)
+            .form(note_form("Ada's, renamed", WRITTEN, ""))
+            .await
+            .assert_redirect_to("/admin/notes/1/edit");
+        assert_eq!(body(1), WRITTEN);
+        assert_eq!(last(), Some(false));
 
         Ok(())
     })

@@ -22,3 +22,6 @@ laravel = { package = "laravel-rust", version = "0.4", default-features = false,
 otwdesign-laravel-admin = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 spatie-laravel-permission = "0.1.7"
+
+[dev-dependencies]
+tempfile = "3"

@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel::validation::ValidRequest;
 use serde::Serialize;
 
 use crate::access::{Access, authorize};
@@ -240,7 +239,14 @@ pub async fn index(
         return Ok(Redirect::to(address(&slug, &query, table)).into_response());
     }
 
-    let rows: Vec<Row> = listing.rows.into_iter().take(MAX_PER_PAGE as usize).collect();
+    // A row is sent with the cells of the list's columns and no others.
+    let columns = resource.columns();
+    let rows: Vec<Row> = listing
+        .rows
+        .into_iter()
+        .take(MAX_PER_PAGE as usize)
+        .map(|row| row.showing(&columns))
+        .collect();
     // The page offers only what this person may do. Each of those routes checks for itself.
     let mut bulk_actions = Vec::new();
     for action in resource.bulk_actions() {
@@ -257,7 +263,7 @@ pub async fn index(
         slug: &slug,
         label: resource.label(),
         noun: resource.noun(),
-        columns: resource.columns(),
+        columns,
         searchable: resource.searchable(),
         bulk_actions,
         creatable,
@@ -484,17 +490,19 @@ pub async fn pick(
     .into_response())
 }
 
-/// The bulk controls' form. The handler checks who is asking before it reads it.
+/// The bulk controls' form. The handler asks who is sending it before it reads it.
 #[laravel::input]
-#[validate(anyone)]
 pub struct Bulk {
     /// Absent when no action was chosen: the framework reads an empty field as none.
     action: Option<String>,
     ids: Option<Vec<String>>,
 }
 
+/// What a bulk request that can't be read, or names rows that can't be, is told.
+const UNUSABLE: &str = "That selection can't be used. Reload the page and try again.";
+
 /// Why the admin won't pass a bulk request on to its resource, if it won't. The action is one
-/// of the resource's own by now.
+/// of the resource's own by now, and one this person may run.
 fn refusal(action: &str, ids: &[String]) -> Option<&'static str> {
     if action.is_empty() {
         return Some("Choose an action first.");
@@ -504,7 +512,7 @@ fn refusal(action: &str, ids: &[String]) -> Option<&'static str> {
     }
     let bounded = ids.len() <= MAX_PER_PAGE as usize && ids.iter().all(|id| crate::form::bounded(id));
 
-    (!bounded).then_some("That selection can't be used. Reload the page and try again.")
+    (!bounded).then_some(UNUSABLE)
 }
 
 /// `POST {admin}/{resource}/bulk`: runs a bulk action on the ticked rows, then shows the list
@@ -512,17 +520,27 @@ fn refusal(action: &str, ids: &[String]) -> Option<&'static str> {
 pub async fn bulk(
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
-    form: ValidRequest<Bulk>,
+    request: Request,
 ) -> laravel::Result<Redirect> {
-    let (form, request) = form.into_parts();
     let resource = resource(&request, &slug).await?;
     // The bulk controls sit on the list, so they are for people who may see it.
     authorize(&request, resource.capability(Action::List)).await?;
-    let (action, ids) = (form.action.unwrap_or_default(), form.ids.unwrap_or_default());
-    // An action the resource doesn't have is answered like one this person may not run, so the
-    // answer doesn't say which actions there are. No action at all is a slip of the hand.
-    if !action.is_empty() && !resource.bulk_actions().iter().any(|known| known.key == action) {
-        laravel::abort!(403);
+    // A body that isn't the controls' form is answered here, on the list, as a selection that
+    // can't be used: whatever it holds, nothing of it was read as an action or a row. Left to
+    // the framework, it would be answered with a way back to wherever the request said it came
+    // from, the site's home page when it said nothing.
+    let sent = request.parse::<Bulk>().ok();
+    let action = sent.as_ref().and_then(|sent| sent.action.clone()).unwrap_or_default();
+    // Who may run the action comes before anything is said about the request. An action the
+    // resource doesn't have is answered like one this person may not run, whatever rows are
+    // ticked and however many: so the answer doesn't say which actions there are. No action at
+    // all is a slip of the hand.
+    if !action.is_empty() {
+        if !resource.bulk_actions().iter().any(|known| known.key == action) {
+            laravel::abort!(403);
+        }
+        // The action is one of the resource's own, so its capability is a registered one.
+        authorize(&request, resource.capability(Action::Bulk(&action))).await?;
     }
     // Where the person goes afterwards is worked out before anything is done: a resource whose
     // views or filters fail must fail the request, not an action that has already run.
@@ -530,16 +548,19 @@ pub async fn bulk(
     let filters = filters_of(&*resource, &request).await?;
     let shown = list_query(&*resource, &views, &filters, &params);
     let back = address(&slug, &shown, resource.grid() && !shown.grid);
-    let notice = match refusal(&action, &ids) {
-        Some(refusal) => Notice::error(refusal),
-        None => {
-            // The action is one of the resource's own, so its capability is a registered one.
-            authorize(&request, resource.capability(Action::Bulk(&action))).await?;
-            if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug))? {
+    let ids = sent.as_ref().map(|sent| sent.ids.clone().unwrap_or_default());
+    let refused = match &ids {
+        Some(ids) => refusal(&action, ids),
+        None => Some(UNUSABLE),
+    };
+    let notice = match (refused, ids) {
+        (None, Some(ids)) => {
+            if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug)).await? {
                 return Ok(confirm);
             }
             resource.bulk(&request, &action, &ids).await?
         }
+        (refused, _) => Notice::error(refused.unwrap_or(UNUSABLE)),
     };
     request.session()?.flash(NOTICE, notice);
 

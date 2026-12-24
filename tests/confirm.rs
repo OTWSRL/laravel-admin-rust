@@ -3,7 +3,8 @@
 mod common;
 
 use common::*;
-use laravel::prelude::Request;
+use laravel::auth::Auth;
+use laravel::prelude::{Json, Params, Redirect, Request, Session};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -327,25 +328,77 @@ async fn a_right_password_is_taken_and_starts_the_count_again(app: Application) 
 
 /// What a session says of when the password was typed is believed only when it can be true:
 /// a time in the last quarter of an hour, and not one still to come.
-#[laravel::test(app = create)]
-async fn a_typed_time_that_cannot_be_true_is_no_typed_time(app: Application) -> laravel::Result<()> {
+/// `GET /kept`: what the session keeps of a typed password, for the tests to read.
+async fn kept(session: Session) -> Json<Value> {
+    Json(session.get::<Value>("admin.confirmed_at").unwrap_or(Value::Null))
+}
+
+fn with_a_look_at_the_session() -> Application {
+    bare()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/kept", kept);
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_look_at_the_session)]
+async fn a_typed_password_that_cannot_be_this_accounts_is_no_typed_password(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
+    let dan = account("Dan", true).await?;
     let now = laravel::now().timestamp().as_second();
-    let asked = |typed: Value| {
+    // What a real sign-in keeps: when, who, and which password of theirs.
+    let session = enter(&app, "Ada").await;
+    let real = app.get("/kept").with_cookies_from(&session).await.json();
+    assert_eq!(real["user"], ada.id.to_string());
+    assert!(real["password"].is_u64() && real["at"].is_i64(), "{real}");
+    // The other tests start from what `typed_by` makes: it is what a sign-in keeps.
+    let made = typed_by(&ada)["admin.confirmed_at"].clone();
+    assert_eq!((&made["user"], &made["password"]), (&real["user"], &real["password"]));
+    let asked = |account: &Account, typed: Value| {
         app.get("/admin/users/new")
-            .acting_as(&ada)
+            .acting_as(account)
             .with_session(json!({ "admin.confirmed_at": typed }))
     };
+    let at = |seconds: i64| {
+        let mut typed = real.clone();
+        typed["at"] = json!(seconds);
+        typed
+    };
+    let with = |key: &str, value: Value| {
+        let mut typed = at(now - 60);
+        typed[key] = value;
+        typed
+    };
 
-    asked(json!(now - 60)).await.assert_ok();
+    asked(&ada, at(now - 60)).await.assert_ok();
     for (what, typed) in [
-        ("sixteen minutes ago", json!(now - 16 * 60)),
-        ("ten minutes from now", json!(now + 10 * 60)),
+        ("sixteen minutes ago", at(now - 16 * 60)),
+        ("ten minutes from now", at(now + 10 * 60)),
+        ("a time and nobody, as an older version kept it", json!(now - 60)),
         ("not a number", json!("soon")),
         ("nothing", Value::Null),
+        ("another account's", with("user", json!(dan.id.to_string()))),
+        (
+            "another spelling of her key",
+            with("user", json!(format!("0{}", ada.id))),
+        ),
+        ("her key as a number", with("user", json!(ada.id))),
+        (
+            "another password's",
+            with("password", json!(real["password"].as_u64().unwrap() ^ 1)),
+        ),
+        ("no password's", with("password", Value::Null)),
     ] {
-        assert_eq!(asked(typed).await.header("location"), Some(CONFIRM), "{what}");
+        assert_eq!(asked(&ada, typed).await.header("location"), Some(CONFIRM), "{what}");
     }
+    // Nor does hers count in a session that is Dan's.
+    assert_eq!(
+        asked(&dan, at(now - 60)).await.header("location"),
+        Some(CONFIRM),
+        "Ada's typed password, in a session that is Dan's"
+    );
 
     Ok(())
 }
@@ -369,6 +422,75 @@ async fn only_an_admin_page_is_returned_to_after_the_password(app: Application) 
             .form([("password", PASSWORD)])
             .await
             .assert_redirect_to(leads_to);
+    }
+
+    Ok(())
+}
+
+/// A password the confirmation refuses comes back to the confirmation's own page with its words,
+/// wherever the request says it came from and whatever page the session saw last. Sent "back",
+/// as the framework sends a refused form, it could land on the sign-in page, which sends a
+/// signed-in person on to the dashboard: the try counted and nothing said.
+#[laravel::test(app = create)]
+async fn a_refused_password_is_answered_on_the_forms_own_page(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    // The last page this session saw is the sign-in page.
+    let page = app.get("/admin/login").await;
+    let session = app
+        .post("/admin/login")
+        .with_cookies_from(&page)
+        .form([("email", "ada@example.test"), ("password", PASSWORD)])
+        .await;
+    session.assert_redirect_to("/admin");
+
+    let froms = [
+        None,
+        Some("https://elsewhere.example/a/page"),
+        Some("/"),
+        Some("/admin/login"),
+        Some("/admin/users"),
+    ];
+    for from in froms {
+        let mut request = app
+            .post(CONFIRM)
+            .with_cookies_from(&session)
+            .form([("password", "wrong")]);
+        if let Some(from) = from {
+            request = request.header("referer", from);
+        }
+        let answer = request.await;
+        answer.assert_redirect_to(CONFIRM);
+        assert_eq!(said(&app, &answer).await["password"], WRONG, "from {from:?}");
+        // The next try starts from a count of its own: the right password clears it.
+        confirm(&app, &session, PASSWORD).await.assert_redirect_to("/admin");
+    }
+    // Over the tries, the refusal's words come back to the same page.
+    for _ in 0..5 {
+        app.post(CONFIRM)
+            .with_cookies_from(&session)
+            .form([("password", "wrong")])
+            .await
+            .assert_redirect_to(CONFIRM);
+    }
+    let answer = app
+        .post(CONFIRM)
+        .with_cookies_from(&session)
+        .form([("password", PASSWORD)])
+        .await;
+    answer.assert_redirect_to(CONFIRM);
+    assert_eq!(said(&app, &answer).await["password"], TOO_MANY);
+
+    // The sign-in form's refusals come back to the sign-in page the same way.
+    account("Bo", true).await?;
+    for from in froms {
+        let mut request = app
+            .post("/admin/login")
+            .with_cookies_from(&page)
+            .form([("email", "bo@example.test"), ("password", "wrong")]);
+        if let Some(from) = from {
+            request = request.header("referer", from);
+        }
+        request.await.assert_redirect_to("/admin/login");
     }
 
     Ok(())
@@ -400,6 +522,136 @@ async fn a_session_opened_somewhere_else_has_typed_nothing_here(app: Application
     // Someone who may not use a screen is told so, and not asked for a password first.
     let editor = account_as("Ed", EDITOR).await?;
     app.get("/admin/users/new").acting_as(&editor).await.assert_forbidden();
+
+    Ok(())
+}
+
+/// Someone a screen would refuse anyway is refused before they are asked for a password, at
+/// every door that asks for one: holding a screen's capabilities is not managing users and
+/// roles, and the Users and Roles screens take their forms and changes from managers only. A
+/// password typed for a `403` is a password typed for nothing.
+#[laravel::test(app = create)]
+async fn someone_a_screen_would_refuse_is_not_asked_for_a_password_first(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let bob = account("Bob", false).await?;
+    role_with(
+        "clerk",
+        &[
+            "access_admin",
+            "list_users",
+            "create_users",
+            "edit_users",
+            "delete_users",
+            "promote_users",
+            "manage_roles",
+        ],
+    )
+    .await?;
+    let clerk = account_as("Cleo", "clerk").await?;
+    let role = role_id("clerk").await?;
+    let user_form = || user_form("Mallory", EDITOR);
+    let role_form = || vec![("values[name]", "extra".to_owned())];
+    let ticked = |id: i64| vec![("action", "delete".to_owned()), ("ids[]", id.to_string())];
+
+    // Signed in by the application's own page: neither has typed a password in the admin.
+    for (who, refused) in [(&clerk, true), (&ada, false)] {
+        let edit_user = format!("/admin/users/{}/edit", bob.id);
+        let edit_role = format!("/admin/roles/{role}/edit");
+        let answers = [
+            ("the add form", app.get("/admin/users/new").acting_as(who).await),
+            (
+                "an add",
+                app.post("/admin/users").acting_as(who).form(user_form()).await,
+            ),
+            ("the edit form", app.get(&edit_user).acting_as(who).await),
+            ("a save", app.put(&edit_user).acting_as(who).form(user_form()).await),
+            (
+                "a bulk action",
+                app.post("/admin/users/bulk").acting_as(who).form(ticked(bob.id)).await,
+            ),
+            ("the role form", app.get("/admin/roles/new").acting_as(who).await),
+            (
+                "a role added",
+                app.post("/admin/roles").acting_as(who).form(role_form()).await,
+            ),
+            ("a role's form", app.get(&edit_role).acting_as(who).await),
+            (
+                "a role saved",
+                app.put(&edit_role).acting_as(who).form(role_form()).await,
+            ),
+            (
+                "roles ticked",
+                app.post("/admin/roles/bulk").acting_as(who).form(ticked(role)).await,
+            ),
+        ];
+        for (door, answer) in answers {
+            if refused {
+                assert_eq!(answer.status(), 403, "{door}: refused, and not asked first");
+            } else {
+                // The control: a manager is asked.
+                assert_eq!(
+                    answer.header("location"),
+                    Some(CONFIRM),
+                    "{door}: a manager is asked for the password"
+                );
+            }
+        }
+    }
+    assert_eq!(Account::query().filter(Account::name.eq("Mallory")).count().await?, 0);
+
+    Ok(())
+}
+
+/// A page that asks for the password as the README shows it: once inside the admin, once in
+/// the application's own `web` group.
+async fn guarded(request: Request) -> laravel::Result<laravel::prelude::Response> {
+    use laravel::prelude::IntoResponse;
+
+    if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/guarded")? {
+        return Ok(confirm.into_response());
+    }
+
+    Ok("done".into_response())
+}
+
+fn with_guarded_pages() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.get("/guarded", guarded);
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/account/guarded", guarded);
+            });
+        })
+        .create()
+}
+
+/// `confirm::required` is for a route of the admin's, one that passed the admin's door: there
+/// a password typed lately counts. On any other route it asks every time, the closed side:
+/// what it holds a typed password against is the account the admin's door let in, and a route
+/// outside the admin has none.
+#[laravel::test(app = with_guarded_pages)]
+async fn the_password_asked_again_is_for_the_admins_own_routes(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+
+    // Signing in was typing it: the admin's page is served.
+    app.get("/admin/guarded")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok()
+        .assert_see("done");
+    // The same session a moment later, on a page of the application's own outside the admin.
+    for _ in 0..2 {
+        app.get("/account/guarded")
+            .with_cookies_from(&session)
+            .await
+            .assert_redirect_to(CONFIRM);
+        confirm(&app, &session, PASSWORD).await.assert_redirect();
+    }
 
     Ok(())
 }
@@ -499,6 +751,129 @@ async fn a_screen_of_the_applications_own_can_ask_for_the_password_too(app: Appl
         .form([("values[name]", "x")])
         .await
         .assert_redirect_to("/admin/vault");
+
+    Ok(())
+}
+
+/// `GET /by-link/{id}`: the application's own sign-in without a password, as a link in a mail or
+/// another service's sign-in gives. Like the framework's own sign-in, it keeps what the session
+/// held.
+async fn by_link(auth: Auth<Account>, Params(id): Params<i64>) -> laravel::Result<Redirect> {
+    let Some(user) = Account::query().filter(Account::id.eq(id)).first().await? else {
+        laravel::abort!(404);
+    };
+    auth.login(&user).await?;
+
+    Ok(Redirect::to("/admin"))
+}
+
+fn with_a_sign_in_link() -> Application {
+    bare()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/by-link/{id}", by_link);
+            });
+        })
+        .create()
+}
+
+/// The password that was typed is one account's. Whoever the session belongs to next, by a
+/// sign-in of the application's own that asks for no password, has typed nothing.
+#[laravel::test(app = with_a_sign_in_link)]
+async fn a_typed_password_counts_for_the_account_that_typed_it_and_for_no_other(
+    app: Application,
+) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let dan = account("Dan", true).await?;
+    let sue = account_as("Sue", SUBSCRIBER).await?;
+    let added = || async { Account::query().filter(Account::name.eq("Carried")).count().await };
+
+    // Ada signs in at the admin, which is typing her password: the form is hers to open.
+    let session = enter(&app, "Ada").await;
+    app.get("/admin/users/new")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok();
+    // The same browser is then signed in as Dan, another administrator, with no password.
+    let link = app
+        .get(format!("/by-link/{}", dan.id))
+        .with_cookies_from(&session)
+        .await;
+    link.assert_redirect_to("/admin");
+    let page = inertia(&app, &link, "/admin").await;
+    assert_eq!(
+        page["props"]["admin"]["user"]["name"], "Dan",
+        "the session is Dan's now"
+    );
+    // Dan typed nothing: he is asked, and what he sends is not done.
+    app.get("/admin/users/new")
+        .with_cookies_from(&link)
+        .await
+        .assert_redirect_to(CONFIRM);
+    app.post("/admin/users")
+        .with_cookies_from(&link)
+        .form(with_password(user_form("Carried", ADMINISTRATOR)))
+        .await
+        .assert_redirect_to(CONFIRM);
+    assert_eq!(added().await?, 0);
+    // His own password, typed, is his.
+    confirm(&app, &link, PASSWORD).await;
+    app.get("/admin/users/new").with_cookies_from(&link).await.assert_ok();
+
+    // The other way round: a subscriber types her own password, and an administrator arrives
+    // in her browser by a link.
+    let hers = enter(&app, "Sue").await;
+    confirm(&app, &hers, PASSWORD).await.assert_redirect_to("/admin");
+    let link = app.get(format!("/by-link/{}", dan.id)).with_cookies_from(&hers).await;
+    app.post("/admin/users")
+        .with_cookies_from(&link)
+        .form(with_password(user_form("Carried", ADMINISTRATOR)))
+        .await
+        .assert_redirect_to(CONFIRM);
+    assert_eq!(added().await?, 0);
+    let _ = sue;
+
+    Ok(())
+}
+
+fn with_password(mut form: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    for (key, value) in &mut form {
+        if *key == "values[password]" {
+            *value = typed("a long new password");
+        }
+    }
+
+    form
+}
+
+/// Setting a new password on one's own Profile takes the current one, and the person who typed
+/// it stays who typed it: what is kept goes on counting under the password they just set.
+#[laravel::test(app = create)]
+async fn a_typed_password_goes_on_counting_for_who_set_themselves_a_new_one(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let saved = app
+        .put("/admin/profile")
+        .with_cookies_from(&session)
+        .form([
+            ("values[name]", "Ada".to_owned()),
+            ("values[email]", "ada@example.test".to_owned()),
+            ("values[current_password]", typed(PASSWORD)),
+            ("values[password]", typed("a password of her own")),
+        ])
+        .await;
+    saved.assert_redirect_to("/admin/profile");
+    assert!(
+        !named("Ada").await?.password.as_str().is_empty(),
+        "the account has a password"
+    );
+    app.get("/admin/users/new").with_cookies_from(&saved).await.assert_ok();
+    // It still runs out when it would have.
+    app.travel(16.minutes());
+    app.get("/admin/users/new")
+        .with_cookies_from(&saved)
+        .await
+        .assert_redirect_to(CONFIRM);
 
     Ok(())
 }

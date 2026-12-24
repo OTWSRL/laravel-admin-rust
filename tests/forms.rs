@@ -562,8 +562,18 @@ async fn a_disabled_field_is_shown_and_what_the_browser_sends_for_it_is_dropped(
             .assert_redirect_to("/admin/things/7/edit");
         let (_, values) = things.saved.lock().unwrap().last().unwrap().clone();
         assert_eq!(values["name"], "Renamed");
-        assert_eq!(values["locked"], "");
-        assert_eq!(values["frozen"], "");
+        // A disabled field is handed on under no key: not what the browser sent, and not an
+        // empty value either, which a resource that writes back what it is handed would store
+        // over what it holds.
+        assert!(!values.contains_key("locked"), "{values:?}");
+        assert!(!values.contains_key("frozen"), "{values:?}");
+        let mut record = Values::from([
+            ("name".to_owned(), "Thing 7".to_owned()),
+            ("locked".to_owned(), "as stored".to_owned()),
+        ]);
+        record.extend(values);
+        assert_eq!(record["name"], "Renamed");
+        assert_eq!(record["locked"], "as stored", "what the record held stays");
 
         Ok(())
     })
@@ -631,6 +641,222 @@ impl Resource for Notes {
 
         Ok(Ok(format!("n {}", records.len() - 1)))
     }
+
+    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        let mut records = self.0.lock().unwrap();
+        let index = id.strip_prefix("n ").and_then(|index| index.parse::<usize>().ok());
+        let Some(record) = index.and_then(|index| records.get_mut(index)) else {
+            return Ok(None);
+        };
+        *record = values.clone();
+
+        Ok(Some(Ok(())))
+    }
+}
+
+fn with_notes() -> (Application, Notes) {
+    let notes = Notes::default();
+    let registered = notes.clone();
+    let app = bare()
+        .with_services(move |app| {
+            for (name, label) in [
+                ("list_notes", "See notes"),
+                ("create_notes", "Add notes"),
+                ("edit_notes", "Edit notes"),
+            ] {
+                app.admin().capability(name, label);
+            }
+            app.admin().resource(registered.clone());
+        })
+        .create();
+
+    (app, notes)
+}
+
+/// Makes an account with the role `role`, and signs it in.
+async fn enter_as(app: &Application, name: &str, role: &str) -> laravel::Result<TestResponse> {
+    let account = account_as(name, role).await?;
+    let entered = app
+        .post("/admin/login")
+        .form([("email", account.email.as_str()), ("password", PASSWORD)])
+        .await;
+    entered.assert_redirect_to("/admin");
+
+    Ok(entered)
+}
+
+/// Each door of a resource's screens asks the capability of what it does, on the door itself:
+/// the screen that adds and the add, the screen that edits and the save. Someone who holds
+/// every other capability of the resource is refused at each, and nothing is added or changed.
+#[laravel::test]
+async fn each_door_of_a_form_asks_the_capability_of_what_it_does() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        role_with("no-adding", &["access_admin", "list_notes", "edit_notes"]).await?;
+        role_with("no-editing", &["access_admin", "list_notes", "create_notes"]).await?;
+        role_with("all", &["access_admin", "list_notes", "create_notes", "edit_notes"]).await?;
+        let (all, no_adding, no_editing) = (
+            enter_as(&app, "Al", "all").await?,
+            enter_as(&app, "Noa", "no-adding").await?,
+            enter_as(&app, "Ned", "no-editing").await?,
+        );
+        let kept = || notes.0.lock().unwrap().clone();
+        let named = |name: &str| [("values[name]", name.to_owned())];
+        // One note, by someone who may do everything.
+        app.post("/admin/notes")
+            .with_cookies_from(&all)
+            .form(named("First"))
+            .await
+            .assert_redirect_to("/admin/notes");
+        let before = kept();
+        assert_eq!(before.len(), 1);
+        let edit = "/admin/notes/n%200/edit";
+
+        // Adding: the screen and the add.
+        app.get("/admin/notes/new")
+            .with_cookies_from(&no_adding)
+            .await
+            .assert_forbidden();
+        app.post("/admin/notes")
+            .with_cookies_from(&no_adding)
+            .form(named("Not theirs to add"))
+            .await
+            .assert_forbidden();
+        assert_eq!(kept(), before, "someone who may not add added nothing");
+        // Editing: the screen and the save.
+        app.get(edit).with_cookies_from(&no_editing).await.assert_forbidden();
+        app.put(edit)
+            .with_cookies_from(&no_editing)
+            .form(named("Not theirs to change"))
+            .await
+            .assert_forbidden();
+        assert_eq!(kept(), before, "someone who may not edit changed nothing");
+        // Each of them is let through the doors that are theirs: the refusals above were the
+        // doors' own, and not the admin's to everyone.
+        app.get(edit).with_cookies_from(&no_adding).await.assert_ok();
+        app.put(edit)
+            .with_cookies_from(&no_adding)
+            .form(named("Changed"))
+            .await
+            .assert_redirect_to(edit);
+        assert_eq!(kept()[0]["name"], "Changed");
+        app.get("/admin/notes/new")
+            .with_cookies_from(&no_editing)
+            .await
+            .assert_ok();
+        app.post("/admin/notes")
+            .with_cookies_from(&no_editing)
+            .form(named("Second"))
+            .await
+            .assert_redirect_to("/admin/notes");
+        assert_eq!(kept().len(), 2);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What a field starts with on the add screen, and what a password field was given to start
+/// with by whatever way.
+const SUGGESTED: &str = "suggested-password-marker";
+const STARTS_AS: &str = "starts-as-marker";
+
+/// Tokens: a label that starts with something, and two secrets someone tried to start with one.
+#[derive(Default, Clone)]
+struct Tokens;
+
+impl Resource for Tokens {
+    fn slug(&self) -> &str {
+        "tokens"
+    }
+
+    fn label(&self) -> &str {
+        "Tokens"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("label", "Label")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        // Written straight into the field, past the method that would leave it out.
+        let mut pin = Field::password("pin", "PIN").optional();
+        pin.initial = SUGGESTED.to_owned();
+
+        Ok(vec![
+            Field::text("label", "Label").initial(STARTS_AS),
+            Field::password("secret", "Secret").optional().initial(SUGGESTED),
+            pin,
+        ])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn find(&self, _: &Request, _: &str) -> laravel::Result<Option<Values>> {
+        Ok(Some(Values::from([
+            ("label".to_owned(), "Kept".to_owned()),
+            ("secret".to_owned(), "stored-secret-marker".to_owned()),
+            ("pin".to_owned(), "stored-pin-marker".to_owned()),
+        ])))
+    }
+}
+
+fn app_with_tokens() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().resource(Tokens);
+        })
+        .create()
+}
+
+/// A password's value reaches a browser in no form: not what is stored, and not a value the
+/// resource gave its field to start with. What any other field starts with is its value on
+/// the add screen, and is sent with nothing else: an edit screen carries none of it.
+#[laravel::test(app = app_with_tokens)]
+async fn what_a_field_starts_with_is_sent_as_its_value_on_the_add_screen_and_a_passwords_never(
+    app: Application,
+) -> laravel::Result<()> {
+    let session = sign_in(&app).await?;
+
+    let adding = visit(&app, &session, "/admin/tokens/new").await;
+    assert_eq!(adding["props"]["values"]["label"], STARTS_AS);
+    assert_eq!(adding["props"]["values"]["secret"], "");
+    assert_eq!(adding["props"]["values"]["pin"], "");
+    let editing = visit(&app, &session, "/admin/tokens/1/edit").await;
+    assert_eq!(editing["props"]["values"]["label"], "Kept");
+    assert_eq!(editing["props"]["values"]["secret"], "");
+    assert_eq!(editing["props"]["values"]["pin"], "");
+    for page in [&adding, &editing] {
+        for field in page["props"]["fields"].as_array().expect("the form has fields") {
+            assert!(field.get("initial").is_none(), "{field}");
+        }
+    }
+    // Nowhere in what was sent, as the page's data or as the document a browser loads first.
+    for path in ["/admin/tokens/new", "/admin/tokens/1/edit"] {
+        let document = app.get(path).with_cookies_from(&session).await;
+        document.assert_ok();
+        let sent = [document.text(), visit(&app, &session, path).await.to_string()].concat();
+        for marker in [SUGGESTED, "stored-secret-marker", "stored-pin-marker"] {
+            assert!(!sent.contains(marker), "{path} carries {marker}");
+        }
+        assert_eq!(sent.contains(STARTS_AS), path.ends_with("/new"), "{path}");
+    }
+
+    Ok(())
 }
 
 fn app_with_notes() -> Application {

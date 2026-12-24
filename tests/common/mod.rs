@@ -12,7 +12,7 @@ use laravel::testing::prelude::*;
 use laravel::view::Html;
 use otwdesign_admin::capability::ADMINISTRATOR;
 use otwdesign_admin::{Action, BulkAction, Column, ListQuery, Listing, Notice, RegistersAdmin, Resource, Row, Sort};
-use serde_json::Value;
+use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
@@ -51,6 +51,23 @@ pub async fn account(name: &str, administrator: bool) -> laravel::Result<Account
     }
 
     Ok(account)
+}
+
+/// What a session holds once `account` has typed their password a moment ago, for a test that
+/// starts there: when, who, and which password of theirs. The admin keeps the password as a
+/// number made from its stored hash, the same way as here; `tests/confirm.rs` reads what a real
+/// sign-in keeps and holds the two together.
+pub fn typed_by(account: &Account) -> Value {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    Some(account.password.as_str()).hash(&mut hasher);
+
+    json!({ "admin.confirmed_at": {
+        "at": laravel::now().timestamp().as_second(),
+        "user": account.id.to_string(),
+        "password": hasher.finish(),
+    } })
 }
 
 /// An account with the role `role`.
@@ -349,4 +366,92 @@ pub async fn admin_version(app: &Application) -> String {
     let end = html[start..].find('"').unwrap() + start;
 
     html[start..end].replace("\\/", "/")
+}
+
+/// Every line the admin logged, as `field=value` pairs.
+static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The ones among them written as a warning or as an error.
+static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps the admin's log lines, for the whole test binary: a change is recorded by a task of its
+/// own, on whichever thread runs it.
+struct Kept;
+
+struct Line<'a>(&'a mut String);
+
+impl tracing::field::Visit for Line<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+/// How many lines anything but the admin logged: the framework's own report of an error, say.
+static ELSEWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl tracing::Subscriber for Kept {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !event.metadata().target().starts_with("otwdesign_admin") {
+            // The framework's own lines are counted when they say something went wrong, and
+            // never kept: the tests read the admin's.
+            if *event.metadata().level() <= tracing::Level::WARN {
+                ELSEWHERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
+        }
+        let mut line = String::new();
+        event.record(&mut Line(&mut line));
+        if *event.metadata().level() <= tracing::Level::WARN {
+            WARNED.lock().unwrap().push(line.clone());
+        }
+        LINES.lock().unwrap().push(line);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+pub fn keep_the_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
+}
+
+/// How many warnings and errors anything but the admin has logged since the last call.
+pub fn logged_elsewhere() -> usize {
+    ELSEWHERE.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The lines logged since the last call that say `what`.
+pub fn logged(what: &str) -> Vec<String> {
+    WARNED.lock().unwrap().clear();
+    let mut lines = LINES.lock().unwrap();
+    let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
+    lines.clear();
+
+    said
+}
+
+/// The same, of the lines written as a warning or as an error: what a site that logs warnings
+/// and up gets to read.
+pub fn warned(what: &str) -> Vec<String> {
+    LINES.lock().unwrap().clear();
+    let mut lines = WARNED.lock().unwrap();
+    let said = lines.iter().filter(|line| line.contains(what)).cloned().collect();
+    lines.clear();
+
+    said
 }

@@ -92,6 +92,19 @@ impl std::error::Error for AlreadyThere {}
 /// used first, so none of them can say it.
 const INSTALLED: &str = "admin_package_installed";
 
+/// Whether the installer has left its mark here: the roles and capabilities under the admin's
+/// names are then the admin's own, made or adopted by `admin:install`.
+pub(crate) async fn marked() -> laravel::Result<bool> {
+    let registrar = registrar().await?;
+    let guard = registrar.config().default_guard.clone();
+
+    match registrar.find_permission(INSTALLED, &guard).await {
+        Ok(mark) => Ok(mark.grant_name() == INSTALLED),
+        Err(error) if missing(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// A role or permission that this database reads as one of the admin's names, though it is
 /// spelled otherwise. MySQL and MariaDB do this with capitals and accents.
 fn respelled(what: &str, found: &str, wanted: &str) -> laravel::Error {
@@ -241,11 +254,11 @@ async fn run(
         "The admin's roles and capabilities are installed: {} roles and {} capabilities were added.",
         installed.roles, installed.capabilities
     ));
-    // A first install leaves nobody who may enter. Spatie's own command names who may.
+    // A first install leaves nobody who may enter.
     if installed.roles > 0 {
         console.info(
-            "Next, make yourself an administrator with Spatie's command: `permission:assign-role administrator \
-             <your user's id>`.",
+            "Next, make the first administrator: `admin:first-admin`. For a user who is already there, Spatie's \
+             own command gives the role: `permission:assign-role administrator <the user's id>`.",
         );
     }
 

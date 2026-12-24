@@ -40,7 +40,14 @@ form_urlencoded = "1"
 # Ends an upload's body once more of it was asked for than its resource takes, with the error
 # the framework's own reader knows a body over its limit by. It is the framework's own limiter.
 http-body-util = "0.1"
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["database", "inertia"] }
+# Every feature of the framework the admin's own code needs, asked for here: `minijinja` draws
+# the document its pages are loaded in. An application that switches the framework's default
+# features off would otherwise start, and answer every admin page with an error.
+laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = [
+    "database",
+    "inertia",
+    "minijinja",
+] }
 # The part of the framework that holds its request-forgery check, named here for one function:
 # `cookie::decrypt_value`, which reads the token a page sends in `X-XSRF-TOKEN` exactly as that
 # check reads it. The framework does not hand it on under its own name.
@@ -51,15 +58,19 @@ laravel_http = { package = "laravel-rust-http", version = "=0.4.0", default-feat
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The checksum of a formatted text, to hold against the one the database makes of what it
+# stored. The framework builds this crate already: nothing is added to an application's build.
+sha2 = "0.11"
 # Held to the exact release the admin was tested with. `access::grants_decide` reads how this
 # release reports its hooks, and a later one may report them differently.
 spatie-laravel-permission = "=0.1.7"
 # Compares a token with the session's own without saying where they first differ, as the
 # framework's own check does, with the same crate.
 subtle = "2"
-# The framework's own runtime, named here for one thing: counting the changes that are on
-# their way, so that only a few can be waiting at once.
-tokio = { version = "1", default-features = false, features = ["sync"] }
+# The framework's own runtime, named here for its counters and channels: how many changes are on
+# their way, so that only a few can be waiting at once, when one has ended, and ending one that
+# a stop has waited for as long as it may.
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 tracing = "0.1"
 # Reads the address of a site that pictures come from, as a browser reads it.
 url = "2"

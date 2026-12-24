@@ -15,12 +15,15 @@ use laravel::inertia::{self, Page};
 use laravel::prelude::*;
 use laravel::rate_limit;
 use laravel::validation::{InvalidInput, ValidRequest};
+use serde::{Deserialize, Serialize};
+
+use crate::access::{Access, password_mark};
 
 use crate::http::{TOO_MANY, inside_admin, password_try, settings};
 use crate::resource::AnyResource;
 use crate::user::AdminUser;
 
-/// The session key of the time the person last typed their password, in seconds.
+/// The session key of what is kept of a typed password: [`Typed`].
 const CONFIRMED: &str = "admin.confirmed_at";
 
 /// The session key of the page to go back to once the password is typed.
@@ -29,31 +32,100 @@ const BACK: &str = "admin.confirm.back";
 /// How long a typed password counts, in seconds.
 pub(crate) const LASTS: i64 = 15 * 60;
 
+/// A password that was typed: when, by which account, and which password of theirs it was.
+///
+/// A session can change hands without a sign-out between: an application's own sign-in that
+/// asks for no password (a link in a mail, another service's sign-in, "sign in as") opens the
+/// next account in the session the last one had, with everything that session held. A time
+/// alone would then count for whoever came next, who typed nothing. So what is kept names the
+/// account and its password, and counts for that account while it has that password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Kept {
+    at: i64,
+    user: String,
+    password: u64,
+}
+
 fn now() -> i64 {
     laravel::now().timestamp().as_second()
 }
 
-/// Notes that the person typed their password just now.
-pub(crate) fn typed_now(session: &Session) {
-    session.put(CONFIRMED, now());
+/// Notes that `user` typed their password just now.
+pub(crate) fn typed_now<U: AdminUser>(session: &Session, user: &U) {
+    session.put(
+        CONFIRMED,
+        Kept {
+            at: now(),
+            user: user.auth_id().to_string(),
+            password: password_mark(user),
+        },
+    );
 }
 
-fn typed_lately(request: &Request) -> bool {
-    request
-        .session()
-        .ok()
-        .and_then(|session| session.get::<i64>(CONFIRMED))
-        .is_some_and(|at| (0..LASTS).contains(&(now() - at)))
+/// What the session keeps of a typed password, when it is this request's account's own and
+/// still counts. The account is the one the request was let in as, with the password it had
+/// then.
+fn typed_lately(request: &Request) -> Option<Kept> {
+    let access = Access::of(request)?;
+    let kept = request.session().ok()?.get::<Kept>(CONFIRMED)?;
+
+    ((0..LASTS).contains(&(now() - kept.at)) && kept.user == access.user_id() && kept.password == access.password())
+        .then_some(kept)
+}
+
+/// Keeps a typed password for the account as it was just written with a new password, when it
+/// counted for the account until then: the person who set a new password on their own Profile,
+/// having typed the old one for it, has not stopped being who typed it.
+pub(crate) fn carried_to<U: AdminUser>(request: &Request, written: &U) -> laravel::Result<()> {
+    if let Some(kept) = typed_lately(request) {
+        request.session()?.put(
+            CONFIRMED,
+            Kept {
+                password: password_mark(written),
+                ..kept
+            },
+        );
+    }
+
+    Ok(())
 }
 
 /// Where to send the person instead, when `resource` asks for a password typed lately and this
 /// session has none. `back` is the admin page to return to afterwards.
-pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) -> laravel::Result<Option<Redirect>> {
+///
+/// Someone the screen would refuse whatever they typed is refused here, before they are asked:
+/// on a screen that only a manager uses, a person who holds its capabilities and doesn't manage
+/// gets their `403` now, and types no password for it. It is asked only where a password
+/// would be asked for, of what the request already carries.
+pub(crate) async fn needed(
+    resource: &dyn AnyResource,
+    request: &Request,
+    back: &str,
+) -> laravel::Result<Option<Redirect>> {
     if !resource.confirms_password() {
         return Ok(None);
     }
+    if !asks(request) {
+        return Ok(None);
+    }
+    // Before anything is kept for the way back.
+    if resource.managers_only() {
+        let manages = match Access::of(request) {
+            Some(access) => access.manages().await?,
+            None => false,
+        };
+        if !manages {
+            laravel::abort!(403);
+        }
+    }
 
     required(request, back)
+}
+
+/// Whether this request would be sent to type a password: the confirmation is on, and the
+/// session holds no password typed lately by this request's account.
+fn asks(request: &Request) -> bool {
+    settings().confirm_password && typed_lately(request).is_none()
 }
 
 /// Where to send the person instead, when they haven't typed their password lately. It is for a
@@ -63,6 +135,12 @@ pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) 
 ///
 /// `back` is the admin page to return to once the password is typed: the page itself, or for a
 /// change, the page its form is on. The change is not made again for the person.
+///
+/// It is for a route of the admin's and for no other. A typed password counts for the account
+/// the admin's door let this request in as, with the password that account had then; a route
+/// outside the admin (one in the application's `web` group, say) has passed no such door, so
+/// there nothing counts and the answer is to ask, every time: the closed side. 0.1.0 read the
+/// session alone, and passed there.
 ///
 /// ```ignore
 /// async fn rotate_keys(request: Request) -> laravel::Result<Response> {
@@ -78,13 +156,12 @@ pub(crate) fn needed(resource: &dyn AnyResource, request: &Request, back: &str) 
 ///
 /// Fails on a route without a session, which no admin route is.
 pub fn required(request: &Request, back: &str) -> laravel::Result<Option<Redirect>> {
-    let settings = settings();
-    if !settings.confirm_password || typed_lately(request) {
+    if !asks(request) {
         return Ok(None);
     }
     request.session()?.put(BACK, back);
 
-    Ok(Some(Redirect::to(settings.url("confirm"))))
+    Ok(Some(Redirect::to(settings().url("confirm"))))
 }
 
 /// `GET {admin}/confirm`: the page that asks for the password.
@@ -166,10 +243,15 @@ pub async fn confirm<U: AdminUser>(
         Typed::Wrong => return Err(refused(WRONG)),
         Typed::TooMany => return Err(refused(TOO_MANY)),
     }
-    typed_now(&session);
+    // The password was this request's account's own: `typed_password` judged it against the
+    // signed-in user, whom the framework reads once for a request.
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(403);
+    };
+    typed_now(&session, &user);
     let back = session
         .pull::<String>(BACK)
         .filter(|path| inside_admin(path, &settings));
 
-    Ok(Redirect::to(back.unwrap_or_else(|| settings.root())).into_response())
+    Ok(crate::http::made(back.unwrap_or_else(|| settings.root())))
 }

@@ -11,7 +11,7 @@ use laravel::db;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{Access, Action, Column, Field, ListQuery, Listing, RegistersAdmin, Resource};
+use otwdesign_admin::{Access, Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Values};
 use spatie_permission::{GrantModel, HasRoles, Permission, PermissionRegistrar, Subject};
 
 /// Every query run since the last `take`.
@@ -184,6 +184,132 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
 }
 
 /// What Spatie itself says `user` holds in its default guard.
+/// Jottings, kept nowhere: a resource with a formatted text that asks its database nothing, so
+/// that every statement of its save is the admin's own. `checks` is what it answers when asked
+/// whether it checks what it stored.
+struct Jottings {
+    checks: bool,
+}
+
+impl otwdesign_admin::Resource for Jottings {
+    fn slug(&self) -> &str {
+        "jottings"
+    }
+
+    fn label(&self) -> &str {
+        "Jottings"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![Field::text("title", "Title"), Field::rich_text("body", "Body")])
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn checks_what_it_stored(&self) -> bool {
+        self.checks
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing {
+            total: 0,
+            rows: Vec::new(),
+        })
+    }
+
+    async fn create(&self, _: &Request, _: &Values) -> laravel::Result<Result<String, Invalid>> {
+        Ok(Ok("1".to_owned()))
+    }
+}
+
+fn with_jottings(checks: bool) -> Application {
+    bare()
+        .with_services(move |app| {
+            app.admin().resource(Jottings { checks });
+        })
+        .create()
+}
+
+/// What an add through a resource's form runs for the admin itself: the signed-in user and
+/// their grants.
+const ADD: usize = 2;
+
+/// A formatted text is safe to show only as it was written, whoever wrote it, and a database
+/// can store something else. Whether one did is for whoever wrote the text to read back, where
+/// it was written (`stored_as_written`: one statement of the RESOURCE's own on MySQL, MariaDB
+/// and PostgreSQL for each formatted text a save WRITES, pinned by `tests/written.rs`).
+///
+/// What is pinned, and why: the admin itself asks no server anything about it, on any save, for
+/// any role, on any database. For a resource that checks it runs what it runs for any add, and
+/// for one that doesn't it refuses the text with the same two statements. And the resource's one
+/// statement is only on a write that changes the text: `tests/written.rs`
+/// (`a_resource_that_checks_reads_back_each_formatted_text_it_wrote`,
+/// `a_whole_text_saved_as_it_is_stored_is_left_byte_for_byte`) pins NO statement more on a save
+/// that leaves a formatted text as the record holds it, for someone whose HTML is filtered and
+/// for someone who writes any HTML, and NONE on SQLite for any save. No page view runs it.
+/// (Until 0.1.1's fourth review the admin asked MySQL and MariaDB for a connection's mode, one
+/// statement on such a save: that statement is gone.)
+#[laravel::test]
+async fn a_save_of_formatted_text_costs_the_admin_no_statement() -> laravel::Result<()> {
+    for checks in [true, false] {
+        let app = with_jottings(checks);
+        app.scope(async || {
+            account("Ada", true).await?;
+            account_as("Dev", "subscriber").await?;
+            let (adas, devs) = (enter(&app, "Ada").await, enter(&app, "Dev").await);
+            let queries = Queries::listen();
+            // Where the resource doesn't check, a formatted text goes back to the form,
+            // whoever sent it.
+            let written = if checks {
+                "/admin/jottings"
+            } else {
+                "/admin/jottings/new"
+            };
+            let saves: [(&str, &TestResponse, &str, &str); 4] = [
+                ("a filtered text", &devs, "<p>Filtered</p>", written),
+                ("no formatted text", &devs, "", "/admin/jottings"),
+                ("a text that says nothing", &devs, "<p> </p>", "/admin/jottings"),
+                (
+                    "a text from someone who writes any HTML",
+                    &adas,
+                    "<p>As written</p>",
+                    written,
+                ),
+            ];
+            for (what, session, body, onward) in saves {
+                queries.take();
+                app.post("/admin/jottings")
+                    .with_cookies_from(session)
+                    .form([("values[title]", "A jotting"), ("values[body]", body)])
+                    .await
+                    .assert_redirect_to(onward);
+                let ran = queries.take();
+                assert_eq!(
+                    ran.len(),
+                    ADD,
+                    "an add with {what} (checks: {checks}) ran:\n  {}",
+                    ran.join("\n  ")
+                );
+            }
+
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 async fn spatie_says(user: &Account) -> laravel::Result<BTreeSet<String>> {
     let registrar = laravel::resolve::<PermissionRegistrar>().await?;
     let held = registrar.for_model(user)?.get_all_permissions().await?;
@@ -565,4 +691,113 @@ async fn naming_a_pages_pictures_costs_the_resources_own_read_and_only_where_the
     );
 
     Ok(())
+}
+
+/// One refused sign-in from the client at `address`, and the statements it ran: the
+/// application's own and the cache's, which is kept in the database here. The framework's cache
+/// store clears rows whose time is up in a task of its own, once in a while; what that task
+/// runs is nobody's sign-in and is left out.
+async fn refused_from(app: &Application, queries: &Queries, address: &str, email: &str) -> Vec<String> {
+    refused_with(app, queries, address, email, "a guess").await
+}
+
+/// The same, with the password `password`.
+async fn refused_with(app: &Application, queries: &Queries, address: &str, email: &str, password: &str) -> Vec<String> {
+    queries.take();
+    app.post("/admin/login")
+        .from("/admin/login")
+        .header("x-forwarded-for", address)
+        .form([("email", email), ("password", password)])
+        .await
+        .assert_guest();
+
+    queries
+        .take()
+        .into_iter()
+        .filter(|sql| {
+            let on_the_cache = sql.contains("`cache`") || sql.contains("\"cache\"");
+            let clears = on_the_cache && (sql.contains("limit 1000") || sql.contains(" in ("));
+            !(clears || sql.contains("cache_locks"))
+        })
+        .collect()
+}
+
+/// What a refused sign-in costs with the counts where a site of several copies keeps them, in
+/// the database: seven statements, for an address that is an account's and for one nobody has,
+/// while the client is within the ten lines it may leave about addresses nobody has and beyond
+/// them.
+///
+/// The seven: the address in its stored spelling; the count of tries at it (read, written);
+/// the account the framework looks the password up for; the account the line would name; the
+/// client's count of such lines (read, written while it is within its ten; read, and the "there
+/// were more" line's own count read, beyond). The fifth is run beyond the ten as well, where
+/// a line that names nobody is no longer written: a try at an account's password is always
+/// written down, so the account is looked for, and it is looked for when the address is
+/// nobody's too, so that an address with an account costs exactly what one without does. A
+/// refusal that took a statement less for one kind would tell whoever times it which
+/// addresses have accounts.
+///
+/// The right password of an account that may not enter the admin is refused as a wrong one is,
+/// and costs the seven as well: in place of the account the line would name, the account's
+/// grants are read, and the refusal is counted for the client like any other. A refusal that
+/// was cheaper there would tell whoever times it that the password is the account's.
+#[laravel::test]
+async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_the_database() -> laravel::Result<()> {
+    let app = bare()
+        .with_env("CACHE_STORE", "database")
+        .with_middleware(|middleware, _| {
+            middleware.trust_proxies(["127.0.0.1", "0.0.0.0"]);
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        app.get("/admin/login").await.assert_ok();
+        let queries = Queries::listen();
+        let client = "203.0.113.70";
+        // Sam holds no role that enters the admin.
+        let sam = account("Sam", false).await?;
+        let (hers, nobodys) = (ada.email.as_str(), "nobody@example.test");
+        // Each address typed once, so that its count of tries is a row that is there: a first
+        // try writes that row with a statement more, whoever's address it is.
+        refused_from(&app, &queries, client, hers).await;
+        refused_from(&app, &queries, client, nobodys).await;
+        refused_from(&app, &queries, client, &sam.email).await;
+
+        for beyond in [false, true] {
+            if beyond {
+                // Twelve more at addresses nobody has: the client is beyond its ten lines.
+                for typed in 0..12 {
+                    refused_from(&app, &queries, client, &format!("nobody-{typed}@example.test")).await;
+                }
+            }
+            let for_an_account = refused_from(&app, &queries, client, hers).await;
+            let for_nobody = refused_from(&app, &queries, client, nobodys).await;
+            assert_eq!(
+                for_an_account.len(),
+                7,
+                "beyond the ten lines: {beyond}; an account's address ran:\n  {}",
+                for_an_account.join("\n  ")
+            );
+            assert_eq!(
+                for_nobody.len(),
+                7,
+                "beyond the ten lines: {beyond}; an address nobody has ran:\n  {}",
+                for_nobody.join("\n  ")
+            );
+            assert_eq!(for_an_account, for_nobody, "beyond the ten lines: {beyond}");
+
+            let a_wrong_password = refused_from(&app, &queries, client, &sam.email).await;
+            let the_right_one = refused_with(&app, &queries, client, &sam.email, PASSWORD).await;
+            assert_eq!(a_wrong_password, for_nobody, "beyond the ten lines: {beyond}");
+            assert_eq!(
+                the_right_one.len(),
+                7,
+                "beyond the ten lines: {beyond}; the right password of an account that may not enter ran:\n  {}",
+                the_right_one.join("\n  ")
+            );
+        }
+
+        Ok(())
+    })
+    .await
 }

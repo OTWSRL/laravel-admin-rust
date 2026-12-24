@@ -181,7 +181,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     }
 
     let actor = me.auth_id().to_string();
-    let saved = to_the_end(Room::Own, async move {
+    let saved = to_the_end(Room::Own(actor.clone()), async move {
         let saved = db::transaction(async |_| {
             // The account as it is now, among the users the admin edits, and held: a manager's
             // change to the same account, on the Users screen, comes before this or after it, each
@@ -263,6 +263,9 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     // stays with it, the time the password was last typed included.
     if let Some(written) = with_new_password {
         auth.login(&written).await?;
+        // The typed password is kept for an account and its password: it goes on counting for
+        // the same person under the password they just set.
+        confirm::carried_to(&request, &written)?;
     }
     request.session()?.flash(NOTICE, Notice::success("Profile updated."));
 
