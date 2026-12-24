@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::auth::Auth;
@@ -157,8 +157,10 @@ struct Behind {
     kept: AtomicBool,
     /// The asking that is on its way, or the last one there was. There is one at a time.
     asking: Mutex<Option<Asking>>,
-    /// When the log was last told why the admin answers `503`, in seconds since 1970.
-    told: AtomicU64,
+    /// When the log was last told each thing that makes the admin answer `503`, in seconds
+    /// since 1970: one clock for each [`Seen`], so that a line that is written often doesn't keep
+    /// one that says more from being written at all.
+    told: [AtomicU64; 4],
     /// The stores behind a list of stores tried in turn, by name: each of them may come to
     /// hold the counts, so each is asked.
     leaves: Vec<String>,
@@ -177,7 +179,8 @@ pub(crate) enum Said {
 }
 
 /// One asking of the cache store, which runs by itself: no request carries it, so none that
-/// gives up or is hung up on leaves an operation of the store half done.
+/// gives up or is hung up on leaves an operation of the store half done. It has an end of its
+/// own ([`ASKING_ENDS`]): a store that never answers holds it for that long and no longer.
 #[derive(Clone)]
 struct Asking {
     began: Instant,
@@ -201,6 +204,20 @@ enum Ask {
     TheWaiting,
 }
 
+/// What was seen that makes the admin answer `503` for now. Each is a line of its own in the
+/// log, once a minute.
+#[derive(Clone, Copy)]
+enum Seen {
+    /// A store was given a value and didn't have it when it was read.
+    Lost,
+    /// A store answered with an error.
+    CannotAsk,
+    /// A request waited its [`ANSWER_WAIT`] and the asking had no answer yet.
+    NoAnswerYet,
+    /// An asking had no answer when its [`ASKING_ENDS`] was over, and was given up.
+    GivenUp,
+}
+
 /// What a store did with the value it was given to keep.
 enum Store {
     Keeps,
@@ -217,10 +234,20 @@ const LOOK_AGAIN: u64 = 10;
 /// own profile.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
-/// How long the store is asked to keep the value it is asked with, in hours. The value is read
-/// back at once and then taken away, so this is how long a write may wait, behind a lock on the
-/// cache's table or on a slow server, and still be read as kept.
-const KEPT_FOR: i64 = 1;
+/// How long one asking lives. A store operation that has no answer by then never has one as
+/// far as the admin can tell (a connection that was lost without being closed gives none), so
+/// the asking is given up with what it held, and the next request begins another, on whatever
+/// connection the store gives it then. It is six times what a request waits, so no request
+/// waits for an asking that is about to be given up, and a write that waits behind a lock on
+/// the cache's table for less than this is still that asking's own.
+const ASKING_ENDS: Duration = Duration::from_secs(30);
+
+/// How long the store is asked to keep the value it is asked with, in minutes. The value is
+/// read back at once and then taken away, so it has to outlive only the asking that wrote it
+/// ([`ASKING_ENDS`]), with room. It is also how long the one thing an asking can leave behind
+/// stays: the value of an asking that was given up while its write waited at the server, or
+/// whose store answered the taking away with an error.
+const KEPT_FOR: i64 = 5;
 
 /// How often the log is told why the admin answers `503` for now, in seconds.
 const TOLD_EVERY: u64 = 60;
@@ -246,21 +273,32 @@ fn now() -> u64 {
     u64::try_from(laravel::now().timestamp().as_second()).unwrap_or(0)
 }
 
-/// A key nothing else counts or keeps under. Every count the admin keeps for a person begins
-/// with another word before its first colon (`admin-login:`, `admin-refused:`), so nothing a
-/// person types makes one of theirs this one; and each asking has a key of its own, so two that
-/// ask at the same moment, in this process or in another copy, don't read each other's value.
-fn own_key() -> String {
-    static ASKED: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
+/// The key this process asks every store under, and nothing else counts or keeps under. Every
+/// count the admin keeps for a person begins with another word before its first colon
+/// (`admin-login:`, `admin-refused:`), so nothing a person types makes one of theirs this one.
+///
+/// It is one key for the life of the process, and each asking writes over it: whatever an
+/// asking leaves behind (see [`KEPT_FOR`]) is one value under one key for a process, however
+/// often the store is asked. Another copy of the application has another key, by the moment it
+/// first asked, so two copies don't read each other's value.
+fn own_key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
 
-    format!(
-        "admin-asks-its-store:{}:{nanos}:{}",
-        std::process::id(),
-        ASKED.fetch_add(1, Ordering::Relaxed)
-    )
+    KEY.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+
+        format!("admin-asks-its-store:{}:{nanos}", std::process::id())
+    })
+}
+
+/// The value one asking gives the store to keep: no other asking's, so a value an earlier one
+/// left under the key is not taken for this one's.
+fn own_value() -> String {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+
+    format!("{}:{}", own_key(), ASKED.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Asks the cache store `name` whether it keeps what it is given: a value of the admin's own,
@@ -268,19 +306,19 @@ fn own_key() -> String {
 /// one way a store is asked, the default one and each store behind a list.
 ///
 /// Nothing in it reads a clock. The store is told to keep the value for [`KEPT_FOR`], so a
-/// store that takes a minute over the write, because something else holds a lock on its
+/// store that takes its time over the write, because something else holds a lock on its
 /// table, still has it when it is read.
 async fn keeps(name: &str) -> laravel::Result<Store> {
     let began = Instant::now();
     let store = laravel::cache::store(name)?;
-    let key = own_key();
-    store.put(&key, &key, KEPT_FOR.hours()).await?;
-    let back = store.get::<String>(&key).await;
-    let gone = store.forget(&key).await;
+    let (key, value) = (own_key(), own_value());
+    store.put(key, &value, KEPT_FOR.minutes()).await?;
+    let back = store.get::<String>(key).await;
+    let gone = store.forget(key).await;
     let back = back?;
     gone?;
 
-    Ok(if back.as_deref() == Some(key.as_str()) {
+    Ok(if back.as_deref() == Some(value.as_str()) {
         Store::Keeps
     } else {
         Store::Lost(began.elapsed())
@@ -298,7 +336,7 @@ impl Door {
             said: Once::new(),
             kept: AtomicBool::new(false),
             asking: Mutex::default(),
-            told: AtomicU64::new(0),
+            told: std::array::from_fn(|_| AtomicU64::new(0)),
             leaves,
             waiting: Mutex::default(),
             some_wait: AtomicBool::new(false),
@@ -309,7 +347,9 @@ impl Door {
     /// The asking that is on its way. When none is, one begins here, of `ask`.
     ///
     /// There is one at a time in a process, however many requests arrive: it holds one
-    /// connection of the store while the store answers, and the requests hold none.
+    /// connection of the store while the store answers, and the requests hold none. One that
+    /// has no answer after [`ASKING_ENDS`] is given up, so that a store operation that never
+    /// answers takes the admin away for that long and not for the life of the process.
     fn asking(&self, ask: Ask) -> Asking {
         let mut last = self.0.asking.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(asking) = last.as_ref().filter(|asking| asking.goes_on()) {
@@ -325,10 +365,18 @@ impl Door {
         // Not waited for by the server when it stops: a store that gives no answer would hold
         // the stop.
         drop(laravel::task::spawn(async move {
-            let kept = match ask {
-                Ask::All => behind.ask().await,
-                Ask::TheWaiting => behind.ask_the_waiting().await,
+            let asked = async {
+                match ask {
+                    Ask::All => behind.ask().await,
+                    Ask::TheWaiting => behind.ask_the_waiting().await,
+                }
             };
+            // Given up, the asking is dropped here with the operation it waited for, and it
+            // has changed nothing it remembers: the next request begins another.
+            let kept = laravel::task::timeout(ASKING_ENDS, asked).await.unwrap_or_else(|_| {
+                behind.given_up();
+                false
+            });
             // Nobody may be waiting any more.
             let _ = tell.send(Some(kept));
         }));
@@ -356,28 +404,28 @@ impl Behind {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the log is told now why the admin answers `503`: once in [`TOLD_EVERY`] seconds
-    /// in a process, whatever was seen and however many ask.
-    fn tells(&self) -> bool {
+    /// Whether the log is told now that `seen` makes the admin answer `503`: once in
+    /// [`TOLD_EVERY`] seconds in a process for each thing seen, however many ask.
+    fn tells(&self, seen: Seen) -> bool {
+        let told = &self.told[seen as usize];
         let now = now().max(1);
-        let last = self.told.load(Ordering::SeqCst);
+        let last = told.load(Ordering::SeqCst);
 
         (last == 0 || now.abs_diff(last) >= TOLD_EVERY)
-            && self
-                .told
+            && told
                 .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
     }
 
     /// The store `name` was given a value and didn't have it when it was read.
     fn lost(&self, name: &str, after: Duration) {
-        if self.tells() {
+        if self.tells(Seen::Lost) {
             tracing::error!(
                 "The admin answers `503` for now. It counts the tries at a password in the application's cache \
-                 store, the one CACHE_STORE names, and gave the store `{name}` a value to keep for an hour: read \
-                 back {:.1} seconds later, it was not there. On a store that keeps nothing any number of wrong \
-                 passwords would be looked at. Set CACHE_STORE to a store that keeps what it is given, such as \
-                 `database`. The next request to the admin asks the store again.",
+                 store, the one CACHE_STORE names, and gave the store `{name}` a value to keep for {KEPT_FOR} \
+                 minutes: read back {:.1} seconds later, it was not there. On a store that keeps nothing any \
+                 number of wrong passwords would be looked at. Set CACHE_STORE to a store that keeps what it is \
+                 given, such as `database`. The next request to the admin asks the store again.",
                 after.as_secs_f64()
             );
         }
@@ -386,7 +434,7 @@ impl Behind {
     /// The store `name` couldn't be asked. What it answered is not written: a driver's error
     /// may quote the address it connects to.
     fn cannot_ask(&self, name: &str) {
-        if self.tells() {
+        if self.tells(Seen::CannotAsk) {
             tracing::error!(
                 "The admin answers `503` for now. It counts the tries at a password in the application's cache \
                  store, the one CACHE_STORE names, and the store `{name}` answered with an error when it was \
@@ -397,13 +445,28 @@ impl Behind {
 
     /// The store has not answered in the time a request waits.
     fn no_answer(&self, after: Duration) {
-        if self.tells() {
+        if self.tells(Seen::NoAnswerYet) {
             tracing::error!(
                 "The admin answers `503` for now. It counts the tries at a password in the application's cache \
                  store, the one CACHE_STORE names, gave that store a value to keep {:.0} seconds ago and has no \
                  answer yet. It answers `503` until the store has answered, and is served from then on if the \
-                 store kept the value.",
-                after.as_secs_f64()
+                 store kept the value. A question that has no answer after {} seconds is given up, and the next \
+                 request to the admin asks the store again.",
+                after.as_secs_f64(),
+                ASKING_ENDS.as_secs()
+            );
+        }
+    }
+
+    /// An asking had no answer when its time was over.
+    fn given_up(&self) {
+        if self.tells(Seen::GivenUp) {
+            tracing::error!(
+                "The admin answers `503` for now. It counts the tries at a password in the application's cache \
+                 store, the one CACHE_STORE names, and that store gave no answer in {} seconds to a value it was \
+                 given to keep. The admin has given that question up. The next request to the admin asks the \
+                 store again.",
+                ASKING_ENDS.as_secs()
             );
         }
     }
@@ -489,11 +552,15 @@ impl Middleware for Door {
     /// remembered. A store that kept nothing, one that answered with an error and one that has
     /// given no answer in five seconds each give the request a `503`, and the next request
     /// asks again: so a store that was slow or locked while it was asked is served on from the
-    /// moment it keeps, with no new start, and the log says once a minute what was seen.
+    /// moment it keeps, with no new start, and the log says what was seen, each thing once a
+    /// minute.
     ///
     /// The asking runs by itself, one at a time, and requests wait for its answer: a hundred
     /// that arrive together are three operations of the store, and a store that gives no
-    /// answer holds one operation and no request.
+    /// answer holds one operation and no request. An asking that has no answer after thirty
+    /// seconds is given up, and the next request begins another: an operation that never
+    /// answers, as on a connection that was lost without being closed, takes the admin away
+    /// for those thirty seconds and no longer.
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let door = &self.0;
         if door.off {
@@ -1079,29 +1146,39 @@ async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::R
     Ok(Err(over.retry_after()))
 }
 
-/// How many refused sign-ins of one kind a client leaves a line for in a minute.
+/// How many refused sign-ins at addresses no account has a client leaves a line for at once.
+/// The framework's limiter gives them back one at a time, each a tenth of a minute after the
+/// last: ten at once, then one more every six seconds.
 const SIGN_INS_SAID: u32 = 10;
 
-/// Whether a refused sign-in from `client` is written down. A try at one account's password
-/// is one of five a minute, but a client may type any number of addresses, and each wrong
-/// password that is looked at would be a line: so a client's lines of one kind are ten a
-/// minute, and what is refused after the tenth leaves one line more, `more`, which says there
-/// were more than are written.
+/// Whether a refused sign-in from `client` at an address no account has is written down.
 ///
-/// `kind` names the count. A wrong password and the right password of an account that may not
-/// enter are counted apart, so that a client can't use up the lines of the second, which says
-/// that someone's password is known, with any number of the first.
+/// A try at one account's password is one of five a minute from one client, and each that is
+/// looked at leaves a line that names the account: those lines are bounded by the tries, and
+/// are always written. But a client may type any number of addresses nobody has, and each
+/// would be a line: so those lines, which name nobody, are held to ten at once and one more
+/// every six seconds for a client, and what is refused beyond that leaves one line a minute
+/// which says there were more than are written.
+///
+/// Only the lines that name nobody are counted here. Counted together with them, the lines
+/// that name an account could be used up by the client itself: ten addresses nobody has, and
+/// then its tries at a real account's password would leave no line that names it.
 ///
 /// It costs a sign-in that is made nothing: it is asked once a sign-in was refused. Nothing
 /// but lines is bounded by it. The refusal, the count of tries and the event the application
 /// is told are as they were.
-async fn is_written(kind: &str, client: &str, more: &str) -> bool {
-    match rate_limit::attempt(&format!("{kind}:{client}:said"), Limit::per_minute(SIGN_INS_SAID)).await {
+async fn names_nobody_is_written(client: &str) -> bool {
+    let said = format!("admin-login-refused:{client}:said");
+    match rate_limit::attempt(&said, Limit::per_minute(SIGN_INS_SAID)).await {
         Ok(Ok(_)) => true,
         Ok(Err(_)) => {
-            let once = rate_limit::attempt(&format!("{kind}:{client}:more"), Limit::per_minute(1)).await;
+            let once = rate_limit::attempt(&format!("admin-login-refused:{client}:more"), Limit::per_minute(1)).await;
             if matches!(once, Ok(Ok(_))) {
-                tracing::warn!(client, "{more}");
+                tracing::warn!(
+                    client,
+                    "Admin: more sign-ins at addresses no account has were refused from this client than are \
+                     written down this minute"
+                );
             }
             false
         }
@@ -1147,13 +1224,20 @@ async fn emit<E: Send + Sync + 'static>(event: E) {
 /// capitalisation would be a count of its own. PostgreSQL and SQLite read two capitalisations as
 /// two accounts: named in lowercase, the two would share a count, and one's right password
 /// would give the other's guesser new tries.
-async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<String> {
+///
+/// The second answer is whether no account can have the address that is handed back: the
+/// table has no row for what was typed, and what was typed is what is handed back. Then a
+/// refused sign-in names nobody, and nothing more is read to say so.
+async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<(String, bool)> {
     let stored: Option<String> = db::table(U::META.table)
         .filter(db::col(U::LOGIN_FIELD).eq(typed.to_owned()))
         .value(U::LOGIN_FIELD)
         .await?;
+    let nobodys = stored.is_none();
+    let login = stored.unwrap_or_else(|| typed.to_lowercase());
+    let nobodys = nobodys && login == typed;
 
-    Ok(stored.unwrap_or_else(|| typed.to_lowercase()))
+    Ok((login, nobodys))
 }
 
 fn refused<U: AdminUser>(message: impl Into<String>) -> laravel::Error {
@@ -1222,7 +1306,7 @@ pub async fn login<U: AdminUser>(
         }
         return Err(refused::<U>(REFUSED));
     }
-    let login = stored_spelling::<U>(&form.email).await?;
+    let (login, nobodys) = stored_spelling::<U>(&form.email).await?;
     let key = match password_try(&login, address).await? {
         Ok(key) => key,
         Err(retry_after) => {
@@ -1245,17 +1329,18 @@ pub async fn login<U: AdminUser>(
         Some(user) if may_enter(&user).await => user,
         user => {
             match &user {
+                // A line that names an account is always written. The count of tries bounds
+                // them: five a minute at one account from one client.
                 Some(user) => {
-                    let more = "Admin: more sign-ins to accounts that may not enter the admin were refused from this \
-                                client than are written down this minute";
-                    if is_written("admin-login-kept-out", &client, more).await {
-                        tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
-                    }
+                    tracing::warn!(client, user = %user.auth_id().to_string(), "Admin sign-in refused: the account may not enter the admin");
                 }
                 None => {
-                    let more = "Admin: more sign-ins from this client were refused than are written down this minute";
-                    if is_written("admin-login-refused", &client, more).await {
-                        let account = account_id::<U>(&login).await?;
+                    let account = if nobodys {
+                        "unknown".to_owned()
+                    } else {
+                        account_id::<U>(&login).await?
+                    };
+                    if account != "unknown" || names_nobody_is_written(&client).await {
                         tracing::warn!(client, user = account, "Admin sign-in refused");
                     }
                 }

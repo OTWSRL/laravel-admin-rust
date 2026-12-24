@@ -7,9 +7,10 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,13 @@ struct Watched {
     /// How long each operation takes, in milliseconds.
     slow: Arc<AtomicU64>,
     hangs: Arc<AtomicBool>,
+    /// The next operation never answers, as one does whose connection was lost without being
+    /// closed. Every operation after it answers.
+    hangs_once: Arc<AtomicBool>,
+    /// Taking a value away answers with an error.
+    cannot_forget: Arc<AtomicBool>,
+    /// What was written and not taken away again, each with the life it was given, in seconds.
+    left: Arc<Mutex<BTreeMap<String, u64>>>,
     /// It answers every write as done and keeps none.
     loses: Arc<AtomicBool>,
     /// It answers every read with one value of its own, whatever the key.
@@ -44,6 +52,9 @@ struct Watched {
 impl Watched {
     async fn up(&self) -> laravel::Result<()> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.hangs_once.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         while self.hangs.load(Ordering::SeqCst) {
             laravel::task::sleep(5.milliseconds()).await;
         }
@@ -56,6 +67,10 @@ impl Watched {
         }
 
         Ok(())
+    }
+
+    fn left(&self) -> BTreeMap<String, u64> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Whether a value written with the life `ttl` is there to be read afterwards.
@@ -78,6 +93,10 @@ impl Store for Watched {
         if !self.lands(ttl) {
             return Ok(());
         }
+        self.left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), ttl.as_secs());
         self.kept.put(key, value, ttl).await
     }
 
@@ -96,6 +115,10 @@ impl Store for Watched {
 
     async fn forget(&self, key: &str) -> laravel::Result<bool> {
         self.up().await?;
+        if self.cannot_forget.load(Ordering::SeqCst) {
+            return Err(laravel::Error::msg("the store can't take that away"));
+        }
+        self.left.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
         self.kept.forget(key).await
     }
 
@@ -446,13 +469,12 @@ async fn a_store_that_keeps_no_count_is_one_the_admin_is_not_served_on_whatever_
     );
     assert!(logged("503").is_empty());
 
-    // A write that waits behind a lock on the cache table for longer than a minute, as the
+    // A write that waits behind a lock on the cache table for as long as an asking lives, as the
     // first request arrives: the value the store is given lives far longer than that, so it is
-    // there when it is read, and the admin is served. A count of one minute's life, which the
-    // store was once asked with, was gone by then, and a store that keeps was taken for one
-    // that doesn't.
+    // there when it is read, and the admin is served. A value of a few seconds' life would be
+    // gone by then, and a store that keeps would be taken for one that doesn't.
     let watched = Watched::default();
-    watched.held.store(63, Ordering::SeqCst);
+    watched.held.store(30, Ordering::SeqCst);
     let app = watching(&watched);
     app.get("/admin/login").await.assert_ok();
     assert!(logged("503").is_empty());
@@ -627,6 +649,93 @@ async fn a_store_that_keeps_no_count_is_one_the_admin_is_not_served_on_whatever_
     let app = listing(&watched, Some(["mine", "nowhere"]));
     assert_eq!(app.get("/admin/login").await.status().as_u16(), 503);
     assert_eq!(kept_nothing().len(), 1);
+
+    // What an asking can leave in the store is one value for a process, with a life of
+    // minutes. A store that keeps what it is given and answers the taking away with an error
+    // is asked by every request: each asking writes over the last one's key.
+    let watched = Watched::default();
+    watched.cannot_forget.store(true, Ordering::SeqCst);
+    let app = watching(&watched);
+    for _ in 0..5 {
+        assert_eq!(app.get("/admin/login").await.status().as_u16(), 503);
+    }
+    let left = watched.left();
+    assert_eq!(left.len(), 1, "one key for a process, written over: {left:?}");
+    assert!(
+        left.values().all(|life| (31..=600).contains(life)),
+        "longer than an asking lives, and minutes: {left:?}"
+    );
+    logged("");
+
+    // One clock for each thing the log is told. A store that takes longer over the asking than
+    // a request waits, and keeps nothing: the request's own line ("no answer yet") is written
+    // first, and the line that names the store and says it kept nothing is written all the
+    // same when the asking ends.
+    let watched = Watched::default();
+    watched.loses.store(true, Ordering::SeqCst);
+    watched.slow.store(2_000, Ordering::SeqCst);
+    let app = watching(&watched);
+    assert_eq!(app.get("/admin/login").await.status().as_u16(), 503);
+    assert_eq!(logged("has no answer yet").len(), 1);
+    laravel::task::sleep(3.seconds()).await;
+    let said = kept_nothing();
+    assert_eq!(said.len(), 1, "the asking's own line, beside the request's: {said:?}");
+    assert!(said[0].contains("`mine`"), "the store is named: {}", said[0]);
+    watched.slow.store(0, Ordering::SeqCst);
+    logged("");
+
+    // An asking has an end of its own. A store whose first write never answers, as on a
+    // connection that was lost without being closed, and that answers everything after it:
+    // the asking that met the lost write is given up after thirty seconds, the next request
+    // begins another, and the admin is served, with no new start.
+    let lost_once = Watched::default();
+    lost_once.hangs_once.store(true, Ordering::SeqCst);
+    let alone = watching(&lost_once);
+    // The same behind a list, for a store that was down at the first request: asked again
+    // when it may be back, its first operation never answers. It keeps nothing after that,
+    // and has to be found.
+    let behind = Watched::default();
+    behind.down.store(true, Ordering::SeqCst);
+    let listed = listing(&behind, Some(["memory", "mine"]));
+    listed.get("/admin/login").await.assert_ok();
+    behind.down.store(false, Ordering::SeqCst);
+    behind.loses.store(true, Ordering::SeqCst);
+    behind.hangs_once.store(true, Ordering::SeqCst);
+    listed.travel(11.seconds());
+    listed.get("/admin/login").await.assert_ok();
+
+    let began = Instant::now();
+    assert_eq!(alone.get("/admin/login").await.status().as_u16(), 503);
+    for _ in 0..3 {
+        assert_eq!(alone.get("/admin/login").await.status().as_u16(), 503);
+    }
+    assert_eq!(
+        lost_once.asked.load(Ordering::SeqCst),
+        1,
+        "one asking, still on its way"
+    );
+    // Until the asking's time is over, counted from when it began.
+    laravel::task::sleep(Duration::from_secs(31).saturating_sub(began.elapsed())).await;
+    assert!(
+        comes_to_answer(&alone, 200).await,
+        "served once the lost asking was given up and another was begun"
+    );
+    assert_eq!(
+        lost_once.asked.load(Ordering::SeqCst),
+        4,
+        "the write that never answered, and one asking after it"
+    );
+    let said = logged("gave no answer in 30 seconds");
+    assert!(!said.is_empty(), "the log says the asking was given up");
+    assert!(said[0].contains("CACHE_STORE"), "{}", said[0]);
+    assert!(!said[0].contains("  "), "one line, with single spaces: {}", said[0]);
+    // The store behind the list: its lost asking was given up too, and it is asked again.
+    listed.travel(11.seconds());
+    listed.get("/admin/login").await;
+    assert!(
+        comes_to_answer(&listed, 503).await,
+        "a store of a list that keeps nothing is found after an asking of it was lost"
+    );
 
     Ok(())
 }

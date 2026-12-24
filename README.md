@@ -268,9 +268,9 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing.
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
-- **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. 0.1.0 counted nothing there and said nothing.
-- **A cache store that a driver of the application's own keeps gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done.
-- **A client's refused sign-ins leave ten lines a minute in the log, then one that says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. The refusals and the count of tries are as they were.
+- **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. A question the store has not answered after thirty seconds is given up, and the next request asks again. 0.1.0 counted nothing there and said nothing.
+- **A cache store whose settings name a driver of the application's own gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done. A driver registered under one of the framework's own names (`database`, `redis`) gets no such line: the settings don't show it.
+- **A client's refused sign-ins at addresses no account has leave ten lines in the log at once and then one more every six seconds, and one line a minute that says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. A refused sign-in that names an account is always written, as in 0.1.0: the count of tries bounds those. The refusals, the count of tries and the `LoginFailed` event are as they were.
 - **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
@@ -677,12 +677,17 @@ with a slash after it is answered `404` before a password is looked at, so a rul
 every way to the form; more than a password, asked in the
 middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A sign-in
-that is looked at and refused leaves a line with the client's address and the account's id, or `unknown`: ten such
-lines a minute for one client, and what is refused after the tenth leaves one line more, which says that more
-sign-ins from that client were refused than are written down. Everyone the application sees under one address (a
-proxy that isn't named, a shared network) is one client and shares those ten. Only lines are held to it, never the
-refusal or the count of tries. The right password of an account that may not enter the admin has ten lines of its
-own, so wrong passwords use up none of them. A change
+that is looked at and refused leaves a line with the client's address and the account's id, or `unknown`. A line
+that names an account is always written, for a wrong password and for the right password of an account that may
+not enter the admin: the count of tries bounds those, five at once and then one more every twelve seconds at one
+account from one client, and nothing a client sends first keeps the account it then tries out of the log. A line
+that names nobody, for an address no account has, is held to ten at once for one client and then one more every
+six seconds, and what is refused beyond that leaves one line a minute, which says that more sign-ins at addresses
+no account has were refused from that client than are written down. Everyone the application sees under one
+address (a proxy that isn't named, a shared network) is one client and shares those ten. Only those lines are held
+to it, never the refusal, the count of tries or the `LoginFailed` event the application's own listeners are
+told. What a client can still fill the log with is the lines of its tries at accounts, five at once and one more
+every twelve seconds for each account it tries, its own accounts included. A change
 that a signed-in person asks for and is refused, with a `403`, leaves a line too: their id, the method and the
 path, for ten refusals a minute from one person; what is refused after the tenth leaves one line more, which
 says that more of that person's changes were refused than are written down. A request that the forgery check or the
@@ -722,31 +727,45 @@ doesn't take, a person's refused changes). The framework's default store, `CACHE
 own memory. One copy of the application counts as said above. Where several copies run behind a load balancer,
 each counts for itself, so a client has five tries a minute at each copy; and a copy that starts again has
 forgotten its counts. Set `CACHE_STORE` to a store every copy shares, such as `database` or `redis`. The admin
-says so in the log, as a warning, while the store is a process's own. Of a store that a driver of the
-application's own keeps it can't tell, and says that instead, by the store's name: each copy counts for itself
-unless that store is one every copy shares. On a store that keeps nothing no try
+says so in the log, as a warning, while the store is a process's own. Of a store whose settings name a driver of
+the application's own it can't tell, and says that instead, by the store's name: each copy counts for itself
+unless that store is one every copy shares. That line goes by the settings, and so it is not written for a driver
+an application registers under one of the framework's own names (`database`, `redis`): the framework doesn't say
+which driver made a store, and a store that is asked can show that it keeps, never who shares it. Whoever puts a
+driver of their own under such a name has to know for themselves that every copy shares it. On a store that keeps
+nothing no try
 would ever be counted, so there the admin answers as it does on cookie sessions: `503` at every address it
 serves, and the reason in the log.
 
 What a store keeps is asked of the store, not read off its name. The settings name a kind of store, and the
 framework lets an application, or a package it installs, put a driver of its own under any name, `database` and
 `redis` included. So the first request to the admin after a start asks: the store is given a value of the admin's
-own to keep for an hour, under a key of the admin's own, and the value is read back, compared and taken away
+own to keep for five minutes, under a key of the admin's own, and the value is read back, compared and taken away
 again. A store that has it keeps, and that one answer is remembered for the life of the process: three cache
 operations at the first request, and none after. Nothing else is remembered. A store that didn't have the value,
 one that answered with an error and one that has given no answer after five seconds each give the request a
 `503`, and the next request asks again: the admin is served from the moment the store keeps, with no new start.
-The log says what was seen, as an error, once a minute for as long as it lasts, with the store's name and how
-long after the asking began the value was read.
+The log says what was seen, as an error, each thing once a minute for as long as it lasts: that a store, by its
+name, did not have the value, and how long after the asking began it was read; that a store, by its name,
+answered with an error; that there is no answer yet; that a question was given up.
 
 One asking is on its way at a time in a process, and it runs by itself: the requests that arrive meanwhile wait
 for its answer, five seconds at most from when it began, and ask the store nothing themselves. A hundred first
 requests at once are three cache operations. While something holds a lock on the cache's table that makes a write
 wait (a dump taken with table locks, a migration), the asking waits behind it on one connection, a request that
 comes in its first five seconds waits until they are over, every later one is answered `503` at once, and the
-application's own pages are served beside them; when the lock is gone the asking ends and the admin is served. A
-store that gives no answer holds that one asking and its connection for as long, and the admin answers `503`
-meanwhile.
+application's own pages are served beside them; when the lock is gone the asking ends and the admin is served.
+
+An asking has an end of its own: one that has no answer after thirty seconds is given up, and the next request
+begins another. So a store operation that never answers, as on a connection that was lost without being closed,
+takes the admin away for thirty seconds and not until the application is started again; the same holds for a
+store of a list that is asked again. What an asking can leave behind is small and counted. In the store: one
+value under one key for each process, with five minutes to live, written over by every asking (an asking that was
+given up while its write waited at the server, or a store that answers the taking away with an error). At a
+database server, while something holds a lock on the cache's table for longer than thirty seconds and requests
+to the admin keep arriving: one session that waits behind the lock for each asking that was given up, two a
+minute at most, until the lock is gone and each of them has written the one value; the application's own pool of
+connections is not held by them. That ends when the store has once answered that it keeps.
 
 What the asking sees is a store that keeps nothing at the moment it is asked. Two things it can't see. One is
 whether every copy shares the store: said above. The other is a store that keeps a count when it is asked and
@@ -769,7 +788,8 @@ as the worst store in it: while the stores before a store are down, that one cou
 does, gets the line about each copy. Every other store behind a list is asked by name, in the same way, when the
 list itself is asked: with one that keeps nothing the admin answers `503` though the list counts in another store
 today. One that is down at that moment is asked again when it may be back, once in ten
-seconds, beside the request that found it was time, and nothing is held against it until it answers; one that
+seconds, beside the request that found it was time, and nothing is held against it until it answers (an asking of
+it that gets no answer is given up after thirty seconds like any other, and the store is asked again); one that
 keeps nothing when it is back takes the admin's answer back, and the next request asks every store again. What
 the admin learnt is true of the stores as they were asked: a store an application swaps for another while it runs
 is not asked again before the next start.
