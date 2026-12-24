@@ -55,12 +55,17 @@ ours=$(printf '%s\n' "$step" | sed 's/.*--precise //')
 
 cd "$app"
 offline=--offline
+# Cargo can write a lock file from the registry's index alone, and then lack a package the list of
+# them needs, such as one for another system: both have to work without the network.
 resolve() {
     rm -f Cargo.lock
-    if ! cargo generate-lockfile $offline >/dev/null 2>&1; then
-        offline=
-        cargo generate-lockfile
+    if [ -n "$offline" ] && cargo generate-lockfile $offline >/dev/null 2>&1 &&
+        cargo metadata --quiet $offline --format-version 1 >/dev/null 2>&1; then
+        return
     fi
+    offline=
+    rm -f Cargo.lock
+    cargo generate-lockfile
 }
 frameworks() {
     cargo metadata --quiet $offline --format-version 1 | python3 -I -c '
@@ -76,7 +81,11 @@ one_of_ours() {
         exit 1
     fi
     # The README's own check says the same.
-    if cargo tree $offline -d 2>/dev/null | grep -q '^laravel-rust '; then
+    if ! twice=$(cargo tree $offline -d); then
+        echo "$1: cargo tree -d gave no list." >&2
+        exit 1
+    fi
+    if printf '%s\n' "$twice" | grep -q '^laravel-rust '; then
         echo "$1: cargo tree -d lists the framework twice." >&2
         exit 1
     fi
