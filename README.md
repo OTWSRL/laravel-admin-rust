@@ -1100,10 +1100,13 @@ from its menu would still be in the dashboard's document, whose policy names non
 the admin answers a visit to a page that names a picture source with the framework's own answer for "load this
 address as a document": `409`, with the page's own address, path and query, in `X-Inertia-Location`. The resource
 is asked before anything of the page is done, the page's script follows the answer before it draws anything, and
-the document that arrives names the source. Nothing is kept for this, in the application or in the browser, and
-no script watches for a picture that was refused. No page is drawn and then loaded again, so nothing typed, ticked
-or said in a page is lost to a load: a picture that no policy names, such as one somebody wrote into a text from
-another site, is refused where it stands and loads nothing.
+the document that arrives names the source. The admin keeps nothing for this, in the application or in the
+browser, and no script watches for a picture that was refused. No page is drawn and then loaded again, so nothing
+typed, ticked or said in a page is lost to a load: a picture that no policy names, such as one somebody wrote into
+a text from another site, is refused where it stands and loads nothing. The load itself is the framework's
+script's, as for a page whose script is out of date: it first notes in the tab's session storage whether to keep
+the scroll position, and where that storage can't be written it drops the load, so the click does nothing. (Run
+by making the write fail, in Chromium, Firefox and Safari's engine; a page that names no source was drawn as ever.)
 
 What it costs is a document where there was a visit, each time someone comes to such a page from inside the
 admin: from another page, by the list's own search, paging, view links and drop-downs, and by the redirect that

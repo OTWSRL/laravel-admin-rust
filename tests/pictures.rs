@@ -1452,6 +1452,62 @@ async fn a_source_named_at_start_that_does_not_fit_is_refused_at_start(app: Appl
     Ok(())
 }
 
+/// A site whose source is `bytes` long as a policy names it.
+fn site_of(bytes: usize) -> String {
+    // The source is the address and the slash that ends its folder.
+    format!(
+        "https://a.example/{}",
+        "b".repeat(bytes - "https://a.example/".len() - 1)
+    )
+}
+
+/// What that application was answered at start. It is its own: an application is made before
+/// its test takes its turn, so two tests' applications can't share what they were answered.
+fn answered_with_the_room_full() -> std::sync::MutexGuard<'static, Vec<Result<(), String>>> {
+    static ANSWERED: Mutex<Vec<Result<(), String>>> = Mutex::new(Vec::new());
+
+    ANSWERED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn with_a_site_that_fills_the_room() -> Application {
+    host(true, false)
+        .with_services(|app| {
+            let mut answered = answered_with_the_room_full();
+            answered.clear();
+            // One byte more than the room has, with the space in front of it; then exactly the
+            // room; then anything more.
+            answered.push(app.admin().pictures_from(&site_of(ROOM)));
+            answered.push(app.admin().pictures_from(&site_of(ROOM - 1)));
+            answered.push(app.admin().pictures_from("https://z.example"));
+        })
+        .create()
+}
+
+/// The room is counted at start as an answer counts it: each source with the space in front.
+#[laravel::test(app = with_a_site_that_fills_the_room)]
+async fn the_room_for_the_applications_own_sources_is_counted_to_the_byte(app: Application) -> laravel::Result<()> {
+    let _alone = alone().await;
+    let answered = answered_with_the_room_full().clone();
+    assert!(
+        answered[0]
+            .as_ref()
+            .is_err_and(|said| said.contains("already named take 0") && said.contains("needs 1025")),
+        "{answered:?}"
+    );
+    assert_eq!(answered[1], Ok(()));
+    assert!(
+        answered[2]
+            .as_ref()
+            .is_err_and(|said| said.contains("already named take 1024") && said.contains("needs 18")),
+        "{answered:?}"
+    );
+    let sign_in = app.get("/admin/login").await;
+    assert_eq!(policy(&sign_in).len(), PLAIN.len() + ROOM);
+    assert_eq!(policy(&sign_in), naming(&format!("{}/", site_of(ROOM - 1))));
+
+    Ok(())
+}
+
 fn with_a_policy_of_the_applications_own() -> Application {
     host(true, true).create()
 }

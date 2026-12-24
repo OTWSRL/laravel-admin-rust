@@ -389,9 +389,11 @@ fn visit_inside(request: &Request) -> Option<&str> {
 ///
 /// It is asked once who is asking may see the page, and before anything of the page is done:
 /// a visit that is answered so has run nothing of the page's own. What waits in the session
-/// for the next page, such as the word of a save, is kept for the document. Nothing is kept
-/// anywhere for this, in the application or in the browser: the resource is asked, and the
-/// answer is made of what it says now.
+/// for the next page, such as the word of a save, is kept for the document. The admin keeps
+/// nothing for this, in the application or in the browser: the resource is asked, and the
+/// answer is made of what it says now. (The framework's script, which makes the load, notes
+/// in the tab's session storage whether to keep the scroll position, until the document has
+/// loaded, and drops the load where it can't write there.)
 pub(crate) async fn as_a_document(request: &Request, resource: &dyn AnyResource) -> laravel::Result<Option<Response>> {
     let Some(address) = visit_inside(request) else {
         return Ok(None);
