@@ -53,8 +53,8 @@ test('the boxes stand at the side, a tree and a line to type in, and what is tic
     await expect(page.getByRole('heading', { name: 'Edit Bookmark', level: 1 })).toBeVisible();
 
     const topics = page.getByRole('group', { name: 'Topics' });
-    // Ticked and first, out of the tree; the rest below, each under the one it belongs to. A label that holds
-    // HTML is text.
+    // Ticked and first, with nothing above them that is ticked too; the rest below, each under the one it belongs
+    // to. A label that holds HTML is text.
     await expect(topics.getByRole('checkbox')).toHaveCount(6);
     await expect(topics.locator('label')).toHaveText(['World', 'Space', 'News', 'Local', 'Village <b>hall</b>', 'Science']);
     await expect(topics.getByRole('checkbox', { checked: true })).toHaveCount(2);
@@ -69,6 +69,23 @@ test('the boxes stand at the side, a tree and a line to type in, and what is tic
     }
     // A field that isn't its box's namesake keeps its label.
     await expect(page.locator('.postbox label', { hasText: 'Address' })).not.toHaveClass('screen-reader-text');
+});
+
+test('what is ticked comes first as a tree of its own, each under the nearest above it that is ticked too', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/bookmarks/new');
+    const title = `Nested ${run}`;
+    await page.getByPlaceholder('Add title').fill(title);
+    const topics = page.getByRole('group', { name: 'Topics' });
+    for (const name of ['News', 'Village <b>hall</b>', 'Space']) await topics.getByLabel(name, { exact: true }).check();
+    await save(page, 'Add Bookmark');
+    await page.getByRole('link', { name: title }).click();
+    await expect(page.getByRole('heading', { name: 'Edit Bookmark', level: 1 })).toBeVisible();
+
+    await expect(topics.locator('label')).toHaveText(['News', 'Village <b>hall</b>', 'Space', 'Local', 'World', 'Science']);
+    await expect(topics.locator(':scope > li > label')).toHaveText(['News', 'Space', 'Local', 'World', 'Science']);
+    await expect(topics.locator('ul.children')).toHaveCount(1);
+    await expect(topics.getByRole('checkbox', { checked: true })).toHaveCount(3);
 });
 
 test('what is ticked and typed is what is sent, the name still being typed too', async ({ page }) => {

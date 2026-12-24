@@ -81,8 +81,8 @@ function described(made: HTMLElement, { describedBy, invalid }: { describedBy?: 
 export type Choice = [value: string, label: string, depth: number];
 
 /**
- * A tree of tick boxes. As in WordPress, what is ticked when the form opens stands first, out of the tree, where it is
- * seen without looking for it. The field's value is the ticked choices' values.
+ * A tree of tick boxes. As in WordPress, what is ticked when the form opens stands first, as a tree of its own, where it
+ * is seen without looking for it. The field's value is the ticked choices' values.
  */
 export function checklist(host: HTMLElement, options: FieldOptions<Choice[]>): Mounted {
     style();
@@ -96,19 +96,19 @@ export function checklist(host: HTMLElement, options: FieldOptions<Choice[]>): M
 
         return element('li', {}, element('label', { class: 'selectit' }, box, ` ${label}`));
     };
-    root.append(...options.options.filter(([value]) => ticked.has(value)).map(row));
-    // The lists the next choice can stand in, from the outermost in: the last is that of the choice before it.
-    const lists = [root];
-    for (const choice of options.options) {
-        const depth = Math.min(choice[2], lists.length - 1);
-        lists.length = depth + 1;
-        // What stands under a ticked choice moves up to where that one stood.
-        if (ticked.has(choice[0])) continue;
-        const list = lists[depth]!;
-        // A list goes into the page with its first choice: an empty one would be read out.
-        if (list !== root && !list.parentNode) lists[depth - 1]!.lastElementChild!.append(list);
-        list.append(row(choice));
-        lists.push(element('ul', { class: 'children' }));
+    for (const first of [true, false]) {
+        // What the next choice can stand under, from the outermost in, each with how deep it is in the whole tree.
+        const above: [depth: number, row: HTMLLIElement][] = [];
+        for (const choice of options.options) {
+            while (above.length && above.at(-1)![0] >= choice[2]) above.pop();
+            // What stands under a choice of the other tree moves up to where that one stood.
+            if (ticked.has(choice[0]) !== first) continue;
+            const parent = above.at(-1)?.[1];
+            const made = row(choice);
+            const list = parent?.querySelector('ul') ?? parent?.appendChild(element('ul', { class: 'children' })) ?? root;
+            list.append(made);
+            above.push([choice[2], made]);
+        }
     }
     root.addEventListener('change', () => {
         options.onChange(Array.from(root.querySelectorAll<HTMLInputElement>('input:checked'), (box) => box.value).join(','));
