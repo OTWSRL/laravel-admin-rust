@@ -1546,6 +1546,10 @@ sessions kept in the cookie and the room for sources full (3,848 bytes). Such a 
 source are not shown until it is loaded as a document. A change is never answered so: a save answers with its
 redirect, and the visit that follows the redirect is what this is about.
 
+A lookup's search is answered as it was asked, wherever it says it comes from: its address is the form's with
+`lookup` in the query, and it asks for a part of the open page, whose script takes the choices out of the answer
+and draws nothing else from it.
+
 Not covered: a page of the application's own (`Admin::routes`) that shows the library's pictures is no resource's
 page, and nobody is asked for it. It shows pictures from the sites named with `pictures_from`, and from no other.
 
