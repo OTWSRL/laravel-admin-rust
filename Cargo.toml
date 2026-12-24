@@ -54,8 +54,8 @@ sha2 = "0.11"
 # Held to the exact release the admin was tested with. `access::grants_decide` reads how this
 # release reports its hooks, and a later one may report them differently.
 spatie-laravel-permission = "=0.1.7"
-# The framework's own runtime, named here for one thing: counting the changes that are on
-# their way, so that only a few can be waiting at once.
+# The framework's own runtime, named here for its counters and channels: how many changes are on
+# their way, so that only a few can be waiting at once, and when one has ended.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
 

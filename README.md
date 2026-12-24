@@ -705,7 +705,10 @@ path, for ten refusals a minute from one person; what is refused after the tenth
 says that more of that person's changes were refused than are written down. A request that the forgery check or the
 application's own middleware turned away leaves none: both come before the admin has read who is signed in. A change
 on the Users, Roles and Profile screens runs to its end and leaves its line whatever becomes of the request: a
-client that hangs up while its save is on its way stops neither. Changes to users and roles go one after another,
+client that hangs up while its save is on its way stops neither, and an application that is told to stop
+(`SIGTERM`, a deployment's way) ends such a change first, whether its client is still there or not. It waits as
+long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
+waits for a lock then is not made. Changes to users and roles go one after another,
 and a change waits for a lock someone else holds as long as the database makes it wait: while something outside
 the admin holds a user's row for long (an application's slow transaction, a migration), such changes wait behind
 it. Each waiting change holds one database connection, so only a few are let wait: three changes to users and

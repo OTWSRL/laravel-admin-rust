@@ -18,7 +18,7 @@ use spatie_permission::{
 use crate::capability::{ADMINISTRATOR, UNFILTERED_HTML};
 use crate::roles::{self, Known};
 use crate::user::AdminUser;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -407,11 +407,24 @@ where
     };
     // What is held goes with the task, and is given back when the change has ended, not when
     // the request that asked for it has.
-    let change = async move {
+    let (running, mut ended) = watch::channel(());
+    let change = laravel::task::spawn(async move {
         let _held = held;
+        // Dropped when the change has ended, has failed or has panicked.
+        let _running = running;
         change.await
-    };
-    match laravel::task::spawn(change).await {
+    });
+    // An application that is told to stop waits for the requests it is answering, and for
+    // background work, up to its own limit; it doesn't wait for a task like this one. So while
+    // the change runs a piece of background work stands for it: a change whose client has left
+    // is made and logged before the process ends. Refused once the application is stopping: this
+    // request is one it is still answering then, and it waits for that.
+    let _ = laravel::task::background(async move {
+        while ended.changed().await.is_ok() {}
+
+        Ok(())
+    });
+    match change.await {
         Ok(done) => done,
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change in the admin stopped before its end: {stopped}"
