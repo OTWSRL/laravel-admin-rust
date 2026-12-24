@@ -1400,6 +1400,20 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether the form that adds a record stands beside the list, as on WordPress's Categories
+    /// and Tags screens, and not on a screen of its own: for a form of a few short fields, whose
+    /// records are added one after another. The list is asked for first and the
+    /// [`fields`](Self::fields) after it, in one request. Whoever adds a record stays on the list
+    /// as they had it, and the form is empty for the next.
+    ///
+    /// Someone who may add and may not see the list gets a screen for the form as ever, and so
+    /// does everyone where the resource [asks for the password](Self::confirms_password) or
+    /// [takes uploads](Self::uploads). Formatted text, an attachment and a [`Field::lookup`] need
+    /// that screen: a form that has one of them is an error here.
+    fn adds_beside_list(&self) -> bool {
+        false
+    }
+
     /// Whether records can be edited: each row then links to its edit screen, which
     /// [`find`](Self::find) fills and [`update`](Self::update) saves.
     fn editable(&self) -> bool {
@@ -1616,6 +1630,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn filters<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Filter>>;
     fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>>;
     fn creatable(&self) -> bool;
+    fn adds_beside_list(&self) -> bool;
     fn editable(&self) -> bool;
     fn confirms_password(&self) -> bool;
     fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>>;
@@ -1690,6 +1705,10 @@ impl<R: Resource> AnyResource for R {
 
     fn creatable(&self) -> bool {
         Resource::creatable(self)
+    }
+
+    fn adds_beside_list(&self) -> bool {
+        Resource::adds_beside_list(self)
     }
 
     fn editable(&self) -> bool {

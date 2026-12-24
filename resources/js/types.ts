@@ -100,6 +100,15 @@ export interface FormField {
     attachment?: Attachment;
 }
 
+/** The form that adds a record. */
+export interface NewRecord {
+    fields: FormField[];
+    /** Each field's value. A password's is always empty. */
+    values: Record<string, string>;
+    /** Where the tree of tick boxes and the box of tags are fetched from, when the form has either. */
+    boxes?: string;
+}
+
 export interface ListRow {
     id: string;
     /** The text of each column, by the column's key. */

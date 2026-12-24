@@ -8,6 +8,7 @@ use crate::bookmarks::{self, Bookmarks};
 use crate::files::{self, Covers, Files, Scans};
 use crate::models::Account;
 use crate::notes::Notes;
+use crate::shelves::Shelves;
 use crate::tasks::Tasks;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -56,7 +57,8 @@ pub fn configure() -> ApplicationBuilder {
             });
             app.admin().resource(Tasks).icon("posts").order(83);
             app.admin().resource(Bookmarks).icon("book").order(84);
-            // The names its box of tags suggests.
+            app.admin().resource(Shelves).icon("archive").order(85);
+            // The names the bookmarks' box of tags suggests.
             app.admin().routes(|route| {
                 route.get("/bookmarks/names", bookmarks::names);
             });

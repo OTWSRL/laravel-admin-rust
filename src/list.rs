@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
+use crate::form::{beside_list, stands_beside};
 use crate::http::{NOTICE, leave, plain_path, settings};
 use crate::registry::Admin;
 use crate::resource::{
@@ -231,9 +232,10 @@ pub async fn index(
     let pages = listing.total.div_ceil(query.per_page).max(1);
     if query.page > pages {
         query.page = pages;
-        // A bulk action that emptied the page leads here; what it said is for the page shown.
+        // A bulk action that emptied the page leads here, and so does a form beside the list whose
+        // page has gone meanwhile; what either said is for the page shown.
         if let Ok(session) = request.session() {
-            session.keep([NOTICE]);
+            session.reflash();
         }
         let table = resource.grid() && !query.grid;
         return Ok(Redirect::to(address(&slug, &query, table)).into_response());
@@ -256,7 +258,13 @@ pub async fn index(
     }
     let may_add = access.can(resource.capability(Action::Create)).await?;
     let uploads = resource.uploads().is_some() && may_add;
-    let creatable = (resource.creatable() && may_add) || uploads;
+    // The form for a new record stands on this page, or a button leads to its own.
+    let adding = if stands_beside(&*resource, &access).await? {
+        Some(beside_list(&*resource, &request).await?)
+    } else {
+        None
+    };
+    let creatable = (resource.creatable() && may_add && adding.is_none()) || uploads;
     let editable = resource.editable() && access.can(resource.capability(Action::Edit)).await?;
     let grid = resource.grid();
     let about = About {
@@ -290,11 +298,11 @@ pub async fn index(
     // The grid is a file of its own, which only a list shown as one fetches.
     let blocks = query.grid.then(blocks);
 
-    let page = inertia::render(
-        "List",
-        props! { resource => about, rows => rows, shown => shown, blocks => blocks },
-    )
-    .into_response();
+    let mut props = props! { resource => about, rows => rows, shown => shown, blocks => blocks };
+    if let Some(adding) = adding {
+        props.insert("adding", adding);
+    }
+    let page = inertia::render("List", props).into_response();
 
     pictures(page, &request, &*resource, None).await
 }
@@ -533,6 +541,21 @@ fn refusal(action: &str, ids: &[String]) -> Option<&'static str> {
     (!bounded).then_some(UNUSABLE)
 }
 
+/// The address of the list of `resource` as `params` say it was shown, with nothing in it but what
+/// the resource offers: where a change made on the list leads back to.
+pub(crate) async fn as_it_was(
+    resource: &dyn AnyResource,
+    request: &Request,
+    slug: &str,
+    params: &ListParams,
+) -> laravel::Result<String> {
+    let views = resource.views(request).await?;
+    let filters = filters_of(resource, request).await?;
+    let shown = list_query(resource, &views, &filters, params);
+
+    Ok(address(slug, &shown, resource.grid() && !shown.grid))
+}
+
 /// `POST {admin}/{resource}/bulk`: runs a bulk action on the ticked rows, then shows the list
 /// the person was on with what happened.
 pub async fn bulk(
@@ -562,10 +585,7 @@ pub async fn bulk(
     }
     // Where the person goes afterwards is worked out before anything is done: a resource whose
     // views or filters fail must fail the request, not an action that has already run.
-    let views = resource.views(&request).await?;
-    let filters = filters_of(&*resource, &request).await?;
-    let shown = list_query(&*resource, &views, &filters, &params);
-    let back = address(&slug, &shown, resource.grid() && !shown.grid);
+    let back = as_it_was(&*resource, &request, &slug, &params).await?;
     let ids = sent.as_ref().map(|sent| sent.ids.clone().unwrap_or_default());
     let refused = match &ids {
         Some(ids) => refusal(&action, ids),

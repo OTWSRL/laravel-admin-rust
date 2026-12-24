@@ -26,7 +26,7 @@ use crate::access::{Access, authorize};
 use crate::confirm;
 use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, local, settings};
-use crate::list::{as_a_document, blocks, pictures, resource};
+use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resource};
 use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
@@ -865,6 +865,64 @@ fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid
     }
 }
 
+/// The form that adds a record, as a list it stands beside is told of it.
+#[derive(Serialize)]
+pub(crate) struct NewRecord {
+    fields: Vec<Field>,
+    values: Values,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boxes: Option<String>,
+}
+
+/// What each field starts with on a form that adds a record. A password never has a value.
+fn first_values(fields: &[Field]) -> Values {
+    fields
+        .iter()
+        .map(|field| {
+            let value = match field.kind {
+                FieldKind::Password => String::new(),
+                _ => field.initial.clone(),
+            };
+            (field.key.clone(), value)
+        })
+        .collect()
+}
+
+/// Whether this person finds the form that adds a record beside the list, and not on a screen of
+/// its own: see [`Resource::adds_beside_list`](crate::Resource::adds_beside_list).
+pub(crate) async fn stands_beside(resource: &dyn AnyResource, access: &Access) -> laravel::Result<bool> {
+    Ok(resource.adds_beside_list()
+        && resource.creatable()
+        && resource.uploads().is_none()
+        && !resource.confirms_password()
+        && access.can(resource.capability(Action::Create)).await?
+        && access.can(resource.capability(Action::List)).await?)
+}
+
+/// The form that adds a record, for the list it stands beside.
+pub(crate) async fn beside_list(resource: &dyn AnyResource, request: &Request) -> laravel::Result<NewRecord> {
+    let fields = fields_of(resource, request, None).await?;
+    if let Some(field) = fields.iter().find(|field| {
+        matches!(
+            field.kind,
+            FieldKind::RichText | FieldKind::Attachment | FieldKind::Lookup(_)
+        )
+    }) {
+        return Err(laravel::Error::msg(format!(
+            "the field `{}` of the admin resource `{}` needs a screen of its own to be filled in on, so its form \
+             can't stand beside the list",
+            field.key,
+            resource.slug(),
+        )));
+    }
+
+    Ok(NewRecord {
+        values: first_values(&fields),
+        boxes: boxes_for(&fields),
+        fields,
+    })
+}
+
 /// `GET {admin}/{resource}/new`: the screen that adds a record.
 pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
@@ -897,6 +955,9 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     if !resource.creatable() {
         laravel::abort!(404);
     }
+    if stands_beside(&*resource, &access).await? {
+        return Ok(Redirect::to(settings().url(&slug)).into_response());
+    }
     if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
@@ -912,17 +973,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     {
         return Ok(document);
     }
-    let values: Values = fields
-        .iter()
-        .map(|field| {
-            let value = match field.kind {
-                FieldKind::Password => String::new(),
-                _ => field.initial.clone(),
-            };
-            (field.key.clone(), value)
-        })
-        .collect();
-
+    let values = first_values(&fields);
     let library = library_for(&request, &fields).await?;
     let boxes = boxes_for(&fields);
     let mut props = props! {
@@ -942,14 +993,24 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     pictures(page, &request, &*resource, librarys.as_deref()).await
 }
 
-/// `POST {admin}/{resource}`: adds a record, then shows the list with what happened.
-pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::Result<Redirect> {
+/// `POST {admin}/{resource}`: adds a record, then shows the list with what happened. `params` is
+/// how the list was shown, for a form that stands beside it.
+pub async fn create(
+    Params(slug): Params<String>,
+    Query(params): Query<ListParams>,
+    request: Request,
+) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
-    authorize(&request, resource.capability(Action::Create)).await?;
+    let access = authorize(&request, resource.capability(Action::Create)).await?;
     if !resource.creatable() {
         laravel::abort!(404);
     }
-    let form = settings().url(&format!("{slug}/new"));
+    let beside = stands_beside(&*resource, &access).await?;
+    let form = if beside {
+        as_it_was(&*resource, &request, &slug, &params).await?
+    } else {
+        settings().url(&format!("{slug}/new"))
+    };
     if let Some(confirm) = confirm::needed(&*resource, &request, &form).await? {
         return Ok(confirm);
     }
@@ -978,7 +1039,9 @@ pub async fn create(Params(slug): Params<String>, request: Request) -> laravel::
     // Back to the list for whoever may see it. Someone who may only add, or add and edit, goes
     // where they are let in, so the message has a page to show on.
     let access = authorize(&request, resource.capability(Action::Create)).await?;
-    let next = if access.can(resource.capability(Action::List)).await? {
+    let next = if beside {
+        form
+    } else if access.can(resource.capability(Action::List)).await? {
         settings().url(&slug)
     } else if resource.editable() && bounded(&id) && access.can(resource.capability(Action::Edit)).await? {
         edit_address(&slug, &id)

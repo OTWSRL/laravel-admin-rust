@@ -2,13 +2,10 @@ import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Block, FormField as Row, FormTable, Notice, SubmitButton } from '../kit';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdminNotice } from '../layout';
-import type { FormField, Library, ListResource, SharedProps } from '../types';
+import type { FormField, Library, ListResource, NewRecord, SharedProps } from '../types';
 
-interface Props {
+interface Props extends NewRecord {
     resource: { slug: string; label: string; noun: [string, string] };
-    fields: FormField[];
-    /** Each field's value. A password's is always empty. */
-    values: Record<string, string>;
     /** The record being edited, or null when adding one. */
     id: string | null;
     /** A fingerprint of the record as the form shows it, which a save sends back. Absent when adding. */
@@ -21,8 +18,8 @@ interface Props {
     unfiltered?: boolean;
     /** The admin's library of files, when a field of this form can use it. */
     library?: Library | null;
-    /** Where the tree of tick boxes and the box of tags are fetched from, when the form has either. */
-    boxes?: string;
+    /** For the form that adds a record beside its list: how that list is shown, as the query of its address. */
+    beside?: string;
     /** What this person may do to the record itself, beside saving it: delete it, say. */
     actions?: ListResource['bulk_actions'];
 }
@@ -405,8 +402,9 @@ export default function Edit(props: Props) {
     return <EditForm key={props.seen ?? 'new'} {...props} />;
 }
 
-/** WordPress's form table, one row for each field. */
-function EditForm({ resource, fields, values, id, seen, action, editor, unfiltered, library, boxes, actions }: Props) {
+/** WordPress's form table, one row for each field, or the narrow form of its Categories screen, beside a list. */
+export function EditForm(props: Props) {
+    const { resource, fields, values, id, seen, action, editor, unfiltered, library, boxes, beside: list, actions } = props;
     const { name, root } = usePage<SharedProps>().props.admin;
     const form = useForm({ values });
     const errors = form.errors as Record<string, string | undefined>;
@@ -439,7 +437,10 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
                 }),
             ),
         }));
-        if (id === null) form.post(base, { onFinish: forget });
+        if (list !== undefined)
+            // The list stays as it is shown, and the form is empty again once the record is on it.
+            form.post(base + list, { preserveScroll: true, onSuccess: () => form.setData({ values }), onFinish: forget });
+        else if (id === null) form.post(base, { onFinish: forget });
         else form.put(action ?? `${base}/${encodeURIComponent(id)}/edit`, { preserveScroll: true, onFinish: forget });
     };
 
@@ -514,6 +515,33 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
                   </button>
               ));
 
+    const wrong = own(errors, FORM) && (
+        <Notice type="error" role="alert">
+            {own(errors, FORM)}
+        </Notice>
+    );
+    if (list !== undefined)
+        return (
+            <form className="form-wrap" onSubmit={submit} noValidate>
+                <h2>{title}</h2>
+                {wrong}
+                {fields.map((field) => {
+                    const { control, problem, helpId } = part(field);
+                    return (
+                        <div className="form-field" key={field.key}>
+                            <label htmlFor={`field-${field.key}`}>
+                                <Label field={field} />
+                            </label>
+                            {control}
+                            {problem}
+                            <Help field={field} id={helpId} />
+                        </div>
+                    );
+                })}
+                <SubmitButton disabled={form.processing}>{save}</SubmitButton>
+            </form>
+        );
+
     return (
         <div className="wrap">
             <Head title={`${title} · ${name}`} />
@@ -525,11 +553,7 @@ function EditForm({ resource, fields, values, id, seen, action, editor, unfilter
             )}
             <hr className="wp-header-end" />
             <AdminNotice />
-            {own(errors, FORM) && (
-                <Notice type="error" role="alert">
-                    {own(errors, FORM)}
-                </Notice>
-            )}
+            {wrong}
             <form onSubmit={submit} noValidate>
                 {heading ? (
                     <PostScreen

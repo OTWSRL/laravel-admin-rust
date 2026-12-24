@@ -8,6 +8,7 @@ mod console;
 mod files;
 pub mod models;
 mod notes;
+mod shelves;
 mod tasks;
 
 pub use app::configure;

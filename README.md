@@ -248,8 +248,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 394 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 120 kB and 11 kB.
+The admin's script is 395 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 121 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -1626,6 +1626,20 @@ async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<S
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
 ```
 
+**Beside the list.** Records of a few short fields that are added one after another, as WordPress's categories and
+tags are, can have their form on the list's own page, at its left (above it on a phone):
+
+```rust
+fn adds_beside_list(&self) -> bool { true }
+```
+
+There is no screen for adding then, `{admin}/categories/new` leads to the list, and the list has no button to it.
+Added or refused, the person stays on the page, the search and the filter they had, and an added record leaves the
+form empty for the next. `fields` is asked after `list`, in the same request, so the page costs the queries of both.
+Someone who may add and may not see the list still gets the screen, and so does everyone where the resource
+`confirms_password` or takes `uploads`. A form with a `rich_text`, an `attachment` or a `lookup` needs a screen of
+its own: beside a list it is an error, which the list's page answers with a `500` and names in the log.
+
 Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
 `date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
@@ -1758,6 +1772,9 @@ async fn names(request: Request) -> laravel::Result<Json<Vec<(String, u64)>>> {
     }))
 }
 ```
+
+The number sizes a name among the most used, and is read nowhere else: what answers a typed text may say 0 for each
+and save the counting.
 
 Give a bounded number of names, and of no record this person may not see, its count among them. As with a select,
 a value sent back exactly as the record holds it is kept, whatever it holds. Changed, a tick box that is no choice

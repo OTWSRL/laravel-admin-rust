@@ -2,7 +2,8 @@ import { Head, router, usePage } from '@inertiajs/react';
 import { Block, Button, ListTable, TableNav, Views, type Column } from '../kit';
 import type { FormEvent } from 'react';
 import { AdminNotice } from '../layout';
-import type { ListResource, ListRow, ListShown, SharedProps } from '../types';
+import type { ListResource, ListRow, ListShown, NewRecord, SharedProps } from '../types';
+import { EditForm } from './Edit';
 
 interface Props {
     resource: ListResource;
@@ -10,6 +11,8 @@ interface Props {
     shown: ListShown;
     /** Where the grid's own file is fetched from, when the list is shown as one. */
     blocks?: string | null;
+    /** The form that adds a record, when it stands beside this list. */
+    adding?: NewRecord;
 }
 
 /** The part of a list's address that says how it is shown. */
@@ -55,7 +58,7 @@ function own(record: Record<string, string>, key: string): string | undefined {
 }
 
 /** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
-export default function List({ resource, rows, shown, blocks }: Props) {
+export default function List({ resource, rows, shown, blocks, adding }: Props) {
     const { name, root } = usePage<SharedProps>().props.admin;
     const base = `${root}/${resource.slug}`;
     const here: Address = {
@@ -146,6 +149,106 @@ export default function List({ resource, rows, shown, blocks }: Props) {
     const nav = { total: shown.total, noun: resource.noun, page: shown.page, pages: shown.pages };
     const pageUrl = (paged: number) => url({ paged });
     const hasBulk = resource.bulk_actions.length > 0;
+    const table = (
+        <form onSubmit={runBulk}>
+            <TableNav {...nav} pageUrl={pageUrl}>
+                {hasBulk && (
+                    <>
+                        <label className="screen-reader-text" htmlFor="bulk-action">
+                            Select bulk action
+                        </label>
+                        <select id="bulk-action" name="action" defaultValue="">
+                            <option value="">Bulk actions</option>
+                            {resource.bulk_actions.map((action) => (
+                                <option key={action.key} value={action.key}>
+                                    {action.label}
+                                </option>
+                            ))}
+                        </select>
+                        <Button type="submit">Apply</Button>
+                    </>
+                )}
+                {resource.filters.map((offered) => (
+                    <span key={offered.key}>
+                        <label className="screen-reader-text" htmlFor={`filter-${offered.key}`}>
+                            Filter by {offered.key}
+                        </label>
+                        <select
+                            id={`filter-${offered.key}`}
+                            name={`filter-${offered.key}`}
+                            // The key resets the choice when the list is opened with another.
+                            key={own(shown.filters, offered.key) ?? ''}
+                            defaultValue={own(shown.filters, offered.key) ?? ''}
+                        >
+                            <option value="">{offered.label}</option>
+                            {offered.options.map(([value, label]) => (
+                                <option key={value} value={value}>
+                                    {label}
+                                </option>
+                            ))}
+                        </select>
+                    </span>
+                ))}
+                {resource.filters.length > 0 && (
+                    <Button type="button" onClick={(event) => event.currentTarget.form && filter(event.currentTarget.form)}>
+                        Filter
+                    </Button>
+                )}
+            </TableNav>
+            {blocks && shown.mode === 'grid' ? (
+                <Block
+                    // Drawn again whenever the page of rows is another.
+                    key={rows.map((row) => row.id).join(' ')}
+                    src={blocks}
+                    draw="grid"
+                    options={{
+                        rows,
+                        base,
+                        editable: resource.editable,
+                        select: hasBulk ? 'ids' : null,
+                        empty: `No ${resource.noun[1]} found.`,
+                    }}
+                />
+            ) : (
+            <ListTable
+                caption={resource.label}
+                columns={columns}
+                rows={rows}
+                rowKey={(row) => row.id}
+                rowActions={(row) => [
+                    ...(resource.editable && !row.locked
+                        ? [
+                              <a key="edit" href={editUrl(row)}>
+                                  Edit
+                              </a>,
+                          ]
+                        : []),
+                    ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row)).map((action) => (
+                        <button
+                            key={action.key}
+                            type="button"
+                            className="button-link button-link-delete"
+                            onClick={() => runOn(row, action)}
+                        >
+                            {action.label}
+                        </button>
+                    )),
+                ]}
+                select={
+                    hasBulk
+                        ? {
+                              name: 'ids',
+                              value: (row) => row.id,
+                              label: (row) => (primary && cell(row, primary.key)) || row.id,
+                          }
+                        : undefined
+                }
+                empty={`No ${resource.noun[1]} found.`}
+            />
+            )}
+            <TableNav {...nav} pageUrl={pageUrl} />
+        </form>
+    );
 
     return (
         <div className="wrap">
@@ -204,104 +307,16 @@ export default function List({ resource, rows, shown, blocks }: Props) {
                     </p>
                 </form>
             )}
-            <form onSubmit={runBulk}>
-                <TableNav {...nav} pageUrl={pageUrl}>
-                    {hasBulk && (
-                        <>
-                            <label className="screen-reader-text" htmlFor="bulk-action">
-                                Select bulk action
-                            </label>
-                            <select id="bulk-action" name="action" defaultValue="">
-                                <option value="">Bulk actions</option>
-                                {resource.bulk_actions.map((action) => (
-                                    <option key={action.key} value={action.key}>
-                                        {action.label}
-                                    </option>
-                                ))}
-                            </select>
-                            <Button type="submit">Apply</Button>
-                        </>
-                    )}
-                    {resource.filters.map((offered) => (
-                        <span key={offered.key}>
-                            <label className="screen-reader-text" htmlFor={`filter-${offered.key}`}>
-                                Filter by {offered.key}
-                            </label>
-                            <select
-                                id={`filter-${offered.key}`}
-                                name={`filter-${offered.key}`}
-                                // The key resets the choice when the list is opened with another.
-                                key={own(shown.filters, offered.key) ?? ''}
-                                defaultValue={own(shown.filters, offered.key) ?? ''}
-                            >
-                                <option value="">{offered.label}</option>
-                                {offered.options.map(([value, label]) => (
-                                    <option key={value} value={value}>
-                                        {label}
-                                    </option>
-                                ))}
-                            </select>
-                        </span>
-                    ))}
-                    {resource.filters.length > 0 && (
-                        <Button type="button" onClick={(event) => event.currentTarget.form && filter(event.currentTarget.form)}>
-                            Filter
-                        </Button>
-                    )}
-                </TableNav>
-                {blocks && shown.mode === 'grid' ? (
-                    <Block
-                        // Drawn again whenever the page of rows is another.
-                        key={rows.map((row) => row.id).join(' ')}
-                        src={blocks}
-                        draw="grid"
-                        options={{
-                            rows,
-                            base,
-                            editable: resource.editable,
-                            select: hasBulk ? 'ids' : null,
-                            empty: `No ${resource.noun[1]} found.`,
-                        }}
-                    />
-                ) : (
-                <ListTable
-                    caption={resource.label}
-                    columns={columns}
-                    rows={rows}
-                    rowKey={(row) => row.id}
-                    rowActions={(row) => [
-                        ...(resource.editable && !row.locked
-                            ? [
-                                  <a key="edit" href={editUrl(row)}>
-                                      Edit
-                                  </a>,
-                              ]
-                            : []),
-                        ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row)).map((action) => (
-                            <button
-                                key={action.key}
-                                type="button"
-                                className="button-link button-link-delete"
-                                onClick={() => runOn(row, action)}
-                            >
-                                {action.label}
-                            </button>
-                        )),
-                    ]}
-                    select={
-                        hasBulk
-                            ? {
-                                  name: 'ids',
-                                  value: (row) => row.id,
-                                  label: (row) => (primary && cell(row, primary.key)) || row.id,
-                              }
-                            : undefined
-                    }
-                    empty={`No ${resource.noun[1]} found.`}
-                />
-                )}
-                <TableNav {...nav} pageUrl={pageUrl} />
-            </form>
+            {adding ? (
+                <div className="col-wrap">
+                    <div className="col-left">
+                        <EditForm {...adding} resource={resource} id={null} beside={queryOf(here)} />
+                    </div>
+                    <div className="col-right">{table}</div>
+                </div>
+            ) : (
+                table
+            )}
         </div>
     );
 }
