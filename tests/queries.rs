@@ -438,3 +438,85 @@ async fn a_name_in_other_capitals_is_answered_as_spatie_answers_it(_app: Applica
 
     Ok(())
 }
+
+/// One refused sign-in from the client at `address`, and the statements it ran: the
+/// application's own and the cache's, which is kept in the database here. The framework's cache
+/// store clears rows whose time is up in a task of its own, once in a while; what that task
+/// runs is nobody's sign-in and is left out.
+async fn refused_from(app: &Application, queries: &Queries, address: &str, email: &str) -> Vec<String> {
+    queries.take();
+    app.post("/admin/login")
+        .from("/admin/login")
+        .header("x-forwarded-for", address)
+        .form([("email", email), ("password", "a guess")])
+        .await
+        .assert_guest();
+
+    queries
+        .take()
+        .into_iter()
+        .filter(|sql| !(sql.contains("cache_locks") || sql.contains("limit 1000") || sql.contains(" in (")))
+        .collect()
+}
+
+/// What a refused sign-in costs with the counts where a site of several copies keeps them, in
+/// the database: seven statements, for an address that is an account's and for one nobody has,
+/// while the client is within the ten lines it may leave about addresses nobody has and beyond
+/// them.
+///
+/// The seven: the address in its stored spelling; the count of tries at it (read, written);
+/// the account the framework looks the password up for; the account the line would name; the
+/// client's count of such lines (read, written while it is within its ten; read, and the "there
+/// were more" line's own count read, beyond). The fifth is run beyond the ten as well, where
+/// a line that names nobody is no longer written: a try at an account's password is always
+/// written down, so the account is looked for, and it is looked for when the address is
+/// nobody's too, so that an address with an account costs exactly what one without does. A
+/// refusal that took a statement less for one kind would tell whoever times it which
+/// addresses have accounts.
+#[laravel::test]
+async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_the_database() -> laravel::Result<()> {
+    let app = bare()
+        .with_env("CACHE_STORE", "database")
+        .with_middleware(|middleware, _| {
+            middleware.trust_proxies(["127.0.0.1", "0.0.0.0"]);
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        app.get("/admin/login").await.assert_ok();
+        let queries = Queries::listen();
+        let client = "203.0.113.70";
+        let (hers, nobodys) = (ada.email.as_str(), "nobody@example.test");
+        // Each address typed once, so that its count of tries is a row that is there: a first
+        // try writes that row with a statement more, whoever's address it is.
+        refused_from(&app, &queries, client, hers).await;
+        refused_from(&app, &queries, client, nobodys).await;
+
+        for beyond in [false, true] {
+            if beyond {
+                // Twelve more at addresses nobody has: the client is beyond its ten lines.
+                for typed in 0..12 {
+                    refused_from(&app, &queries, client, &format!("nobody-{typed}@example.test")).await;
+                }
+            }
+            let for_an_account = refused_from(&app, &queries, client, hers).await;
+            let for_nobody = refused_from(&app, &queries, client, nobodys).await;
+            assert_eq!(
+                for_an_account.len(),
+                7,
+                "beyond the ten lines: {beyond}; an account's address ran:\n  {}",
+                for_an_account.join("\n  ")
+            );
+            assert_eq!(
+                for_nobody.len(),
+                7,
+                "beyond the ten lines: {beyond}; an address nobody has ran:\n  {}",
+                for_nobody.join("\n  ")
+            );
+            assert_eq!(for_an_account, for_nobody, "beyond the ten lines: {beyond}");
+        }
+
+        Ok(())
+    })
+    .await
+}
