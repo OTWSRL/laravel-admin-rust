@@ -800,6 +800,14 @@ async fn the_tests_own_count_sees_a_form_that_is_read(app: Application) -> larav
     Ok(())
 }
 
+/// What an unproven form is answered at an upload's address: its refusal, or, where the path ends
+/// in a slash, that there is no such address.
+fn refusal_at(path: &str) -> u16 {
+    let path = path.split('?').next().unwrap_or(path);
+
+    if path.ends_with('/') { 404 } else { 403 }
+}
+
 /// A header that is there is not a header that is right. A stranger's form with a token header
 /// of any content, to any address under the admin, is refused with nothing of it read: the
 /// framework's own check, handed such a header, would read the whole form to look for a token
@@ -817,7 +825,9 @@ async fn a_strangers_form_with_a_made_up_token_is_refused_with_nothing_read(app:
         "/admin/films/upload",
         "/admin/papers/upload",
         "/admin/nothing/upload",
-        // Spellings the router serves as the address for uploads.
+        // Spellings the router serves as the address for uploads. The admin serves an address
+        // under one spelling, so the ones with a slash after it are no address of its: `404`,
+        // in front of everything else.
         "/admin/films/upload/",
         "/admin/films/upload//",
         "/admin/films/upload/?x=1",
@@ -832,13 +842,13 @@ async fn a_strangers_form_with_a_made_up_token_is_refused_with_nothing_read(app:
                 let refused = send(&app, wire).await;
                 let what = format!("{path} with {token}: x, a guest's cookie: {with_cookie}");
                 refused.assert_unread(&what);
-                assert_eq!(refused.status, 403, "{what}: {}", refused.body);
+                assert_eq!(refused.status, refusal_at(path), "{what}: {}", refused.body);
             }
         }
         // And with no header at all.
         let bare = send(&app, Wire::post(path, nine_megabytes())).await;
         bare.assert_unread(&format!("{path} with no header"));
-        assert_eq!(bare.status, 403, "{path}: {}", bare.body);
+        assert_eq!(bare.status, refusal_at(path), "{path}: {}", bare.body);
     }
     // A form of that kind with no file in it, all text: the framework's look before routing
     // stops at 64 kB and the piece that crossed it, and nothing looks further.
@@ -853,7 +863,7 @@ async fn a_strangers_form_with_a_made_up_token_is_refused_with_nothing_read(app:
             )
             .await;
             // The sign-in takes no form of this kind at all; the address for uploads asks for proof.
-            let expected = if path == "/admin/login" { 415 } else { 403 };
+            let expected = if path == "/admin/login" { 415 } else { refusal_at(path) };
             assert_eq!(refused.status, expected, "{path}: {}", refused.body);
             assert!(
                 refused.pulled <= PEEKED + refused.first && refused.kept.is_none(),
@@ -892,7 +902,7 @@ async fn nothing_but_the_frameworks_look_before_routing_takes_the_first_piece(ap
                 wire = wire.header(token, "x");
             }
             let refused = send(&app, wire).await;
-            let expected = if path == "/admin/login" { 415 } else { 403 };
+            let expected = if path == "/admin/login" { 415 } else { refusal_at(path) };
             assert_eq!(
                 (refused.status, refused.pulled, refused.kept),
                 (expected, 0, None),
@@ -1622,8 +1632,8 @@ async fn an_address_shaped_like_an_uploads_takes_nothing_and_tells_nothing(app: 
             );
         }
     }
-    // The other spellings of an upload's address are the router's to read, and it reads them
-    // as that resource's own route: the same limit and the same person asked.
+    // The router reads an address with slashes after it as that resource's own route. The admin
+    // serves an address under one spelling, so nobody's form is taken there, or read.
     for path in [
         "/admin/stamps/upload/",
         "/admin/stamps/upload//",
@@ -1634,13 +1644,9 @@ async fn an_address_shaped_like_an_uploads_takes_nothing_and_tells_nothing(app: 
             as_the_page(Wire::post(path, form(30_000_000)).undeclared(), &coles),
         )
         .await;
-        assert_eq!(over.status, 413, "{path}: {}", over.body);
-        assert!(
-            over.pulled <= STAMP as usize + 64 * 1024 + 2 * PIECE,
-            "{path}: {} pulled",
-            over.pulled
-        );
-        assert_eq!(answers(&sues, path).await, 403, "{path} for someone who may only enter");
+        assert_eq!(over.status, 404, "{path}: {}", over.body);
+        over.assert_unread(path);
+        assert_eq!(answers(&sues, path).await, 404, "{path} for someone who may only enter");
     }
     // Spellings the router doesn't read as that route take nothing.
     for path in [
@@ -2384,12 +2390,12 @@ async fn a_form_that_declares_too_much_is_answered_by_the_framework_without_the_
             }
         }
     }
-    // A form without a declared length, and one that declares less than the framework's 2 MB,
+    // A form without a declared length, and one that declares less than its route's limits,
     // get as far as the admin, and its headers: all but a cookie, since the admin refuses such a
     // form in front of the session.
     for wire in [
         Wire::post("/admin/login", form(3_000_000)).undeclared(),
-        Wire::post("/admin/login", form(70_000)),
+        Wire::post("/admin/login", form(50_000)),
     ] {
         let answered = send(&app, wire).await;
         assert_eq!(answered.status, 415);

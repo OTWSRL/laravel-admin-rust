@@ -255,7 +255,7 @@ async fn no_address_of_the_admins_takes_the_files_of_a_form(app: Application) ->
         let asked = app
             .post("/admin/accounts")
             .header("transfer-encoding", "chunked")
-            .attach("file", Attachment::from_data(vec![b'a'; 2 * MEGABYTE], "takings.csv"));
+            .attach("file", Attachment::from_data(vec![b'a'; MEGABYTE], "takings.csv"));
         let asked = match &session {
             Some(session) => asked.with_cookies_from(session),
             None => asked,
