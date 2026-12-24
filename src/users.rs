@@ -421,7 +421,21 @@ impl<U: AdminUser> Resource for Users<U> {
                     .filter(|known| known.name() != NO_ROLE)
                     .map(|known| (known.name().to_owned(), known.label().to_owned())),
             );
-            fields.push(Field::select("role", "Role", options).required().initial(initial));
+            let role = Field::select("role", "Role", options).required().initial(initial);
+            // A user an application gave several roles: the box shows the first, so the form
+            // says the others, and what a save does with them. The user was read for this
+            // form a moment ago (`find`), which noted them; nothing is asked again.
+            let beside = id.map(|id| access.roles_beside(id)).unwrap_or_default();
+            fields.push(if beside.is_empty() {
+                role
+            } else {
+                let beside: Vec<&str> = beside.iter().map(|role| role_label(role)).collect();
+                role.help(format!(
+                    "This user also holds: {}. Left as it is, a save changes none of their roles. Another role \
+                     chosen here is the one role the user is left with.",
+                    beside.join(", ")
+                ))
+            });
         }
         if id.is_some() {
             fields.push(Field::text(DIRECT, "Capabilities given directly").disabled().help(
@@ -564,6 +578,11 @@ impl<U: AdminUser> Resource for Users<U> {
             laravel::abort!(403);
         }
         let person: Option<Person<U>> = find(id).await?;
+        if let Some(person) = &person
+            && person.roles.len() > 1
+        {
+            access.note_roles_beside(id, person.roles[1..].to_vec());
+        }
 
         Ok(person.map(|person| person.shown()))
     }

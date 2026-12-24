@@ -50,6 +50,10 @@ struct Inner {
     asked: Mutex<BTreeMap<String, bool>>,
     /// Every role with what it holds, read the first time this request asks.
     roles: Mutex<Option<Arc<Vec<Known>>>>,
+    /// The roles of the user this request's form is about, beside the one the form shows, with
+    /// that user's key: noted when the user is read, for the form's own words. It lives as long
+    /// as the request does.
+    beside: Mutex<Option<(String, Vec<String>)>>,
 }
 
 enum Grants {
@@ -220,6 +224,7 @@ impl Access {
             grants,
             asked: Mutex::default(),
             roles: Mutex::default(),
+            beside: Mutex::default(),
         })))
     }
 
@@ -234,6 +239,24 @@ impl Access {
         *self.0.roles.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&read));
 
         Ok(read)
+    }
+
+    /// Notes the roles the user `id` holds beside the one their form shows.
+    pub(crate) fn note_roles_beside(&self, id: &str, roles: Vec<String>) {
+        *self.0.beside.lock().unwrap_or_else(PoisonError::into_inner) = Some((id.to_owned(), roles));
+    }
+
+    /// The roles noted for the user `id` in this request, when that user was read in it and
+    /// holds more than the form shows.
+    pub(crate) fn roles_beside(&self, id: &str) -> Vec<String> {
+        self.0
+            .beside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(noted, _)| noted == id)
+            .map(|(_, roles)| roles.clone())
+            .unwrap_or_default()
     }
 
     /// The signed-in user's access, on any admin route. `None` for a guest.

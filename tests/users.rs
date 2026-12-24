@@ -839,11 +839,29 @@ async fn a_save_that_leaves_the_role_alone_takes_no_role_away(app: Application) 
     assert_eq!(held, [EDITOR, SUBSCRIBER]);
 
     let path = format!("/admin/users/{}/edit", eve.id);
-    let shown = visit(&app, &session, &path).await["props"]["values"]["role"]
-        .as_str()
-        .expect("a role")
-        .to_owned();
+    let page = visit(&app, &session, &path).await;
+    let shown = page["props"]["values"]["role"].as_str().expect("a role").to_owned();
     assert!([EDITOR, SUBSCRIBER].contains(&shown.as_str()), "{shown}");
+    // The box shows one role: the form says the other, and what a save does with it.
+    let other_label = if shown == EDITOR { "Subscriber" } else { "Editor" };
+    let role = |page: &serde_json::Value| {
+        page["props"]["fields"]
+            .as_array()
+            .and_then(|fields| fields.iter().find(|field| field["key"] == "role"))
+            .cloned()
+            .expect("the role field")
+    };
+    assert_eq!(
+        role(&page)["help"],
+        format!(
+            "This user also holds: {other_label}. Left as it is, a save changes none of their roles. Another role \
+             chosen here is the one role the user is left with."
+        )
+    );
+    // A user with one role is told nothing more than before.
+    let bob = by_name("Bob").await?;
+    let bobs = visit(&app, &session, &format!("/admin/users/{}/edit", bob.id)).await;
+    assert!(role(&bobs)["help"].is_null(), "{}", role(&bobs));
     app.put(&path)
         .with_cookies_from(&session)
         .form(with(
