@@ -787,6 +787,34 @@ async fn a_visit_to_a_page_that_names_a_source_is_answered_with_a_load_of_it_as_
     Ok(())
 }
 
+/// A lookup's search box asks the form it stands in for one field's choices, by a request of the
+/// page's script that no page is drawn from: it is answered with them, also where the browser's
+/// word of where it comes from does not arrive (a proxy that takes it off, or one that doesn't
+/// hand on the address the browser used). Told to load a document, it would find nothing.
+#[laravel::test(app = create)]
+async fn a_lookups_search_is_answered_whoever_can_say_where_it_comes_from(app: Application) -> laravel::Result<()> {
+    let _alone = alone().await;
+    people().await?;
+    tell(&["https://storage.example.com/prints"]);
+    let pias = enter(&app, "Pia").await;
+    let so_far = asked();
+
+    for path in [
+        "/admin/essays/new?lookup=owner&s=al",
+        "/admin/essays/7/edit?lookup=owner&s=al",
+    ] {
+        let answer = partly(&app, &pias, path, "Edit").await;
+        assert_drawn_inside(&answer, "Edit", path);
+        assert_eq!(asked(), so_far, "{path}: the library was asked");
+        // The same address as a coming to the page is a document, as every other.
+        assert_loads_as_a_document(&visit(&app, &pias, path).await, path);
+        assert_eq!(asked(), so_far + 1);
+        ASKED.store(so_far, Ordering::SeqCst);
+    }
+
+    Ok(())
+}
+
 /// A page that asks for itself again (its own search, paging, view links and drop-downs, and
 /// the redirect that follows a save) is the open page, in a document that was loaded for it:
 /// such a visit is drawn inside it. What says so is the request's `Referer`, which is the

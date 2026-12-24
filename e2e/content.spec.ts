@@ -553,8 +553,11 @@ test('a disabled choice is shown without a search box', async ({ page }) => {
     await signIn(page);
     await page.goto('/admin/notes');
     // The form's data says the owner can't be changed, as a resource's `.disabled()` would.
+    // (It is asked for as the form itself would ask for it: come to from the list, a form that shows the
+    // library's pictures is loaded as a document, and a document's data is no JSON to change here.)
     await page.route('**/admin/notes/new', async (route) => {
-        const answer = await route.fetch();
+        const form = new URL('/admin/notes/new', route.request().url()).href;
+        const answer = await route.fetch({ headers: { ...route.request().headers(), referer: form } });
         const data = await answer.json();
         for (const field of data.props.fields) if (field.key === 'owner') field.disabled = true;
         await route.fulfill({ response: answer, json: data });

@@ -386,14 +386,29 @@ fn names_this_page<'a>(
     from.origin().ascii_serialization() == origin && from.path() == path
 }
 
+/// Whether `request` is what a lookup's search box sends the form it stands in: a part of the open
+/// page is asked for, and a lookup's choices by name ([`searched`](crate::resource::searched)
+/// reads which). The page's script takes the choices out of the answer and draws no page from
+/// it, so a load of the form as a document would answer nothing it asked. Both words are the
+/// sender's own, and decide what the browser's word of where a visit comes from decides:
+/// nothing but how the sender's own page is loaded.
+fn asks_for_choices(request: &Request) -> bool {
+    request.headers().contains_key("x-inertia-partial-component")
+        && request
+            .uri()
+            .query()
+            .is_some_and(|query| form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == "lookup"))
+}
+
 /// The address of `request`, when it is a visit made inside the open page that may be answered
 /// with a load of that address as a document: the path and the query, as they were asked for.
 ///
 /// A browser takes a content security policy with a document. A visit made inside the open
 /// page (told as the page's own script and the framework tell one, by Inertia's header being
 /// there) keeps the policy its document came with, so the pictures of a page that names their
-/// source would be refused there. Three visits are drawn inside the open page all the same:
+/// source would be refused there. Four are answered as they were asked all the same:
 ///
+/// - a lookup's search ([`asks_for_choices`]): no page is drawn from its answer.
 /// - one by which the open page asks for itself ([`names_this_page`]): the document it is
 ///   drawn in was loaded for this page. Where a source was named only after that document was
 ///   loaded, its pictures don't show until the page is loaded again, as in any tab that was
@@ -410,6 +425,9 @@ fn names_this_page<'a>(
 /// answers with its redirect, and the visit that follows the redirect is the one this is about.
 fn visit_inside(request: &Request) -> Option<&str> {
     if !request.headers().contains_key("x-inertia") {
+        return None;
+    }
+    if asks_for_choices(request) {
         return None;
     }
     let address = request.uri().path_and_query()?.as_str();
