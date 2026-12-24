@@ -300,8 +300,8 @@ const LONGEST_LABEL: usize = 63;
 ///
 /// | sessions kept | no source named | every byte of this room used | left of 4,096 |
 /// |---|---|---|---|
-/// | in the database (or a file, or redis) | HEAD_DB_PLAIN | HEAD_DB_FULL | LEFT_DB |
-/// | in the cookie itself (`SESSION_DRIVER=cookie`) | HEAD_COOKIE_PLAIN | HEAD_COOKIE_FULL | LEFT_COOKIE |
+/// | in the database | 1,370 bytes | 2,394 | 1,702 |
+/// | in the cookie itself (`SESSION_DRIVER=cookie`) | 1,914 | 2,938 | 1,158 |
 ///
 /// What is left is for what an application adds: a cookie that remembers a sign-in, headers of
 /// its own middleware. A session kept in the cookie grows with what the application and the
