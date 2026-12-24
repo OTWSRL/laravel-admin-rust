@@ -1,4 +1,4 @@
-import { expect, request, test, type Page } from '@playwright/test';
+import { expect, request, test, type Locator, type Page } from '@playwright/test';
 import net from 'node:net';
 import { PASSWORD } from '../playwright.config';
 
@@ -147,6 +147,23 @@ async function takeEveryPlace(baseURL: string): Promise<Held[]> {
  */
 const turnedAway = (answer: string) => answer === '429' || answer === '502' || answer.startsWith('failed');
 
+/** What the line says of a file that was wholly sent and never answered by the application. */
+const LOOK = 'The connection was lost after this file was sent. Look whether it is there before you send it again.';
+
+/**
+ * Whether the line has ended with that word. For an upload that the application turned away it can, in one
+ * case, and only where these tests are run through a proxy: the proxy answered 502 in the application's place,
+ * and the whole file had gone by then. The page can't tell that from a copy that took the file and went away, so
+ * it sends nothing again. The application itself never says 502: run straight at it, as ./test-all.sh runs
+ * these tests, the line never ends so, and this fails if it does.
+ */
+async function endedWithLook(line: Locator, seen: string[]): Promise<boolean> {
+    if (!((await line.textContent()) ?? '').includes(LOOK)) return false;
+    expect(seen.at(-1)).toBe('502');
+
+    return true;
+}
+
 /** Every answer and every failure of the page's own uploads, in order. */
 function uploadsOf(page: Page): string[] {
     const seen: string[] = [];
@@ -192,6 +209,7 @@ test('a file of three megabytes that finds no place is sent again by the page, a
     await expect(page.getByText('Drop files to upload')).toBeVisible();
     await expect(page.getByText('Maximum upload file size: 4 MB.')).toBeVisible();
     const seen = uploadsOf(page);
+    const tries = triesOf(page);
 
     const held = await takeEveryPlace(baseURL!);
     try {
@@ -199,9 +217,12 @@ test('a file of three megabytes that finds no place is sent again by the page, a
         const line = page.locator('.admin-uploads li');
         await expect(line).toHaveCount(1);
         // The application turns the upload away while it is still being sent. Its answer reaches the page, or
-        // only a lost connection does, and either way the page goes on: the line keeps its bar.
+        // only a lost connection does, and either way the page goes on: it sends the file a second time, and
+        // the line keeps its bar.
         await expect.poll(() => seen.length, { timeout: 30_000 }).toBeGreaterThan(0);
         expect(turnedAway(seen[0]!)).toBe(true);
+        await expect.poll(async () => tries() >= 2 || ((await line.textContent()) ?? '').includes(LOOK), { timeout: 20_000 }).toBe(true);
+        if (await endedWithLook(line, seen)) return;
         await expect(line.locator('progress')).toHaveCount(1);
         // The others' uploads end, and the next try is taken.
         for (const one of held) one.finish();
@@ -232,11 +253,12 @@ test('a file that keeps finding no place is given up after six tries, and the li
         // What it says in the end is what it knows: the application's own answer where the browser handed it
         // on, and otherwise that the connection was lost or there was no place.
         await expect(line).toContainText(
-            /Too many uploads are on their way\. Try this file again in a moment\.|The connection was lost, or the site had no place for this upload\. Try again\./,
+            /Too many uploads are on their way\. Try this file again in a moment\.|The connection was lost, or the site had no place for this upload\. Try again\.|The connection was lost after this file was sent\./,
             { timeout: 100_000 },
         );
         await expect(line.locator('progress')).toHaveCount(0);
-        expect(tries()).toBe(6);
+        if (await endedWithLook(line, seen)) expect(tries()).toBeLessThanOrEqual(6);
+        else expect(tries()).toBe(6);
         expect(seen.filter((answer) => !turnedAway(answer))).toEqual([]);
         // The places were held all the while: none of the four was answered.
         const still = await Promise.race([Promise.all(held.map((one) => one.answered)), new Promise((resolve) => setTimeout(() => resolve('held'), 500))]);
@@ -292,9 +314,11 @@ test('someone who was signed out meanwhile drops a file of three megabytes, and 
     const line = page.locator('.admin-uploads li');
     await expect(line).toHaveCount(1);
     await expect(line.locator('progress')).toHaveCount(0, { timeout: 100_000 });
-    await expect(line).toContainText(
-        /You are signed out\. Sign in again, and upload the file again\.|The connection was lost, or the site had no place for this upload\. Try again\./,
-    );
+    if (!(await endedWithLook(line, seen))) {
+        await expect(line).toContainText(
+            /You are signed out\. Sign in again, and upload the file again\.|The connection was lost, or the site had no place for this upload\. Try again\./,
+        );
+    }
     expect(seen.filter((answer) => answer !== '401' && answer !== '502' && !answer.startsWith('failed'))).toEqual([]);
     // A file behind it is not left waiting on it: it is sent, and answered the same.
     await drop(page, `behind-it-${run}.bin`, 1000);

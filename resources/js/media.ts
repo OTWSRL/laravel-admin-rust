@@ -276,15 +276,17 @@ const AGAIN_AFTER = [1000, 2000, 4000, 8000, 16000];
 
 /**
  * Whether the page may send a file again by itself, after an answer of `status` (none is 0: the connection was
- * lost). `whole` says whether the whole file had been sent when the answer came, or the connection went.
+ * lost). `whole` says whether the whole file had been sent when the request ended.
  *
  * It may when nothing of the file can have been kept, and never otherwise. A 429 is the copy's own word that it
  * took nothing. The copy answers an upload it turns away at once, while the file is still being sent, and closes
  * the connection: a browser may then report a lost connection and no answer at all, and a proxy in front may
  * answer 502 for the copy that hung up on it. A file that had not been sent whole was not kept, so both are tried
  * again. Once the whole file was sent, neither is: a lost connection may be a lost answer, and a 502 is also what
- * a proxy says for a copy that took the file and then went away. Nothing else is tried again: a 503 or a 504 is
- * a copy that may still be at work on the file.
+ * a proxy says for a copy that took the file and then went away. The page can't tell the two apart, so a
+ * refusal that reaches it as a proxy's 502 after the whole file had gone, as it does where the proxy goes on
+ * reading a file it has already answered for, ends the line with the word to look, and is not tried again.
+ * Nothing else is tried again: a 503 or a 504 is a copy that may still be at work on the file.
  */
 const mayResend = (status: number, whole: boolean) => status === 429 || ((status === 502 || !status) && !whole);
 
@@ -319,11 +321,9 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 if (event.lengthComputable && event.total > 0) sending.progress(event.loaded / event.total);
                 whole = event.loaded >= event.total;
             });
-            // Whether this try has had its answer, the status of an answer that came early, and whether the whole
-            // file had been sent when an answer's status first arrived.
+            // Whether this try has had its answer, and the status of an answer that came early.
             let over = false;
             let early = 0;
-            let wholeThen: boolean | undefined;
             let unended: ReturnType<typeof setTimeout> | undefined;
             const answered = (status: number, text: string) => {
                 if (over) return;
@@ -337,7 +337,7 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                     // Not the upload's own answer: said below by its status.
                 }
                 // No status is a lost connection.
-                const again = mayResend(status, wholeThen ?? whole);
+                const again = mayResend(status, whole);
                 if (status === 201 && answer.row && typeof answer.row.id === 'string') {
                     resolve(answer.row);
                 } else if (again && tries < AGAIN_AFTER.length) {
@@ -369,10 +369,7 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
             // (Of the browser tests' three engines only WebKit never ends such a request: the noting and the
             // ending are held by e2e/places.spec.ts in WebKit alone, which the whole test script runs.)
             sent.addEventListener('readystatechange', () => {
-                if (sent.readyState < 2) return;
-                // How far the file had gone when an answer began: what was sent after it reached nobody.
-                wholeThen ??= whole;
-                if (over || early || sent.status < 400) return;
+                if (over || early || sent.readyState < 2 || sent.status < 400) return;
                 early = sent.status;
                 unended = setTimeout(() => {
                     answered(early, '');
