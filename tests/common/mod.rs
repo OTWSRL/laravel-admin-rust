@@ -15,7 +15,7 @@ use otwdesign_admin::{Action, BulkAction, Column, ListQuery, Listing, Notice, Re
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
-laravel::db::migrations!(fn migrations = "tests/migrations");
+laravel::db::migrations!(pub fn migrations = "tests/migrations");
 
 pub const PASSWORD: &str = "correct-horse-battery";
 
