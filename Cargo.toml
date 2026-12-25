@@ -38,6 +38,7 @@ features = ["laravel/database-sqlite"]
 name = "otwdesign_admin"
 
 [dependencies]
+# A version that is named to the last number is the first with the fixes of its security holes.
 form_urlencoded = "1"
 # Ends an upload's body once more of it was asked for than its resource takes, with the error
 # the framework's own reader knows a body over its limit by. It is the framework's own limiter.
@@ -62,7 +63,7 @@ laravel = { package = "laravel-rust", version = "0.5", default-features = false,
 laravel_http = { package = "laravel-rust-http", version = "=0.5.0", default-features = false }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # The checksum of a formatted text, to hold against the one the database makes of what it
 # stored. The framework builds this crate already: nothing is added to an application's build.
 sha2 = "0.11"
@@ -72,13 +73,13 @@ spatie-laravel-permission = "=0.1.7"
 # Compares a token with the session's own without saying where they first differ, as the
 # framework's own check does, with the same crate.
 subtle = "2"
-# The framework's own runtime, named here for its counters and channels: how many changes are on
-# their way, so that only a few can be waiting at once, when one has ended, and ending one that
-# a stop has waited for as long as it may.
-tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
-tracing = "0.1"
+# The framework's own runtime, named here for its counters, channels and clock: how many changes are on
+# their way, so that only a few can be waiting at once, when one has ended, until when one may go on, and
+# ending one that a stop has waited for as long as it may.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
+tracing = "0.1.40"
 # Reads the address of a site that pictures come from, as a browser reads it.
-url = "2"
+url = "2.5.9"
 
 [dev-dependencies]
 # Every driver, so that the same tests run on each database: `ADMIN_TEST_DATABASE_URL` picks one.
@@ -91,10 +92,10 @@ laravel = { package = "laravel-rust", version = "0.5", default-features = false,
 ] }
 # A request whose body arrives piece by piece, sent to the application without a socket, so a
 # test can count what was pulled from it and hold its end back.
-futures-util = "0.3"
-serde_json = "1"
+futures-util = "0.3.7"
+serde_json = "1.0.157"
 tempfile = "3"
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time", "test-util"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints.rust]

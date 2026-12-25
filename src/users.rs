@@ -8,7 +8,7 @@ use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, Room, manager_now, registrar, to_the_end};
+use crate::access::{Access, Room, manager_now, password_mark, registrar, to_the_end};
 use crate::behind::{one_after_another, one_change};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
@@ -100,6 +100,8 @@ impl<U: AdminUser> Person<U> {
                 self.roles.first().cloned().unwrap_or_else(|| NO_ROLE.to_owned()),
             ),
             (DIRECT.to_owned(), direct),
+            // For the form's fingerprint: something that changes with the password, and not even its hash.
+            ("password".to_owned(), password_mark(&self.user).to_string()),
         ])
     }
 }

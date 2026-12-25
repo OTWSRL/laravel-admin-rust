@@ -865,35 +865,55 @@ waits for a lock then is not made. (A second signal ends the process at once.) C
 and a change waits for a lock someone else holds, for twelve seconds in all: while something outside the admin holds a
 user's row (an application's slow transaction, a migration), such changes wait behind it. A change that has the lock
 has eight seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
-is changed or deleted. One that takes longer is given up with a `504`, its connection is ended at the database server
-so that nothing it held is held any longer, and nothing of it is made then or later; the log says so. (A database user
-may end its own connections, on PostgreSQL, MySQL and MariaDB, with no right of its own. To know which one, each such
-change asks the server once: one statement more, on the three servers. It is ended on a connection opened for that alone,
-since those of the pool may all be waiting for it. Where a proxy in front of the server refuses it, or leads to another
-server, the log says that, and the others wait until the statement is through.) What the application does after the change is kept,
-in `db::after_commit` or a listener that waits for the commit, can't take it back: when that fails, the change is
-made, whoever made it is told so and the error is reported, and when it takes more than five seconds it goes on by
-itself. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
-roles and two saves of people's own profiles at once, and the rest of the application keeps its connections. A
-change to users or roles takes one of its three places only for someone who manages users and roles, which is
-asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
-Anyone who may enter the admin saves their own profile, so those two places are shared out: one person's saves
-go one after another, and the one whose turn it is waits for a place in the order it arrived, holding no
-connection. A save that has waited five seconds for its turn and a place is answered `503` and has changed
-nothing. Someone who sends saves without end is one in that line, on however many connections, and so delays
-other people's saves by one of theirs at a time. The line is written
-after the change is kept, by the process that made it: a process killed between the two leaves a change without
-its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
+is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log
+says so. The database server holds a limit too. It is told as the change begins, so what the change held is free three
+seconds after its limit at the latest, which is sooner than others give up waiting for it. That is so also where this
+process can't see to it: it was killed, it was told to stop, a call blocks its thread, or the network is silent. (That
+is one statement more in each such change on PostgreSQL, and three on MySQL and MariaDB, which are told, asked which
+connection it is, and told again to forget it. They need no right that the application's own user hasn't. On MySQL and
+MariaDB a statement that is given up is ended from a connection opened for that as well, which a proxy in front of
+them may refuse: then the log says so, and the server's own limit ends it.) A server can't do two things. PostgreSQL
+before 17 has no limit for a commit that takes long, and MySQL has none for a statement that computes for long: such a
+one that nobody waits for any more goes on until it is through when the process that would end it is gone. A request
+is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
+**When the connection breaks just as a change is to be kept, nobody knows whether it was.** Then the answer is a
+`504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
+What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
+can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
+when it takes more than five seconds it goes on by itself, for a minute more. Then it is ended, and the log says so:
+what takes long belongs in a job. Users who are deleted together are deleted one after another, each as a change of
+their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
+and so may what goes on after it, so only a few are let in: three changes to users and roles, two saves of people's
+own profiles and one of a settings screen at once, and two that only go on; the rest of the application keeps its
+connections. A change to users or roles takes one of its three places only for someone who manages users and roles,
+which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
+Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
+settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
+it arrived, holding no connection. A save that has waited five seconds for its turn and a place is answered `503` and
+has changed nothing. Someone who sends saves without end is one in that line, on however many connections, and so
+delays other people's saves by one of theirs at a time. The line is written after the change is kept, by the process
+that made it: a process killed between the two leaves a change without its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
 leaves, as any handler is: what must follow a write goes into the same transaction. The database server doesn't stop
 with it: a statement that nobody waits for any more, because the client left or a time ran out, goes on there and
 holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
-`Access::manage` and `act.change(..)`, or, where the admin doesn't ask who is asking, at a sign-in, in a command or a
-job, `otwdesign_admin::change_within(5, async move { .. })`, which has five seconds and goes to its end once it has begun.
-A package that has given its changes a task of their own already uses `transaction_within(5, async |tx| { .. })`, which
-ends in the same way and may borrow from that task.
+
+- `Access::manage` and `act.change(..)`, where the admin asks who is asking.
+- `otwdesign_admin::change_within(5, async move { .. })` at a sign-in, in a command or a job: it has five seconds and goes
+  to its end once it has begun.
+- `transaction_within(5, async |tx| { .. })` in a task that a package has given its changes already: it ends in the same way
+  and may borrow from that task.
+- `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
+  writes it, also when the database didn't say whether the change is kept.
+- `made_within_on(&connection, 5, async |tx| { .. })` on another connection than the application's own. What a change does on
+  another connection is no part of it otherwise: not ended with it, and not undone.
+
+How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
+The error `NotKnown` says that nobody knows whether a change is kept: don't make it again by yourself.
+
 Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
-application may answer nobody. What the change holds is let go at the server all the same, a second after its limit, and the
-change isn't made.
+application may answer nobody. A database server lets go of what the change holds all the same: a second after its limit, and
+after nine seconds where the change has the lock on users and roles. On every database a change that comes back too late
+isn't made. SQLite has no server: there such a call holds the only writer until it returns.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
@@ -1522,12 +1542,15 @@ fn managers_only(&self) -> bool { true }
 - `Asks::Lately` sends whoever hasn't typed their password in the last fifteen minutes to type it first, and then back.
   `confirms_password` is the older way to say the same.
 - `Asks::EachTime` takes it with every change: the form has a box for it, a bulk action asks for it, and a script that
-  adds a record sends it as `password`. No password typed a moment ago counts, and `ADMIN_CONFIRM_PASSWORD=false`
-  doesn't switch it off. What is wrong with a field is said first, so a slip there costs none of the five tries. It is
+  adds a record sends it as `password`. No password typed a moment ago counts for a change, and
+  `ADMIN_CONFIRM_PASSWORD=false` doesn't switch it off. Before the form opens it is asked for as `Asks::Lately` asks, for
+  what stands on the form. What is wrong with a field is said first, so a slip there costs none of the five tries. It is
   for what a session left open must not change even in the minutes after its owner signed in, such as where the
   site's mail goes. A resource that takes `uploads` can't ask each time, and the application doesn't start.
 - `managers_only` answers everyone else with a `403` at every form and every change, before their password is asked for,
   whatever capabilities they hold. The list stays with its capability, and offers them none of it.
+- What the list shows, its card included, asks nobody's password. What only somebody who typed it should read belongs on
+  the form.
 
 All of that is true when the request arrives. Where a change must not be made by somebody who stopped being a manager a
 moment ago, `Access::manage` makes it behind the lock that every change to users and roles takes, and asks again there:
@@ -1564,8 +1587,10 @@ if seen(request).is_some_and(|seen| seen != fingerprint(&shown(&fields, &values_
 
 The fingerprint goes to the browser, and it is a plain hash, not a secret: whoever has one can try values against
 it for as long as they like. So it is made only of what that person's form shows, which `shown` gives: the fields
-`fields` gave them, and nothing for a password. `find` may hand back more than that. The other side of it: a change
-to a value a person isn't shown, a password included, doesn't make their open form an old one.
+`fields` gave them. `find` may hand back more than that, and a change to a field a person isn't shown doesn't make their
+open form an old one. For a password it holds a mark of the one that is stored, when `find` gives it (or a hash of it), so
+of two people who set one the second is told. The mark is made with `APP_KEY` and has four digits: nobody can try passwords
+against it, and in one case of 65,536 another password has the same.
 A save that carries no fingerprint, or an empty one, is taken as it is: a script, or a page loaded before this was
 added. The admin's own page always sends one.
 

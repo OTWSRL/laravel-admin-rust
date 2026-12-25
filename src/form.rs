@@ -33,7 +33,7 @@ use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resour
 use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
-    Uploads, Values, fingerprint, is_key, say_unchecked, shown,
+    Uploads, Values, fingerprint, for_the_page, is_key, say_unchecked, shown,
 };
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
@@ -1096,7 +1096,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     if stands_beside(&*resource, &access).await? {
         return Ok(Redirect::to(settings().url(&slug)).into_response());
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
+    if let Some(confirm) = confirm::to_open(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
     if let Some(document) = as_a_document(&request, &*resource).await? {
@@ -1269,7 +1269,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
     }
-    if let Some(confirm) = confirm::needed(&*resource, &request, request.path()).await? {
+    if let Some(confirm) = confirm::to_open(&*resource, &request, request.path()).await? {
         return Ok(confirm.into_response());
     }
     if let Some(document) = as_a_document(&request, &*resource).await? {
@@ -1290,9 +1290,9 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     }
     // Only the resource's fields reach the browser, and never a password's value.
     let values = shown(&fields, &found);
-    // What the form shows, for the save to say what it was looking at: made of the values
-    // sent with it and of nothing the person isn't shown.
+    // What the form shows, for the save to say what it was looking at.
     let seen = fingerprint(&values);
+    let values = for_the_page(&fields, values);
 
     let library = library_for(&request, &fields).await?;
     let boxes = boxes_for(&fields);

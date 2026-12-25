@@ -591,6 +591,28 @@ impl Access {
         self.answers_by(answered(self.0.since, time));
     }
 
+    /// How many of `seconds` a change of this request may still take, so that whoever asked is told what became of
+    /// it. The framework answers a request for good after its limit, and a change that ends later would be made
+    /// by somebody who was told that it failed.
+    ///
+    /// The admin's own changes ask this. A package that makes its changes with
+    /// [`transaction_within`](crate::transaction_within) or [`made_within`](crate::made_within) asks it before each
+    /// one, and before each time it tries one again:
+    ///
+    /// ```ignore
+    /// let made = made_within(access.seconds_left(8)?, async |_| store(&printer).await).await?;
+    /// ```
+    ///
+    /// It is known for a save, a bulk action and an add on the admin's own screens. At an address of a package's own,
+    /// whose limit nothing tells the admin, the answer is `seconds`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `504` when the request's time is used up, and then nothing has been begun.
+    pub fn seconds_left(&self, seconds: u16) -> laravel::Result<u16> {
+        seconds_left(self.answer_by(), seconds)
+    }
+
     /// The same for a part of the request that is given up sooner.
     pub(crate) fn answers_by(&self, moment: Instant) {
         let mut answer_by = self.0.answer_by.lock().unwrap_or_else(PoisonError::into_inner);
@@ -656,6 +678,24 @@ async fn still_stored(id: &str) -> laravel::Result<bool> {
 /// arrives with another kind of id: this is the second look, for the day that rule changes.
 fn names_a_session(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// How many of `seconds` a change may still take when it is answered at `answer_by`, one of them left for the database
+/// to keep it in. With none left it is not begun: it would be made after its answer, which can't say so.
+fn seconds_left(answer_by: Option<Instant>, seconds: u16) -> laravel::Result<u16> {
+    let Some(answer_by) = answer_by else {
+        return Ok(seconds);
+    };
+    let left = answer_by.saturating_duration_since(Instant::now()).as_secs();
+    let left = u16::try_from(left).unwrap_or(u16::MAX).saturating_sub(1);
+    if left == 0 {
+        tracing::error!(
+            "Admin: a change was not begun, since what its request did before it took all of the request's time"
+        );
+        laravel::abort!(504);
+    }
+
+    Ok(seconds.min(left))
 }
 
 /// By when a request that came in at `since` and has `time` for its answer is answered: the framework gives it
@@ -769,22 +809,9 @@ pub(crate) struct Allowed {
 }
 
 impl Allowed {
-    /// How many of `seconds` a change may still take, one of them left for the database to keep it in. With
-    /// none left it is not begun: it would be made after its answer, which can't say so.
-    pub(crate) fn seconds_left(&self, seconds: i64) -> laravel::Result<i64> {
-        let Some(answer_by) = self.answer_by else {
-            return Ok(seconds);
-        };
-        let left = answer_by.saturating_duration_since(Instant::now()).as_secs();
-        let left = i64::try_from(left).unwrap_or(i64::MAX) - 1;
-        if left < 1 {
-            tracing::error!(
-                "Admin: a change was not begun, since what its request did before it took all of the request's time"
-            );
-            laravel::abort!(504);
-        }
-
-        Ok(seconds.min(left))
+    /// How many of `seconds` a change may still take: see [`Access::seconds_left`].
+    pub(crate) fn seconds_left(&self, seconds: u16) -> laravel::Result<u16> {
+        seconds_left(self.answer_by, seconds)
     }
 
     /// Until when whoever asked waits for something that takes `at_most`: a second in any case.
@@ -1249,6 +1276,22 @@ mod tests {
         .unwrap()
         .before(|_| async { Ok(None) });
         assert!(!grants_decide(&named));
+    }
+
+    /// A change has what its request has left, less a second for the database to keep it in, and no more than it
+    /// may have in any case. With nothing left it is not begun.
+    #[test]
+    fn a_change_has_what_its_request_has_left() {
+        let in_seconds = |seconds: f64| Some(Instant::now() + Duration::from_secs_f64(seconds));
+
+        assert_eq!(seconds_left(None, 8).unwrap(), 8);
+        assert_eq!(seconds_left(in_seconds(1e9), 8).unwrap(), 8);
+        assert_eq!(seconds_left(in_seconds(9.5), 8).unwrap(), 8);
+        assert_eq!(seconds_left(in_seconds(8.5), 8).unwrap(), 7);
+        assert_eq!(seconds_left(in_seconds(2.5), 8).unwrap(), 1);
+        for late in [in_seconds(1.5), in_seconds(0.0), Some(Instant::now())] {
+            assert_eq!(seconds_left(late, 8).unwrap_err().status().as_u16(), 504);
+        }
     }
 
     /// Whether `person` gets a turn within a moment.

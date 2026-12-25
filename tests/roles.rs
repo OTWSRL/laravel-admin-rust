@@ -1480,6 +1480,34 @@ async fn a_form_drawn_before_someone_elses_change_saves_nothing(app: Application
         .assert_redirect_to(&user_page);
     assert_eq!(named("Robert").await?.get_role_names().await?, [SUBSCRIBER]);
 
+    // A new password is on no form, and is not written over either: of two who set one, the second is told.
+    let set = |password: &str| {
+        let mut form = owned(user_form("Robert", SUBSCRIBER));
+        form[1].1 = after.email.clone();
+        form[2].1 = typed(password);
+
+        form
+    };
+    let drawn = seen(&app, &ada, &user_page).await;
+    assert_eq!(drawn, seen(&app, &dan, &user_page).await);
+    app.put(&user_page)
+        .with_cookies_from(&dan)
+        .form(with_seen(set("the one Dan sets"), &drawn))
+        .await
+        .assert_redirect_to(&user_page);
+    let stored = async || Ok::<_, laravel::Error>(named("Robert").await?.password);
+    let dans = stored().await?;
+    let stale = app
+        .put(&user_page)
+        .with_cookies_from(&ada)
+        .form(with_seen(set("the one Ada sets"), &drawn))
+        .await;
+    stale.assert_redirect_to(&user_page);
+    let page = inertia(&app, &stale, &user_page).await;
+    assert_eq!(page["props"]["admin"]["notice"], changed("User"));
+    assert_eq!(page["props"]["values"]["password"], "", "what stands for it stays here");
+    assert_eq!(stored().await?, dans);
+
     Ok(())
 }
 

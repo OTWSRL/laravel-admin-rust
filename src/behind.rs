@@ -10,6 +10,8 @@
 //! as the change begins ([`Server::told`]), and lets go of everything the change held without being asked.
 //! On MySQL and MariaDB a statement that nobody waits for any more is ended from another connection
 //! as well, sooner than their own limits would.
+//!
+//! What a change does on another connection than its own is no part of it: [`made_within_on`] is for that.
 
 use std::pin::pin;
 use std::time::Duration;
@@ -24,7 +26,7 @@ use crate::access::Allowed;
 use crate::section::standing;
 
 /// How long a change waits for the locks and holds them, together, in seconds.
-const IN_ALL: i64 = 12;
+const IN_ALL: u16 = 12;
 /// How long a change holds the lock on every change to users and roles, in seconds: shorter than the
 /// others wait for it, so that whoever waits is served after it and not refused.
 const HELD: i64 = 8;
@@ -60,17 +62,23 @@ impl std::fmt::Display for NotKnown {
 
 impl std::error::Error for NotKnown {}
 
-/// What a change made, and whether the database said that it is kept.
-#[must_use]
-pub(crate) struct Made<T> {
+/// What a change made, and whether the database said that it is kept: what [`made_within`] gives.
+#[must_use = "a change that may have been made leaves its line too: `said` or `known_to_be`"]
+#[derive(Debug)]
+pub struct Made<T> {
     value: T,
     known: bool,
 }
 
 impl<T> Made<T> {
     /// Writes the change's lines in the log and hands on what it made. A change that may have been made
-    /// leaves its lines too, with `kept` in them, and is an error for whoever asked.
-    pub(crate) fn said(self, lines: impl FnOnce(&T, Option<&'static str>)) -> laravel::Result<T> {
+    /// leaves its lines too, and is an error for whoever asked. The second thing `lines` is handed is `None`
+    /// for a change that is kept, and otherwise what the line says of that: give it as a field called `kept`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotKnown`], a `504`, when the database didn't say whether the change is kept.
+    pub fn said(self, lines: impl FnOnce(&T, Option<&'static str>)) -> laravel::Result<T> {
         lines(
             &self.value,
             (!self.known).then_some("not known: the database did not say"),
@@ -80,7 +88,11 @@ impl<T> Made<T> {
     }
 
     /// What it made, where the lines are somebody else's to write.
-    pub(crate) fn known_to_be(self) -> laravel::Result<T> {
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotKnown`], a `504`, when the database didn't say whether the change is kept.
+    pub fn known_to_be(self) -> laravel::Result<T> {
         if self.known {
             Ok(self.value)
         } else {
@@ -397,21 +409,21 @@ fn says_given_up(error: &laravel::Error) -> bool {
 /// is told what is so, since a change that is sent again because of it would be made twice. When it takes
 /// long it goes on by itself, as the framework has it.
 async fn one_change_in<T>(
+    database: &Connection,
     allowed: &Allowed,
-    seconds: i64,
+    seconds: u16,
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    let seconds = allowed.seconds_left(seconds)?;
+    let seconds = i64::from(allowed.seconds_left(seconds)?);
     let end = Instant::now() + whole(seconds);
-    let database = db::default_connection()?;
     let mut tx = until(end, database.begin()).await?;
     let (mut server, mut is_given_up, is_inside) = (Server::None, false, tx.level() > 1);
     let came_to = tx
         .scope(async |tx| {
-            server = until(end, Server::told(&database, &Ends::of(seconds))).await?;
+            server = until(end, Server::told(database, &Ends::of(seconds))).await?;
             // A package that takes "too late" for a mistake of its own may panic over it.
             let made = standing(|| Box::pin(until(end, change(tx)))).await;
-            let forgot = server.forgets(&database, is_inside).await;
+            let forgot = server.forgets(database, is_inside).await;
             is_given_up = forgot
                 .as_ref()
                 .is_err_and(|error| says_given_up(error) || error.is::<laravel::task::TimedOut>());
@@ -422,14 +434,14 @@ async fn one_change_in<T>(
 
     match came_to {
         Ok(made) => Ok(Made {
-            known: kept(allowed, tx, &server, &database).await?,
+            known: kept(allowed, tx, &server, database).await?,
             value: made,
         }),
         Err(error) => {
             // Unanswered, it is let go of, and the server undoes what it has nobody for any more.
             let undone = timeout(UNDOES.seconds(), tx.rollback()).await;
             if is_given_up || undone.is_err() {
-                server.ended(&database, || true).await;
+                server.ended(database, || true).await;
             }
 
             Err(error)
@@ -507,7 +519,7 @@ pub(crate) async fn one_change<T>(
     allowed: &Allowed,
     change: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    one_change_in(allowed, IN_ALL, async |_| change().await).await
+    one_change_in(&db::default_connection()?, allowed, IN_ALL, async |_| change().await).await
 }
 
 /// The same behind the lock that every change to users and roles takes, held for [`HELD`] seconds at most.
@@ -541,7 +553,7 @@ pub(crate) async fn one_after_another<T>(
 /// [`Access::manage`](crate::Access::manage) or [`Act::change`](crate::Act::change), which end in the same way.
 ///
 /// It is about the application's default connection. What `change` does on another connection is not part of
-/// it: not ended with it, and not undone.
+/// it: not ended with it, and not undone. A change there is made with [`made_within_on`].
 ///
 /// What waits for the commit (`db::after_commit`) can't take the change back: when that fails, the error is
 /// reported, and this answers with what was made.
@@ -555,10 +567,11 @@ pub async fn change_within<T: Send + 'static>(
     seconds: u16,
     change: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
-    in_no_other()?;
+    // Asked here: the task it goes on in is in no transaction.
+    let database = in_no_other(db::default_connection()?)?;
 
     spawn(async move {
-        one_change_in(&Allowed::default(), i64::from(seconds), async |_| change.await)
+        one_change_in(&database, &Allowed::default(), seconds, async |_| change.await)
             .await?
             .known_to_be()
     })
@@ -571,13 +584,7 @@ pub async fn change_within<T: Send + 'static>(
 /// It is for a package that has given its changes a task of their own already, to log what was done or to try again
 /// what the database ended, and `change` may borrow from that task. In a handler use [`change_within`]: a
 /// handler ends with its client, in the middle of a statement if need be, and then nobody says what became of it.
-///
-/// ```ignore
-/// laravel::task::spawn(async move {
-///     let id = otwdesign_admin::transaction_within(5, async |_| add(&printer).await).await?;
-///     tracing::info!(printer = id, "Printers: one was added");
-/// })
-/// ```
+/// A change that leaves a line in the log is made with [`made_within`].
 ///
 /// # Errors
 ///
@@ -586,20 +593,65 @@ pub async fn transaction_within<T>(
     seconds: u16,
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<T> {
-    in_no_other()?;
-
-    one_change_in(&Allowed::default(), i64::from(seconds), change)
-        .await?
-        .known_to_be()
+    made_within(seconds, change).await?.known_to_be()
 }
 
-/// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for its.
-fn in_no_other() -> laravel::Result<()> {
-    if db::in_transaction()? {
+/// The same for a change that leaves a line in the log. The database may not say whether it is kept, when
+/// the connection breaks as it is asked, and then the line is there too, and says that:
+///
+/// ```ignore
+/// laravel::task::spawn(async move {
+///     otwdesign_admin::made_within(5, async |_| add(&printer).await)
+///         .await?
+///         .said(|id, kept| tracing::info!(printer = id, kept, "Printers: one was added"))
+/// })
+/// ```
+///
+/// A change made for a request asks [`Access::seconds_left`](crate::Access::seconds_left) how long it may take.
+///
+/// # Errors
+///
+/// As [`change_within`], but for [`NotKnown`], which [`Made`] says.
+pub async fn made_within<T>(
+    seconds: u16,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<Made<T>> {
+    made_within_on(&db::default_connection()?, seconds, change).await
+}
+
+/// The same on a connection of the package's choice, for what it keeps in another database than the
+/// application's:
+///
+/// ```ignore
+/// let archive = db::connection("archive")?;
+/// made_within_on(&archive, 5, async |_| archive.table("printed").insert(values! { page: 7 }).await).await?
+/// ```
+///
+/// A change that is made elsewhere, in `Access::manage` say, may make one of these in it. Each is ended at its own
+/// server and by its own limit. They are two transactions still: this one is kept when it returns, whatever becomes of
+/// the other.
+///
+/// # Errors
+///
+/// As [`made_within`].
+pub async fn made_within_on<T>(
+    connection: &Connection,
+    seconds: u16,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<Made<T>> {
+    let database = in_no_other(connection.clone())?;
+
+    one_change_in(&database, &Allowed::default(), seconds, change).await
+}
+
+/// `database`, when it is in no transaction. A limit inside another one would end that one's connection, and what waits
+/// for the commit would wait for its.
+fn in_no_other(database: Connection) -> laravel::Result<Connection> {
+    if database.in_transaction() {
         return Err(laravel::Error::msg(
             "a change with a time of its own can't be made inside another transaction",
         ));
     }
 
-    Ok(())
+    Ok(database)
 }

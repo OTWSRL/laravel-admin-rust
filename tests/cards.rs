@@ -635,6 +635,55 @@ async fn a_resource_that_asks_lately_sends_an_old_session_to_type_it() -> larave
     .await
 }
 
+/// What stands on a form is worth the same question: a session left open doesn't show it, and a change takes the
+/// password as ever.
+#[laravel::test]
+async fn a_form_whose_changes_take_the_password_opens_for_whoever_typed_it_lately() -> laravel::Result<()> {
+    for asks in [None, Some("false")] {
+        let tools = tools(State {
+            asks: Some(Asks::EachTime),
+            editable: true,
+            ..State::default()
+        });
+        let mut app = with(&tools);
+        if let Some(switched) = asks {
+            app = app.with_env("ADMIN_CONFIRM_PASSWORD", switched);
+        }
+        let app = app.create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let session = enter(&app, "Ada").await;
+            let opens = async |path: &str| app.get(path).with_cookies_from(&session).await;
+            for path in ["/admin/tools/new", "/admin/tools/7/edit"] {
+                opens(path).await.assert_ok();
+            }
+            app.travel(16.minutes());
+            for path in ["/admin/tools/new", "/admin/tools/7/edit"] {
+                let answer = opens(path).await;
+                if asks.is_some() {
+                    answer.assert_ok();
+                } else {
+                    answer.assert_redirect_to("/admin/confirm");
+                }
+            }
+            // The change itself is taken without a way round, by the password that comes with it.
+            app.post("/admin/tools")
+                .form(form(Some(PASSWORD), &[("name", "Rake"), ("by", "hand")]))
+                .with_cookies_from(&session)
+                .await
+                .assert_redirect_to("/admin/tools");
+            assert_eq!(tools.done().len(), 1);
+            // Whoever typed it for the change typed it.
+            opens("/admin/tools/7/edit").await.assert_ok();
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 // ── For managers alone ──────────────────────────────────────────────────────────────────────────
 
 #[laravel::test]

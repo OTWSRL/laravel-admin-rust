@@ -277,10 +277,10 @@ def once_waiting(count=1, unless=lambda: False, wait=30):
     return True
 
 
-def sent_while_held(holder, *sends):
+def sent_while_held(holder, *sends, stand=None):
     """Sends every one of `sends` at once while `holder` holds its lock, lets the lock go once the
-    server says that as many sessions wait for a lock as were sent, and returns whether each of them
-    waited: it stood at the lock, and was answered only after the lock was let go. A request that is
+    server says that as many sessions wait for a lock as were sent, or `stand` of them, and returns whether each
+    of them waited: it stood at the lock, and was answered only after the lock was let go. A request that is
     answered without coming to wait did not wait, however long it took."""
     ended = {}
 
@@ -291,7 +291,7 @@ def sent_while_held(holder, *sends):
     senders = [threading.Thread(target=sent, args=(number, send)) for number, send in enumerate(sends)]
     for sender in senders:
         sender.start()
-    stood = once_waiting(len(sends), unless=lambda: not any(sender.is_alive() for sender in senders))
+    stood = once_waiting(stand or len(sends), unless=lambda: not any(sender.is_alive() for sender in senders))
     let_go_at = time.monotonic()
     holder.let_go()
     for sender in senders:
@@ -854,7 +854,9 @@ check("Someone takes their account back while a change in a section of theirs wa
 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
 # Cara's word is wanted at each of her sign-ins, so the second administrator here is Gus.
-put_back(GUS), set_role(GUS, "administrator")
+put_back(GUS), set_role(GUS, "administrator"), set_role(HANA, "subscriber")
+sql("delete from cache")
+hana = login(EMAILS[HANA])
 for round_ in range(rounds):
     # Two administrators save a settings screen, each a form drawn before either: one is kept, and the other told so.
     savers = [login(PEOPLE[user][1]) for user in (ADA, GUS)]
@@ -865,13 +867,30 @@ for round_ in range(rounds):
             "values[reminds]": "1", "values[every]": "other", "values[days]": str(10 + 2 * round_ + number),
             "seen": seen[number], "password": json.dumps(PASSWORD)})
 
-    waited = sent_while_held(held("select 1"), lambda: remind(0), lambda: remind(1))
+    # One of them stands at the lock, and the other in line behind it, with no connection in hand.
+    waited = sent_while_held(held("select 1"), lambda: remind(0), lambda: remind(1), stand=1)
     notices = [json.dumps(shown(session, "/admin/settings/reminders")) for session in savers]
     late = ["was changed after this form was opened" in notice for notice in notices]
     kept = ["Settings saved." in notice for notice in notices]
     wrong += sorted(late) != [False, True] or late == kept or not waited
-check("Two saves of one settings screen at once: one is kept, and the other is told", wrong, rounds)
-set_role(GUS, None)
+    # While both stand behind the lock, which somebody else holds, people save their own profiles as ever.
+    lock, answers = held("select 1"), {}
+    savers = [threading.Thread(target=remind, args=(number,)) for number in (0, 1)]
+    for saver in savers:
+        saver.start()
+    stood = once_waiting()
+    time.sleep(0.5)
+    name = f"Hana {round_}"
+    answers = [call(hana, "PUT", "/admin/profile", {"values[name]": name, "values[password]": ""}) for _ in range(3)]
+    wrong += not stood or waiting_for_a_lock() != 1 or set(answers) - {302, 303} != set()
+    wrong += one(f"select name from accounts where id = {HANA}") != name
+    lock.let_go()
+    for saver in savers:
+        saver.join()
+check("Two saves of one settings screen at once: one is kept, and the other is told; while both wait for a lock, "
+      "somebody saves their own profile", wrong, rounds)
+set_role(GUS, None), set_role(HANA, None)
+sql(f"update accounts set name = 'Hana Hill' where id = {HANA}")
 
 assert press(ada, f"{THEIRS}/remove", password=PASSWORD)[0] == 200, "Cara's word could not be taken away"
 sql("delete from cache")

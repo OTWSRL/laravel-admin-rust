@@ -62,7 +62,7 @@ use crate::confirm;
 use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
 use crate::http::{NOTICE, PAGE_TIME, settings};
 use crate::registry::Admin;
-use crate::resource::{Field, FieldKind, Invalid, Notice, Values, checksum, fingerprint, is_key, shown};
+use crate::resource::{Field, FieldKind, Invalid, Notice, Values, fingerprint, for_the_page, is_key, shown};
 use crate::section::{Asks as Password, password};
 use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
@@ -447,40 +447,17 @@ fn settled(groups: &mut [Group]) {
     }
 }
 
-/// What the page shows of `values`.
-fn shows(groups: &[Group], values: &Values) -> Values {
-    let fields: Vec<Field> = groups
-        .iter()
-        .flat_map(|group| group.fields.iter().map(|shows| shows.field.clone()))
-        .collect();
-
-    shown(&fields, values)
+/// What a form's mark is made of: the settings it was drawn from, and for a password that is stored what stands for
+/// it, though the page never shows one, so that of two people who change one the second is told.
+fn drawn_from(groups: &[Group], stored: &Values) -> Values {
+    shown(&fields_of(groups), stored)
 }
 
-/// What a form carries of the settings it was drawn from: the same text for the same settings. A password
-/// that is stored has its part in it, though the page never shows one, so that of two people who change
-/// one the second is told. Whoever reads the page can't try passwords against that part: it is made
-/// with the application's key.
-fn mark(groups: &[Group], stored: &Values) -> laravel::Result<String> {
-    let shown = fingerprint(&shows(groups, stored));
-    let passwords: BTreeMap<&str, &str> = groups
+fn fields_of(groups: &[Group]) -> Vec<Field> {
+    groups
         .iter()
-        .flat_map(|group| &group.fields)
-        .filter(|shows| matches!(shows.field.kind, FieldKind::Password))
-        .filter_map(|shows| Some((&*shows.field.key, stored.get(&shows.field.key)?.as_str())))
-        .filter(|(_, password)| !password.is_empty())
-        .collect();
-    if passwords.is_empty() {
-        return Ok(shown);
-    }
-    let Some(key) = laravel::config().app.key.clone().filter(|key| !key.is_empty()) else {
-        return Err(laravel::Error::msg(
-            "a settings screen with a password needs the application's key: set APP_KEY, as `key:generate` does",
-        ));
-    };
-    let made_of = serde_json::to_string(&(checksum(&key), passwords))?;
-
-    Ok(format!("{shown}.{}", checksum(&checksum(&made_of))))
+        .flat_map(|group| group.fields.iter().map(|shows| shows.field.clone()))
+        .collect()
 }
 
 /// What the page is told, for the file that draws it.
@@ -515,7 +492,7 @@ pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Re
         return Ok(confirm.into_response());
     }
     let groups = groups_of(&*screen, &request).await?;
-    let stored = with_defaults(&groups, screen.load().await?);
+    let drawn = drawn_from(&groups, &with_defaults(&groups, screen.load().await?));
     let title = screen.label().to_owned();
 
     Ok(inertia::render(
@@ -526,8 +503,8 @@ pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Re
             title => title,
             options => Asks {
                 action,
-                seen: mark(&groups, &stored)?,
-                values: shows(&groups, &stored),
+                seen: fingerprint(&drawn),
+                values: for_the_page(&fields_of(&groups), drawn),
                 groups,
                 password: screen.asks() == Password::EachTime,
             },
@@ -605,7 +582,7 @@ async fn judge(
     seen: &str,
 ) -> laravel::Result<Values> {
     let stored = with_defaults(groups, screen.load().await?);
-    if seen != mark(groups, &stored)? {
+    if seen != fingerprint(&drawn_from(groups, &stored)) {
         return Err(Invalid::stale().into());
     }
 
@@ -737,7 +714,8 @@ mod tests {
             judged(&groups, sent(&[("secret", "\" new \"")]), &stored).unwrap()["secret"],
             " new "
         );
-        assert_eq!(shows(&groups, &stored)["secret"], "");
+        let page = for_the_page(&fields_of(&groups), stored);
+        assert_eq!(page, Values::from([("secret".to_owned(), String::new())]));
     }
 
     #[test]

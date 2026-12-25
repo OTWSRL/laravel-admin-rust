@@ -11,7 +11,7 @@ use common::*;
 use laravel::db::{self, AssertSqlSafe, col, values};
 use laravel::prelude::*;
 use laravel::task::{TimedOut, sleep, spawn, timeout};
-use otwdesign_admin::{change_within, transaction_within};
+use otwdesign_admin::{change_within, made_within_on, transaction_within};
 use tokio::sync::oneshot;
 
 const TABLE: &str = "rows_of_change_within";
@@ -109,6 +109,25 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
 
                 Ok::<_, laravel::Error>(())
             };
+            // A change on another connection has a limit of its own, also one that is made inside a change here.
+            let beside = db::manager().connect(db::default_connection()?.configuration().clone())?;
+            let other = beside.clone();
+            let on_it = async move {
+                made_within_on(&other, 1, async |_| {
+                    for id in [2, 1] {
+                        let held = other.table(TABLE).filter(col("id").eq(id));
+                        held.update(values! { n: db::raw!("n + 1") }).await?;
+                    }
+
+                    Ok(())
+                })
+                .await
+                .map(drop)
+            };
+            given_up.push((
+                "at the limit of the change, on another connection",
+                change_within(20, async { Ok(on_it.await) }).await?,
+            ));
             free("the limit").await?;
             given_up.push((
                 "at a limit of its own, which it hands on",
@@ -170,6 +189,23 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             assert!(inside.unwrap_err().to_string().contains("inside another transaction"));
             let inside = db::transaction(async |_| transaction_within(5, async |_| Ok(())).await).await;
             assert!(inside.unwrap_err().to_string().contains("inside another transaction"));
+
+            let inside = beside.transaction(async |_| made_within_on(&beside, 5, async |_| Ok(())).await.map(drop));
+            assert!(
+                inside
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inside another transaction")
+            );
+            // What it made is there however the change round it ends.
+            let other = beside.clone();
+            let made = change_within(5, async move {
+                let one = made_within_on(&other, 5, async |_| Ok(7)).await?;
+
+                Err::<(), _>(laravel::Error::msg(format!("made {}", one.known_to_be()?)))
+            });
+            assert_eq!(made.await.unwrap_err().to_string(), "made 7");
 
             let _ = let_go.send(());
             holder.await??;
