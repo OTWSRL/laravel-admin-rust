@@ -306,8 +306,7 @@ async fn each_page_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
         post.letter().await;
         // The same, and in a transaction that nothing breaks off: the account held, what it may, the
         // password, and the account as it is then. A database server is asked first which connection the change has.
-        let of_a_server = usize::from(db::default_connection()?.driver() != db::Driver::Sqlite);
-        assert_eq!(ran().await, (3, 6 + of_a_server), "setting");
+        assert_eq!(ran().await, (3, 6 + usize::from(on_a_server())), "setting");
 
         Ok(())
     })

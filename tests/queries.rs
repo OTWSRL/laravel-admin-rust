@@ -140,8 +140,6 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
         .await?
         .id;
     let (adas, bens) = (enter(&app, "Ada").await, enter(&app, "Ben").await);
-    // A database server is asked first which connection the change has, so that it can be ended there.
-    let of_a_server = usize::from(db::default_connection()?.driver() != db::Driver::Sqlite);
     let queries = Queries::listen();
     let forms: [(&TestResponse, Vec<(&str, &str)>); 3] = [
         (&bens, vec![("values[name]", "Ben B"), ("values[password]", "")]),
@@ -178,12 +176,9 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
             .await
             .assert_redirect_to(path);
         let ran = queries.take();
-        assert_eq!(
-            ran.len(),
-            budget + of_a_server,
-            "a save at {path} ran:\n  {}",
-            ran.join("\n  ")
-        );
+        // On a server a change asks first which connection it has, to end it there should it take too long.
+        let budget = budget + usize::from(on_a_server());
+        assert_eq!(ran.len(), budget, "a save at {path} ran:\n  {}", ran.join("\n  "));
     }
     assert_eq!(named("Benny").await?.id, ben.id, "the saves were made");
 

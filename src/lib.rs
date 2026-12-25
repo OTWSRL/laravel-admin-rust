@@ -54,7 +54,7 @@ use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use spatie_permission::Role;
 
 pub use access::{Access, authorize};
-pub use behind::change_within;
+pub use behind::{change_within, transaction_within};
 pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
