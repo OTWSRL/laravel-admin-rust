@@ -17,6 +17,7 @@
                 <h1 class="login-title">{% if logo %}<img class="login-logo" src="{{ logo }}" alt="{{ name }}">{% else %}{{ name }}{% endif %}</h1>
                 {% block content %}{% endblock %}
                 <p class="login-links"><a href="{{ sign_in }}">Log in</a></p>
+                <p class="login-links"><a href="/">← Go to the site</a></p>
             </div>
         </main>
     </body>
