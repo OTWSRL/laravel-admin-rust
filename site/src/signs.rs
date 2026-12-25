@@ -108,7 +108,7 @@ impl Resource for Signs {
     }
 
     fn capability(&self, _: Action<'_>) -> &str {
-        otwdesign_admin::capability::ACCESS_ADMIN
+        "list_accounts"
     }
 
     fn columns(&self) -> Vec<Column> {
