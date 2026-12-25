@@ -1188,6 +1188,10 @@ async fn where_mail_reaches_nobody_everybody_is_told_and_no_link_is_made() -> la
 
         // Not knowing is no "no": the usual answer, and the mail.
         post.state().reaches = Reaches::CantTell;
+        app.get(LOST)
+            .await
+            .assert_see("Get New Password")
+            .assert_dont_see("send email");
         let answer = ask(&app, "ada@example.test").await;
         assert!(said(&answer).starts_with("If an account"));
         post.letter().await;

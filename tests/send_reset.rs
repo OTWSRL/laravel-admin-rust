@@ -286,6 +286,15 @@ async fn where_mail_reaches_nobody_the_manager_is_told() -> laravel::Result<()> 
         post.none().await;
         assert_eq!(post.state().asked, 0);
 
+        // Not knowing is no "no": the mail may arrive, so it goes.
+        post.state().reaches = Reaches::CantTell;
+        let pressed = send(&app, &adas, &["Ben"]).await;
+        assert_eq!(
+            notice(&app, &pressed).await,
+            (true, "A link to set a new password is on its way to Ben.".to_owned())
+        );
+        assert_eq!(post.letter().await.to, "ben@example.test");
+
         Ok(())
     })
     .await
