@@ -229,6 +229,50 @@ pub fn database() -> (String, String) {
     }
 }
 
+/// An application with the admin on a database of its own, `name`, which nothing puts back afterwards: for a test
+/// that makes and drops tables, which on MySQL and MariaDB ends the transaction every other test runs in.
+pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application> {
+    let (connection, url) = database();
+    let on = |url: &str| {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("DB_CONNECTION", &connection)
+            .with_env("DATABASE_URL", url)
+    };
+    let url = if on_a_server() {
+        let there = on(&url).create();
+        let made = there.scope(async || {
+            for sql in ["drop database if exists", "create database"] {
+                laravel::db::default_connection()?
+                    .query(laravel::db::AssertSqlSafe(format!("{sql} {name}")))
+                    .unprepared()
+                    .await?;
+            }
+
+            Ok::<_, laravel::Error>(())
+        });
+        made.await?;
+        let (server, _) = url.rsplit_once('/').expect("the address names a database");
+
+        format!("{server}/{name}")
+    } else {
+        let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.sqlite"));
+        let _ = std::fs::remove_file(&file);
+
+        format!("sqlite://{}?mode=rwc", file.display())
+    };
+
+    Ok(on(&url)
+        .with_migrations(migrations())
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .create())
+}
+
 /// Whether the tests run on a database server, where ids keep counting from test to test.
 pub fn on_a_server() -> bool {
     database().0 != "sqlite"

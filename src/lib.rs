@@ -39,6 +39,7 @@ mod roles;
 mod section;
 mod settings;
 mod sign_in;
+mod tables;
 mod user;
 mod users;
 
@@ -74,6 +75,7 @@ pub use roles::role_choices;
 pub use section::{About, Act, Answer, Asks, Button, Card, Section};
 pub use settings::{Group, SettingsScreen, When};
 pub use sign_in::{Checked, Person, Sending, SignInStep, Visit, Way, Ways};
+pub use tables::begin_again;
 pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
