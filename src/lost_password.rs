@@ -49,6 +49,9 @@ const FORGOTTEN: i64 = 7 * 24 * 60 * 60;
 /// How many addresses are looked up at once, so that asking for links keeps few of the
 /// application's database connections busy.
 const LOOKS: usize = 2;
+/// How long one look-up may take, in seconds. An application's own way to find its users may ask
+/// something that never answers, and two of those would hold every other up.
+const LOOK_TAKES: i64 = 10;
 /// How many asks may wait for that. Each is an address and nothing else.
 const WAITING: usize = 1_000;
 /// How many of these mails are handed over at once, each for as long as the mail service takes: a slow
@@ -167,8 +170,13 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     let users = provider::<U>().await?;
     let started = laravel::task::background(async move {
         let turn = Arc::clone(&lanes.looks).acquire_owned().await;
-        let taken = take::<U>(&*users, &typed).await;
+        let taken = laravel::task::timeout(LOOK_TAKES.seconds(), take::<U>(&*users, &typed)).await;
         drop((turn, place));
+        let taken = taken.map_err(|_| {
+            laravel::Error::msg(format!(
+                "a link to set a password was asked for, and whose address it is wasn't found out in {LOOK_TAKES} seconds"
+            ))
+        })?;
         if let Some((user, claim)) = taken? {
             hand_over(&lanes, &user, Asker::Visitor(from), Some(claim)).await?;
         }

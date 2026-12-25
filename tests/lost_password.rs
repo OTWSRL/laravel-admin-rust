@@ -405,6 +405,10 @@ struct Open {
     suspended: Arc<Mutex<BTreeSet<i64>>>,
     /// Found at sign-in, but their session is over at the next request.
     sessions_end: Arc<Mutex<BTreeSet<i64>>>,
+    /// The address about which whatever is asked never answers.
+    hangs_for: Arc<Mutex<Option<String>>>,
+    /// How often it was asked about that one.
+    hangs: Arc<Mutex<usize>>,
 }
 
 impl UserProvider for Open {
@@ -417,6 +421,10 @@ impl UserProvider for Open {
     }
 
     async fn find_for_login(&self, login: &str) -> laravel::Result<Option<Account>> {
+        if self.hangs_for.lock().unwrap().as_deref() == Some(login) {
+            *self.hangs.lock().unwrap() += 1;
+            std::future::pending::<()>().await;
+        }
         let found = Account::query().filter(Account::email.eq(login)).first().await?;
 
         Ok(found.filter(|account| !self.suspended.lock().unwrap().contains(&account.id)))
@@ -650,12 +658,12 @@ async fn a_link_is_signed_with_the_applications_key() -> laravel::Result<()> {
     let key = |letter: &str| format!("base64:{}", letter.repeat(43) + "=");
     let post = Post::default();
     let first = with_post(bare(), &post).with_env("APP_KEY", key("A")).create();
-    let (secret, hash) = first
+    let (secret, was) = first
         .scope(async || {
             let ada = account("Ada", true).await?;
             let secret = link_for(&first, &post, "ada@example.test").await.secret();
 
-            Ok::<_, laravel::Error>((secret, ada.password))
+            Ok::<_, laravel::Error>((secret, ada))
         })
         .await?;
     for (previous, works) in [(Some(key("A")), true), (None, false)] {
@@ -665,8 +673,14 @@ async fn a_link_is_signed_with_the_applications_key() -> laravel::Result<()> {
         }
         let app = app.create();
         app.scope(async || {
-            let mut ada = account("Ada", true).await?;
-            update!(ada { password: hash.clone() }).await?;
+            // The same account. A server goes on counting ids from one test to the next.
+            account("Ada", true).await?;
+            db::table("accounts")
+                .update(db::values! { id: was.id, password: was.password.as_str() })
+                .await?;
+            db::table("model_has_roles")
+                .update(db::values! { model_id: was.id })
+                .await?;
             let seen = looked_at(&app, &secret).await;
             assert_eq!(seen, if works { json!("ada@example.test") } else { Value::Null });
 
@@ -864,23 +878,40 @@ async fn a_flood_neither_fills_a_mailbox_nor_keeps_the_person_from_a_link() -> l
         account("Ada", true).await?;
         let mut sent_at = Vec::new();
         let mut newest = String::new();
+        let mut last = None;
+        let statements = Statements::listen();
         // Somebody asks every four minutes for two days, each time from another address.
         for number in 0..(2 * 24 * 15_u32) {
             let from = format!("203.0.{}.{}", number / 250, number % 250 + 1);
+            statements.taken();
             app.post(LOST)
                 .with_ip(from.parse::<std::net::IpAddr>().unwrap())
                 .form([("email", "ada@example.test")])
                 .await
                 .assert_redirect_to(LOST);
-            for _ in 0..40 {
-                tokio::task::yield_now().await;
+            // It is looked up beside the answer: once her count was read, and written if it is time.
+            for _ in 0..5_000 {
+                laravel::task::sleep(1.milliseconds()).await;
+                if statements
+                    .taken()
+                    .1
+                    .iter()
+                    .any(|sql| sql.contains("admin_password_links"))
+                {
+                    break;
+                }
             }
-            laravel::task::sleep(4.milliseconds()).await;
-            let letters = post.taken();
-            if let Some(letter) = letters.last() {
+            // A test has one connection, so what the look-up writes next stands in line before these.
+            let mut written: Option<i64> = None;
+            for _ in 0..4 {
+                written = db::table("admin_password_links").value("sent_at").await?;
+            }
+            if written != last {
+                last = written;
                 sent_at.push(number * 4);
-                newest = letter.secret();
+                newest = post.letter().await.secret();
             }
+            assert!(post.taken().is_empty());
             // Whatever they do, the newest link in her mailbox works.
             if number % 24 == 0 {
                 assert_eq!(
@@ -967,6 +998,44 @@ async fn a_visitor_has_twenty_at_once_and_nobody_elses_are_counted_with_them() -
         }
 
         Ok(())
+    })
+    .await
+}
+
+/// Whoever has more asked than can be looked at fills nothing but their own time: the memory it may
+/// take has an end, everybody is told the same meanwhile, and a look-up that never answers is given up.
+#[laravel::test]
+async fn asks_that_pile_up_have_an_end() -> laravel::Result<()> {
+    let post = Post::default();
+    let open = Open::default();
+    let app = that_suspends(&post, &open);
+    app.scope(async || {
+        account("Ada", true).await?;
+        *open.hangs_for.lock().unwrap() = Some("hangs@example.test".to_owned());
+        let began = std::time::Instant::now();
+        for number in 0..1_000 {
+            assert!(said(&ask(&app, "hangs@example.test").await).starts_with("If an account"));
+            // Two are looked at, and the others wait for them.
+            while number == 1 && *open.hangs.lock().unwrap() < 2 {
+                laravel::task::sleep(10.milliseconds()).await;
+            }
+        }
+        for email in ["ada@example.test", "nobody@example.test"] {
+            assert!(said(&ask(&app, email).await).starts_with("Too many people are asking"));
+        }
+        // As if whatever hung answered again: those that wait are looked at, once the two that were
+        // begun have had their time.
+        *open.hangs_for.lock().unwrap() = None;
+        for _ in 0..150 {
+            laravel::task::sleep(100.milliseconds()).await;
+            if said(&ask(&app, "ada@example.test").await).starts_with("If an account") {
+                post.letter().await;
+                assert!(began.elapsed().as_secs() >= 9, "nothing hung");
+                assert_eq!(*open.hangs.lock().unwrap(), 2);
+                return Ok(());
+            }
+        }
+        panic!("nobody can ask any more");
     })
     .await
 }
