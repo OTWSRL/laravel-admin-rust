@@ -295,6 +295,18 @@ test('the items under another are shown beside it, and below it while its sectio
     await expect(users.locator('.wp-submenu a')).toHaveCount(0);
 });
 
+test('a list has its own entry above what a package puts under it', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    // The settings screen under Notes was added alone: "All Notes" is the admin's.
+    const notes = page.locator('#adminmenu > li').filter({ hasText: 'Reminders' });
+    const inside = notes.locator('.wp-submenu a');
+    await notes.hover();
+    await expect(inside).toHaveText(['All Notes', 'Reminders']);
+    await inside.first().click();
+    await expect(page).toHaveURL('/admin/notes');
+    await expect(page.locator('#adminmenu [aria-current="page"]')).toHaveText(['All Notes']);
+});
+
 test('someone who may open only a page under an item is led to it', async ({ page }) => {
     await signIn(page, 'cara@example.test');
 

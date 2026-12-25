@@ -956,9 +956,11 @@ app.admin().menu("Yearly", "reports/yearly").under("reports").capability("see_re
 ```
 
 The items under another show below it while its section is open, and beside the menu while the pointer or the
-keyboard is on it. The top item's own page is listed among them only when an item under it has the same path, which
-is how WordPress has "All Posts" under Posts. Someone who may not open the top item, but may open something under it,
-is shown it leading to the first of those. The application doesn't start when no top item has the path `under` names.
+keyboard is on it. The top item's own page stands first among them without being added: as "All Posts" when the item
+is a resource's list, and by the item's own label otherwise. A package that wants other words or another place for it
+adds an item with the same path under it, and that one is shown instead. Someone who may not open the top item, but
+may open something under it, is shown it leading to the first of those. The application doesn't start when no top item
+has the path `under` names.
 
 The page an item points at is added beside it:
 

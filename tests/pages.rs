@@ -197,7 +197,9 @@ async fn an_item_under_another_is_told_with_the_item_it_is_under(app: Applicatio
         })
     };
     let reports = |path: &str| serde_json::json!({ "label": "Reports", "path": path, "icon": "chart", "order": 50 });
-    assert_eq!(menus[0], [reports("reports"), schedule("reports")]);
+    // And the item itself is the first of them, though nobody added it there.
+    let own = serde_json::json!({ "label": "Reports", "path": "reports", "under": "reports", "order": 50 });
+    assert_eq!(menus[0], [own, reports("reports"), schedule("reports")]);
     assert_eq!(menus[2], [reports("reports")]);
     // The one item someone may open under an item they may not: the menu leads there, once.
     assert_eq!(menus[1], [reports("reports/schedule")]);

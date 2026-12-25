@@ -62,8 +62,11 @@ impl MenuItem {
     /// puts Categories under Posts. The menu shows it while a page of that item or of anything
     /// under it is open, and beside the menu while the pointer or the keyboard is on the item.
     ///
-    /// The top item's own page is not repeated under it by itself. To list it there, as
-    /// WordPress lists "All Posts", add an item with the same path under it.
+    /// The top item's own page then stands first among them, as WordPress lists "All Users"
+    /// above what a plugin puts under Users: as "All Users" for the list of a
+    /// [`resource`](Admin::resource), and by the item's own label for any other page. Nothing
+    /// is to be added for that. An item under it with the same path takes that entry's place,
+    /// with its own words and order: add one to say "Library", say.
     ///
     /// The application doesn't start when no top item has that path.
     pub fn under(&mut self, parent: impl Into<String>) -> &mut Self {
@@ -1159,11 +1162,32 @@ impl Admin {
         problems
     }
 
-    /// The menu, in the order it is shown.
+    /// The menu, in the order it is shown, with the entry each item that others stand under has
+    /// among them: see [`MenuItem::under`].
     #[must_use]
     pub fn menu_items(&self) -> Vec<MenuItem> {
-        let mut items = self.menu.clone();
+        let own = self.menu.iter().filter(|item| item.under.is_none()).filter_map(|top| {
+            let under = || self.menu.iter().filter(|item| item.under.as_ref() == Some(&top.path));
+            // As early as the earliest of them, and in front of it: the sort keeps the order of equals.
+            let order = under().map(|item| item.order).min()?;
+            if under().any(|item| item.path == top.path) {
+                return None;
+            }
+            let label = match self.find(&top.path) {
+                Some(_) => format!("All {}", top.label),
+                None => top.label.clone(),
+            };
+
+            Some(MenuItem {
+                label,
+                under: Some(top.path.clone()),
+                order,
+                ..top.clone()
+            })
+        });
+        let mut items = own.chain(self.menu.iter().cloned()).collect::<Vec<_>>();
         items.sort_by_key(|item| item.order);
+
         items
     }
 }
@@ -1173,7 +1197,7 @@ impl Admin {
 /// As in WordPress, a top item that isn't theirs to open still stands when something under it
 /// is, and leads to the first of those: whoever may manage categories and not posts finds them
 /// where everyone else does. And an item under another that leads where that one does is left
-/// out when it is the only one there.
+/// out when nothing else is there.
 pub(crate) fn menu_seen(items: Vec<(MenuItem, bool)>) -> Vec<MenuItem> {
     // The top items this person may open, and the pages they may open under each top item.
     let mut opens = BTreeSet::new();
@@ -1203,7 +1227,7 @@ pub(crate) fn menu_seen(items: Vec<(MenuItem, bool)>) -> Vec<MenuItem> {
                 return Some(item);
             };
             let to = leads(&parent).filter(|_| seen)?;
-            if *to == item.path && inside[&parent].len() == 1 {
+            if inside[&parent].iter().all(|path| path == to) {
                 return None;
             }
             // Only a top item shows an icon.
@@ -1308,6 +1332,35 @@ mod tests {
     }
 
     #[test]
+    fn an_item_with_others_under_it_stands_first_among_them() {
+        let mut admin = Admin::default();
+        admin.menu("Reports", "reports").capability("read");
+        // Nobody added an item for the reports themselves, and this one asks to come early.
+        admin.menu("Yearly", "reports/yearly").under("reports").order(-5);
+        admin.menu("Monthly", "reports/monthly").under("reports");
+        assert_eq!(
+            seen_by(&admin, &["read", ACCESS_ADMIN]),
+            [
+                "Reports reports < reports",
+                "Yearly reports/yearly < reports",
+                "Reports reports",
+                "Monthly reports/monthly < reports"
+            ]
+        );
+        // Whoever may open nothing under it sees the item as it was, and whoever may not open the
+        // item has no entry for it.
+        assert_eq!(seen_by(&admin, &["read"]), ["Reports reports"]);
+        assert_eq!(
+            seen_by(&admin, &[ACCESS_ADMIN]),
+            [
+                "Yearly reports/yearly < reports/yearly",
+                "Reports reports/yearly",
+                "Monthly reports/monthly < reports/yearly"
+            ]
+        );
+    }
+
+    #[test]
     fn a_top_item_someone_may_not_open_leads_to_the_first_under_it_that_they_may() {
         let admin = with_items_under_another();
         assert_eq!(
@@ -1327,6 +1380,16 @@ mod tests {
         admin.menu("Drafts", "posts").capability("draft");
         assert_eq!(seen_by(&admin, &["write"]), ["Posts posts"]);
         assert_eq!(seen_by(&admin, &["draft"]), ["Drafts posts"]);
+        // An entry of its own for each of the two, and still nothing else under them.
+        let mut admin = Admin::default();
+        admin.menu("Posts", "posts").capability("write");
+        admin.menu("Drafts", "posts").capability("draft");
+        admin.menu("Tags", "tags").under("posts").capability("manage");
+        assert_eq!(seen_by(&admin, &["write", "draft"]), ["Posts posts", "Drafts posts"]);
+        assert_eq!(
+            seen_by(&admin, &["draft", "manage"]),
+            ["Drafts posts < posts", "Drafts posts", "Tags tags < posts"]
+        );
     }
 
     #[test]

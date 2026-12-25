@@ -12,7 +12,7 @@ use laravel::model::{self, create, model, update};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::capability::{ADMINISTRATOR, EDITOR, SUBSCRIBER};
-use otwdesign_admin::{AdminUser, NewUser, UserChanges};
+use otwdesign_admin::{AdminUser, NewUser, RegistersAdmin, UserChanges};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
 
@@ -89,6 +89,34 @@ async fn the_users_screen_lists_the_applications_users(app: Application) -> lara
     assert_eq!((&item["label"], &item["icon"]), (&"Users".into(), &"users".into()));
 
     Ok(())
+}
+
+/// WordPress's Users menu has "All Users" above whatever a plugin puts there. So has this one,
+/// with not a line for it in the package that adds something, and only once one does.
+#[laravel::test]
+async fn all_users_stands_above_what_a_package_puts_under_users() -> laravel::Result<()> {
+    let app = bare()
+        .with_services(|app| {
+            app.admin().menu("Codes", "codes").under("users");
+        })
+        .create();
+    app.scope(async || {
+        people().await?;
+        let session = sign_in(&app, "ada@example.test").await;
+        let page = visit(&app, &session, "/admin/users").await;
+        let menu = page["props"]["admin"]["menu"].as_array().unwrap();
+        let under = menu
+            .iter()
+            .filter(|item| item["under"] == "users")
+            .map(|item| (item["label"].as_str().unwrap(), item["path"].as_str().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(under, [("All Users", "users"), ("Codes", "codes")]);
+        // Nothing is under Roles, and it has no entry of its own.
+        assert!(menu.iter().all(|item| item["under"] != "roles"), "{menu:?}");
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test(app = create)]
