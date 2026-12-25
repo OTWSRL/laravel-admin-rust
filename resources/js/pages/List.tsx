@@ -292,7 +292,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                         <button
                             key={action.key}
                             type="button"
-                            className="button-link button-link-delete"
+                            className={action.plain ? 'button-link' : 'button-link button-link-delete'}
                             onClick={() => runOn(row, action)}
                         >
                             {action.label}

@@ -4,17 +4,17 @@ import { build, defineConfig, type Plugin } from 'vite';
 /**
  * Builds the files a page fetches only when it needs them, each as a file of its own, after the admin's script:
  * dist/editor.js, the editor for formatted text; dist/media.js, the grid of a list, the upload screen, the
- * attachment field and the chooser; dist/fields.js, the tree of tick boxes and the box of tags; and dist/panels.js,
- * what packages add: the page that asks for a code, sections and settings screens. No other page pays for any of
- * them. Each is a build of its own and not another entry of the first: they share nothing, and the admin's script
- * stays one file.
+ * attachment field and the chooser; dist/fields.js, the tree of tick boxes and the box of tags; dist/panels.js,
+ * what packages add: the page that asks for a code, sections and settings screens; and dist/password.js, which the
+ * page that sets a new password loads and nothing else does. No other page pays for any of them. Each is a build of
+ * its own and not another entry of the first: they share nothing, and the admin's script stays one file.
  */
 function onDemand(): Plugin {
     return {
         name: 'admin-on-demand',
         apply: 'build',
         async closeBundle() {
-            for (const name of ['editor', 'media', 'fields', 'panels']) {
+            for (const name of ['editor', 'media', 'fields', 'panels', 'password']) {
                 await build({
                     configFile: false,
                     base: '/vendor/admin/',

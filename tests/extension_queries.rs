@@ -12,6 +12,7 @@ use laravel::db;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::{
     About, Act, Answer, Card, Field, Group, Invalid, Person, RegistersAdmin, Section, SettingsScreen, Values,
 };
@@ -159,8 +160,22 @@ async fn what_packages_add_costs_the_other_pages_no_statement() -> laravel::Resu
     Ok(())
 }
 
+/// What a sign-in ran, and what it has run beside its answer: the one look at whether the password
+/// came by mail, which nobody waits for.
+async fn beside(queries: &Queries) -> (Vec<String>, usize) {
+    // Beside the answer is a moment later.
+    laravel::task::sleep(150.milliseconds()).await;
+    let (looks, own): (Vec<String>, Vec<String>) = queries
+        .take()
+        .into_iter()
+        .partition(|sql| sql.contains("admin_password_links"));
+
+    (own, looks.len())
+}
+
 /// A sign-in with a step costs what the step itself asks, one read of the account at the code
-/// page, and its place in the count of tries.
+/// page, and its place in the count of tries. Beside the answer of one that is through runs one
+/// statement more.
 #[laravel::test]
 async fn a_sign_in_with_a_step_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
     let step = Step::default();
@@ -172,12 +187,14 @@ async fn a_sign_in_with_a_step_runs_a_fixed_number_of_statements() -> laravel::R
         // Nobody asks Ada for a code: what a sign-in ran before there was a step.
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
-        let without = queries.take();
+        let (without, looks) = beside(&queries).await;
+        assert_eq!(looks, 1);
 
         step.clone().asks(&ada);
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await.assert_redirect_to(CODE);
-        let held = queries.take();
+        let (held, looks) = beside(&queries).await;
+        assert_eq!(looks, 0, "nobody is through yet");
         assert!(
             held.len() <= without.len(),
             "a sign-in that is held ran:\n  {}",
@@ -186,7 +203,8 @@ async fn a_sign_in_with_a_step_runs_a_fixed_number_of_statements() -> laravel::R
         browser.page(CODE).await;
         let page = queries.take();
         browser.type_code(RIGHT).await.assert_redirect_to("/admin");
-        let passed = queries.take();
+        let (passed, looks) = beside(&queries).await;
+        assert_eq!(looks, 1);
         // The account and what it holds, before the page is drawn and before a code is judged.
         assert_eq!(page.len(), 2, "the code page ran:\n  {}", page.join("\n  "));
         assert_eq!(passed.len(), 2, "a right code ran:\n  {}", passed.join("\n  "));

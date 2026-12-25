@@ -55,6 +55,12 @@ pub struct State {
     pub backup: bool,
     /// What it says when nobody can pass now.
     pub closed: Option<String>,
+    /// Whether it asks the admin where the person's password came from, and what it was told each
+    /// time.
+    pub asks_where_from: bool,
+    pub came_by_mail: Vec<bool>,
+    /// While it is so, a question waits for its answer.
+    pub held: bool,
 }
 
 /// A step kept in memory: an app and a mail.
@@ -105,6 +111,14 @@ impl SignInStep for Step {
         ));
         let mood = self.state().ways;
         in_a(mood).await?;
+        while self.state().held {
+            laravel::task::sleep(laravel::time::Span::new().milliseconds(1)).await;
+        }
+        let asks = self.state().asks_where_from;
+        if asks {
+            let so = person.password_came_by_mail().await?;
+            self.state().came_by_mail.push(so);
+        }
         let state = self.state();
         let known = visit
             .browser()

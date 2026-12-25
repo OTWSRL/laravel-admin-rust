@@ -1,13 +1,21 @@
 //! A word of a person's own that is asked for after the password: the example of a step every
 //! sign-in passes ([`SignInStep`]), and of the section where a person sets it up. It is kept in
 //! memory, as its hash. Only who has set a word is asked for one.
+//!
+//! Whoever forgot theirs can have another one mailed, which works once. Not while their password is
+//! one that a mailed link set ([`Person::password_came_by_mail`]): then somebody who reads their
+//! mail has the password already, and this word would be no second thing to know.
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::hash::{self, PasswordHash};
+use laravel::mail::{self, Message};
+use laravel::time::{Timestamp, ToSpan};
+use otwdesign_admin::mail::{Private, reaches_people};
 use otwdesign_admin::{
-    About, Act, Answer, Asks, Button, Card, Checked, Field, Invalid, Person, Section, SignInStep, Visit, Way, Ways,
+    About, Act, Answer, Asks, Button, Card, Checked, Field, Invalid, Person, Section, Sending, SignInStep, Visit, Way,
+    Ways,
 };
 
 /// Each person's word, by their id.
@@ -17,7 +25,16 @@ fn words() -> MutexGuard<'static, BTreeMap<String, PasswordHash>> {
     WORDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The word that was mailed to a person, by their id, and until when it works.
+static MAILED: LazyLock<Mutex<BTreeMap<String, (PasswordHash, Timestamp)>>> = LazyLock::new(Mutex::default);
+
+fn mailed() -> MutexGuard<'static, BTreeMap<String, (PasswordHash, Timestamp)>> {
+    MAILED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 const LEAST: usize = 6;
+/// How long a mailed word works, in minutes. A minute after one was sent there may be another.
+const WORKS: i64 = 10;
 
 pub struct Watchword;
 
@@ -27,20 +44,75 @@ impl SignInStep for Watchword {
     }
 
     async fn ways(&self, person: &Person, _: &Visit) -> laravel::Result<Ways> {
-        Ok(if words().contains_key(person.id()) {
-            Ways::of([Way::new("word", "Your watchword", "Type your watchword.")])
-        } else {
-            Ways::none()
-        })
+        if !words().contains_key(person.id()) {
+            return Ok(Ways::none());
+        }
+        let own = Way::new("word", "Your watchword", "Type your watchword.");
+        if !reaches_people().await.is_people() {
+            return Ok(Ways::of([own]));
+        }
+        // Asked only where it matters: it is a statement.
+        if person.password_came_by_mail().await? {
+            return Ok(Ways::of([own]).say(
+                "You set your password by a link in an email, so no word can be mailed to you before you have signed in \
+                 with your own. If you forgot it too, ask somebody who manages users to set a new password for you.",
+            ));
+        }
+
+        Ok(Ways::of([
+            own,
+            Way::new("mail", "A word by email", "Type the word we just mailed you.").sends(),
+        ]))
     }
 
-    async fn check(&self, person: &Person, _way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
-        let word = words().get(person.id()).cloned();
-
-        Ok(match word {
-            Some(word) => hash::check(code, word).await,
-            None => false,
+    async fn send(&self, person: &Person, _way: &str, _: &Visit) -> laravel::Result<Sending> {
+        let now = laravel::now().timestamp();
+        let last = mailed().get(person.id()).map(|(_, end)| *end);
+        if last.is_some_and(|end| end - now > laravel::time::SignedDuration::from_mins(WORKS - 1)) {
+            return Ok(Sending::Refused(
+                "Wait a minute before you ask for another word.".to_owned(),
+            ));
         }
+        let word = laravel::str::random(10);
+        let hash = hash::make(word.clone()).await?;
+        mailed().insert(person.id().to_owned(), (hash, now + WORKS.minutes()));
+        let message = Message::new()
+            .subject("A word to sign in with")
+            .text(format!(
+                "Type this word to sign in: {word}\n\nIt works once, for {WORKS} minutes."
+            ))
+            .with(Private);
+        mail::to(person.email()).queue(message).await?;
+
+        Ok(Sending::Sent)
+    }
+
+    async fn check(&self, person: &Person, way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
+        if way != "mail" {
+            let word = words().get(person.id()).cloned();
+
+            return Ok(match word {
+                Some(word) => hash::check(code, word).await,
+                None => false,
+            }
+            .into());
+        }
+        let Some((word, end)) = mailed().get(person.id()).cloned() else {
+            return Ok(Checked::Wrong);
+        };
+        let right = laravel::now().timestamp() < end && hash::check(code, word.clone()).await;
+
+        // It works once: of two that bring it at one moment, the one that takes it away.
+        Ok((right && {
+            let mut mailed = mailed();
+            let there = mailed
+                .get(person.id())
+                .is_some_and(|(kept, _)| kept.as_str() == word.as_str());
+            if there {
+                mailed.remove(person.id());
+            }
+            there
+        })
         .into())
     }
 }

@@ -14,6 +14,7 @@
 mod access;
 mod behind;
 mod brand;
+pub mod by_mail;
 pub mod capability;
 mod card;
 pub mod code;
@@ -26,10 +27,13 @@ pub mod http;
 mod install;
 mod library;
 mod list;
+mod lost_password;
 pub mod mail;
+mod new_password;
 mod packages;
 pub mod profile;
 mod registry;
+mod reset_link;
 mod resource;
 mod roles;
 mod section;
@@ -54,7 +58,7 @@ pub use behind::{change_within, transaction_within};
 pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
-pub use config::AdminConfig;
+pub use config::{AdminConfig, LostPassword};
 pub use form::takes_files;
 pub use html::{ends_inside_a_tag, filter_html};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
@@ -75,6 +79,8 @@ pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChange
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
 #[doc(hidden)]
 pub use laravel as __laravel;
+
+laravel::db::migrations!(fn migrations = "database/migrations");
 
 /// The admin's service provider, for an application whose users are `U`.
 pub struct AdminServiceProvider<U> {
@@ -165,6 +171,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         admin.resource(roles::Roles::<U>::new()).icon("groups").order(71);
         admin.resource(packages::Screen).icon("plugins").order(65);
         app.discover(env!("CARGO_CRATE_NAME"));
+        app.migrations().add(migrations());
+        app.events()
+            .listen_at_dispatch(by_mail::goes_with::<U>)
+            .listen(by_mail::was_reset::<U>);
         // The one command that has to know the application's user type.
         app.commands().add::<first_admin::FirstAdmin<U>>();
         app.views().namespace("admin", laravel::embed!("resources/views"));
@@ -199,6 +209,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         let largest = app.admin().largest_upload();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
+        let lost_password = settings.lost_password() == LostPassword::Own;
         app.routing().routes(move |route| {
             // No form of the admin's own has a file in it, and `form::NoFormsWithFiles`, in the
             // stack, refuses a form with files from its headers at every address that was not
@@ -227,6 +238,24 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .post("/login", http::login::<U>)
                             .middleware(http::SMALL_FORM)
                             .middleware(http::OnItsOwnPage("login"));
+                    }
+                    // For someone who lost their password: for a guest, and for whoever is signed in
+                    // here, as themselves or as somebody else.
+                    if lost_password {
+                        route.get("/login/lost-password", lost_password::show);
+                        route
+                            .post("/login/lost-password", lost_password::ask::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage(lost_password::PAGE));
+                        route.get("/login/new-password", new_password::show);
+                        route
+                            .post("/login/new-password", new_password::set::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage(new_password::PAGE));
+                        route
+                            .post("/login/new-password/link", new_password::look_at::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage(new_password::PAGE));
                     }
                     // Where the step after the password asks for its code: also for an
                     // application with a sign-in page of its own, whose sessions the admin's
@@ -333,6 +362,14 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             return Err(laravel::Error::msg(format!(
                 "ADMIN_LOGIN is `{}`, but it must be a plain path on this site such as `/login`",
                 settings.login.as_deref().unwrap_or_default()
+            )));
+        }
+        if !settings.has_plain_lost_password() {
+            return Err(laravel::Error::msg(format!(
+                "ADMIN_LOST_PASSWORD is `{}`, but it must be `true` for the admin's own pages, `false` for none, or \
+                 the application's own page: a plain path on this site that isn't the admin's, such as \
+                 `/forgot-password`, or an address that starts with `https://`",
+                settings.lost_password.as_deref().unwrap_or_default()
             )));
         }
         if !settings.has_pictures_here() {
@@ -520,6 +557,21 @@ fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, leaves:
     }
 }
 
+/// Whether `url` is the address of a site that people reach from other machines.
+fn leads_here(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+
+    matches!(url.scheme(), "http" | "https")
+        && match url.host() {
+            Some(url::Host::Domain(name)) => name != "localhost" && !name.ends_with(".localhost"),
+            Some(url::Host::Ipv4(address)) => !address.is_loopback() && !address.is_unspecified(),
+            Some(url::Host::Ipv6(address)) => !address.is_loopback() && !address.is_unspecified(),
+            None => false,
+        }
+}
+
 /// What a process that serves says once, when the first request to the admin arrives: what an
 /// operator should know about the setup the admin runs on, and can still be served on.
 fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<http::Said> {
@@ -568,6 +620,16 @@ fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<
              has no sign-in page of its own."
         )),
     });
+    // The links the admin mails to people who lost their password lead to the application's own
+    // address, and never to the one a request claims.
+    if settings.lost_password() == LostPassword::Own && config.app.env.is_production() && !leads_here(&config.app.url) {
+        lines.push(Warn(format!(
+            "The links that the admin mails to people who lost their password lead to the address APP_URL names, \
+             and that is `{}`, where nobody but this machine finds this site. Set APP_URL to the site's own \
+             address, such as `https://example.com`.",
+            config.app.url
+        )));
+    }
     // The tries at a password are counted in the application's cache store, and so are the
     // lines the admin holds to a few a minute.
     match counts.kept {

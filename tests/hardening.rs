@@ -70,6 +70,18 @@ async fn every_answer_keeps_out_of_caches_frames_and_other_sites(app: Applicatio
     let sam = enter(&app, "Sam").await;
 
     assert_kept_to_itself(&app.get("/admin/login").await, "the sign-in page");
+    for alone in ["/admin/login/lost-password", "/admin/login/new-password"] {
+        assert_kept_to_itself(&app.get(alone).await, alone);
+    }
+    for (asked, field) in [
+        ("/admin/login/lost-password", "email"),
+        ("/admin/login/new-password/link", "link"),
+        ("/admin/login/new-password", "link"),
+    ] {
+        let answer = app.post(asked).form([(field, "ada@example.test")]).await;
+        assert!(answer.status().as_u16() < 400, "{asked}");
+        assert_kept_to_itself(&answer, asked);
+    }
     assert_kept_to_itself(&app.get("/admin").await, "a guest's redirect");
     assert_kept_to_itself(&ada, "the answer to a sign-in");
     assert_kept_to_itself(&app.get("/admin/users").with_cookies_from(&ada).await, "a page");

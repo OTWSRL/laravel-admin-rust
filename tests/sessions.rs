@@ -55,6 +55,8 @@ async fn the_admin_answers_nothing_on_sessions_that_signing_out_cannot_end() -> 
         assert!(sign_in.headers().get("set-cookie").is_none(), "no session was started");
         for path in [
             "/admin/login",
+            "/admin/login/lost-password",
+            "/admin/login/new-password",
             "/admin",
             "/admin/users",
             "/admin/profile",

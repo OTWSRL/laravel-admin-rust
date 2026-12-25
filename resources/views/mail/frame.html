@@ -1,0 +1,6 @@
+{#- The frame of the admin's mails, inside the framework's: the application may put a view of its own in the place of
+    either. The name is the admin's, as its pages show it. -#}
+{% extends "laravel::mail.layout" %}
+{% import "laravel::mail.components" as mail %}
+{% block header %}{{ mail.header(about.site, app_url, logo=mail_logo) }}{% endblock %}
+{% block footer %}{% call mail.footer() %}{{ about.site }}{% endcall %}{% endblock %}

@@ -94,6 +94,10 @@ pub struct BulkAction {
     /// Whether the action is also offered for one record alone: as a link under its row in the
     /// list, and beside the button that saves on its edit screen.
     pub row: bool,
+    /// Whether it is one that takes nothing away, which is drawn in the colour of any other link
+    /// and not in the red of "Delete".
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
 }
 
 impl BulkAction {
@@ -104,6 +108,7 @@ impl BulkAction {
             label: label.into(),
             confirm: None,
             row: false,
+            plain: false,
         }
     }
 
@@ -120,6 +125,14 @@ impl BulkAction {
     #[must_use]
     pub fn confirm(mut self, question: impl Into<String>) -> Self {
         self.confirm = Some(question.into());
+        self
+    }
+
+    /// Draws the action for one record as any other link, for one that takes nothing away: "Send
+    /// password reset" on the Users screen. Without this it is red, as "Delete permanently" is.
+    #[must_use]
+    pub const fn plain(mut self) -> Self {
+        self.plain = true;
         self
     }
 }
@@ -493,6 +506,14 @@ impl Notice {
             kind: NoticeKind::Error,
             message: message.into(),
         }
+    }
+
+    pub(crate) const fn is_error(&self) -> bool {
+        matches!(self.kind, NoticeKind::Error)
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 }
 
