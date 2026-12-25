@@ -11,6 +11,8 @@ import { linkIn, mailsTo, open, shut } from './outbox';
  */
 
 const ANOTHER = ' e2e-only-password-2 ';
+/** The example site's own colour: see e2e/serve.sh. */
+const GREEN = 'rgb(10, 125, 92)';
 
 test.beforeEach(open);
 test.afterEach(shut);
@@ -79,6 +81,9 @@ test('a person who lost their password has a link mailed, sets a new one, and si
     await expect(page).toHaveURL('/admin/login/lost-password');
     await expect(page).toHaveTitle(/^Lost Password · /);
     await expect(page.getByText('You will get an email with a link to set a new password.')).toBeVisible();
+    // It looks as the sign-in page does, and shows nothing but its own words.
+    await expect(page.getByRole('button', { name: 'Get New Password' })).toHaveCSS('background-color', GREEN);
+    await expect(page.locator('body')).toHaveText(/^\s*Type your email address\./);
     await expect(page.getByLabel('Email Address')).toBeFocused();
     await page.getByLabel('Email Address').fill(email);
     await page.keyboard.press('Enter');
@@ -95,6 +100,7 @@ test('a person who lost their password has a link mailed, sets a new one, and si
     await expect(page.getByLabel('New password', { exact: true })).toBeFocused();
     // The address no longer has it, for whoever looks at the screen or copies it.
     await expect(page).toHaveURL('/admin/login/new-password');
+    await expect(page.getByRole('button', { name: 'Save Password' })).toHaveCSS('background-color', GREEN);
 
     await type(page, ANOTHER, `${ANOTHER}x`);
     await expect(page.getByRole('alert')).toHaveText("The two passwords aren't the same. Type the new one twice.");

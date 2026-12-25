@@ -100,7 +100,6 @@ pub(crate) async fn show(request: Request) -> laravel::Result<Response> {
     Ok(view(
         "admin::lost-password",
         data! {
-            look => Html::raw(look(&settings)),
             name => settings.name.clone(),
             logo => settings.logo.clone(),
             sign_in => settings.sign_in(),
@@ -109,6 +108,7 @@ pub(crate) async fn show(request: Request) -> laravel::Result<Response> {
             said => said.as_ref().map(Notice::message),
         },
     )
+    .with_html("look", Html::raw(look(&settings)))
     .into_response())
 }
 

@@ -298,6 +298,18 @@ async fn a_site_gives_the_admin_its_own_logo_icon_colour_and_footer() -> laravel
         .expect("the colour");
     assert!(stylesheet < icon && stylesheet < colour, "{document}");
     assert!(document.contains("--wp-highlight-20:color-mix(in srgb,#0a7d5c 80%,#000)"));
+    // The pages beside the sign-in page are documents of their own, with the same two.
+    for alone in ["/admin/login/lost-password", "/admin/login/new-password"] {
+        let page = app.get(alone).await;
+        page.assert_ok();
+        let page = page.text();
+        for part in [
+            &document[icon..colour],
+            &document[colour..document.find("</style>").expect("its end")],
+        ] {
+            assert!(page.contains(part), "{alone} is without {part}: {page}");
+        }
+    }
     // In the page itself the footer's line is data, never markup.
     assert!(!document.contains("<Gloo>"), "{document}");
 

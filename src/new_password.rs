@@ -38,7 +38,6 @@ pub(crate) async fn show() -> laravel::Result<Response> {
     Ok(view(
         "admin::new-password",
         data! {
-            look => Html::raw(look(&settings)),
             name => settings.name.clone(),
             logo => settings.logo.clone(),
             sign_in => settings.sign_in(),
@@ -47,6 +46,7 @@ pub(crate) async fn show() -> laravel::Result<Response> {
             least => users::MIN_PASSWORD,
         },
     )
+    .with_html("look", Html::raw(look(&settings)))
     .into_response())
 }
 
