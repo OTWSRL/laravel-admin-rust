@@ -53,6 +53,7 @@ const shapes = {
         d: 'M2.5 4h15v14.5h-15ZM4 8.5h12v8.5H4ZM5.5 1.5h2v2.5h-2ZM12.5 1.5h2v2.5h-2ZM6 10.5h3v2.5h-3ZM11 10.5h3v2.5h-3Z',
         holes: true,
     },
+    email: { d: 'M1.5 4h17v12.5h-17ZM3.1 5.6V14.9H16.9V5.6L10 11Z', holes: true },
 } satisfies Record<string, Shape>;
 
 /** One of the admin's built-in menu icons. */
