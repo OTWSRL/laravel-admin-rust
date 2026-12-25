@@ -62,11 +62,12 @@ pub(crate) async fn note<U: AdminUser>(user: &U) -> laravel::Result<()> {
 /// Whether the password of the person with this key came by mail, and they haven't signed in all
 /// the way since. One statement.
 pub(crate) async fn is_so(user: &str) -> laravel::Result<bool> {
-    row(user)
-        .filter(col("by_mail").is_not_null() & col("by_mail_over").eq(false))
-        .use_write_connection()
-        .exists()
-        .await
+    noted(user).use_write_connection().exists().await
+}
+
+/// The person's row, while their password is one that came by mail.
+fn noted(user: &str) -> Builder {
+    row(user).filter(col("by_mail").is_not_null() & col("by_mail_over").eq(false))
 }
 
 /// Ends it for the person with the key `user`, as [`Person::id`](crate::Person::id) gives it: their
@@ -74,14 +75,16 @@ pub(crate) async fn is_so(user: &str) -> laravel::Result<bool> {
 /// somebody who can't pass its step, behind whatever that way asks of who uses it: a manager who
 /// resets it, or a command on the server. Inside a transaction it is part of it.
 ///
+/// `true` when there was something to end: a command can say then that it helped.
+///
 /// # Errors
 ///
 /// Fails with the database.
-pub async fn forget(user: &str) -> laravel::Result<()> {
+pub async fn forget(user: &str) -> laravel::Result<bool> {
     // Which password it was stays noted: the framework's event for it may come a moment later.
-    row(user).update(values! { by_mail_over: true }).await?;
+    let ended = noted(user).update(values! { by_mail_over: true }).await?;
 
-    Ok(())
+    Ok(ended > 0)
 }
 
 /// Notes that `user` signed in all the way: the step asked nothing of them, or what they typed was

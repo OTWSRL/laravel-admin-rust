@@ -1254,9 +1254,9 @@ framework's `Passwords`, until the person passes the step, or until a manager se
 screen. Another password of the person's own doesn't end it, since a page of the application's own may take one without a
 code. Where a person has no other way left, the step says who can help: `Ways::closed("Ask somebody who manages users to
 set a new password for you.")`. A package's own way to help such a person ends it with
-`otwdesign_admin::by_mail::forget(person.id())`, behind whatever that way asks of who uses it. It is noted while the
-application has a step, so a password from before the step was added counts as any other. The example site's watchword
-(`site/src/watchword.rs`) uses all of it.
+`otwdesign_admin::by_mail::forget(person.id())`, behind whatever that way asks of who uses it, and is told whether there
+was anything to end. It is noted while the application has a step, so a password from before the step was added counts as
+any other. The example site's watchword (`site/src/watchword.rs`) uses all of it but `forget`.
 
 **When somebody's address changes**, the framework's own `Updated<User>` event tells a package that listens, whoever
 changed it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches

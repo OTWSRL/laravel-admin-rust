@@ -1,6 +1,6 @@
 // Starts each engine the browser tests run in, and stops with how to install one that doesn't start.
 //
-// Six files of the browser tests are about what each engine does: places.spec.ts with an answer that comes while
+// Seven files of the browser tests are about what each engine does: places.spec.ts with an answer that comes while
 // it is sending a file, where one protection of the page's script is held by WebKit alone, pictures.spec.ts with a
 // page that is answered with a load of itself as a document, adding.spec.ts with the focus of someone who
 // clicks a button, which WebKit alone doesn't give to the button, library.spec.ts with a file dropped on the library a

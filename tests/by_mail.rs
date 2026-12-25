@@ -195,7 +195,10 @@ async fn a_package_ends_it_and_so_does_nothing_it_was_not_asked() -> laravel::Re
         step.clone().asks(&ada);
         reset(&app, &post).await;
         assert_eq!(told(&app, &step, ANOTHER).await, [true]);
-        by_mail::forget(&ada.id.to_string()).await?;
+        // It says whether there was anything to end.
+        assert!(by_mail::forget(&ada.id.to_string()).await?);
+        assert!(!by_mail::forget(&ada.id.to_string()).await?);
+        assert!(!by_mail::forget("0").await?);
         assert_eq!(told(&app, &step, ANOTHER).await, [false]);
 
         // A step that doesn't ask: signing in ends it all the same.
