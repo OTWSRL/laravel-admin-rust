@@ -12,6 +12,7 @@ use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
 use otwdesign_admin::mail::{MailCheck, Private, Reach, check_of, mailer_reaches_people, reaches_people};
 use serde::{Deserialize, Serialize};
+use spatie_permission::HasRoles;
 
 /// A mailer that keeps what it is given, and says of itself what the test has it say.
 #[derive(Clone, Default)]
@@ -113,7 +114,8 @@ async fn a_new_applications_mail_goes_into_the_log_and_reaches_nobody() {
     assert_eq!(app.scope(async || reaches_people().await).await, Reach::Nobody);
     assert_eq!(
         app.scope(async || mailer_reaches_people("no-such-mailer").await).await,
-        Reach::Nobody
+        Reach::CantTell,
+        "somebody set something up, and it doesn't work"
     );
 }
 
@@ -161,6 +163,8 @@ async fn a_failover_reaches_people_when_each_of_its_mailers_does() {
                 ("both", vec!["pigeon", "horse"]),
                 ("ends-in-the-log", vec!["pigeon", "log"]),
                 ("one-shut", vec!["shut", "pigeon"]),
+                ("shut-and-unknown", vec!["shut", "broken"]),
+                ("shut-and-the-log", vec!["shut", "log"]),
                 ("one-unknown", vec!["pigeon", "broken"]),
                 ("inside", vec!["horse", "both"]),
             ] {
@@ -171,8 +175,10 @@ async fn a_failover_reaches_people_when_each_of_its_mailers_does() {
     app.scope(async || {
         for (mailer, reach) in [
             ("both", Reach::People),
-            ("ends-in-the-log", Reach::Nobody),
-            ("one-shut", Reach::Nobody),
+            ("ends-in-the-log", Reach::CantTell),
+            ("one-shut", Reach::CantTell),
+            ("shut-and-unknown", Reach::CantTell),
+            ("shut-and-the-log", Reach::Nobody),
             ("one-unknown", Reach::CantTell),
             ("inside", Reach::People),
         ] {
@@ -205,7 +211,7 @@ async fn a_mailer_in_front_of_another_answers_for_it() {
         for (mailer, reach) in [
             ("open", Reach::People),
             ("unsure", Reach::CantTell),
-            ("round", Reach::Nobody),
+            ("round", Reach::CantTell),
         ] {
             assert_eq!(mailer_reaches_people(mailer).await, reach, "{mailer}");
         }
@@ -226,6 +232,76 @@ async fn the_name_of_a_driver_is_read_as_the_framework_reads_it() {
         })
         .create();
     assert_eq!(app.scope(async || reaches_people().await).await, Reach::Nobody);
+}
+
+/// An application may put a driver of its own in the place of the framework's.
+#[laravel::test]
+async fn a_driver_in_the_place_of_the_frameworks_says_it_for_itself() {
+    for (driver, says, reach) in [
+        ("log", Says::Yes, Reach::People),
+        ("log", Says::Fails, Reach::CantTell),
+        ("resend", Says::No, Reach::Nobody),
+        ("failover", Says::Yes, Reach::People),
+    ] {
+        let app = bare()
+            .with_config(move |config, _| config.mail.default = driver.into())
+            .with_services(move |app| {
+                app.mail().extend(driver, async |_, _| Ok(Pigeon::default()));
+                app.admin().mail_driver(driver, says);
+            })
+            .create();
+        assert_eq!(app.scope(async || reaches_people().await).await, reach, "{driver}");
+    }
+}
+
+#[laravel::test]
+async fn resend_without_a_key_can_not_tell() {
+    for (key, reach) in [("", Reach::CantTell), (" ", Reach::CantTell), ("re_1", Reach::People)] {
+        let app = bare()
+            .with_config(move |config, _| {
+                config
+                    .mail
+                    .add_mailer("resend", laravel::config::mail::Resend::new(key));
+                config.mail.default = "resend".into();
+            })
+            .create();
+        assert_eq!(app.scope(async || reaches_people().await).await, reach, "{key:?}");
+    }
+}
+
+/// Whoever changed something about the whole site isn't the only one who hears of it.
+#[laravel::test]
+async fn the_managers_are_who_holds_everything_the_administrators_do_in_any_way() -> laravel::Result<()> {
+    let app = create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Bo", "editor").await?;
+        let everything = held_by_role("administrator").await?;
+        let (some, rest): (Vec<&str>, Vec<&str>) = everything
+            .iter()
+            .map(String::as_str)
+            .partition(|one| one.starts_with('e') || one.starts_with('a'));
+        let all: Vec<&str> = everything.iter().map(String::as_str).collect();
+        role_with("keepers", &all).await?;
+        role_with("half", &some).await?;
+        role_with("other-half", &rest).await?;
+        account_as("Cy", "keepers").await?;
+        let dee = account_as("Dee", "half").await?;
+        dee.assign_role("other-half").await?;
+        let eve = account_as("Eve", "half").await?;
+        for one in &rest {
+            eve.give_permission_to(*one).await?;
+        }
+        account_as("Flo", "half").await?;
+
+        let managers = otwdesign_admin::mail::managers::<Account>().await?;
+        let names: Vec<&str> = managers.iter().map(|one| one.name()).collect();
+        assert_eq!(names, ["Ada", "Cy", "Dee", "Eve"]);
+        assert_eq!(managers[0].email(), "ada@example.test");
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test]

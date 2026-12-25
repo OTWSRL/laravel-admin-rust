@@ -191,6 +191,46 @@ pub(crate) async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[Str
     }
 }
 
+/// Those who manage users and roles, the oldest first, `most` at the most: who hold everything the
+/// Administrator role holds, through roles, directly or both. Whom the application keeps out of the Users
+/// screen manages nobody. A fixed number of statements.
+pub(crate) async fn managers<U: AdminUser>(most: u64) -> laravel::Result<Vec<U>> {
+    let known = crate::roles::load().await?;
+    let of = |name: &str| {
+        known
+            .iter()
+            .find(|role| role.name() == name)
+            .map(|role| &role.capabilities)
+    };
+    let Some(needed) = of(ADMINISTRATOR).filter(|needed| needed.contains(EDIT_USERS)) else {
+        return Ok(Vec::new());
+    };
+    let registrar = registrar().await?;
+    let guard = registrar.config().default_guard.clone();
+    let scope = Scope {
+        guard: &guard,
+        team: None,
+    };
+    let holding = registrar
+        .query_permission(&scope, &[EDIT_USERS.into()], false, U::admin_users())
+        .await?
+        .order_by(U::META.key.asc())
+        .limit(most)
+        .use_write_connection();
+
+    Ok(people(holding)
+        .await?
+        .into_iter()
+        .filter(|person| {
+            let through_roles = person.roles.iter().filter_map(|role| of(role)).flatten();
+            let held: BTreeSet<&String> = through_roles.chain(&person.direct).collect();
+
+            needed.iter().all(|capability| held.contains(capability))
+        })
+        .map(|person| person.user)
+        .collect())
+}
+
 /// What is said when a change would leave nobody who can manage users and roles.
 pub(crate) const NOBODY_LEFT: &str =
     "That would leave no administrator who can manage users and roles. Make someone else an administrator first.";

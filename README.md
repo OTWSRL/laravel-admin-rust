@@ -2651,8 +2651,8 @@ rest of the page stands and one line on it says that this part can't be shown. T
 
 ## The application's mail
 
-The admin sends no mail. Whoever sends a sign-in code or a link that sets a password has two questions, though, that no
-package can answer for all the others, and `otwdesign_admin::mail` is one place for both.
+The admin sends no mail. Whoever sends a sign-in code or a link that sets a password has questions, though, that no
+package can answer for all the others, and `otwdesign_admin::mail` is one place for them.
 
 **Does this site's mail reach people?** A new application writes its mail into the log. A code sent there reaches nobody
 it is for, and whoever reads logs.
@@ -2669,15 +2669,21 @@ match mail::reaches_people().await {
 
 `reaches_people` reads it from the application's configuration, and `mailer_reaches_people("name")` does for one mailer:
 
-- the `log` mailer reaches nobody, nor does a name that stands for no mailer;
-- a failover reaches people when every one of its mailers does: one that ends in the log writes there what the others
-  couldn't send;
 - a mailer whose driver a package registered is asked of that package, which registers a `MailCheck` beside it:
-  `app.admin().mail_driver("post", Post)`. Without one it is taken to send, as every other mailer is.
+  `app.admin().mail_driver("post", Post)`. So does an application that puts a driver of its own in the place of one of
+  the framework's: `mail_driver("log", Ours)`. Any other driver without one is taken to send;
+- the `log` mailer reaches nobody;
+- a failover reaches people when every one of its mailers does, and nobody when none does. Of one that ends in the log,
+  which writes there what the others couldn't send, it can't be told, nor of one that goes round in a circle;
+- of a name that stands for no mailer, and of `resend` without a key, it can't be told either: somebody set something
+  up, and it doesn't work.
 
-Three answers, because "it can't be told" is not a no. A package that fails, panics or doesn't say within two seconds is
-`CantTell`, with the reason in the log. No mail is sent to find out, so `People` says nothing of a wrong key or an
-address that doesn't exist.
+Three answers, because "it can't be told" is not a no. `Nobody` is said for certain, of a site whose mail was never set
+up: a package may let somebody in without a code for it, since a new site couldn't begin otherwise. A mailer that was
+switched off, or whose key can't be read, stands still for the moment: its `MailCheck` fails, and that is `CantTell`. So
+is one that panics or doesn't say within two seconds, with the reason in the log. No mail is sent to find out, so
+`People` says nothing of a wrong key, an address that doesn't exist, or a `ses` mailer in an application built without
+the framework's `ses` feature.
 
 **May this mail be kept?** A package that keeps what is sent must not keep a code or a link that opens an account. The
 mark says so on the mail itself, and goes with it through the queue:
@@ -2689,6 +2695,10 @@ mail::to(address).send(Message::new().subject("Your code").text(code).with(otwde
 Whatever keeps mails asks `Private::marks(&email)`, and then keeps neither the content nor the subject. It changes
 nothing about how the mail is sent. The mark is the transport option `mail.private`, so a package that doesn't use the
 admin gives the same mark with a type of its own of that name.
+
+**Who has to hear of it?** Whoever changes something about the whole site is the last to tell the others, when it is
+somebody with one manager's session. `mail::managers::<User>()` gives everybody who manages users, for a mail to each of
+them. Ask for them inside the change: they are then written to by the addresses they had before it.
 
 ## How it is put together
 

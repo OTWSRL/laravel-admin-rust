@@ -2,13 +2,16 @@
 //! else's to read.
 //!
 //! The admin sends no mail. But whoever sends a sign-in code or a link that sets a password has
-//! two questions that no package can answer for all the others, and here is one place for both:
+//! questions that no package can answer for all the others, and here is one place for them:
 //!
 //! - **Does this site's mail reach people?** A new application writes its mail into the log. A
 //!   code sent there reaches nobody it is for, and whoever reads logs. [`reaches_people`] says
 //!   whether that is so, whatever package sends the mail.
 //! - **May this mail be kept?** A package that keeps what is sent, a log of mails say, must not
 //!   keep a code or a link that opens an account. [`Private`] says so on the mail itself.
+//! - **Who has to hear of it?** When something changed that is about the whole site, the one who
+//!   changed it is the last to tell: it may be somebody with their session. [`managers`] are the
+//!   people to write to.
 //!
 //! ```ignore
 //! use otwdesign_admin::mail::{self, Private, Reach};
@@ -29,7 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::registry::Admin;
 use crate::section::standing;
-use crate::sign_in::Pending;
+use crate::sign_in::{Pending, Person};
+use crate::user::AdminUser;
 
 /// How long a package has to say whether its mailer reaches people, in seconds. Somebody waits
 /// for a page or for a code while it is asked.
@@ -50,7 +54,12 @@ tokio::task_local! {
 pub enum Reach {
     /// It is handed to somebody who delivers it.
     People,
-    /// It is not. It is written into the log, or thrown away, or nothing is set up to send it.
+    /// It is not, for certain: it is written into the log, or nothing was ever set up to send it, as on
+    /// a new site.
+    ///
+    /// A package may open a door for this: somebody who could only ever be sent a code, and whom none
+    /// can reach, may have to be let in to set the site's mail up. So it is said of nothing else, and
+    /// not of a mailer that stands still for the moment.
     Nobody,
     /// It couldn't be said: what had to be asked failed, or took too long.
     ///
@@ -69,10 +78,12 @@ impl Reach {
     }
 
     /// Of two mailers that may both be given the same mail, what is true whichever gets it. One
-    /// that reaches nobody would be given the code when the other fails.
+    /// that reaches nobody would be given the code when the other fails, so that isn't "people".
+    /// Nor is it "nobody", which is said of a site that sends no mail at all: the other one may
+    /// send it, or can't tell.
     const fn and(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Nobody, _) | (_, Self::Nobody) => Self::Nobody,
+            (Self::Nobody, Self::Nobody) => Self::Nobody,
             (Self::People, Self::People) => Self::People,
             _ => Self::CantTell,
         }
@@ -134,9 +145,11 @@ impl Private {
 /// ```
 pub trait MailCheck: Send + Sync + 'static {
     /// Whether a mail given to this mailer now would go to the person it is addressed to, as far
-    /// as can be known without sending one. Say no only for what is known: a mailer that is
-    /// switched off, or that has nothing to send with. For what can't be found out, fail: an
-    /// error, like an answer that takes longer than two seconds, is [`Reach::CantTell`].
+    /// as can be known without sending one. Say no only for a mailer that was never set up to
+    /// reach anybody. One that somebody switched off, or whose key can't be read, stands still for
+    /// the moment, and people may be let in without a code for a no: fail for it, and for what
+    /// can't be found out. An error, like an answer that takes longer than two seconds, is
+    /// [`Reach::CantTell`].
     ///
     /// Nothing is held while it is asked. Ask nothing of a service on the network: this is asked
     /// while somebody signs in.
@@ -177,13 +190,15 @@ impl<C: MailCheck> AnyCheck for C {
 ///
 /// It is read from the application's configuration:
 ///
-/// - the `log` mailer, which a new application has, reaches nobody; nor does a name that stands
-///   for no mailer, nor a failover without members or one that goes round in a circle;
-/// - a failover reaches people when every one of its mailers does: one that ends in the log
-///   writes there what the others couldn't send;
-/// - a mailer whose driver a package registered is asked of that package's [`MailCheck`]. A driver
-///   without one is taken to send;
-/// - any other mailer reaches people.
+/// - a mailer whose driver has a [`MailCheck`] is asked of that. So an application that put a driver of
+///   its own in the place of one of the framework's, `log` say, registers one for that name;
+/// - the `log` mailer, which a new application has, reaches nobody;
+/// - a failover reaches people when every one of its mailers does, and nobody when none does. One
+///   that ends in the log writes there what the others couldn't send: that is [`Reach::CantTell`],
+///   and so is one that goes round in a circle;
+/// - for a name that stands for no mailer and for `resend` without a key it can't be told either:
+///   somebody set something up, and it doesn't work;
+/// - any other mailer reaches people, and so does a driver without a check.
 ///
 /// No mail is sent to find out, so it says nothing of a wrong key or an address that doesn't
 /// exist. It never fails: what can't be found out is [`Reach::CantTell`], with the reason in the
@@ -205,7 +220,7 @@ fn reach_of(mailer: String) -> Pin<Box<dyn Future<Output = Reach> + Send>> {
     Box::pin(async move {
         let in_front = IN_FRONT.try_with(|depth| *depth).unwrap_or(0);
         if in_front >= DEEPEST {
-            return Reach::Nobody;
+            return Reach::CantTell;
         }
 
         IN_FRONT.scope(in_front + 1, asked(mailer)).await
@@ -213,11 +228,28 @@ fn reach_of(mailer: String) -> Pin<Box<dyn Future<Output = Reach> + Send>> {
 }
 
 async fn asked(mailer: String) -> Reach {
-    match laravel::config().mail.mailers.get(&mailer) {
-        None | Some(MailerConfig::Log) => Reach::Nobody,
-        Some(MailerConfig::Failover(failover)) => {
+    let config = laravel::config();
+    let Some(definition) = config.mail.mailers.get(&mailer) else {
+        tracing::warn!(mailer, "Admin: the site's mail settings name a mailer that isn't there");
+        return Reach::CantTell;
+    };
+    let check = match laravel::resolve::<Admin>().await {
+        Ok(admin) => admin.mail_check(definition.driver()),
+        Err(error) => {
+            tracing::error!(mailer, %error, "Admin: it can't be told whether the site's mail reaches people");
+            return Reach::CantTell;
+        }
+    };
+    if let Some(check) = check {
+        return said_of(&mailer, definition.driver(), &*check).await;
+    }
+
+    match definition {
+        MailerConfig::Log => Reach::Nobody,
+        MailerConfig::Resend(settings) if settings.key.trim().is_empty() => Reach::CantTell,
+        MailerConfig::Failover(failover) => {
             let Some((first, others)) = failover.mailers.split_first() else {
-                return Reach::Nobody;
+                return Reach::CantTell;
             };
             let mut reach = reach_of(first.clone()).await;
             for other in others {
@@ -225,23 +257,12 @@ async fn asked(mailer: String) -> Reach {
             }
             reach
         }
-        Some(MailerConfig::Custom(custom)) => said_of(&mailer, &custom.driver).await,
-        Some(_) => Reach::People,
+        _ => Reach::People,
     }
 }
 
-/// What the package that registered `driver` says of it.
-async fn said_of(mailer: &str, driver: &str) -> Reach {
-    let check = match laravel::resolve::<Admin>().await {
-        Ok(admin) => admin.mail_check(driver),
-        Err(error) => {
-            tracing::error!(mailer, %error, "Admin: it can't be told whether the site's mail reaches people");
-            return Reach::CantTell;
-        }
-    };
-    let Some(check) = check else {
-        return Reach::People;
-    };
+/// What the package that registered `check` for `driver` says of it.
+async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Reach {
     match laravel::task::timeout(CHECK_TAKES.seconds(), standing(|| check.reaches_people())).await {
         Ok(Ok(true)) => Reach::People,
         Ok(Ok(false)) => Reach::Nobody,
@@ -266,6 +287,34 @@ async fn said_of(mailer: &str, driver: &str) -> Reach {
     }
 }
 
+/// How many managers are written to. A site has a few.
+const MOST_MANAGERS: u64 = 200;
+
+/// The people who manage users now, by any role or grant, two hundred of them at most: for a mail that
+/// all of them should get, since something changed that is about the whole site. Where its mail goes,
+/// say: whoever turned that to themselves, with one manager's session, is seen by the others.
+///
+/// ```ignore
+/// // Inside the change, so that they are written to by the addresses they had before it.
+/// let people = otwdesign_admin::mail::managers::<User>().await?;
+/// laravel::db::after_commit(async move || tell(people).await).await?;
+/// ```
+///
+/// It is five or six statements, and reads from the database that is written to.
+///
+/// # Errors
+///
+/// Fails with the database.
+pub async fn managers<U: AdminUser>() -> laravel::Result<Vec<Person>> {
+    let users = crate::users::managers::<U>(MOST_MANAGERS).await?;
+    let mut people = Vec::with_capacity(users.len());
+    for user in &users {
+        people.push(Person::of(user).await?);
+    }
+
+    Ok(people)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,9 +325,11 @@ mod tests {
 
         for (first, second, both) in [
             (People, People, People),
-            (People, Nobody, Nobody),
-            (Nobody, CantTell, Nobody),
-            (CantTell, Nobody, Nobody),
+            (Nobody, Nobody, Nobody),
+            (People, Nobody, CantTell),
+            (Nobody, People, CantTell),
+            (Nobody, CantTell, CantTell),
+            (CantTell, Nobody, CantTell),
             (People, CantTell, CantTell),
             (CantTell, CantTell, CantTell),
         ] {

@@ -781,8 +781,9 @@ impl Admin {
         self.routes.clone()
     }
 
-    /// Says of the mail driver `driver`, which the package registered with the framework
-    /// (`app.mail().extend(driver, ..)`), whether mail given to it reaches people: what
+    /// Says of the mail driver `driver`, which the package or the application registered with the
+    /// framework (`app.mail().extend(driver, ..)`), in the place of one of its own too, whether mail
+    /// given to it reaches people: what
     /// [`mail::reaches_people`](crate::mail::reaches_people) then answers for an application that
     /// sends its mail through it.
     pub fn mail_driver(&mut self, driver: impl Into<String>, check: impl MailCheck) -> &mut Self {
