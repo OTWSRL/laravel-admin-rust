@@ -1131,6 +1131,26 @@ fn with_cards() -> (Application, Cards) {
 
 const CARD: &str = "/admin/cards/c1/edit";
 
+/// Whoever has a form's fingerprint could try passwords against a mark they can make themselves.
+#[laravel::test]
+async fn the_mark_of_a_password_is_made_with_the_applications_key() -> laravel::Result<()> {
+    let mut marks = Vec::new();
+    for letter in ["A", "E", "A"] {
+        let key = format!("base64:{}=", letter.repeat(43));
+        let app = bare().with_env("APP_KEY", key).create();
+        let mark = app.scope(async || {
+            let found = Values::from([("pin".to_owned(), "4821".to_owned())]);
+
+            shown(&[Field::password("pin", "PIN")], &found).remove("pin")
+        });
+        marks.push(mark.await.expect("a mark"));
+    }
+    assert_ne!(marks[0], marks[1]);
+    assert_eq!(marks[0], marks[2]);
+
+    Ok(())
+}
+
 /// What a form says it showed goes to the browser, where whoever has it can try values against
 /// it for as long as they like. So it is made of what the page holds anyway: not of a field this person isn't
 /// given, and of a password only as a mark that nobody can make without the application's key, and that is

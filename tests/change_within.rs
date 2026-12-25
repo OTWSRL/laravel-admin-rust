@@ -184,20 +184,6 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
                 .await?,
                 1
             );
-            // And inside another transaction it would wait for what that one holds.
-            let inside = db::transaction(async |_| change_within(5, async { Ok(()) }).await).await;
-            assert!(inside.unwrap_err().to_string().contains("inside another transaction"));
-            let inside = db::transaction(async |_| transaction_within(5, async |_| Ok(())).await).await;
-            assert!(inside.unwrap_err().to_string().contains("inside another transaction"));
-
-            let inside = beside.transaction(async |_| made_within_on(&beside, 5, async |_| Ok(())).await.map(drop));
-            assert!(
-                inside
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("inside another transaction")
-            );
             // What it made is there however the change round it ends.
             let other = beside.clone();
             let made = change_within(5, async move {
@@ -215,6 +201,37 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
                 .query(AssertSqlSafe(format!("drop table {TABLE}")))
                 .unprepared()
                 .await?;
+
+            Ok(())
+        })
+        .await
+}
+
+/// Inside another transaction it would wait for what that one holds, and its limit would end that one's connection.
+#[laravel::test]
+async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Result<()> {
+    bare()
+        .create()
+        .scope(async || {
+            let connection = db::default_connection()?;
+            let refused = |which: &str, answer: laravel::Result<()>| {
+                let said = answer.unwrap_err().to_string();
+                assert!(said.contains("inside another transaction"), "{which}: {said}");
+            };
+            refused(
+                "of a task of its own",
+                db::transaction(async |_| change_within(5, async { Ok(()) }).await).await,
+            );
+            refused(
+                "in this task",
+                db::transaction(async |_| transaction_within(5, async |_| Ok(())).await).await,
+            );
+            refused(
+                "on a connection",
+                connection
+                    .transaction(async |_| made_within_on(&connection, 5, async |_| Ok(())).await.map(drop))
+                    .await,
+            );
 
             Ok(())
         })
