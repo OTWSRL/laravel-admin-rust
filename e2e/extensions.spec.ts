@@ -121,6 +121,81 @@ test('a sign-in can be left at the code page and begun again', async ({ page }) 
     await expect(section.getByRole('status')).toHaveText('The watchword was removed.');
 });
 
+/** One dark square. */
+const PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==',
+    'base64',
+);
+
+test('the library opens for a form once the code is right, and its pictures come from where they are kept', async ({
+    page,
+    browserName,
+}) => {
+    const heard = problems(page);
+    // An administrator of this test's own, since nobody else signs in with a watchword.
+    const run = `${browserName}-${Date.now().toString(36)}`;
+    const email = `ivy-${run}@example.test`;
+    await signIn(page, 'admin@example.test');
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/users/new');
+    await page.getByLabel('Name').fill(`Ivy ${run}`);
+    await page.getByLabel('Email').fill(email);
+    await page.locator('#field-password').fill(PASSWORD);
+    await page.locator('#field-role').selectOption('administrator');
+    await page.getByRole('button', { name: 'Add User' }).click();
+    await expect(page.getByRole('status')).toHaveText('User added.');
+    await signOut(page);
+    await signIn(page, email);
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/profile');
+    const section = page.getByRole('region', { name: 'Watchword' });
+    await section.getByLabel('Watchword', { exact: true }).fill('marmalade');
+    await section.getByRole('button', { name: 'Set watchword' }).click();
+    await expect(section.getByRole('status')).toBeVisible();
+    await signOut(page);
+
+    // The form was asked for first, so the code leads to it.
+    await page.goto('/admin/covers/new');
+    await page.getByLabel('Email Address').fill(email);
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page).toHaveURL('/admin/login/code');
+    const pick = '/admin/files/pick?pictures=1';
+    const asked = () => page.evaluate(async (at) => (await fetch(at, { headers: { Accept: 'application/json' } })).status, pick);
+    expect(await asked()).toBe(401);
+    await page.getByLabel('Code').fill('marmalade');
+    await page.getByRole('button', { name: 'Verify' }).click();
+    await expect(page).toHaveURL('/admin/covers/new');
+    expect(await asked()).toBe(200);
+
+    // The page has the policy of a page with pictures from the other site, not the code page's.
+    const picture = page.getByRole('group', { name: 'Picture', exact: true });
+    await picture.getByRole('button', { name: 'Select' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Picture' });
+    await dialog.getByRole('tab', { name: 'Upload files' }).click();
+    await dialog
+        .locator('input[type=file]')
+        .setInputFiles({ name: `far-ivy-${run}.png`, mimeType: 'image/png', buffer: PNG });
+    await dialog.getByRole('button', { name: 'Select', exact: true }).click();
+    await expect(picture.locator('img')).toHaveAttribute('src', /^http:\/\/localhost:8765\/kept\//);
+    await expect.poll(() => picture.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
+    await page.getByLabel('Name').fill(`Ivy's ${run}`);
+    await page.getByRole('button', { name: 'Add Cover' }).click();
+    await expect(page.getByRole('status')).toBeVisible();
+    expect(heard).toEqual([]);
+
+    // She leaves as she came.
+    await signOut(page);
+    await signIn(page, 'admin@example.test');
+    await expect(page).toHaveURL('/admin');
+    await page.goto(`/admin/users?s=${email}`);
+    page.on('dialog', (asks) => void asks.accept());
+    await page.getByRole('checkbox', { name: `Select Ivy ${run}` }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('status')).toHaveText('1 user deleted.');
+});
+
 test('a section that has nothing to do with signing in', async ({ page }) => {
     await signIn(page, 'admin@example.test');
     await expect(page).toHaveURL('/admin');

@@ -26,6 +26,7 @@ use crate::access::{Access, authorize};
 use crate::confirm;
 use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, local, settings};
+use crate::library::Library;
 use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resource};
 use crate::registry::{Admin, Largest};
 use crate::resource::{
@@ -198,9 +199,6 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
             Some(format!("Choose one of the options for {label}."))
         }
-        // The id of a record of the library: what an id in an address may be, and no more is
-        // known of it here.
-        FieldKind::Attachment if !bounded(value) => Some(format!("Choose a file for {label} from the library.")),
         // A lookup's choices are one page of many, so its value isn't held to them here: whether
         // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
         // is held to what a choice's value can be, a line of plain text.
@@ -587,9 +585,35 @@ fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]) -> Option
     }))
 }
 
-/// A lookup's value that its resource doesn't say is this person's to choose, as the form's
-/// problem with that field. A lookup's choices are one page of many, so the admin can't hold
-/// the value to them: the resource is asked, for each lookup that is read and holds something.
+/// What a person is told of an attachment field's value that names no file they may choose for
+/// it, whatever the reason is.
+fn no_such_file(field: &Field) -> String {
+    let file = if field.pictures { "picture" } else { "file" };
+
+    format!("Choose a {file} for {} from the library.", field.label)
+}
+
+/// Whether `value` names a file this person may choose for the attachment field `field`: the
+/// library is there for them, it has a file behind that id, and it is a picture where the field
+/// takes no other.
+async fn of_the_library(request: &Request, field: &Field, value: &str) -> laravel::Result<bool> {
+    let library = match Access::of(request) {
+        Some(access) => Library::of(&access).await?,
+        None => None,
+    };
+    let file = match library {
+        Some(library) => library.attachment(request, value).await?,
+        None => None,
+    };
+
+    Ok(file.is_some_and(|file| file.picture || !field.pictures))
+}
+
+/// A lookup's value that its resource doesn't say is this person's to choose, and an attachment
+/// field's that the library has no file for, as the form's problem with that field. A lookup's
+/// choices are one page of many and a library's files too, so the admin can't hold the value to
+/// them: the resource or the library is asked, for each such field that is read and holds
+/// something.
 ///
 /// `stored` is the record an edit form was drawn from. A value sent back exactly as the record
 /// holds it is not asked about: nothing would change, and a rule on what may be chosen is for
@@ -604,7 +628,7 @@ async fn not_a_choice(
 ) -> laravel::Result<Option<Invalid>> {
     let mut invalid = Invalid::default();
     for field in fields {
-        if !matches!(field.kind, FieldKind::Lookup(_)) {
+        if !matches!(field.kind, FieldKind::Lookup(_) | FieldKind::Attachment) {
             continue;
         }
         // A disabled field is handed on under no key, whatever was sent: there is nothing to ask.
@@ -614,8 +638,12 @@ async fn not_a_choice(
         if stored.and_then(|stored| stored.get(&field.key)) == Some(value) {
             continue;
         }
-        if !resource.allows_choice(request, id, &field.key, value).await? {
-            // The words a value of the wrong shape gets: the answer doesn't say which it was.
+        // The words a value of the wrong shape gets: the answer doesn't say which it was.
+        if field.kind == FieldKind::Attachment {
+            if !of_the_library(request, field, value).await? {
+                invalid = invalid.and(&field.key, no_such_file(field));
+            }
+        } else if !resource.allows_choice(request, id, &field.key, value).await? {
             invalid = invalid.and(&field.key, format!("Choose one of the options for {}.", field.label));
         }
     }
@@ -685,7 +713,7 @@ fn boxes_for(fields: &[Field]) -> Option<String> {
 
 /// What a form is told of the admin's library, when one of its fields can use it.
 #[derive(Serialize)]
-struct Library {
+struct Chooser {
     /// Where the page fetches the chooser and the attachment field's own drawing from.
     src: String,
     /// The library's address inside the admin, when this person may see its list: where the
@@ -741,7 +769,7 @@ async fn library_shown(
 /// The library as this form may use it: for a form with formatted text or an attachment field,
 /// and for nobody who may not see the library's own list. What a person is offered here is
 /// what the library's own routes would let them do: each of those asks again.
-async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Option<Library>> {
+async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Option<Chooser>> {
     let attaches = fields.iter().any(|field| field.kind == FieldKind::Attachment);
     let writes = fields.iter().any(|field| field.kind == FieldKind::RichText);
     if !attaches && !writes {
@@ -749,7 +777,7 @@ async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Opt
     }
     let admin = laravel::resolve::<Admin>().await?;
     let named = admin.library_slug().and_then(|slug| Some((slug, admin.find(slug)?)));
-    let mut library = Library {
+    let mut library = Chooser {
         src: blocks(),
         pick: None,
         uploads: None,

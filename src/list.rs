@@ -44,6 +44,9 @@ pub struct ListParams {
     /// `list` shows a resource that has a grid as a table: WordPress's own name for the choice.
     #[default]
     mode: String,
+    /// `1` has the chooser list pictures alone, for a field that takes no other file.
+    #[default]
+    pictures: String,
     #[default = 1]
     #[validate(min_value(1))]
     paged: u64,
@@ -489,7 +492,8 @@ struct Picked {
 
 /// `GET {admin}/{resource}/pick`: one page of the rows of a resource that has a grid, as JSON,
 /// for the chooser that the editor and a form's attachment field open. It is the list under
-/// another address: the same capability, the same search and filters, the same rows.
+/// another address: the same capability, the same search and filters, the same rows. For a field
+/// that takes pictures alone, the filter that lists them is chosen and no longer offered.
 pub async fn pick(
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
@@ -500,9 +504,15 @@ pub async fn pick(
     if !resource.grid() {
         laravel::abort!(404);
     }
-    let filters = filters_of(&*resource, &request).await?;
+    let mut filters = filters_of(&*resource, &request).await?;
     let mut query = list_query(&*resource, &[], &filters, &params);
     query.grid = true;
+    if params.pictures == "1"
+        && let Some((filter, value)) = resource.pictures()
+    {
+        filters.retain(|offered| offered.key != filter);
+        query.filters.insert(filter.to_owned(), value.to_owned());
+    }
     let listing = resource.list(&request, &query).await?;
     let pages = listing.total.div_ceil(query.per_page).max(1);
 
@@ -654,6 +664,7 @@ mod tests {
             view: String::new(),
             filter: BTreeMap::new(),
             mode: String::new(),
+            pictures: String::new(),
             paged,
         }
     }

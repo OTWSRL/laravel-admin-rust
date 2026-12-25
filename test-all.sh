@@ -11,8 +11,8 @@
 # and MariaDB. The three servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
 #
-# The browser tests run in Chromium, and e2e/adding.spec.ts, e2e/extensions.spec.ts, e2e/places.spec.ts and
-# e2e/pictures.spec.ts in Firefox and WebKit as well. All three have to be installed: the script says how when one is not, and never
+# The browser tests run in Chromium, and the five files named in playwright.config.ts (adding, extensions,
+# library, places and pictures) in Firefox and WebKit as well. All three have to be installed: the script says how when one is not, and never
 # runs without one.
 set -eu
 # A shell that sets this would send `cd` to another folder of the same name.
@@ -229,7 +229,7 @@ packed_crate
 
 fresh_install
 
-step "Browser tests on SQLite, with adding, places and pictures.spec.ts in Chromium, Firefox and WebKit"
+step "Browser tests on SQLite, with adding, extensions, library, places and pictures.spec.ts in Chromium, Firefox and WebKit"
 # The engines are asked for once: what they do with an upload, a page loaded as a document or the focus
 # does not depend on the database.
 E2E_ENGINES=all npx playwright test

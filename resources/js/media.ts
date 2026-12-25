@@ -400,8 +400,10 @@ export interface UploaderOptions {
     base: string;
     /** Whether this person may open the records they add. */
     edits: boolean;
-    /** Told each record as it is added. */
-    onAdded?(row: Row): void;
+    /** Whether the files are for a place that takes pictures alone: the browser's own dialog then offers those. */
+    pictures?: boolean;
+    /** Told each record as it is added. What it answers is said beside the file, in place of "Uploaded". */
+    onAdded?(row: Row): string | void;
 }
 
 /**
@@ -413,10 +415,12 @@ export interface UploaderOptions {
 export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
     style();
     const max = Number.isFinite(options.uploads.max_bytes) ? options.uploads.max_bytes : 0;
-    const accept = (Array.isArray(options.uploads.accept) ? options.uploads.accept : [])
-        .filter((one) => /^[a-z0-9]{1,10}$/.test(one))
-        .map((one) => `.${one}`)
-        .join(',');
+    const accept = options.pictures
+        ? 'image/*'
+        : (Array.isArray(options.uploads.accept) ? options.uploads.accept : [])
+              .filter((one) => /^[a-z0-9]{1,10}$/.test(one))
+              .map((one) => `.${one}`)
+              .join(',');
     const input = element('input', { type: 'file', multiple: '', hidden: '', ...(accept ? { accept } : {}) });
     const choose = element('button', { type: 'button', class: 'button button-hero' }, 'Select Files');
     const drop = element(
@@ -463,7 +467,8 @@ export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
                         : 'Uploaded',
                 );
                 line.querySelector('.admin-name')?.replaceChildren(title);
-                options.onAdded?.(row);
+                const word = options.onAdded?.(row);
+                if (word) said.textContent = word;
             })
             .catch((problem: unknown) => {
                 bar.remove();
@@ -542,6 +547,8 @@ export interface PickOptions {
     /** The dialog's heading and its button: "Add Media" and "Insert into post", or a field's own. */
     heading?: string;
     button?: string;
+    /** Whether a picture is chosen and no other file. */
+    pictures?: boolean;
     /** Whether the person chooses how a picture is shown: its text, its size and its side. */
     placing?: boolean;
 }
@@ -553,8 +560,9 @@ interface Page {
     pages: number;
 }
 
-async function page(base: string, asked: { s: string; filters: Record<string, string>; paged: number }): Promise<Page> {
+async function page(base: string, pictures: boolean, asked: { s: string; filters: Record<string, string>; paged: number }): Promise<Page> {
     const query = new URLSearchParams();
+    if (pictures) query.set('pictures', '1');
     if (asked.s) query.set('s', asked.s);
     for (const [key, value] of Object.entries(asked.filters)) if (value) query.set(`filter[${key}]`, value);
     if (asked.paged > 1) query.set('paged', String(asked.paged));
@@ -566,7 +574,10 @@ async function page(base: string, asked: { s: string; filters: Record<string, st
     const read = (await answer.json()) as Partial<Page>;
 
     return {
-        rows: Array.isArray(read.rows) ? read.rows.filter((row) => row && typeof row.id === 'string' && row.file) : [],
+        // A library that can't list its pictures alone sends every file.
+        rows: Array.isArray(read.rows)
+            ? read.rows.filter((row) => row && typeof row.id === 'string' && row.file && (!pictures || row.file.picture))
+            : [],
         filters: Array.isArray(read.filters) ? read.filters : [],
         page: Number(read.page) || 1,
         pages: Number(read.pages) || 1,
@@ -582,6 +593,7 @@ export function pick(options: PickOptions): Promise<Picked | null> {
     style();
     const heading = options.heading ?? 'Add Media';
     const placing = options.placing ?? true;
+    const pictures = options.pictures ?? false;
 
     return new Promise((resolve) => {
         const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -615,11 +627,15 @@ export function pick(options: PickOptions): Promise<Picked | null> {
         let reading = 0;
         let drewFilters = false;
         let uploading: Mounted | null = null;
+        let typing = 0;
         // What the person set for the chosen file.
         let placed: { alt: string; align: Picked['align']; size: string } = { alt: '', align: 'none', size: 'full' };
 
         const finish = (picked: Picked | null) => {
             uploading?.destroy();
+            // Nothing is asked for a dialog that is gone: a question between a save and the page it leads to would
+            // take that page's notice.
+            window.clearTimeout(typing);
             document.removeEventListener('keydown', keys, true);
             dialog.remove();
             back.remove();
@@ -735,7 +751,7 @@ export function pick(options: PickOptions): Promise<Picked | null> {
             const mine = ++reading;
             if (fresh) asked = { ...asked, paged: 1 };
             said.textContent = 'Loading…';
-            page(options.pick, asked)
+            page(options.pick, pictures, asked)
                 .then((got) => {
                     if (mine !== reading) return;
                     if (fresh) tiles.replaceChildren();
@@ -766,7 +782,6 @@ export function pick(options: PickOptions): Promise<Picked | null> {
                 });
         };
 
-        let typing = 0;
         search.addEventListener('input', () => {
             window.clearTimeout(typing);
             typing = window.setTimeout(() => {
@@ -803,9 +818,11 @@ export function pick(options: PickOptions): Promise<Picked | null> {
                 uploads: options.uploads,
                 base: options.pick,
                 edits: false,
+                pictures,
                 // A file just added is the one meant: it is shown first in the library, chosen.
                 onAdded: (row) => {
                     if (!row.file) return;
+                    if (pictures && !row.file.picture) return 'Uploaded, but it is not a picture, so it can’t be chosen here.';
                     said.textContent = '';
                     show('library');
                     const button = tile(row, true);
@@ -834,8 +851,10 @@ export interface FieldOptions {
     label: string;
     /** The record's id, or empty. */
     value: string;
-    /** The file the value names, as the form was given it. */
-    shown: Attachment | null;
+    /** The file the value names, as the form was given it. Absent when there is none. */
+    attachment?: Attachment;
+    /** Whether the field takes a picture and no other file. */
+    pictures?: boolean;
     disabled: boolean;
     /** The library, when this person may choose from it. */
     library: { pick?: string; uploads?: Uploads | null } | null;
@@ -846,8 +865,11 @@ export interface FieldOptions {
 export function field(host: HTMLElement, options: FieldOptions): Mounted {
     style();
     const frame = element('div', { class: 'admin-attachment', id: options.id, role: 'group', 'aria-label': options.label });
+    const pickFrom = options.disabled ? undefined : options.library?.pick;
+    let shown = options.attachment;
     let value = options.value;
-    let shown = options.shown;
+    // The file behind the value is gone: the field is empty to whoever may choose another, and so is what is saved.
+    if (pickFrom && value && !shown) options.onChange((value = ''));
 
     const draw = () => {
         const parts: (Node | string)[] = [];
@@ -866,8 +888,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
                 );
             }
         }
-        const pickFrom = options.library?.pick;
-        if (!options.disabled && pickFrom) {
+        if (pickFrom) {
             const choose = element('button', { type: 'button', class: 'button' }, value ? 'Replace' : 'Select');
             choose.addEventListener('click', () => {
                 void pick({
@@ -875,6 +896,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
                     uploads: options.library?.uploads ?? null,
                     heading: options.label,
                     button: 'Select',
+                    pictures: options.pictures,
                     placing: false,
                 }).then((picked) => {
                     if (!picked) return;
@@ -889,7 +911,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
                 const remove = element('button', { type: 'button', class: 'button-link button-link-delete' }, 'Remove');
                 remove.addEventListener('click', () => {
                     value = '';
-                    shown = null;
+                    shown = undefined;
                     options.onChange(value);
                     draw();
                 });

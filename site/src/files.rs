@@ -5,11 +5,12 @@
 
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use crate::notes::place;
 use laravel::http::UploadedFile;
 use laravel::prelude::*;
 use otwdesign_admin::{
-    Action, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, Resource, Row, Uploads,
-    Values,
+    Access, Action, Attachment, BulkAction, Column, Field, Filter, Invalid, Library, ListQuery, Listing, Notice,
+    Resource, Row, Uploads, Values,
 };
 
 /// A kept file: its name and what it holds. One that was deleted holds nothing and has no name.
@@ -83,11 +84,11 @@ fn shown(index: usize, name: &str, bytes: &[u8]) -> Attachment {
         .size("medium", "Medium", format!("{address}?size=medium"), 300, 225)
 }
 
-/// The file a record's id names, as a form's attachment field shows it. `None` for an id that
-/// names no file, or one that was deleted.
-pub fn named(id: &str) -> Option<Attachment> {
+/// The file a record's id names. `None` for an id that names no file, or one that was deleted:
+/// a deleted file leaves its place empty, so its id is never another file's.
+fn named(id: &str) -> Option<Attachment> {
     let files = files();
-    let index = id.parse::<usize>().ok()?;
+    let index = place(id)?;
     let (name, bytes) = files.get(index).filter(|(name, _)| !name.is_empty())?;
 
     Some(shown(index, name, bytes))
@@ -136,6 +137,17 @@ impl Resource for Files {
 
     fn grid(&self) -> bool {
         true
+    }
+
+    /// The file behind an id, for any form that keeps one: what makes this a library that other
+    /// packages' forms can use.
+    async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Attachment>> {
+        Ok(named(id))
+    }
+
+    /// The choice of the filter below that lists pictures alone.
+    fn pictures(&self) -> Option<(&str, &str)> {
+        Some(("kind", "picture"))
     }
 
     fn editable(&self) -> bool {
@@ -311,25 +323,16 @@ pub async fn kept(Params(index): Params<String>) -> laravel::Result<Response> {
         .with_header("x-content-type-options", "nosniff"))
 }
 
-/// Covers: records that each hold a name and one file chosen from the library, kept in memory.
-/// It is here for the browser tests of an attachment field that can be changed.
+/// Covers: records that each hold a name, a file and a picture, both chosen from the library and
+/// kept by their ids, in memory. It knows nothing of [`Files`] but what any package would: it
+/// asks the admin for the library, whichever that is. An editor may make covers and not see
+/// the library, so the browser tests have someone whose form has neither field.
 pub struct Covers;
 
 static COVERS: LazyLock<Mutex<Vec<Values>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn covers() -> std::sync::MutexGuard<'static, Vec<Values>> {
     COVERS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Whether a file is the library's is the resource's to judge: the admin has only checked that
-/// the value could be a record's id.
-fn holds_a_file(values: &Values) -> Result<(), Invalid> {
-    match values.get("file") {
-        Some(file) if !file.is_empty() && named(file).is_none() => {
-            Err(Invalid::field("file", "Choose a file of the library."))
-        }
-        _ => Ok(()),
-    }
 }
 
 impl Resource for Covers {
@@ -346,7 +349,7 @@ impl Resource for Covers {
     }
 
     fn capability(&self, _: Action<'_>) -> &str {
-        "list_accounts"
+        "make_covers"
     }
 
     fn columns(&self) -> Vec<Column> {
@@ -361,27 +364,38 @@ impl Resource for Covers {
         true
     }
 
-    async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
-        // The file the record holds now, for the field to show.
-        let held = id
-            .and_then(|id| id.parse::<usize>().ok())
-            .and_then(|index| covers().get(index)?.get("file").cloned());
-        let mut file = Field::attachment("file", "File");
-        if let Some(shown) = held.as_deref().and_then(named) {
-            file = file.shows(shown);
+    async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let mut fields = vec![Field::text("name", "Name").required()];
+        // The library, for whoever may choose from it: nobody else's form has the two fields.
+        let Some(access) = Access::of(request) else {
+            return Ok(fields);
+        };
+        let Some(library) = Library::of(&access).await? else {
+            return Ok(fields);
+        };
+        let held = id.and_then(place).and_then(|index| covers().get(index).cloned());
+        for mut field in [
+            Field::attachment("file", "File"),
+            Field::attachment("picture", "Picture").pictures(),
+        ] {
+            // The file the record holds now, for the field to show.
+            let id = held.as_ref().and_then(|cover| cover.get(&field.key));
+            if let Some(id) = id.filter(|id| !id.is_empty())
+                && let Some(file) = library.attachment(request, id).await?
+            {
+                field = field.shows(file);
+            }
+            fields.push(field);
         }
 
-        Ok(vec![Field::text("name", "Name").required(), file])
+        Ok(fields)
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
-        Ok(id.parse::<usize>().ok().and_then(|index| covers().get(index).cloned()))
+        Ok(place(id).and_then(|index| covers().get(index).cloned()))
     }
 
     async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        if let Err(invalid) = holds_a_file(values) {
-            return Ok(Err(invalid));
-        }
         let mut covers = covers();
         covers.push(values.clone());
 
@@ -389,14 +403,12 @@ impl Resource for Covers {
     }
 
     async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
-        if let Err(invalid) = holds_a_file(values) {
-            return Ok(Some(Err(invalid)));
-        }
         let mut covers = covers();
-        let Some(cover) = id.parse::<usize>().ok().and_then(|index| covers.get_mut(index)) else {
+        let Some(cover) = place(id).and_then(|index| covers.get_mut(index)) else {
             return Ok(None);
         };
-        *cover = values.clone();
+        // What the person's form had no field for has no value here, and stays as it is.
+        cover.extend(values.clone());
 
         Ok(Some(Ok(())))
     }

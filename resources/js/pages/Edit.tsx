@@ -477,19 +477,7 @@ export function EditForm(props: Props) {
                 field.type === 'richtext' ? (
                     <RichText {...props} src={editor ?? null} filtered={!unfiltered} library={library ?? null} />
                 ) : field.type === 'attachment' && library ? (
-                    <Block
-                        src={library.src}
-                        draw="field"
-                        options={{
-                            id: `field-${field.key}`,
-                            label: field.label,
-                            value: props.value,
-                            shown: field.attachment ?? null,
-                            disabled: field.disabled,
-                            library,
-                            onChange: props.onChange,
-                        }}
-                    />
+                    <Block src={library.src} draw="field" options={{ ...field, ...props, library, id: `field-${field.key}` }} />
                 ) : boxes && (field.type === 'checklist' || field.type === 'tags') ? (
                     // Drawn again with what is wrong with it: what it holds is the form's.
                     <Block

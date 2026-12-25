@@ -55,7 +55,7 @@ use crate::confirm::{self, Typed};
 use crate::form::contained;
 use crate::http::{TOO_MANY, client, settings};
 use crate::registry::Admin;
-use crate::resource::{Field, Invalid, Notice, is_key};
+use crate::resource::{Field, FieldKind, Invalid, Notice, is_key};
 use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
 
@@ -233,11 +233,13 @@ impl Card {
     /// ([`Field::text`], [`email`](Field::email), [`password`](Field::password),
     /// [`textarea`](Field::textarea), [`checkbox`](Field::checkbox), [`select`](Field::select)),
     /// which starts with the field's [`initial`](Field::initial) value. Any button of the card
-    /// brings what is in it: see [`Act::value`].
+    /// brings what is in it: see [`Act::value`]. A card with a field of another kind isn't shown,
+    /// and the log says which field it is: a [file of the library](Field::attachment), say, is
+    /// held to the library on a resource's form and nowhere else.
     #[must_use]
     pub fn field(self, field: Field) -> Self {
         let value = match field.kind {
-            crate::resource::FieldKind::Password => String::new(),
+            FieldKind::Password => String::new(),
             _ => field.initial.clone(),
         };
 
@@ -605,10 +607,43 @@ struct Drawn {
     card: Option<Card>,
 }
 
+/// The field of a card that a section doesn't draw, for the developer whose it is.
+fn undrawn(card: &Card) -> Option<&Field> {
+    card.parts.iter().find_map(|part| match part {
+        Part::Field { field, .. } => (!matches!(
+            field.kind,
+            FieldKind::Text
+                | FieldKind::Email
+                | FieldKind::Password
+                | FieldKind::Textarea
+                | FieldKind::Checkbox
+                | FieldKind::Select(_)
+        ))
+        .then_some(&**field),
+        _ => None,
+    })
+}
+
+/// `card`, or `None` with the reason in the log when a section can't have it.
+fn drawable(section: &dyn AnySection, card: Card) -> Option<Card> {
+    let Some(field) = undrawn(&card) else {
+        return Some(card);
+    };
+    tracing::error!(
+        section = section.id(),
+        "Admin: a section's card has the field `{}`, of a kind a section doesn't draw, and the page is answered \
+         without it",
+        field.key
+    );
+
+    None
+}
+
 /// What `section` shows, or `None` with its reason in the log.
 async fn card_of(section: &dyn AnySection, about: &About) -> Option<Option<Card>> {
     match laravel::task::timeout(SHOW_TAKES.seconds(), section.show(about)).await {
-        Ok(Ok(card)) => return Some(card),
+        Ok(Ok(None)) => return Some(None),
+        Ok(Ok(Some(card))) => return drawable(section, card).map(Some),
         Ok(Err(error)) => {
             tracing::error!(section = section.id(), user = about.person.id(), %error, "Admin: a section failed when it was asked what it shows, and the page is answered without it");
         }
@@ -835,7 +870,7 @@ async fn act<U: AdminUser>(
         crate::code::passed_now(request.session()?, &me);
     }
     let card = match answer.card {
-        Some(card) => Some(card),
+        Some(card) => drawable(&*section, card),
         // As it is now. A section with nothing left to show leaves an empty place.
         None => card_of(&*section, &act.about).await.map(Option::unwrap_or_default),
     };
@@ -883,4 +918,38 @@ async fn password<U: AdminUser>(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value comes back from a card as plain text that nothing judged: so a kind whose value
+    /// the admin holds to something elsewhere is not on one.
+    #[test]
+    fn a_card_has_the_kinds_of_field_it_names_and_no_other() {
+        let undrawn = |field: Field| undrawn(&Card::new().text("Before.").field(field)).is_some();
+
+        for field in [
+            Field::text("a", "A"),
+            Field::email("a", "A"),
+            Field::password("a", "A"),
+            Field::textarea("a", "A"),
+            Field::checkbox("a", "A"),
+            Field::select("a", "A", [("x", "X")]),
+        ] {
+            assert!(!undrawn(field));
+        }
+        for field in [
+            Field::attachment("a", "A").pictures(),
+            Field::attachment("a", "A").disabled(),
+            Field::lookup("a", "A", [("x", "X")]),
+            Field::tags("a", "A", "tags", 5),
+            Field::rich_text("a", "A"),
+            Field::checklist("a", "A", [("x", "X", 0)]),
+            Field::date_time("a", "A"),
+        ] {
+            assert!(undrawn(field));
+        }
+    }
 }
