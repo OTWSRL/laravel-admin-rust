@@ -15,7 +15,10 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
-use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, UNFILTERED_HTML};
+use crate::capability::{
+    ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES, PROMOTE_USERS,
+    UNFILTERED_HTML,
+};
 use crate::code::{AskedNothing, Stand, Waiting, stand};
 use crate::roles::{self, Known};
 use crate::sign_in::{Person, Steps};
@@ -474,6 +477,21 @@ impl Access {
         };
 
         self.holds_all(&administrator.capabilities).await
+    }
+
+    /// Whether the user may be one who manages users and roles: they hold every capability over both. All
+    /// who manage do, and this needs none of the roles, which the menu of every page would read for it
+    /// otherwise. It opens nothing: a page asks [`manages`](Self::manages).
+    pub(crate) async fn seems_to_manage(&self) -> laravel::Result<bool> {
+        self.can_all([
+            LIST_USERS,
+            CREATE_USERS,
+            EDIT_USERS,
+            DELETE_USERS,
+            PROMOTE_USERS,
+            MANAGE_ROLES,
+        ])
+        .await
     }
 
     /// Whether the user holds every one of `capabilities`, and there is at least one to hold: a

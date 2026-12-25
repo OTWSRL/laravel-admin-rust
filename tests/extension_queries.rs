@@ -38,7 +38,7 @@ impl Section for Line {
     }
 }
 
-/// A settings screen with one field, kept nowhere.
+/// A settings screen for managers with one field, kept nowhere.
 struct Knob;
 
 impl SettingsScreen for Knob {
@@ -52,6 +52,11 @@ impl SettingsScreen for Knob {
 
     fn capability(&self) -> &str {
         "turn_the_knob"
+    }
+
+    /// Whether the menu shows it is asked on every page.
+    fn managers_only(&self) -> bool {
+        true
     }
 
     async fn groups(&self, _: &Request) -> laravel::Result<Vec<Group>> {
@@ -207,11 +212,12 @@ async fn a_section_and_a_settings_screen_cost_what_they_read_themselves() -> lar
         let ben = account_as("Ben", "editor").await?;
         let session: TestResponse = enter(&app, "Ada").await;
         let queries = Queries::listen();
-        // The numbers of `tests/queries.rs`, unchanged.
+        // The numbers of `tests/queries.rs`, unchanged. The screen is for managers alone: its door reads the
+        // roles and what they hold, as the Users screen's does.
         for (path, budget) in [
             ("/admin/profile".to_owned(), 2),
             (format!("/admin/users/{}/edit", ben.id), 9),
-            ("/admin/settings/knob".to_owned(), 2),
+            ("/admin/settings/knob".to_owned(), 4),
         ] {
             queries.take();
             inertia(&app, &session, &path).await;
