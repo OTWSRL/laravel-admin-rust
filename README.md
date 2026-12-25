@@ -868,8 +868,9 @@ has eight seconds to be made, whatever it waits for then: a row, or what the app
 is changed or deleted. One that takes longer is given up with a `504`, its connection is ended at the database server
 so that nothing it held is held any longer, and nothing of it is made then or later; the log says so. (A database user
 may end its own connections, on PostgreSQL, MySQL and MariaDB, with no right of its own. To know which one, each such
-change asks the server once: one statement more, on the three servers. Where a proxy in front of the server refuses
-it, the log says that, and the others wait until the statement is through.) What the application does after the change is kept,
+change asks the server once: one statement more, on the three servers. It is ended on a connection opened for that alone,
+since those of the pool may all be waiting for it. Where a proxy in front of the server refuses it, or leads to another
+server, the log says that, and the others wait until the statement is through.) What the application does after the change is kept,
 in `db::after_commit` or a listener that waits for the commit, can't take it back: when that fails, the change is
 made, whoever made it is told so and the error is reported, and when it takes more than five seconds it goes on by
 itself. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
@@ -890,6 +891,9 @@ holds every row its transaction locked. So a change that locks rows others need 
 job, `otwdesign_admin::change_within(5, async move { .. })`, which has five seconds and goes to its end once it has begun.
 A package that has given its changes a task of their own already uses `transaction_within(5, async |tx| { .. })`, which
 ends in the same way and may borrow from that task.
+Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
+application may answer nobody. What the change holds is let go at the server all the same, a second after its limit, and the
+change isn't made.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
