@@ -184,7 +184,7 @@ pub async fn show(Params((slug, id)): Params<(String, String)>, request: Request
     let mut options = shown(&*resource, Some(&id), card);
     options.back = Some(Back {
         href: settings().url(&slug),
-        label: format!("All {}", resource.label()),
+        label: format!("Back to {}", resource.label()),
     });
 
     Ok(inertia::render(

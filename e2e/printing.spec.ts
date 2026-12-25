@@ -123,7 +123,7 @@ test('a card under a form does its work, and a record that is looked at has a pa
     await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
     await expect(page.frameLocator('iframe').getByRole('heading', { name: 'Hello from the desk' })).toBeVisible();
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toHaveText('<h1>Hello from the desk</h1>');
-    await page.getByRole('link', { name: 'All Print Jobs' }).click();
+    await page.getByRole('link', { name: 'Back to Print Jobs' }).click();
 
     page.on('dialog', (dialog) => void dialog.accept());
     await page.getByRole('button', { name: 'Forget every job' }).click();

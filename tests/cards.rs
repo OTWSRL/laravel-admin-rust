@@ -869,7 +869,10 @@ async fn a_record_that_is_not_edited_has_a_page_that_shows_it() -> laravel::Resu
             (&json!("Panel"), &json!("Tool"), &json!("sections"))
         );
         let options = &page["props"]["options"];
-        assert_eq!(options["back"], json!({ "href": "/admin/tools", "label": "All Tools" }));
+        assert_eq!(
+            options["back"],
+            json!({ "href": "/admin/tools", "label": "Back to Tools" })
+        );
         assert_eq!(options["sections"][0]["card"]["parts"][0]["text"], "the tool 7");
         // She sees it, and presses nothing on it.
         let answer = press(&app, &eve, "/admin/tools/7/card", json!({ "action": "oil" })).await;

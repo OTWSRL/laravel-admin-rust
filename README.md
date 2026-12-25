@@ -2611,6 +2611,9 @@ the resource is `managers_only`, and their password. What was sent is the resour
 card had, and the record may be gone. After an answer the card is drawn again as it is now. `Answer::to_list("Gone.")`
 sends the person to the list, which says so: for a button that takes the record away.
 
+What the admin saw of the person was true when the request came, and a request can be long on its way. So make a change
+inside `Access::manage`, and ask `Access::now` once more right before something leaves the site.
+
 `viewable` gives a record a page of its own, at `{admin}/print-jobs/7/card`, that shows its card and has no form: for
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
 `editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.

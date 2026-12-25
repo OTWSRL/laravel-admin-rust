@@ -1807,6 +1807,11 @@ pub trait Resource: Send + Sync + 'static {
     /// [for managers only](Self::managers_only), and that they typed their password where it is
     /// asked for. What is sent is the resource's to judge: the action may be one no card had, and
     /// the record may be gone or not this person's.
+    ///
+    /// It was true of the person when the request came, and a request can be long on its way. So
+    /// right before something is changed or leaves the site, ask again: make the change inside
+    /// [`Access::manage`](crate::Access::manage), or look with [`Access::now`](crate::Access::now)
+    /// and ask that one for the capability.
     fn press(&self, request: &Request, press: &Press) -> impl Future<Output = laravel::Result<Answer>> + Send {
         let _ = (request, press);
         async { Ok(Answer::refused(Invalid::form("There is nothing to do here."))) }

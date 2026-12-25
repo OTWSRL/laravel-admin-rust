@@ -281,9 +281,14 @@ impl Resource for Printers {
                 Ok(Answer::done("Printed."))
             }
             "pin" if printer.contains_key("pin") && reaches_people().await.is_people() => {
+                // A mail can't be taken back: whoever asked for it is looked at once more.
+                let now = access(request)?.now::<Account>().await?;
                 let Some(me) = request.user::<Account>().await? else {
                     laravel::abort!(403);
                 };
+                if !now.manages().await? || !now.can(MANAGE).await? {
+                    laravel::abort!(403);
+                }
                 let text = format!("The PIN of {} is {}.", printer["name"], printer["pin"]);
                 // Nobody but the person it is for may keep it: not a log of the site's mails either.
                 let letter = Message::new().subject("A printer's PIN").text(text).with(Private);
