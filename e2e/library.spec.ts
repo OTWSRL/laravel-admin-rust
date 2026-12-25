@@ -2,7 +2,7 @@
 // example site's Covers, with a field for any file and a field for a picture.
 
 import { deflateSync, crc32 } from 'node:zlib';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 
 /** Names no earlier run of these tests left behind: the files and the covers are kept while the server runs. */
@@ -179,6 +179,104 @@ test('a file uploaded where a picture is chosen is chosen when it is one, and ot
     await picture.take.click();
     await expect(picture.picture).toHaveAttribute('alt', `Alternative text of fresh-${run}.png`);
     expect((await save(page, 'Add Cover', 'Cover added.')).picture).toMatch(/^\d+$/);
+});
+
+/** How a control or a text is drawn: what the page's own and the dialog's have to share. */
+const drawn = (one: Locator, ...properties: string[]) =>
+    one.evaluate((element, names) => names.map((name) => `${name}: ${getComputedStyle(element).getPropertyValue(name)}`), properties);
+
+test('the library\'s dialog is drawn as the page is, in the admin\'s own colour', async ({ page }) => {
+    await signIn(page);
+    const name = `drawn-${run}`;
+    await upload(page, `${name}.png`);
+    const [button, box, colour] = [
+        ['font-family', 'font-size', 'font-weight', 'line-height', 'min-height', 'padding', 'border-radius', 'background-color', 'color'],
+        ['font-family', 'font-size', 'min-height', 'border', 'border-radius', 'background-color', 'color'],
+        'rgb(10, 125, 92)',
+    ];
+    for (const [form, titled, takes] of [
+        ['covers', 'Picture', 'Select'],
+        ['notes', 'Add Media', 'Insert into post'],
+    ] as const) {
+        await page.goto(`/admin/${form}/new`);
+        // As the admin is given a brand's colour: on its root.
+        await page.locator('.cms-admin').evaluate((root, brand) => (root as HTMLElement).style.setProperty('--wp-highlight', brand), colour);
+        await (form === 'covers' ? field(page, 'Picture').select : page.getByRole('button', { name: titled })).click();
+        const dialog = page.getByRole('dialog', { name: titled });
+        const tile = dialog.getByRole('button', { name, exact: true });
+        await expect(tile).toBeVisible();
+        await tile.click();
+
+        const root = page.locator('.cms-admin');
+        expect(await drawn(dialog, 'font-family', 'font-size')).toEqual(await drawn(root, 'font-family', 'font-size'));
+        const upload = dialog.getByRole('tab', { name: 'Upload files' });
+        for (const part of [dialog.getByRole('heading', { level: 1 }), upload, tile, dialog.getByRole('button', { name: 'Close dialog' })]) {
+            expect(await drawn(part, 'font-family')).toEqual(await drawn(root, 'font-family'));
+        }
+        // The button that takes what is chosen is the button that saves the form, and a box is a box of the form.
+        const save = page.locator('form button[type=submit].button-primary');
+        expect(await drawn(dialog.getByRole('button', { name: takes, exact: true }), ...button)).toEqual(await drawn(save, ...button));
+        if (form === 'covers') {
+            expect(await drawn(dialog.getByLabel('Search media'), ...box)).toEqual(await drawn(page.getByLabel('Name'), ...box));
+        } else {
+            for (const select of ['Filter by kind', 'Alignment']) {
+                expect(await drawn(dialog.getByLabel(select), ...box)).toEqual(await drawn(dialog.getByLabel('Search media'), ...box));
+            }
+        }
+        // The tab to go to has the colour of the admin's links.
+        expect(await drawn(upload, 'color')).toEqual([`color: ${colour}`]);
+        await page.keyboard.press('Escape');
+        await expect(dialog).toHaveCount(0);
+    }
+});
+
+test('the library\'s dialog keeps the keyboard, and Enter in it sends no form', async ({ page }) => {
+    const wrong: string[] = [];
+    page.on('console', (line) => void (line.type() === 'error' && wrong.push(line.text())));
+    page.on('pageerror', (error) => void wrong.push(error.message));
+    await signIn(page);
+    await upload(page, `kept-in-${run}.png`);
+    await page.goto('/admin/covers/new');
+    await page.getByLabel('Name').fill(`Not saved ${run}`);
+    const sent: string[] = [];
+    page.on('request', (request) => void (request.method() === 'GET' || sent.push(request.url())));
+    const picture = field(page, 'Picture');
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    // By the keyboard: a click gives a button the focus in two engines of the three.
+    await picture.select.focus();
+    await page.keyboard.press('Enter');
+    await expect(picture.tile(`kept-in-${run}`)).toBeVisible();
+    // It takes no room in the page behind it, and stands over all of it.
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(height);
+    expect(await picture.dialog.evaluate((dialog) => {
+        const { left, top, width } = dialog.getBoundingClientRect();
+        const over = [[left + 5, top + 5], [left + width - 5, top + 5], [5, 5]].map(([x, y]) => document.elementFromPoint(x!, y!));
+
+        return over.map((element) => (element?.closest('.admin-picker') ? 'dialog' : element?.className));
+    })).toEqual(['dialog', 'dialog', 'admin-picker-back']);
+
+    // Round from the last thing in it to the first, and back.
+    const close = picture.dialog.getByRole('button', { name: 'Close dialog' });
+    await picture.tile(`kept-in-${run}`).click();
+    await picture.take.focus();
+    await page.keyboard.press('Tab');
+    await expect(close).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(picture.take).toBeFocused();
+
+    await picture.dialog.getByLabel('Search media').fill('kept-in');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    await expect(picture.dialog).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/admin/covers/new');
+    expect(sent).toEqual([]);
+
+    // Escape closes the dialog alone, and gives the keyboard back to the button that opened it.
+    await page.keyboard.press('Escape');
+    await expect(picture.dialog).toHaveCount(0);
+    await expect(picture.select).toBeFocused();
+    await expect(page.getByLabel('Name')).toHaveValue(`Not saved ${run}`);
+    expect(wrong).toEqual([]);
 });
 
 test('a library that was closed is asked for nothing more', async ({ page }) => {

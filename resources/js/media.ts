@@ -96,12 +96,14 @@ const STYLE = `
 
 .admin-picker-back{position:fixed;inset:0;z-index:159900;background:rgba(0,0,0,.7)}
 .admin-picker{position:fixed;inset:30px;z-index:160000;display:flex;flex-direction:column;background:#fff;box-shadow:0 5px 15px rgba(0,0,0,.7);font-size:13px;color:#3c434a}
+.admin-picker button{font-family:inherit}
 .admin-picker-head{display:flex;align-items:center;justify-content:space-between;padding:0 16px;height:50px;border-bottom:1px solid #dcdcde}
 .admin-picker-head h1{margin:0;padding:0;font-size:22px;font-weight:600;line-height:50px}
 .admin-picker-close{width:50px;height:50px;margin-right:-16px;border:0;border-left:1px solid #dcdcde;background:none;color:#646970;font-size:24px;line-height:1;cursor:pointer}
-.admin-picker-close:hover,.admin-picker-close:focus{color:#135e96}
+.admin-picker-close:hover,.admin-picker-close:focus{color:var(--wp-highlight,#3858e9)}
 .admin-picker-tabs{display:flex;gap:0;padding:0 16px;border-bottom:1px solid #dcdcde}
-.admin-picker-tabs button{margin:0 0 -1px;padding:8px 12px;border:1px solid transparent;border-bottom:0;background:none;color:#2271b1;font-size:14px;cursor:pointer}
+.admin-picker-tabs button{margin:0 0 -1px;padding:8px 12px;border:1px solid transparent;border-bottom:0;background:none;color:var(--wp-highlight,#3858e9);font-size:14px;cursor:pointer}
+.admin-picker-tabs button:hover{color:var(--wp-link-hover)}
 .admin-picker-tabs button[aria-selected=true]{border-color:#dcdcde;background:#fff;color:#1d2327}
 .admin-picker-body{flex:1;display:flex;min-height:0}
 .admin-picker-main{flex:1;min-width:0;overflow:auto;padding:0 16px 16px}
@@ -114,7 +116,6 @@ const STYLE = `
 .admin-picker-side input[type=text],.admin-picker-side select{width:100%;max-width:100%}
 .admin-picker-side .admin-about{margin:0 0 8px;color:#646970;word-break:break-word}
 .admin-picker-foot{display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid #dcdcde}
-.admin-picker-more{margin:4px 0 0}
 .admin-picker [hidden]{display:none!important}
 @media (max-width:782px){.admin-picker{inset:0}.admin-picker-body{flex-direction:column}.admin-picker-side{width:auto;border-left:0;border-top:1px solid #dcdcde;max-height:45%}}
 `;
@@ -604,7 +605,7 @@ export function pick(options: PickOptions): Promise<Picked | null> {
         const tools = element('div', { class: 'admin-picker-tools' }, search);
         const tiles = element('ul', { class: 'admin-grid', 'aria-label': 'Media Library' });
         const said = element('p', { class: 'admin-about', role: 'status' });
-        const more = element('button', { type: 'button', class: 'button admin-picker-more' }, 'Load more');
+        const more = element('button', { type: 'button', class: 'button' }, 'Load more');
         const library = element('div', {}, tools, said, tiles, more);
         const upload = element('div', { hidden: '' });
         const main = element('div', { class: 'admin-picker-main' }, upload, library);
@@ -834,7 +835,8 @@ export function pick(options: PickOptions): Promise<Picked | null> {
             uploadTab.hidden = true;
         }
 
-        document.body.append(back, dialog);
+        // In the admin's own root, whose stylesheet and colour reach nothing outside it, and outside any form.
+        (document.querySelector('.cms-admin') ?? document.body).append(back, dialog);
         document.addEventListener('keydown', keys, true);
         show('library');
         dialog.focus();
