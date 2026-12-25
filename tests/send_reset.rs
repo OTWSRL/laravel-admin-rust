@@ -5,11 +5,13 @@ mod common;
 mod post;
 
 use common::*;
+use laravel::db;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use otwdesign_admin::capability::ADMINISTRATOR;
 use post::*;
 use serde_json::{Value, json};
-use spatie_permission::HasRoles;
+use spatie_permission::{HasRoles, PermissionRegistrar};
 
 /// Presses the button for the accounts named, in the session of `by`.
 async fn send(app: &Application, by: &TestResponse, names: &[&str]) -> TestResponse {
@@ -186,6 +188,43 @@ async fn whoever_may_not_set_a_users_password_has_no_link_sent() -> laravel::Res
         answer.assert_redirect_to("/admin/login");
         post.none().await;
         assert_eq!(post.state().asked, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever manages holds what the Administrator role holds. On a site that took "edit users" from that role nobody sets
+/// another's password, so nobody sends a link for one.
+#[laravel::test]
+async fn where_managers_may_not_edit_users_they_send_no_link() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = with_post(bare(), &post).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account("Ben", true).await?;
+        account("Cid", true).await?;
+        let adas = enter(&app, "Ada").await;
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let administrator = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+        registrar
+            .role(&administrator)
+            .await?
+            .revoke_permission_to("edit_users")
+            .await?;
+
+        let list = inertia(&app, &adas, "/admin/users").await;
+        assert!(!offers(&list["props"]["resource"]["bulk_actions"]));
+        send(&app, &adas, &["Ben"]).await.assert_forbidden();
+        post.none().await;
+        // She manages users all the same.
+        let id = named("Cid").await?.id.to_string();
+        app.post("/admin/users/bulk")
+            .with_cookies_from(&adas)
+            .form([("action", "delete"), ("ids[]", id.as_str())])
+            .await
+            .assert_redirect();
+        assert_eq!(db::table("accounts").count().await?, 2);
 
         Ok(())
     })
