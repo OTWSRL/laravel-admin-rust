@@ -143,6 +143,37 @@ async fn whom_the_step_asks_nothing_signs_in_all_the_way_with_the_password() -> 
     .await
 }
 
+/// The password was right a moment ago, and a link sets another before the sign-in is through.
+#[laravel::test]
+async fn a_sign_in_ends_it_for_its_own_password_only() -> laravel::Result<()> {
+    const NEXT: &str = "a third password";
+    let post = Post::default();
+    let (step, app) = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        reset(&app, &post).await;
+        app.travel(8 * 24.hours());
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        step.heard();
+        step.state().held = true;
+        let signing_in = told(&app, &step, ANOTHER);
+        let setting = async {
+            while step.heard().is_empty() {
+                laravel::task::sleep(1.milliseconds()).await;
+            }
+            set(&app, &secret, NEXT).await.assert_ok();
+            step.state().held = false;
+        };
+        let (told_then, ()) = futures_util::future::join(signing_in, setting).await;
+        assert_eq!(told_then, [true]);
+        assert_eq!(told(&app, &step, NEXT).await, [true], "the older sign-in ended it");
+        assert_eq!(told(&app, &step, NEXT).await, [false]);
+
+        Ok(())
+    })
+    .await
+}
+
 /// Whoever has the mailbox has the password as well, and the application may let them set another
 /// one without a code.
 #[laravel::test]
