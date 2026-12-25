@@ -21,6 +21,8 @@ use spatie_permission::HasRoles;
 struct State {
     fails: bool,
     hangs: bool,
+    /// Where `show` panics: before it is asked anything, or in the middle of it.
+    panics: Option<&'static str>,
     /// Whom to take the Administrator role from before the change begins.
     demote: Option<i64>,
     /// Whose password to change before the change begins.
@@ -48,10 +50,15 @@ impl Section for Staff {
     }
 
     async fn show(&self, about: &About) -> laravel::Result<Option<Card>> {
-        let (fails, hangs) = {
+        let (fails, hangs, panics) = {
             let state = self.state();
-            (state.fails, state.hangs)
+            (state.fails, state.hangs, state.panics)
         };
+        assert_ne!(panics, Some("at once"), "one person's data nobody thought of");
+        if panics.is_some() {
+            laravel::task::sleep(1.milliseconds()).await;
+            panic!("one person's data nobody thought of");
+        }
         if fails {
             return Err(laravel::Error::msg("the list of staff is gone"));
         }
@@ -492,7 +499,17 @@ async fn a_section_that_fails_or_hangs_leaves_the_page_standing() -> laravel::Re
         };
         let page = inertia(&app, &session, "/admin/profile").await;
         assert!(page["props"]["sections"]["sections"][0]["card"].is_null());
-        assert_eq!(logged("a section").len(), 2);
+        for panics in ["at once", "in the middle"] {
+            *section.state() = State {
+                panics: Some(panics),
+                ..State::default()
+            };
+            let page = inertia(&app, &session, "/admin/profile").await;
+            assert_eq!(page["props"]["values"]["name"], "Ada", "{panics}");
+            assert!(page["props"]["sections"]["sections"][0]["card"].is_null(), "{panics}");
+            assert!(!page.to_string().contains("nobody thought of"), "{panics}");
+        }
+        assert_eq!(logged("a section").len(), 4);
 
         Ok(())
     })

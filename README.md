@@ -1041,7 +1041,7 @@ The example site has a user of each that is nobody's idea of what they are for: 
 ### A step after the password
 
 ```rust
-use otwdesign_admin::{Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
+use otwdesign_admin::{Checked, Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
 
 struct Watchword;
 
@@ -1059,8 +1059,8 @@ impl SignInStep for Watchword {
     }
 
     /// Whether what they typed is right. A code that works once is used up here.
-    async fn check(&self, person: &Person, _way: &str, code: &str) -> laravel::Result<bool> {
-        word_is(person.id(), code).await
+    async fn check(&self, person: &Person, _way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
+        Ok(word_is(person.id(), code).await?.into())
     }
 }
 
@@ -1070,8 +1070,12 @@ app.admin().sign_in_step(Watchword);
 The step says by which ways a person can pass and judges what they typed. A way that sends a code is marked
 `.sends()`, and the step sends it in `send`, which answers `Sending::Sent` or `Sending::Refused("Wait a minute …")`.
 `Ways::remember_for(30)` puts the box "Don't ask again on this device for 30 days" on the page, and `remember` is
-then told a checksum of a random value that only that browser has; `Visit::browser` brings it back at the next
-sign-in. `Person` has the id, the name, the address and, when asked, the ids of the roles.
+then told a checksum that only that browser can bring; `Visit::browser` brings it back at the next sign-in, until the
+person has a new password. `Person` has the id, the name, the address and, when asked, the ids of the roles.
+
+`check` answers `Checked::Right`, `Checked::Wrong`, or `Checked::Refused("Try again in an hour.")` for a code it didn't
+look at. Somebody who needs a code and can't get one now is `Ways::closed("…")`: they stay outside, and the page shows
+those words, so say who can help. `Ways::say("…")` puts words under the page's form, about a way that is out of order.
 
 The rest is the admin's:
 
@@ -1088,14 +1092,26 @@ The rest is the admin's:
   page runs a statement for it. Someone the step asked nothing of is asked about again a quarter of an hour later, at
   their next request, so a person who sets a way up, or whose role needs one from now on, isn't left out for the life
   of a session.
+- **Before a change** to a user, a role, a setting, or anything on the person's own Profile, the step is asked about such a
+  session again, behind the change's own locks: a session from before somebody set a way up changes nothing without a
+  code. A page is sent to the code page, a script gets a `401`, and a step that can't answer is a `503`. That is the step's
+  own statements, for a session it asked nothing of, on a change.
 - **Remember Me** at the admin's sign-in page remembers the pass with the sign-in: beside the framework's cookie
-  stands one of the admin's own (`admin_passed`), made of that cookie, the account's password and its remember token.
-  It counts only beside that very cookie, and ends with it, with a new password and with signing out. A cookie the
-  application's own sign-in made has none beside it, so a session opened by that one is asked.
+  stands one of the admin's own (`admin_passed`), made of that cookie, the account's password, its remember token and
+  the step's `mark`. It counts only beside that very cookie, and ends with it, with a new password, with signing out and
+  when the step gives the person another mark ("ask every browser again"). The mark is asked for when a browser comes back
+  with that cookie and no session. A cookie the application's own sign-in made has none beside it, so a session opened by
+  that one is asked.
 - **Wrong codes** are counted by the admin before the step is asked: five in fifteen minutes for an account, over all
   its sign-ins and all copies of the application, in the cache store, apart from the count of passwords. A right code
-  forgives no wrong one. Then no code is looked at and none is sent until the first of the five is fifteen minutes
-  old. So whoever has somebody's password can keep them from finishing a sign-in, and can't guess the code.
+  forgives no wrong one. Then no code is looked at and none is sent until the first of the five is fifteen minutes old.
+  A browser in which the person typed a right code before has five of its own, so nobody who only has the password can
+  use those up. It is known by a cookie for that person (`admin_browser_…`, 400 days), which lets nobody in. A
+  way whose codes are random and long is marked `.beyond_guessing()`: its tries are counted by where they come from.
+- **That count is only as good as the store it is in.** On the memory store each copy counts alone, and a store that is
+  emptied, that drops what it was told or that is replaced by another while it is away counts from the start. And it
+  never grows: five in fifteen minutes are 480 a day. A step whose codes can be guessed in time, as six digits can, keeps
+  a count of its own in the database as well.
 - **On cookie sessions** (`ADMIN_COOKIE_SESSIONS=true`) a copy of the cookie gives no more time and no more tries: the
   moment the wait began is in it, and the count is not. What was said of such sessions under "Security" holds for a
   pass as well: a copy made after it has it too.
@@ -1107,8 +1123,31 @@ in the log. A code whose judging failed has used a try up. A code that couldn't 
 add one**, the application doesn't start, and says which two.
 
 What is the step's own to see to: how often it sends, to an address and to a person, since whoever has a password can
-ask for a code again and again; that a code works once, also when two requests bring it at the same moment to two
-copies of the application; to compare in constant time; and that nobody is locked out when it can't send.
+ask for a code again and again, with a share of its own for a browser that passed before (`Visit::passed_before`); that
+a code works once, also when two requests bring it at the same moment to two copies of the application; to compare in
+constant time; that the wait grows while wrong codes come; and what somebody can do when it can't send.
+
+**On the application's own pages** the admin asks for nothing: whoever has the password alone can open them. One that can
+take the step away from its owner has to ask by itself. Above all that is a page where people change the address their
+codes go to:
+
+```rust
+let Some(me) = auth.user().await? else { laravel::abort!(403) };
+if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
+    // The admin's page that asks for the code, under the admin's own path.
+    return Ok(Redirect::to("/admin/login/code").into_response());
+}
+```
+
+It is `true` where there is no step, for somebody the step asks nothing of, and for somebody who may not enter the admin;
+`false` when the step can't answer.
+
+**When somebody's address changes**, the framework's own `Updated<User>` event tells a package that listens, whoever
+changed it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
+`EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the
+person as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps
+rows about people and must leave none behind. `Person::holding::<User>(&roles, after, many)` is the people of some roles,
+a page at a time, for a package whose settings name roles.
 
 ### A section on Profile and Edit User
 

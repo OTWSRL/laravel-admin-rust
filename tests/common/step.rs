@@ -10,7 +10,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::{Json, Params};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
-use otwdesign_admin::{Person, RegistersAdmin, Sending, SignInStep, Visit, Way, Ways};
+use otwdesign_admin::{Checked, Person, RegistersAdmin, Sending, SignInStep, Visit, Way, Ways};
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -44,6 +44,17 @@ pub struct State {
     pub log: Vec<String>,
     /// The browsers it remembers.
     pub browsers: BTreeMap<String, u16>,
+    /// Its mark, and how it answers for it.
+    pub mark: String,
+    pub mark_mood: Mood,
+    /// Why it looks at no code.
+    pub unread: Option<String>,
+    /// What each code it was asked about came with: the browser its owner had passed in.
+    pub passed_before: Vec<Option<String>>,
+    /// Whether it has a third way, whose codes nobody can guess.
+    pub backup: bool,
+    /// What it says when nobody can pass now.
+    pub closed: Option<String>,
 }
 
 /// A step kept in memory: an app and a mail.
@@ -102,16 +113,25 @@ impl SignInStep for Step {
             return Ok(Ways::none());
         }
 
-        Ok(Ways::of([
-            Way::new("mail", "Email", "Type the code from the mail.")
-                .sends()
-                .numeric(),
-            Way::new("app", "Authenticator app", "Type the code your app shows.").numeric(),
-        ])
+        if let Some(why) = &state.closed {
+            return Ok(Ways::closed(why));
+        }
+        let backup = Way::new("backup", "Backup code", "Type a backup code.").beyond_guessing();
+
+        Ok(Ways::of(
+            [
+                Way::new("mail", "Email", "Type the code from the mail.")
+                    .sends()
+                    .numeric(),
+                Way::new("app", "Authenticator app", "Type the code your app shows.").numeric(),
+            ]
+            .into_iter()
+            .chain(state.backup.then_some(backup)),
+        )
         .remember_for(state.remember_days))
     }
 
-    async fn send(&self, _: &Person, way: &str) -> laravel::Result<Sending> {
+    async fn send(&self, _: &Person, way: &str, _: &Visit) -> laravel::Result<Sending> {
         self.note(format!("send {way}"));
         let (mood, unsent) = {
             let state = self.state();
@@ -122,12 +142,16 @@ impl SignInStep for Step {
         Ok(unsent.map_or(Sending::Sent, Sending::Refused))
     }
 
-    async fn check(&self, _: &Person, way: &str, code: &str) -> laravel::Result<bool> {
+    async fn check(&self, _: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
         self.note(format!("check {way} {code}"));
-        let mood = self.state().check;
+        let (mood, refused) = {
+            let mut state = self.state();
+            state.passed_before.push(visit.passed_before().map(str::to_owned));
+            (state.check, state.unread.clone())
+        };
         in_a(mood).await?;
 
-        Ok(code == RIGHT)
+        Ok(refused.map_or_else(|| (code == RIGHT).into(), Checked::Refused))
     }
 
     async fn remember(&self, _: &Person, browser: &str, days: u16) -> laravel::Result<()> {
@@ -137,6 +161,17 @@ impl SignInStep for Step {
         self.state().browsers.insert(browser.to_owned(), days);
 
         Ok(())
+    }
+
+    async fn mark(&self, _: &Person) -> laravel::Result<String> {
+        self.note("mark".to_owned());
+        let (mood, mark) = {
+            let state = self.state();
+            (state.mark_mood, state.mark.clone())
+        };
+        in_a(mood).await?;
+
+        Ok(mark)
     }
 }
 
@@ -156,6 +191,19 @@ async fn package_page() -> Json<Value> {
     Json(json!({ "secret": "of the admin's" }))
 }
 
+/// The application's own page where people change their address, as its README has it done.
+async fn own_address(auth: Auth<Account>, request: Request) -> laravel::Result<&'static str> {
+    let Some(me) = auth.user().await? else {
+        laravel::abort!(403)
+    };
+
+    Ok(if otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
+        "Changed."
+    } else {
+        "A code first."
+    })
+}
+
 /// The usual host with `step`, a sign-in of its own, and a package's page.
 pub fn with_step(step: &Step) -> ApplicationBuilder {
     let step = step.clone();
@@ -170,6 +218,7 @@ pub fn with_step(step: &Step) -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/own-sign-in/{id}/{remember}", own_sign_in);
+                route.get("/own-address", own_address);
                 route.get("/", async || "The site's own home page.");
             });
         })

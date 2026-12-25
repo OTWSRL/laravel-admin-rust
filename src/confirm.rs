@@ -73,7 +73,7 @@ fn typed_lately(request: &Request) -> Option<Kept> {
     let access = Access::of(request)?;
     let kept = request.session().ok()?.get::<Kept>(CONFIRMED)?;
 
-    ((0..LASTS).contains(&(now() - kept.at)) && kept.user == access.user_id() && kept.password == access.password())
+    (crate::code::lately(kept.at, LASTS) && kept.user == access.user_id() && kept.password == access.password())
         .then_some(kept)
 }
 

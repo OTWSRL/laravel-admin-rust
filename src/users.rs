@@ -15,7 +15,7 @@ use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
     seen, shown,
 };
-use crate::user::{AdminUser, NewUser, UserChanges, UserColumn};
+use crate::user::{AdminUser, EmailChangedByManager, NewUser, UserChanges, UserColumn};
 
 /// The fewest characters a password set on the Users screen may have.
 const MIN_PASSWORD: usize = 8;
@@ -520,7 +520,14 @@ impl<U: AdminUser> Resource for Users<U> {
                 let me = actor.auth_id().to_string();
                 let mut own = false;
                 let mut going = Vec::new();
-                for person in people(U::admin_users().filter(U::META.key.is_in(keys))).await? {
+                // Everyone's row at once and in one order, before any of them goes: what a package does as
+                // one of them is deleted may take a lock of its own, and a person's own change
+                // holds their row while it waits for that one.
+                let ticked = U::admin_users()
+                    .filter(U::META.key.is_in(keys))
+                    .order_by(U::META.key.asc())
+                    .lock_for_update();
+                for person in people(ticked).await? {
                     if person.id() == me {
                         own = true;
                     } else {
@@ -742,7 +749,15 @@ impl<U: AdminUser> Resource for Users<U> {
                 if strips {
                     grants.sync_permissions(None::<&str>).await?;
                 }
+                let told = (change.email && change.actor != change.user).then(|| EmailChangedByManager {
+                    user: person.user.clone(),
+                    email: changes.email.clone(),
+                    by: change.actor.clone(),
+                });
                 person.user.admin_update(changes).await?;
+                if let Some(told) = told {
+                    laravel::event::dispatch(told).await?;
+                }
 
                 Ok(Saved::Done(change))
             })

@@ -27,8 +27,8 @@ use laravel::mail::TransportOption;
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 
-use crate::caught::caught;
 use crate::registry::Admin;
+use crate::section::standing;
 use crate::sign_in::Pending;
 
 /// How long a package has to say whether its mailer reaches people, in seconds. Somebody waits
@@ -242,7 +242,7 @@ async fn said_of(mailer: &str, driver: &str) -> Reach {
     let Some(check) = check else {
         return Reach::People;
     };
-    match laravel::task::timeout(CHECK_TAKES.seconds(), caught(async { check.reaches_people().await })).await {
+    match laravel::task::timeout(CHECK_TAKES.seconds(), standing(|| check.reaches_people())).await {
         Ok(Ok(true)) => Reach::People,
         Ok(Ok(false)) => Reach::Nobody,
         Ok(Err(error)) => {

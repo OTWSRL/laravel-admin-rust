@@ -15,9 +15,11 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
-use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, UNFILTERED_HTML};
-use crate::caught::caught;
-use crate::code::{Stand, Waiting, stand};
+use crate::capability::{
+    ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES, PROMOTE_USERS,
+    UNFILTERED_HTML,
+};
+use crate::code::{AskedNothing, Stand, Waiting, stand};
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
@@ -69,6 +71,8 @@ struct Inner {
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
+    /// Set for a session the step after the password asked nothing of: a change asks it again.
+    asked_nothing: Option<AskedNothing>,
 }
 
 enum Grants {
@@ -243,17 +247,34 @@ impl Access {
             beside: Mutex::default(),
             about: Mutex::default(),
             manager: manager_again::<U>,
+            asked_nothing: None,
         })))
     }
 
     /// This access, for a request that came in on the session `session`.
-    fn on_session(mut self, session: Option<String>) -> Self {
+    fn on_session(mut self, session: Option<String>, asked_nothing: Option<AskedNothing>) -> Self {
         // Nobody else holds it yet: it was read a moment ago.
         if let Some(inner) = Arc::get_mut(&mut self.0) {
             inner.session = session;
+            inner.asked_nothing = asked_nothing;
         }
 
         self
+    }
+
+    /// Whether a change of this request's was refused for want of a code. The session is asked for one
+    /// from here on.
+    pub(crate) fn wants_a_code(&self) -> bool {
+        self.0.asked_nothing.as_ref().is_some_and(AskedNothing::wants_a_code)
+    }
+
+    /// Fails when the session hasn't typed the code that `user`, who was just read again, needs by
+    /// now. It costs a session that passed nothing, and any other the step's one question.
+    pub(crate) async fn step_goes_on<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
+        match &self.0.asked_nothing {
+            Some(asked) => asked.still_nothing(user).await,
+            None => Ok(()),
+        }
     }
 
     /// The signed-in person as they are now, read again: what they may do at this moment, or
@@ -330,7 +351,7 @@ impl Access {
         {
             laravel::abort!(403);
         }
-        let now = Self::for_user(&actor).await?.on_session(self.0.session.clone());
+        let now = Self::for_user(&actor).await?.on_session(self.0.session.clone(), None);
         if !now.can(crate::capability::ACCESS_ADMIN).await? {
             laravel::abort!(403);
         }
@@ -516,7 +537,7 @@ impl Access {
                     laravel::abort!(403);
                 }
 
-                laravel::task::timeout(CHANGE_TAKES.seconds(), caught(change)).await?
+                laravel::task::timeout(CHANGE_TAKES.seconds(), change).await?
             })
             .await?;
             tracing::info!(
@@ -527,6 +548,21 @@ impl Access {
 
             Ok(changed)
         })
+        .await
+    }
+
+    /// Whether the user may be one who manages users and roles: they hold every capability over both. All
+    /// who manage do, and this needs none of the roles, which the menu of every page would read for it
+    /// otherwise. It opens nothing: a page asks [`manages`](Self::manages).
+    pub(crate) async fn seems_to_manage(&self) -> laravel::Result<bool> {
+        self.can_all([
+            LIST_USERS,
+            CREATE_USERS,
+            EDIT_USERS,
+            DELETE_USERS,
+            PROMOTE_USERS,
+            MANAGE_ROLES,
+        ])
         .await
     }
 
@@ -901,6 +937,7 @@ async fn as_let_in<U: AdminUser>(access: &Access, actor: Option<U>) -> laravel::
     if !now.can(ACCESS_ADMIN).await? {
         laravel::abort!(403);
     }
+    access.step_goes_on(&actor).await?;
 
     Ok((actor, now))
 }
@@ -967,15 +1004,20 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
             return Ok(next.run(request).await);
         };
         let access = Access::for_user(&user).await?;
+        let step = self.steps.first();
         // Someone who may not enter is told so, and is asked for no code first.
-        let (stand, cookie) = match self.steps.first() {
-            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&*step, &request, &user, self.asks).await?,
+        let (stand, cookie) = match &step {
+            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&**step, &request, &user, self.asks).await?,
             _ => (Stand::Passed, None),
         };
         match stand {
-            Stand::Passed => {
+            Stand::Passed | Stand::AskedNothing => {
                 let session = request.session().ok().map(Session::id);
-                request.extensions_mut().insert(access.on_session(session));
+                let asked = step
+                    .filter(|_| matches!(stand, Stand::AskedNothing))
+                    .map(|step| AskedNothing::here(step, &request, &user))
+                    .transpose()?;
+                request.extensions_mut().insert(access.on_session(session, asked));
             }
             Stand::Waits => {
                 request.extensions_mut().insert(Waiting::ForACode);

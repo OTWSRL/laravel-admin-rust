@@ -1,0 +1,193 @@
+//! What a package learns about people outside a call of the admin's: who somebody is, whether they
+//! are there still, and that a manager gave them another address.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::{Account, account, account_as, bare, enter, inertia, named};
+use laravel::db;
+use laravel::event::Event;
+use laravel::model::update;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use otwdesign_admin::{EmailChangedByManager, Person};
+use serde_json::Value;
+use spatie_permission::HasRoles;
+
+/// What the listener heard: whose address, what it was, what it is, by whom, and whether it was told
+/// inside the change.
+type Heard = Arc<Mutex<Vec<(String, String, String, String, bool)>>>;
+
+fn listening(heard: &Heard, refuses: bool) -> Application {
+    let heard = heard.clone();
+
+    bare()
+        .with_services(move |app| {
+            let heard = heard.clone();
+            app.events()
+                .listen_at_dispatch(move |event: Event<EmailChangedByManager<Account>>| {
+                    let heard = heard.clone();
+                    async move {
+                        heard.lock().unwrap().push((
+                            event.user.name.clone(),
+                            event.user.email.clone(),
+                            event.email.clone(),
+                            event.by.clone(),
+                            db::in_transaction()?,
+                        ));
+                        if refuses {
+                            return Err(laravel::Error::msg("the listener failed"));
+                        }
+
+                        Ok(())
+                    }
+                });
+        })
+        .create()
+}
+
+/// Saves the form of `name` as `by` was shown it, with `email` typed in it.
+async fn save(app: &Application, by: &TestResponse, name: &str, email: &str) -> laravel::Result<TestResponse> {
+    let path = format!("/admin/users/{}/edit", named(name).await?.id);
+    let shown: Value = inertia(app, by, &path).await["props"]["values"].clone();
+    let mut form = vec![
+        ("values[name]", name.to_owned()),
+        ("values[email]", email.to_owned()),
+        ("values[password]", String::new()),
+    ];
+    if let Some(role) = shown["role"].as_str() {
+        form.push(("values[role]", role.to_owned()));
+    }
+
+    Ok(app.put(&path).with_cookies_from(by).form(form).await)
+}
+
+#[laravel::test]
+async fn a_manager_s_change_of_an_address_is_told_inside_the_change() -> laravel::Result<()> {
+    let heard = Heard::default();
+    let app = listening(&heard, false);
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        account("Eve", false).await?;
+        let session = enter(&app, "Ada").await;
+
+        // The same address, however it is written, is no change.
+        save(&app, &session, "Eve", "eve@example.test")
+            .await?
+            .assert_status(302);
+        assert!(heard.lock().unwrap().is_empty());
+
+        save(&app, &session, "Eve", "Eve@Elsewhere.test")
+            .await?
+            .assert_status(302);
+        let told = std::mem::take(&mut *heard.lock().unwrap());
+        assert_eq!(
+            told,
+            [(
+                "Eve".to_owned(),
+                "eve@example.test".to_owned(),
+                "eve@elsewhere.test".to_owned(),
+                ada.id.to_string(),
+                true
+            )]
+        );
+
+        // One's own is no manager's doing, and the application's own change isn't either.
+        save(&app, &session, "Ada", "ada@elsewhere.test")
+            .await?
+            .assert_status(302);
+        assert_eq!(named("Ada").await?.email, "ada@elsewhere.test");
+        let mut eve = named("Eve").await?;
+        update!(eve {
+            email: "eve@example.test"
+        })
+        .await?;
+        assert!(heard.lock().unwrap().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_listener_that_fails_undoes_the_change() -> laravel::Result<()> {
+    let heard = Heard::default();
+    let app = listening(&heard, true);
+    app.scope(async || {
+        account("Ada", true).await?;
+        account("Eve", false).await?;
+        let session = enter(&app, "Ada").await;
+
+        save(&app, &session, "Eve", "eve@elsewhere.test")
+            .await?
+            .assert_status(500);
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert_eq!(named("Eve").await?.email, "eve@example.test");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_person_is_there_until_they_are_deleted() -> laravel::Result<()> {
+    let eve = account("Eve", false).await?;
+    let person = Person::of(&eve).await?;
+    assert_eq!(
+        (person.id(), person.name(), person.email()),
+        (&*eve.id.to_string(), "Eve", "eve@example.test")
+    );
+    assert!(person.is_there().await?);
+
+    eve.delete().await?;
+    assert!(!person.is_there().await?);
+
+    Ok(())
+}
+
+/// The people of a role, by its id as a settings screen keeps it, a page at a time.
+#[laravel::test(app = common::create)]
+async fn the_people_of_some_roles_come_in_pages() -> laravel::Result<()> {
+    let mut people = Vec::new();
+    for (name, role) in [
+        ("Ada", "administrator"),
+        ("Bea", "editor"),
+        ("Cy", "author"),
+        ("Di", "editor"),
+        ("Ed", "subscriber"),
+    ] {
+        people.push(account_as(name, role).await?);
+    }
+    // One of two of the roles is enough, and nobody comes twice.
+    people[3].assign_role("author").await?;
+    let id = async |name: &str| -> laravel::Result<String> {
+        Ok(Person::of(&named(name).await?).await?.roles().await?.remove(0))
+    };
+    let roles = [id("Bea").await?, id("Cy").await?];
+    let names = |page: Vec<Person>| page.iter().map(|person| person.name().to_owned()).collect::<Vec<_>>();
+
+    let first = Person::holding::<Account>(&roles, None, 2).await?;
+    let last = first[1].id().to_owned();
+    assert_eq!(first[0].email(), "bea@example.test");
+    assert_eq!(names(first), ["Bea", "Cy"]);
+    assert_eq!(names(Person::holding::<Account>(&roles, Some(&last), 2).await?), ["Di"]);
+    // What is no role's id is nobody's role.
+    for none in [
+        vec![],
+        vec![String::new(), "editor".to_owned(), format!("0{}", roles[0])],
+    ] {
+        assert!(Person::holding::<Account>(&none, None, 10).await?.is_empty());
+    }
+    // Somebody deleted past the application's model leaves Spatie's row, and is nobody.
+    laravel::db::table("accounts")
+        .filter(laravel::db::col("name").eq("Cy"))
+        .delete()
+        .await?;
+    assert_eq!(
+        names(Person::holding::<Account>(&roles, None, 10).await?),
+        ["Bea", "Di"]
+    );
+
+    Ok(())
+}

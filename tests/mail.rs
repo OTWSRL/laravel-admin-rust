@@ -8,6 +8,7 @@ use common::*;
 use laravel::config::mail::MailerConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::mail::{self, Email, Message, SentMessage, Transport, TransportOption};
+use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
 use otwdesign_admin::mail::{MailCheck, Private, Reach, check_of, mailer_reaches_people, reaches_people};
 use serde::{Deserialize, Serialize};
@@ -134,9 +135,8 @@ async fn a_check_that_fails_hangs_or_panics_can_not_tell() {
         ("empty-loft", Says::Panics, "it panicked"),
     ] {
         let app = host(name, &[(name, Some(says))]).0.create();
-        let began = std::time::Instant::now();
-        assert_eq!(app.scope(async || reaches_people().await).await, Reach::CantTell);
-        assert!(began.elapsed().as_secs() < 10, "it waited {:?}", began.elapsed());
+        let asked = app.scope(async || laravel::task::timeout(10.seconds(), reaches_people()).await);
+        assert_eq!(asked.await.expect("an answer in good time"), Reach::CantTell);
         let lines = logged(name);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(line), "{lines:?}");

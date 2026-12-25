@@ -85,8 +85,8 @@ impl MenuItem {
         self
     }
 
-    /// Shows the item only to people who manage users, whatever else they hold: for a page that
-    /// refuses everyone else.
+    /// Shows the item only to people who hold every capability over users and roles, whatever else they
+    /// hold: for a page that refuses whoever doesn't manage users. All who manage them hold those.
     pub fn managers_only(&mut self, managers_only: bool) -> &mut Self {
         self.managers_only = managers_only;
         self

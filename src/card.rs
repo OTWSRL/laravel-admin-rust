@@ -15,13 +15,12 @@ use laravel::time::ToSpan;
 use serde::Serialize;
 
 use crate::access::{Access, authorize};
-use crate::caught::caught;
 use crate::confirm;
 use crate::form::{bounded, capitalised, contained, record_path};
 use crate::http::{NOTICE, settings};
 use crate::list::resource;
 use crate::resource::{Action, AnyResource, is_key};
-use crate::section::{ACT_TAKES, Card, SHOW_TAKES, Told, password, refused, told, undrawn, values};
+use crate::section::{ACT_TAKES, Card, SHOW_TAKES, Told, password, refused, standing, told, undrawn, values};
 use crate::user::AdminUser;
 
 /// What a button of a [`Resource::card`](crate::Resource::card) was pressed with.
@@ -119,7 +118,7 @@ fn drawable(resource: &dyn AnyResource, card: Card) -> Option<Card> {
 
 /// What `resource` shows, or `None` with its reason in the log.
 async fn card_of(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> Option<Option<Card>> {
-    match laravel::task::timeout(SHOW_TAKES.seconds(), caught(resource.card(request, id))).await {
+    match laravel::task::timeout(SHOW_TAKES.seconds(), standing(|| resource.card(request, id))).await {
         Ok(Ok(None)) => Some(None),
         Ok(Ok(Some(card))) => drawable(resource, card).map(Some),
         Ok(Err(error)) => {
@@ -275,7 +274,7 @@ async fn press<U: AdminUser>(
         ));
     }
     let press = Press { id, action, values };
-    let pressed = laravel::task::timeout(ACT_TAKES.seconds(), caught(resource.press(request, &press))).await?;
+    let pressed = laravel::task::timeout(ACT_TAKES.seconds(), resource.press(request, &press)).await?;
     let answer = match contained(pressed)? {
         Ok(answer) => answer,
         Err(invalid) => return Ok(refused(&invalid)),

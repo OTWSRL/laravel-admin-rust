@@ -14,7 +14,9 @@ use laravel::model::update;
 use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::{Person, RegistersAdmin, SignInStep, Visit, Ways};
+use otwdesign_admin::{
+    About, Act, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit, Ways,
+};
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
 use step::*;
@@ -96,7 +98,9 @@ async fn a_right_password_signs_nobody_in_until_the_code_is_right() -> laravel::
             "Remember Me was ticked"
         );
         step.heard();
+        // Once, for the cookie that remembers the pass beside the one that remembers the sign-in.
         browser.get("/admin").await.assert_ok();
+        assert_eq!(step.heard(), ["mark"]);
         browser.get("/admin/profile").await.assert_ok();
         assert!(step.heard().is_empty(), "the step is asked nothing on a page");
         // The code page has nothing more to ask.
@@ -176,12 +180,18 @@ async fn an_account_has_five_wrong_codes_in_fifteen_minutes_over_all_its_sign_in
             step.heard().iter().filter(|heard| !heard.starts_with("ways")).count(),
             0
         );
-        // Nor does a new sign-in begin, or send.
+        // A new sign-in sends nothing either. It comes to the code page, where another way may
+        // have tries of its own, and which says why there is no code.
         let mut third = Browser::new(&app);
-        let answer = third.sign_in(&ada, false).await;
-        assert!(said(answer).contains("Too many wrong codes"));
-        answer.assert_redirect_to("/admin/login").assert_guest();
+        third.sign_in(&ada, false).await.assert_redirect_to(CODE).assert_guest();
         assert_eq!(step.heard(), ["ways at sign-in"]);
+        let page = third.page(CODE).await;
+        assert!(
+            page["props"]["options"]["said"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Too many wrong codes")
+        );
         // Somebody else's count is their own.
         let ben = account("Ben", true).await?;
         step.clone().asks(&ben);
@@ -542,8 +552,8 @@ async fn two_steps_are_an_application_that_does_not_start() {
         async fn ways(&self, _: &Person, _: &Visit) -> laravel::Result<Ways> {
             Ok(Ways::none())
         }
-        async fn check(&self, _: &Person, _: &str, _: &str) -> laravel::Result<bool> {
-            Ok(true)
+        async fn check(&self, _: &Person, _: &str, _: &str, _: &Visit) -> laravel::Result<Checked> {
+            Ok(Checked::Right)
         }
     }
     let app = with_step(&Step::default())
@@ -839,7 +849,7 @@ async fn remember_me_remembers_the_pass_and_the_application_s_cookie_does_not() 
             browser.holds("admin_passed").expect("the admin's beside it"),
         );
         assert!(!passed.contains(ada.password.as_str()), "it is a checksum");
-        assert_eq!(passed.len(), 64);
+        assert_eq!(passed.len(), 16 + 1 + 64);
         step.heard();
 
         // A new session, from the two cookies.
@@ -850,7 +860,7 @@ async fn remember_me_remembers_the_pass_and_the_application_s_cookie_does_not() 
         };
         let answer = back(&remember, &passed).await;
         answer.assert_ok().assert_authenticated_as(&ada);
-        assert!(step.heard().is_empty(), "the step was not even asked");
+        assert_eq!(step.heard(), ["mark"], "the step was asked for no ways");
         // And the session it opened holds the pass.
         app.get("/admin/packages").with_cookies_from(&answer).await.assert_ok();
         assert!(step.heard().is_empty());
@@ -932,14 +942,15 @@ async fn a_remembered_browser_is_known_by_a_checksum_of_its_cookie() -> laravel:
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await;
         browser.post(CODE, &ticked).await.assert_authenticated_as(&ada);
-        assert!(browser.holds("admin_browser").is_none());
+        assert!(!step.heard().contains(&"remember".to_owned()));
 
         step.state().remember_days = 30;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await;
         assert_eq!(browser.page(CODE).await["props"]["options"]["days"], 30);
         browser.post(CODE, &ticked).await.assert_authenticated_as(&ada);
-        let value = browser.holds("admin_browser").expect("the browser's cookie");
+        let name = format!("admin_browser_{}", ada.id);
+        let value = browser.holds(&name).expect("the browser's cookie");
         assert_eq!(value.len(), 40);
         {
             let state = step.state();
@@ -957,10 +968,17 @@ async fn a_remembered_browser_is_known_by_a_checksum_of_its_cookie() -> laravel:
         Browser::new(&app).sign_in(&ada, false).await.assert_redirect_to(CODE);
         // What isn't a browser's value isn't handed on.
         step.heard();
-        for odd in ["", "short", &"é".repeat(20), &"-".repeat(40)] {
+        for odd in [
+            "",
+            "short",
+            &value[1..],
+            &format!("{value}a"),
+            &"é".repeat(20),
+            &"-".repeat(40),
+        ] {
             let form = [("email", ada.email.as_str()), ("password", PASSWORD)];
             app.post("/admin/login")
-                .cookie("admin_browser", odd)
+                .cookie(name.as_str(), odd)
                 .form(form)
                 .await
                 .assert_redirect_to(CODE);
@@ -971,7 +989,7 @@ async fn a_remembered_browser_is_known_by_a_checksum_of_its_cookie() -> laravel:
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await;
         browser.post(CODE, &ticked).await.assert_authenticated_as(&ada);
-        assert!(browser.holds("admin_browser").is_none());
+        assert_eq!(step.state().browsers.len(), 1);
 
         Ok(())
     })
@@ -1008,6 +1026,551 @@ async fn a_new_password_of_one_s_own_keeps_the_pass() -> laravel::Result<()> {
         );
         browser.get("/admin").await.assert_ok();
         assert!(step.heard().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// "Don't ask again" was given to somebody who had the password there was then.
+#[laravel::test]
+async fn a_remembered_browser_is_forgotten_with_the_password() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let mut ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        step.state().remember_days = 30;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, false).await;
+        browser
+            .post(CODE, &[("way", "app"), ("code", RIGHT), ("trust", "1")])
+            .await;
+        browser.post("/admin/logout", &[]).await;
+        browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        browser.post("/admin/logout", &[]).await;
+        update!(ada {
+            password: "another-password-1"
+        })
+        .await?;
+        let form = [("email", ada.email.as_str()), ("password", "another-password-1")];
+        browser.post("/admin/login", &form).await.assert_redirect_to(CODE);
+        // It is still one its owner passed in, which only the counts go by.
+        step.state().passed_before.clear();
+        browser.type_code("000000").await;
+        assert!(matches!(&step.state().passed_before[..], [Some(_)]));
+
+        Ok(())
+    })
+    .await
+}
+
+/// The step says that every browser is asked again, and the ones "Remember Me" remembers are.
+#[laravel::test]
+async fn a_remembered_pass_ends_when_the_step_s_mark_changes() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let step = step.clone().asks(&ada);
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, true).await;
+        browser.type_code(RIGHT).await;
+        browser.get("/admin").await.assert_ok();
+        assert_eq!(step.heard().iter().filter(|heard| *heard == "mark").count(), 1);
+        browser.get("/admin/packages").await.assert_ok();
+        assert!(step.heard().is_empty(), "no page asks for it");
+        let (remember, passed) = (
+            browser.holds("remember_web").expect("the framework's cookie"),
+            browser.holds("admin_passed").expect("the admin's beside it"),
+        );
+        let back = async || {
+            app.get("/admin")
+                .cookie("remember_web", &remember)
+                .cookie("admin_passed", &passed)
+                .await
+        };
+        back().await.assert_ok();
+        for mark in ["everybody again", "é".repeat(500).as_str()] {
+            step.state().mark = mark.to_owned();
+            back().await.assert_redirect_to(CODE);
+        }
+        step.state().mark.clear();
+        back().await.assert_ok();
+        // A step that doesn't say is no "it is the same".
+        for mood in [Mood::Fails, Mood::Hangs] {
+            step.state().mark_mood = mood;
+            back().await.assert_redirect_to(CODE);
+        }
+        step.state().mark_mood = Mood::Well;
+        // Nor is a mark the browser's own word for it.
+        let (_, proof) = passed.split_once('.').expect("a mark and a proof");
+        let answer = app
+            .get("/admin")
+            .cookie("remember_web", &remember)
+            .cookie("admin_passed", format!("{}.{proof}", "0".repeat(16)))
+            .await;
+        answer.assert_redirect_to(CODE);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Somebody else who has the password uses up the tries of browsers nobody passed in, and no others.
+#[laravel::test]
+async fn a_browser_its_owner_passed_in_has_tries_of_its_own() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let (ada, ben) = (account("Ada", true).await?, account("Ben", true).await?);
+        step.clone().asks(&ada).asks(&ben);
+        let mut owner = Browser::new(&app);
+        owner.sign_in(&ada, false).await;
+        owner.type_code(RIGHT).await.assert_authenticated_as(&ada);
+        owner.post("/admin/logout", &[]).await;
+        let mut thief = Browser::new(&app);
+        // The thief's own account gives them nothing at Ada's.
+        thief.sign_in(&ben, false).await;
+        thief.type_code(RIGHT).await.assert_authenticated_as(&ben);
+        thief.post("/admin/logout", &[]).await;
+        thief.sign_in(&ada, false).await;
+        for _ in 0..5 {
+            assert!(said(thief.type_code("000000").await).contains("isn't right"));
+        }
+        assert!(said(thief.type_code(RIGHT).await).contains("Too many"));
+
+        step.heard();
+        owner.sign_in(&ada, false).await.assert_redirect_to(CODE);
+        assert_eq!(
+            step.heard(),
+            ["ways at sign-in", "send mail"],
+            "they are sent a code as ever"
+        );
+        owner.type_code(RIGHT).await.assert_authenticated_as(&ada);
+        // The same number holds there, too.
+        owner.post("/admin/logout", &[]).await;
+        owner.sign_in(&ada, false).await;
+        for _ in 0..5 {
+            assert!(said(owner.type_code("000000").await).contains("isn't right"));
+        }
+        assert!(said(owner.type_code(RIGHT).await).contains("Too many"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Codes that nobody finds by trying are counted for each address they come from.
+#[laravel::test]
+async fn a_way_beyond_guessing_can_t_be_used_up_from_elsewhere() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step)
+        .with_middleware(|middleware, _| {
+            middleware.trust_proxies(["127.0.0.1", "0.0.0.0"]);
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        step.state().backup = true;
+        let from = |address: &'static str| {
+            let app = &app;
+            let email = ada.email.clone();
+            async move |way: &str, code: &str| {
+                let form = [("email", email.as_str()), ("password", PASSWORD)];
+                let waits = app
+                    .post("/admin/login")
+                    .header("x-forwarded-for", address)
+                    .form(form)
+                    .await;
+                waits.assert_redirect_to(CODE);
+
+                app.post(CODE)
+                    .header("x-forwarded-for", address)
+                    .form([("way", way), ("code", code)])
+                    .with_cookies_from(&waits)
+                    .await
+            }
+        };
+        let (thief, owner) = (from("203.0.113.7"), from("198.51.100.9"));
+        for way in ["app", "backup"] {
+            for _ in 0..5 {
+                assert!(said(&thief(way, "000000").await).contains("isn't right"), "{way}");
+            }
+            assert!(said(&thief(way, RIGHT).await).contains("Too many"), "{way}");
+        }
+        assert!(said(&owner("app", RIGHT).await).contains("Too many"));
+        owner("backup", RIGHT).await.assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A step that looks at no code says why, and it is no wrong code.
+#[laravel::test]
+async fn a_step_can_refuse_to_look_at_a_code() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        step.state().unread = Some("Try again in an hour.".to_owned());
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, false).await;
+        for _ in 0..7 {
+            let answer = browser.type_code(RIGHT).await;
+            assert!(said(answer).contains("Try again in an hour."), "{}", said(answer));
+            answer.assert_guest();
+        }
+        step.state().unread = None;
+        browser.type_code(RIGHT).await.assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A code is needed and there is none to be had: nobody is let in, at any door, and the page says
+/// what the step says.
+#[laravel::test]
+async fn a_step_with_no_way_left_is_closed_and_says_so() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        step.state().closed = Some("Ask somebody who manages users.".to_owned());
+        let mut browser = Browser::new(&app);
+        browser
+            .sign_in(&ada, false)
+            .await
+            .assert_redirect_to(CODE)
+            .assert_guest();
+        let page = browser.page(CODE).await;
+        assert_eq!(page["props"]["options"]["ways"], json!([]));
+        assert_eq!(page["props"]["options"]["note"], "Ask somebody who manages users.");
+        for way in ["", "app", "mail"] {
+            let answer = browser.post(CODE, &[("way", way), ("code", RIGHT)]).await;
+            answer.assert_redirect_to(CODE).assert_guest();
+            browser
+                .post(&format!("{CODE}/send"), &[("way", way)])
+                .await
+                .assert_guest();
+        }
+        let mut elsewhere = Browser::new(&app);
+        elsewhere.get(&format!("/own-sign-in/{}/false", ada.id)).await;
+        elsewhere.get("/admin").await.assert_redirect_to(CODE);
+        elsewhere.get("/own-address").await.assert_see("A code first.");
+        // A way that works again is offered on the same page.
+        step.state().closed = None;
+        browser.type_code(RIGHT).await.assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The page is about whoever signed in last in this browser.
+#[laravel::test]
+async fn the_code_page_is_for_who_signed_in_last() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let (ada, ben) = (account("Ada", true).await?, account("Ben", true).await?);
+        step.clone().asks(&ada).asks(&ben);
+        // Ada types her password and leaves. Ben signs in on the application's own page.
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, false).await.assert_redirect_to(CODE);
+        browser.get(&format!("/own-sign-in/{}/false", ben.id)).await;
+        browser.get("/admin").await.assert_redirect_to(CODE);
+        browser.type_code(RIGHT).await.assert_authenticated_as(&ben);
+        // And the other way round.
+        let mut browser = Browser::new(&app);
+        browser.get(&format!("/own-sign-in/{}/false", ben.id)).await;
+        browser.get("/admin").await.assert_redirect_to(CODE);
+        browser.sign_in(&ada, false).await.assert_redirect_to(CODE);
+        browser.type_code(RIGHT).await.assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Two copies of the application whose clocks are a moment apart.
+#[laravel::test]
+async fn a_clock_a_little_behind_ends_nothing() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let mut waits = Browser::new(&app);
+        waits.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        app.travel((-30).seconds());
+        step.heard();
+        waits.get("/admin/profile").await.assert_ok();
+        assert!(step.heard().is_empty());
+        app.travel_back();
+
+        step.clone().asks(&ada);
+        let mut waits = Browser::new(&app);
+        waits.sign_in(&ada, false).await.assert_redirect_to(CODE);
+        app.travel((-30).seconds());
+        waits.type_code(RIGHT).await.assert_authenticated_as(&ada);
+        app.travel_back();
+        // A moment far ahead was written by nobody.
+        let mut waits = Browser::new(&app);
+        waits.sign_in(&ada, false).await.assert_redirect_to(CODE);
+        app.travel((-120).seconds());
+        waits.type_code(RIGHT).await.assert_guest();
+
+        Ok(())
+    })
+    .await
+}
+
+/// A long text of somebody whose session ended while they wrote it, and who is remembered.
+#[laravel::test]
+async fn a_long_body_is_read_from_a_browser_that_is_remembered() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, true).await;
+        browser.type_code(RIGHT).await;
+        browser.get("/admin").await.assert_ok();
+        let (remember, passed) = (
+            browser.holds("remember_web").unwrap(),
+            browser.holds("admin_passed").unwrap(),
+        );
+        let long = "x".repeat(200 * 1024);
+        let post = |passed: &str| {
+            app.post("/admin/accounts")
+                .cookie("remember_web", &remember)
+                .cookie("admin_passed", passed)
+                .form([("values[name]", long.as_str())])
+        };
+        assert_ne!(post(&passed).await.status().as_u16(), 413);
+        assert_eq!(post("").await.status().as_u16(), 413);
+        let (mark, proof) = passed.split_once('.').expect("a mark and a proof");
+        for other in [
+            format!("{mark}.{}", "0".repeat(64)),
+            format!("{}.{proof}", "0".repeat(16)),
+        ] {
+            assert_eq!(post(&other).await.status().as_u16(), 413);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+// ── A session the step asked nothing of ─────────────────────────────────────────────────────
+
+/// The person sets a way up, or their role needs one now, while somebody who has their password
+/// holds a session from before that. It reads for a quarter of an hour, and changes nothing.
+#[laravel::test]
+async fn a_session_from_before_changes_nothing_that_matters() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let ben = account_as("Ben", "editor").await?;
+        let edit = format!("/admin/users/{}/edit", ben.id);
+        let password = serde_json::to_string(PASSWORD).unwrap();
+        let new = serde_json::to_string("another-password-1").unwrap();
+        let own = vec![
+            ("values[name]", "Mallory"),
+            ("values[email]", ada.email.as_str()),
+            ("values[password]", new.as_str()),
+            ("values[current_password]", password.as_str()),
+        ];
+        let theirs = vec![
+            ("values[name]", "Mallory"),
+            ("values[email]", ben.email.as_str()),
+            ("values[role]", "administrator"),
+        ];
+        let id = ben.id.to_string();
+        let changes = [
+            ("PUT", "/admin/profile", own.clone()),
+            ("PUT", edit.as_str(), theirs),
+            (
+                "POST",
+                "/admin/users/bulk",
+                vec![("action", "delete"), ("ids[]", id.as_str())],
+            ),
+        ];
+        for (method, path, form) in changes {
+            step.state().asked.clear();
+            let mut old = Browser::new(&app);
+            old.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            step.clone().asks(&ada);
+            let request = |script: bool| {
+                let request = if method == "PUT" { app.put(path) } else { app.post(path) };
+                let request = request.form(form.clone());
+                if script {
+                    request.header("accept", "application/json")
+                } else {
+                    request
+                }
+            };
+            // The page is sent to where the code is typed, and a script is told.
+            let told = old.cookies(request(true)).await;
+            assert_eq!(told.status().as_u16(), 401, "{path}: {}", told.text());
+            let sent = old.cookies(request(false)).await;
+            sent.assert_redirect_to(CODE);
+            assert_eq!(Account::query().count().await?, 2, "{path}");
+            for name in ["Ada", "Ben"] {
+                assert_eq!(named(name).await?.name, name, "{path}");
+            }
+            // From then on every door asks.
+            app.get("/admin")
+                .with_cookies_from(&sent)
+                .await
+                .assert_redirect_to(CODE);
+        }
+        // With the code it is a session like any other.
+        step.state().asked.clear();
+        let mut old = Browser::new(&app);
+        old.sign_in(&ada, false).await;
+        step.clone().asks(&ada);
+        old.send(app.put("/admin/profile").form(own.clone()))
+            .await
+            .assert_redirect_to(CODE);
+        old.type_code(RIGHT).await;
+        step.heard();
+        old.send(app.put("/admin/profile").form(own))
+            .await
+            .assert_redirect_to("/admin/profile");
+        assert!(step.heard().is_empty(), "nobody who passed is asked about again");
+        assert_eq!(Account::find(ada.id).await?.unwrap().name, "Mallory");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A way that a package keeps for each person, set up and taken away on their Profile.
+#[derive(Clone, Default)]
+struct OwnWay(std::sync::Arc<Mutex<Vec<String>>>);
+
+impl Section for OwnWay {
+    fn id(&self) -> &str {
+        "own_way"
+    }
+
+    fn title(&self) -> &str {
+        "Own way"
+    }
+
+    async fn show(&self, _: &About) -> laravel::Result<Option<Card>> {
+        Ok(Some(Card::new()))
+    }
+
+    fn asks(&self, _: &str) -> Asks {
+        Asks::Never
+    }
+
+    async fn act(&self, act: &Act) -> laravel::Result<Answer> {
+        let (action, made) = (act.action().to_owned(), std::sync::Arc::clone(&self.0));
+        act.change(async move {
+            made.lock().unwrap().push(action);
+
+            Ok(())
+        })
+        .await?;
+
+        Ok(Answer::done("Done."))
+    }
+}
+
+/// A button of a package's section, on one's own Profile and on Edit User, from a session that is
+/// older than the way it would take away.
+#[laravel::test]
+async fn a_session_from_before_presses_no_button_of_a_section() -> laravel::Result<()> {
+    let (step, section) = (Step::default(), OwnWay::default());
+    let theirs = section.clone();
+    let app = with_step(&step)
+        .with_services(move |app| {
+            app.admin().section(theirs.clone());
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let ben = account_as("Ben", "editor").await?;
+        let edit = format!("/admin/users/{}/sections/own_way/remove", ben.id);
+        for path in ["/admin/profile/sections/own_way/remove", edit.as_str()] {
+            step.state().asked.clear();
+            let mut old = Browser::new(&app);
+            old.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            old.send(app.post(path).json(json!({}))).await.assert_ok();
+            section.0.lock().unwrap().clear();
+            step.clone().asks(&ada);
+            let answer = old.send(app.post(path).json(json!({}))).await;
+            assert_eq!(answer.status().as_u16(), 401, "{path}: {}", answer.text());
+            assert!(section.0.lock().unwrap().is_empty(), "{path}");
+            old.get("/admin").await.assert_redirect_to(CODE);
+            old.type_code(RIGHT).await;
+            step.heard();
+            old.send(app.post(path).json(json!({}))).await.assert_ok();
+            assert!(step.heard().is_empty(), "nobody who passed is asked about again");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A step that can't answer is no "nothing is asked".
+#[laravel::test]
+async fn a_change_waits_for_no_step_that_is_out_of_order() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let mut old = Browser::new(&app);
+        old.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        step.state().ways = Mood::Fails;
+        let form = [("values[name]", "Mallory"), ("values[email]", ada.email.as_str())];
+        let answer = old.send(app.put("/admin/profile").form(form)).await;
+        assert_eq!(answer.status().as_u16(), 503);
+        assert_eq!(Account::find(ada.id).await?.unwrap().name, "Ada");
+
+        Ok(())
+    })
+    .await
+}
+
+/// What an application asks on a page of its own that could take the step away.
+#[laravel::test]
+async fn an_application_can_ask_whether_a_session_has_passed() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let eve = account("Eve", false).await?;
+        let own = |id: i64| format!("/own-sign-in/{id}/false");
+        let mut browser = Browser::new(&app);
+        browser.get(&own(ada.id)).await;
+        browser.get("/own-address").await.assert_see("Changed.");
+        // A way was set up a moment ago. It isn't a quarter of an hour's grace here.
+        step.clone().asks(&ada).asks(&eve);
+        browser.get("/own-address").await.assert_see("A code first.");
+        browser.get(CODE).await.assert_ok();
+        browser.type_code(RIGHT).await;
+        browser.get("/own-address").await.assert_see("Changed.");
+        // Somebody who may not enter the admin is never asked for a code by it.
+        let mut hers = Browser::new(&app);
+        hers.get(&own(eve.id)).await;
+        hers.get("/own-address").await.assert_see("Changed.");
+        // No answer is no yes.
+        step.state().ways = Mood::Fails;
+        let mut other = Browser::new(&app);
+        other.get(&own(ada.id)).await;
+        other.get("/own-address").await.assert_see("A code first.");
 
         Ok(())
     })
