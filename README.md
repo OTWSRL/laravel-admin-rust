@@ -2640,10 +2640,13 @@ inside `Access::manage`, and ask `Access::now` once more right before something 
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
 `editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.
 
-**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`: in a frame of its own, as
-it looks, with nothing of it running. No script, no form, no window and nothing of the page round it is open to it. It
-fetches nothing: not a picture, a style or a font, so no counter in it learns that it was opened, and only pictures
-that are part of the text (`data:`) are there. A link says where it leads when it is pointed at, and leads nowhere.
+**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`: a button "Show it as it
+looks", which draws it in a frame of its own with nothing of it running. No script, no form, no window and nothing of the
+page round it is open to it. It fetches nothing: not a picture, a style or a font, so no counter in it learns that it was
+opened, and only pictures that are part of the text (`data:`) are there. A link says where it leads when it is pointed
+at, and leads nowhere. What a letter isn't written with is left out: frames, templates, drawings (`svg`), films and fields
+to fill in. More than 10,000 elements aren't drawn. How long a browser needs for the rest is up to whoever wrote it, which
+is why it waits for the button: put the plain text beside it with `Card::lines` when there is one.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
 rest of the page stands and one line on it says that this part can't be shown. The example site's printers

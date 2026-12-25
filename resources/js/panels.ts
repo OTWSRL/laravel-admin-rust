@@ -485,45 +485,101 @@ function codes(list: string[]): Node[] {
 }
 
 /**
- * `html` with no address left on anything. A link says where it leads when it is pointed at, and leads nowhere. With
- * its address on it a browser may look the name up when the page is drawn, or connect when the link is pressed, and
- * either tells whoever wrote it that it was opened; so does a hint to connect beforehand, which no policy covers. What
- * is written down again can be read another way than it was, so it is read until nothing is left to take out; what
- * never gets there isn't shown.
+ * What a letter is written with. Everything else is taken out of HTML from elsewhere, with all it holds: a template
+ * becomes a part of the page of its own when a browser reads it, which nothing here can look into, a frame brings a
+ * page of its own, and in a drawing an animation writes an address back. So is whatever browsers learn next.
  */
-function unlinked(html: string): string {
+const WRITTEN = new Set(
+    (
+        'a abbr acronym address article aside b bdi bdo big blockquote body br button caption center cite code col colgroup dd del details dfn dir div dl dt ' +
+        'em fieldset figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hr html i img ins kbd label legend li main mark menu nav nobr ol p picture ' +
+        'pre q rp rt ruby s samp section small span strike strong style sub summary sup table tbody td tfoot th thead time title tr tt u ul var wbr'
+    ).split(' '),
+);
+
+/** How many elements are drawn, and how long reading them may take, in milliseconds. */
+const MOST_ELEMENTS = 10_000;
+const PATIENCE = 2_000;
+
+/** How much of it is read before that is looked at, in characters. */
+const PIECE = 100;
+
+/** What a frame begins with. The policy is in front of all the HTML says, so nothing in it comes before that. */
+const HEAD =
+    `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">` +
+    '<style>a{color:#2271b1;text-decoration:underline}</style>';
+
+/**
+ * Whether `html` is too much to draw. A few kilobytes can be read as a million elements, which holds a browser for
+ * minutes, and nothing stops it once it has them all. So it is read here piece by piece, to be thrown away.
+ */
+function isTooMuch(html: string): boolean {
+    const read = document.implementation.createHTMLDocument();
+    const all = read.getElementsByTagName('*');
+    const until = performance.now() + PATIENCE;
+    read.open();
+    read.write(HEAD);
+    for (let at = 0; at < html.length; at += PIECE) {
+        read.write(html.slice(at, at + PIECE));
+        if (all.length > MOST_ELEMENTS || performance.now() > until) return true;
+    }
+
+    return false;
+}
+
+/**
+ * The page a frame draws for `html`: only what a letter is written with, and no address on anything. A link says where
+ * it leads when it is pointed at, and leads nowhere. With its address on it a browser may look the name up when the
+ * page is drawn, or connect when the link is pressed, and either tells whoever wrote it that it was opened; so does a
+ * hint to connect beforehand, which no policy covers. What is written down again can be read another way than it was,
+ * so it is read as the frame will read it, until nothing is left to take out. `null` for what never gets there, and
+ * for what is too much to draw.
+ */
+function toDraw(html: string): string | null {
+    if (isTooMuch(html)) return null;
     for (let round = 0; round < 5; round++) {
-        const read = new DOMParser().parseFromString(html, 'text/html');
-        const links = read.querySelectorAll('[href],[*|href]:not([href])');
-        if (!links.length) return html;
-        for (const link of links) {
-            for (const { name, localName, value } of [...link.attributes]) {
-                if (localName !== 'href' && name !== 'xlink:href') continue;
-                link.removeAttribute(name);
-                if (link.localName === 'a') link.setAttribute('title', value);
+        const read = new DOMParser().parseFromString(HEAD + html, 'text/html');
+        const all = read.querySelectorAll('*');
+        let clean = true;
+        // The page, its head and the three this put there itself come first.
+        const ours = [...all].slice(2, 5);
+        for (const one of all) {
+            if (ours.includes(one)) continue;
+            const to = one.getAttribute('href');
+            if (WRITTEN.has(one.localName) && to === null) continue;
+            clean = false;
+            if (!WRITTEN.has(one.localName)) one.remove();
+            else {
+                one.removeAttribute('href');
+                one.setAttribute('title', to!);
             }
         }
+        if (clean) return HEAD + html;
+        for (const one of ours) one.remove();
         html = read.documentElement.outerHTML;
     }
 
-    return '';
+    return null;
 }
 
 /**
  * HTML from elsewhere, in a frame that runs nothing, sends nothing and fetches nothing. The sandbox keeps it from
- * scripts, forms, new windows, from sending itself on and from the page round it. The policy is in front of all it
- * says, so nothing in it comes before that: it may use its own styles and the pictures it carries.
+ * scripts, forms, new windows, from sending itself on and from the page round it; the policy lets it use its own
+ * styles and the pictures it carries. It is drawn when somebody asks for it: how long a browser needs for that is up
+ * to whoever wrote it, and the rest of the page is there all the same.
  */
 function frame({ label, html }: { label: string; html: string }): HTMLElement {
-    const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
-
-    return element('iframe', {
-        class: 'panel-frame',
-        title: label,
-        sandbox: '',
-        referrerpolicy: 'no-referrer',
-        srcdoc: `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>a{color:#2271b1;text-decoration:underline}</style>${unlinked(html)}`,
+    const show = element('button', { type: 'button', class: 'button' }, 'Show it as it looks');
+    const root = element('p', {}, show);
+    show.addEventListener('click', () => {
+        const srcdoc = toDraw(html);
+        if (srcdoc === null) return root.replaceChildren("This can't be shown as it looks: there is too much in it.");
+        const made = element('iframe', { class: 'panel-frame', title: label, sandbox: '', referrerpolicy: 'no-referrer', srcdoc });
+        root.replaceWith(made);
+        made.focus();
     });
+
+    return root;
 }
 
 function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]): HTMLElement {

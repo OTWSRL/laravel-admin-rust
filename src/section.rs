@@ -244,13 +244,17 @@ impl Card {
         })
     }
 
-    /// Adds HTML from elsewhere as it would look, such as a mail the site sent. `label` is read out
-    /// for it.
+    /// Adds HTML from elsewhere as it would look, such as a mail the site sent, behind a button "Show it
+    /// as it looks". `label` is read out for it.
     ///
     /// Give it any HTML: it is drawn in a frame of its own that knows nothing of the page. There no
     /// script runs, no form is sent and no link leads anywhere, and nothing is fetched: a picture
     /// shows only when it is in the text itself (`data:`). So whoever sent it doesn't learn that it
-    /// was looked at either.
+    /// was looked at either. Only what a letter is written with is drawn; frames, drawings (`svg`),
+    /// films and fields to fill in are left out.
+    ///
+    /// It is drawn when somebody presses, since how long a browser needs for it is up to whoever wrote
+    /// it. When there is a plain text of it too, put that first, with [`Card::lines`].
     #[must_use]
     pub fn html(self, label: impl Into<String>, html: impl Into<String>) -> Self {
         self.with(Part::Frame {

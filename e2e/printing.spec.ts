@@ -121,7 +121,11 @@ test('a card under a form does its work, and a record that is looked at has a pa
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
     await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
+    // Nothing of it is drawn before somebody asks for it.
+    await expect(page.locator('iframe')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Show it as it looks' }).click();
     await expect(page.frameLocator('iframe').getByRole('heading', { name: 'Hello from the desk' })).toBeVisible();
+    await expect(page.locator('iframe')).toBeFocused();
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toHaveText('<h1>Hello from the desk</h1>');
     await page.getByRole('link', { name: 'Back to Print Jobs' }).click();
 
@@ -157,6 +161,7 @@ async function print(page: Page, html: string) {
     await expect(card.getByRole('status')).toHaveText('Printed.');
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
+    await page.getByRole('button', { name: 'Show it as it looks' }).click();
 
     return page.frameLocator('iframe[title="The page"]');
 }
@@ -195,7 +200,9 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
     // and connect when the link is pressed.
     await expect(acting.getByText('Out', { exact: true })).toHaveAttribute('title', `${at}/out`);
     expect(await acting.locator('html').evaluate((page) => page.outerHTML)).not.toMatch(/<[^>]*\shref=/i);
-    for (const name of ['Out', 'Top', 'In', 'Drawn']) await acting.getByText(name, { exact: true }).click();
+    // A drawing isn't something a letter is written with.
+    await expect(acting.getByText('Drawn')).toHaveCount(0);
+    for (const name of ['Out', 'Top', 'In']) await acting.getByText(name, { exact: true }).click();
     await page.waitForTimeout(1500);
     await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
     expect(await page.title()).toBe(title);
@@ -207,4 +214,51 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
     await fetch(at);
     expect(visits.length).toBeGreaterThan(0);
     close();
+});
+
+test('no part of a page that nothing here can look into is drawn', async ({ page }) => {
+    const { visits, at, close } = await listener();
+    await signIn(page);
+    const link = `<a href="${at}/link">Read more</a>`;
+    const hint = `<link rel="preconnect" href="${at}">`;
+    // Each of these holds a link, or a hint to connect, that isn't in the page a script can read: in a part of the
+    // page of its own, in a page of its own, and in a drawing that writes the address when it is shown.
+    const hidden = [
+        '<h1>Offers</h1>',
+        `<div><template shadowrootmode="open">${hint}${link}</template></div>`,
+        `<table><tr><td><div><template shadowrootmode="closed">${hint}${link}</template></div></table>`,
+        `<iframe srcdoc='${hint}${link}'></iframe>`,
+        `<svg width="200" height="40"><a><text y="20">Read more</text><set attributeName="href" to="${at}/set"/></a></svg>`,
+        `<svg><foreignObject><div><template shadowrootmode="open">${hint}${link}</template></div></foreignObject></svg>`,
+        `<p id="last">The end</p>`,
+    ].join('');
+    const drawn = await print(page, hidden);
+    await expect(drawn.locator('#last')).toBeVisible();
+    // Playwright looks into the parts of a page that a script can't.
+    await expect(drawn.getByText('Read more')).toHaveCount(0);
+    await expect(drawn.locator('iframe, svg, template, link')).toHaveCount(0);
+    await page.waitForTimeout(1500);
+    expect(visits).toEqual([]);
+
+    await fetch(at);
+    expect(visits.length).toBeGreaterThan(0);
+    close();
+});
+
+test('a page that would hold the browser is not drawn, and the rest of its card is there', async ({ page }) => {
+    await signIn(page);
+    // A kilobyte, which a browser reads as twelve thousand elements: what is open when a paragraph ends is opened again
+    // in the next one.
+    const open = [...'abcdefghijklmnopqrstuvw'].map((one) => `<b ${one}><i ${one}><u ${one}><s ${one}>`).join('');
+    await addPrinter(page, named('Odd'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByLabel('What it says').fill(`<p>${open}${'<p>x'.repeat(130)}`);
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByRole('status')).toHaveText('Printed.');
+    await page.goto('/admin/print-jobs');
+    await page.getByRole('link', { name: /^View Job/ }).first().click();
+    await expect(page.getByRole('group', { name: 'The page as it was sent' })).toBeVisible();
+    await page.getByRole('button', { name: 'Show it as it looks' }).click();
+    await expect(page.getByText("This can't be shown as it looks")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('iframe')).toHaveCount(0);
 });
