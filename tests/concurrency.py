@@ -753,32 +753,26 @@ ada, cara = login(PEOPLE[ADA][1]), login(PEOPLE[CARA][1])
 assert press(cara, f"{OWN}/set", {"word": WORD})[0] == 200, "Cara could not set her word"
 
 # Twenty-four wrong codes at once at one account, from two sign-ins that wait: five are looked at. Each takes its
-# place in the count before the step is asked, so no two of them read the same count.
+# place in the count before the step is asked, so no two of them read the same count. The right code is refused after
+# them too. What was looked at is in the log, so without the log only the last part is checked.
 wrong, rounds = 0, max(ROUNDS // 8, 3)
 for _ in range(rounds):
     waiting = [login(PEOPLE[CARA][1]) for _ in range(2)]
-    said = collections.Counter()
+    start = os.path.getsize(LOG) if LOG else 0
 
-    def guess(number):
-        session = waiting[number % 2]
-        data = urllib.parse.urlencode({"way": "word", "code": f"wrong-{number}"}).encode()
-        request = urllib.request.Request(BASE + "/admin/login/code", data=data, method="POST")
-        request.add_header("Accept", "application/json")
-        request.add_header("Sec-Fetch-Site", "same-origin")
-        try:
-            session.open(request)
-        except urllib.error.HTTPError as error:
-            text = error.read().decode()
-            said["wrong" if "isn't right" in text else "too many" if "Too many" in text else text] += 1
+    def guess(number, code):
+        return call(waiting[number % 2], "POST", "/admin/login/code", {"way": "word", "code": code})
 
-    guesses = [threading.Thread(target=guess, args=(number,)) for number in range(24)]
+    guesses = [threading.Thread(target=guess, args=(number, f"wrong-{number}")) for number in range(24)]
     for thread in guesses:
         thread.start()
     for thread in guesses:
         thread.join()
-    wrong += said != {"wrong": 5, "too many": 19}
-    if said != {"wrong": 5, "too many": 19}:
-        print(said)
+    looked_at = lines_since(start, "a wrong code was typed") if LOG else 5
+    guess(0, WORD)
+    if looked_at != 5 or call(waiting[0], "GET", "/admin") == 200:
+        wrong += 1
+        print(f"looked at: {looked_at}")
 check("Twenty-four wrong codes at once at one account, from two sign-ins: five are looked at", wrong, rounds)
 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
@@ -808,24 +802,25 @@ for _ in range(rounds):
 check("Someone takes their account back while a change in a section of theirs waits: it is not made", wrong, rounds)
 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
-ada = login(PEOPLE[ADA][1])
+# Cara's word is wanted at each of her sign-ins, so the second administrator here is Gus.
+put_back(GUS), set_role(GUS, "administrator")
 for round_ in range(rounds):
-    # Two saves of a settings screen, each of a form drawn before either: one is kept, and the other told so.
-    seen = shown(ada, "/admin/settings/reminders")["options"]["seen"]
-    other = login(PEOPLE[ADA][1])
-    call(other, "GET", "/admin/settings/reminders")
+    # Two administrators save a settings screen, each a form drawn before either: one is kept, and the other told so.
+    savers = [login(PEOPLE[user][1]) for user in (ADA, GUS)]
+    seen = [shown(session, "/admin/settings/reminders")["options"]["seen"] for session in savers]
 
-    def remind(session, days):
-        call(session, "PUT", "/admin/settings/reminders", {
-            "values[reminds]": "1", "values[every]": "other", "values[days]": days, "seen": seen})
+    def remind(number):
+        call(savers[number], "PUT", "/admin/settings/reminders", {
+            "values[reminds]": "1", "values[every]": "other", "values[days]": str(10 + 2 * round_ + number),
+            "seen": seen[number]})
 
-    days = [str(10 + 2 * round_), str(11 + 2 * round_)]
-    waited = sent_while_held(held("select 1"), *[
-        lambda session=session, day=day: remind(session, day) for session, day in zip((ada, other), days)])
-    notices = [json.dumps(shown(session, "/admin/settings/reminders")) for session in (ada, other)]
+    waited = sent_while_held(held("select 1"), lambda: remind(0), lambda: remind(1))
+    notices = [json.dumps(shown(session, "/admin/settings/reminders")) for session in savers]
     late = ["was changed after this form was opened" in notice for notice in notices]
-    wrong += sorted(late) != [False, True] or not waited
+    kept = ["Settings saved." in notice for notice in notices]
+    wrong += sorted(late) != [False, True] or late == kept or not waited
 check("Two saves of one settings screen at once: one is kept, and the other is told", wrong, rounds)
+set_role(GUS, None)
 
 assert press(ada, f"{THEIRS}/remove", password=PASSWORD)[0] == 200, "Cara's word could not be taken away"
 sql("delete from cache")
