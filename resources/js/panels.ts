@@ -27,7 +27,8 @@ type Send = (method: 'post' | 'put', url: string, data: object, done: () => void
 const STYLE = `
 .panel-section{max-width:800px}
 .panel-section .notice{margin:10px 0}
-.panel-section .form-table td>span:first-child{margin-right:12px;overflow-wrap:anywhere}
+.panel-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
+.panel-row span{overflow-wrap:anywhere}
 .panel-section .panel-ask{margin:16px 0;padding:12px 16px;border:1px solid #c3c4c7;background:#fff}
 .panel-section .panel-ask p{margin:0 0 10px}
 .panel-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:16px 0}
@@ -35,7 +36,7 @@ const STYLE = `
 .panel-codes{display:grid;grid-template-columns:repeat(2,max-content);gap:6px 28px;margin:12px 0;padding:14px 18px;border:1px solid #dcdcde;background:#fff;list-style:none;font:14px/1.6 Consolas,Monaco,monospace;width:max-content;max-width:100%;box-sizing:border-box}
 .panel-codes li{margin:0;user-select:all}
 .panel-choices{margin:0;padding:0;border:0}
-.panel-choices label{display:block;margin:0 0 6px}
+.cms-admin .form-table fieldset.panel-choices label{display:block;margin:0 0 6px}
 .cms-login .login-links form.login-plain .button-link{text-decoration:none}
 .form-table tr[hidden]{display:none!important}
 `;
@@ -549,7 +550,8 @@ function section(at: string, { id, title, card: first }: Sections['sections'][nu
         };
         for (const part of card?.parts ?? []) {
             if (part.part === 'row') {
-                rows.push(line(part.label, element('span', {}, part.text), ...(part.button ? [pressable(part.button)] : [])));
+                const said = element('div', { class: 'panel-row' }, element('span', {}, part.text), ...(part.button ? [pressable(part.button)] : []));
+                rows.push(line(part.label, said));
             } else if (part.part === 'field' || part.part === 'code') {
                 const key = part.part === 'field' ? part.field.key : part.key;
                 let made: Drawn;

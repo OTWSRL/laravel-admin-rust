@@ -151,6 +151,10 @@ test('a settings screen shows a field for the choices it is for', async ({ page 
     await reminds.uncheck();
     await expect(every).toBeHidden();
     await reminds.check();
+    // The boxes of a list stand under one another.
+    const [admin, editor] = [await page.getByLabel('Administrator').boundingBox(), await page.getByLabel('Editor').boundingBox()];
+    expect(editor!.y).toBeGreaterThanOrEqual(admin!.y + admin!.height);
+    expect(Math.abs(editor!.x - admin!.x)).toBeLessThan(1);
     // Another engine may have been here before, and what it saved is kept.
     await every.selectOption('Every week');
     await expect(days).toBeHidden();
