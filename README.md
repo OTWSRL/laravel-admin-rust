@@ -1663,6 +1663,9 @@ Field::attachment("file", "File").disabled().shows(file)   // a preview and noth
 ```
 
 Its value is the id or empty. "A file of the library, in a form of your own" below says how a package keeps one.
+Its buttons say "Select", "Replace" and "Remove"; `.buttons("Set cover", "Replace", "Remove cover")` gives them the
+package's own words, as WordPress's box for a featured image has "Set featured image". The first is also the button
+that takes a file in the library's dialog.
 
 **The library and "Add Media".** One resource is the admin's library, named where the menu is filled:
 

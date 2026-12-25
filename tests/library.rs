@@ -182,7 +182,11 @@ impl Resource for Posters {
     async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
         let mut fields = vec![Field::text("name", "Name").required()];
         let offered = [
-            Field::attachment("picture", "Picture").pictures(),
+            Field::attachment("picture", "Picture").pictures().buttons(
+                "Set picture",
+                "Replace picture",
+                "Remove picture",
+            ),
             Field::attachment("paper", "Paper"),
         ];
         let library = match Access::of(request) {
@@ -370,6 +374,11 @@ async fn a_form_shows_the_file_behind_the_id_it_holds() -> laravel::Result<()> {
             // A field that takes any file says nothing more than it did.
             assert_eq!(fields[1]["pictures"], true);
             assert_eq!(fields[2].get("pictures"), None);
+            assert_eq!(
+                fields[1]["buttons"],
+                json!(["Set picture", "Replace picture", "Remove picture"])
+            );
+            assert_eq!(fields[2].get("buttons"), None);
             assert_eq!(fields[1].get("attachment"), None);
             assert_eq!(props["library"]["pick"], "/admin/files");
             assert_eq!(asked(&site), Vec::<String>::new());

@@ -60,15 +60,19 @@ async function upload(page: Page, ...names: string[]) {
 function field(page: Page, label: 'File' | 'Picture') {
     const all = page.getByRole('group', { name: label, exact: true });
     const dialog = page.getByRole('dialog', { name: label });
+    // The field for a picture words its own buttons. The other has the admin's words.
+    const [select, replace, remove] =
+        label === 'Picture' ? (['Set picture', 'Replace picture', 'Remove picture'] as const) : (['Select', 'Replace', 'Remove'] as const);
 
     return {
+        all,
         picture: all.locator('img'),
-        select: all.getByRole('button', { name: 'Select' }),
-        replace: all.getByRole('button', { name: 'Replace' }),
-        remove: all.getByRole('button', { name: 'Remove' }),
+        select: all.getByRole('button', { name: select, exact: true }),
+        replace: all.getByRole('button', { name: replace, exact: true }),
+        remove: all.getByRole('button', { name: remove, exact: true }),
         dialog,
         tile: (name: string) => dialog.getByRole('button', { name, exact: true }),
-        take: dialog.getByRole('button', { name: 'Select', exact: true }),
+        take: dialog.getByRole('button', { name: select, exact: true }),
     };
 }
 
@@ -134,6 +138,11 @@ test('a picture is chosen from the library\'s pictures, shown, replaced and remo
     await picture.tile(sea).click();
     await picture.take.click();
     await expect(picture.picture).toHaveAttribute('alt', `Alternative text of ${sea}.png`);
+    // In a box as narrow as those at the side, a button that has no room beside the other goes under it, in one piece.
+    await picture.all.evaluate((box) => void (box.style.width = '180px'));
+    const [other, removing] = [(await picture.replace.boundingBox())!, (await picture.remove.boundingBox())!];
+    expect(removing.y).toBeGreaterThanOrEqual(other.y + other.height);
+    expect(removing.height).toBeLessThan(25);
     const second = await save(page, 'Update Cover', 'Cover updated.');
     expect(second.picture).toMatch(/^\d+$/);
     expect(second.picture).not.toBe(first.picture);
@@ -195,7 +204,7 @@ test('the library\'s dialog is drawn as the page is, in the admin\'s own colour'
         'rgb(10, 125, 92)',
     ];
     for (const [form, titled, takes] of [
-        ['covers', 'Picture', 'Select'],
+        ['covers', 'Picture', 'Set picture'],
         ['notes', 'Add Media', 'Insert into post'],
     ] as const) {
         await page.goto(`/admin/${form}/new`);

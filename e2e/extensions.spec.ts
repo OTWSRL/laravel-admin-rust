@@ -170,13 +170,13 @@ test('the library opens for a form once the code is right, and its pictures come
 
     // The page has the policy of a page with pictures from the other site, not the code page's.
     const picture = page.getByRole('group', { name: 'Picture', exact: true });
-    await picture.getByRole('button', { name: 'Select' }).click();
+    await picture.getByRole('button', { name: 'Set picture' }).click();
     const dialog = page.getByRole('dialog', { name: 'Picture' });
     await dialog.getByRole('tab', { name: 'Upload files' }).click();
     await dialog
         .locator('input[type=file]')
         .setInputFiles({ name: `far-ivy-${run}.png`, mimeType: 'image/png', buffer: PNG });
-    await dialog.getByRole('button', { name: 'Select', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Set picture', exact: true }).click();
     await expect(picture.locator('img')).toHaveAttribute('src', /^http:\/\/localhost:8765\/kept\//);
     await expect.poll(() => picture.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
     await page.getByLabel('Name').fill(`Ivy's ${run}`);

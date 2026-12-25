@@ -376,7 +376,11 @@ impl Resource for Covers {
         let held = id.and_then(place).and_then(|index| covers().get(index).cloned());
         for mut field in [
             Field::attachment("file", "File"),
-            Field::attachment("picture", "Picture").pictures(),
+            Field::attachment("picture", "Picture").pictures().buttons(
+                "Set picture",
+                "Replace picture",
+                "Remove picture",
+            ),
         ] {
             // The file the record holds now, for the field to show.
             let id = held.as_ref().and_then(|cover| cover.get(&field.key));

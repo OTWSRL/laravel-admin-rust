@@ -630,6 +630,10 @@ pub struct Field {
     /// [`pictures`](Self::pictures).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pictures: bool,
+    /// The words of an attachment field's buttons, where they are not the admin's: see
+    /// [`buttons`](Self::buttons).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<[String; 3]>,
     /// Where a choice is added from this field: see [`adds`](Self::adds). It reaches the page of
     /// whoever may add one, and of nobody else.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -652,6 +656,7 @@ impl Field {
             status: None,
             attachment: None,
             pictures: false,
+            buttons: None,
             adds: None,
         }
     }
@@ -869,6 +874,27 @@ impl Field {
     #[must_use]
     pub const fn pictures(mut self) -> Self {
         self.pictures = true;
+        self
+    }
+
+    /// Words an attachment field's own buttons, as WordPress's box for a featured image says
+    /// "Set featured image" and "Remove featured image". `choose` is the button of an empty
+    /// field, and in the library's dialog the button that takes the file chosen there; `replace`
+    /// and `remove` stand under a file that is held. Without this they are "Select", "Replace"
+    /// and "Remove". The dialog's heading is the field's label.
+    ///
+    /// ```
+    /// use otwdesign_admin::Field;
+    ///
+    /// let cover = Field::attachment("cover", "Cover image")
+    ///     .pictures()
+    ///     .buttons("Set cover image", "Replace", "Remove cover image");
+    /// ```
+    ///
+    /// It is for an [`attachment`](Self::attachment) and does nothing on another field.
+    #[must_use]
+    pub fn buttons(mut self, choose: impl Into<String>, replace: impl Into<String>, remove: impl Into<String>) -> Self {
+        self.buttons = Some([choose.into(), replace.into(), remove.into()]);
         self
     }
 

@@ -92,7 +92,7 @@ const STYLE = `
 .admin-attachment img{display:block;max-width:100%;height:auto;max-height:420px;background:#f0f0f1}
 .admin-attachment .admin-file{display:flex;align-items:center;gap:8px}
 .admin-attachment .admin-file svg{width:32px;height:40px;fill:#8c8f94}
-.admin-attachment-buttons{display:flex;gap:8px;flex-basis:100%}
+.admin-attachment-buttons{display:flex;flex-wrap:wrap;gap:8px;flex-basis:100%}
 
 .admin-picker-back{position:fixed;inset:0;z-index:159900;background:rgba(0,0,0,.7)}
 .admin-picker{position:fixed;inset:30px;z-index:160000;display:flex;flex-direction:column;background:#fff;box-shadow:0 5px 15px rgba(0,0,0,.7);font-size:13px;color:#3c434a}
@@ -857,6 +857,8 @@ export interface FieldOptions {
     attachment?: Attachment;
     /** Whether the field takes a picture and no other file. */
     pictures?: boolean;
+    /** The words of the buttons that choose, replace and remove a file, where they are not the admin's. */
+    buttons?: [string, string, string];
     disabled: boolean;
     /** The library, when this person may choose from it. */
     library: { pick?: string; uploads?: Uploads | null } | null;
@@ -868,6 +870,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
     style();
     const frame = element('div', { class: 'admin-attachment', id: options.id, role: 'group', 'aria-label': options.label });
     const pickFrom = options.disabled ? undefined : options.library?.pick;
+    const [choosing, replacing, removing] = options.buttons ?? ['Select', 'Replace', 'Remove'];
     let shown = options.attachment;
     let value = options.value;
     // The file behind the value is gone: the field is empty to whoever may choose another, and so is what is saved.
@@ -891,13 +894,13 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
             }
         }
         if (pickFrom) {
-            const choose = element('button', { type: 'button', class: 'button' }, value ? 'Replace' : 'Select');
+            const choose = element('button', { type: 'button', class: 'button' }, value ? replacing : choosing);
             choose.addEventListener('click', () => {
                 void pick({
                     pick: pickFrom,
                     uploads: options.library?.uploads ?? null,
                     heading: options.label,
-                    button: 'Select',
+                    button: choosing,
                     pictures: options.pictures,
                     placing: false,
                 }).then((picked) => {
@@ -910,7 +913,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
             });
             const buttons = element('div', { class: 'admin-attachment-buttons' }, choose);
             if (value) {
-                const remove = element('button', { type: 'button', class: 'button-link button-link-delete' }, 'Remove');
+                const remove = element('button', { type: 'button', class: 'button-link button-link-delete' }, removing);
                 remove.addEventListener('click', () => {
                     value = '';
                     shown = undefined;
