@@ -12,12 +12,42 @@
 # folder of this script's own (e2e/.run), with a .env made of the lines below and nothing of the
 # shell's in it, and with none of the shell's variables. site/.env, which a developer may have
 # pointed anywhere, is never read.
+#
+# `serve.sh prepare` stops once the database is there, and `serve.sh copy <port>` serves what that
+# left on 127.0.0.1:<port>: two of those are two copies of one application (tests/links.sh).
 set -eu
 # A shell that sets these would send `cd` and the build somewhere else.
 unset CDPATH CARGO_BUILD_TARGET
 cd "$(dirname "$0")"
 here=$(pwd)
 run="$here/.run"
+
+# Becomes the application. Whoever started this script can ask whether what listens on the port is
+# the application it started: the script ends here, so `site.pid` is the application's own id.
+serve() {
+    cd "$run"
+    echo $$ > "$run/site.pid"
+    # The application under its other name is another site to a browser: the example library serves
+    # some of its pictures from there, for the tests of pictures that come from elsewhere.
+    exec env -i PATH="$PATH" HOME="$HOME" FILES_ELSEWHERE=http://localhost:8765 "$(cat "$run/bin")" serve --host 127.0.0.1 --port "$1"
+}
+
+case "${1:-all}" in
+    all | prepare) ;;
+    copy)
+        case "${2:-}" in
+            '' | *[!0-9]*)
+                echo "usage: serve.sh copy <port>" >&2
+                exit 1
+                ;;
+        esac
+        serve "$2"
+        ;;
+    *)
+        echo "usage: serve.sh [prepare | copy <port>]" >&2
+        exit 1
+        ;;
+esac
 
 if [ -n "${E2E_DATABASE_URL:-}" ]; then
     echo "E2E_DATABASE_URL is not read any more: this script takes no address. Unset it, and set" >&2
@@ -58,6 +88,7 @@ bin="$target/debug/admin-site"
 # The application's folder: made new each time, so nothing in it is left from another run.
 rm -rf "$run"
 mkdir -p "$run/storage/app"
+printf '%s' "$bin" > "$run/bin"
 cat > "$run/.env" <<ENV
 APP_NAME="Admin Site"
 APP_ENV=local
@@ -89,9 +120,6 @@ site key:generate
 site migrate:fresh --force
 site e2e:seed
 
-# Whoever started this script can ask whether what listens on the port is the application it
-# started: the script ends by becoming the application, so this is the application's own id.
-echo $$ > "$run/site.pid"
-# The application under its other name is another site to a browser: the example library serves
-# some of its pictures from there, for the tests of pictures that come from elsewhere.
-exec env -i PATH="$PATH" HOME="$HOME" FILES_ELSEWHERE=http://localhost:8765 "$bin" serve --host 127.0.0.1 --port 8765
+if [ "${1:-all}" = all ]; then
+    serve 8765
+fi

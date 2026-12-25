@@ -2797,9 +2797,10 @@ admin gives the same mark with a type of its own of that name.
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
-  tags) `panels.js` (the code page, sections, cards and settings screens) and `password.js` (the page behind the link of a lost password), each of the five built on its own so that no other page carries it, and the brand's pictures. All of it is
-  committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
-  with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
+  tags), `panels.js` (the code page, sections, cards and settings screens) and `password.js` (the page behind the link
+  of a lost password), each of the last five built on its own so that no other page carries it, and the brand's
+  pictures. All of it is committed, so an application builds the crate without Node; a change to `resources/` or
+  `brand/` is committed with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.
   The built files hold other people's code under their own licences (TinyMCE under the GPL, with what it
   carries inside it; the rest MIT), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
@@ -2812,25 +2813,27 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
-tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Five files of
+tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
+new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
+administrators acting at the same moment, on the three servers. The browser tests run in Chromium. Seven files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
-field opened, and `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page. The whole
-script runs those five in Firefox and WebKit as well (by hand:
-`E2E_ENGINES=all npx playwright test adding extensions library places pictures`). It
+field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
+`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, and `e2e/printing.spec.ts` with HTML from
+elsewhere in a frame. The whole script runs those seven in Firefox and WebKit as well (by hand, with each file's path:
+`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
-three database servers running (below), port 8765 free, and the three browser engines Playwright drives,
+three database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
 installed with `npx playwright install chromium firefox webkit`. It starts each engine before the long part and
 stops there, with that command, when one does not start: it never runs with an engine left out. `E2E_FIREFOX`
 names a Firefox to start when the installed build isn't the one this version of Playwright looks for.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
-format, lint, the Rust tests on SQLite, the other brand and the packed crate. Run it before a push, and the whole
+format, lint, the Rust tests and the links on SQLite, the other brand and the packed crate. Run it before a push, and the whole
 script before a release. The three servers are containers from
 `tests/databases.yml`, so Docker has to be running, with the three started as said below: the script itself
 never starts or stops them.
@@ -2839,7 +2842,8 @@ Before it builds anything, the script, its quick part too, checks that this repo
 version of the framework (`tools/one-framework.sh`; `tests/one-framework.sh` holds that look), and stops with the
 step from "Installing" when it holds two.
 
-The script and the browser tests each start the application on port 8765 themselves, and ask nothing of that port
+The script and the browser tests each start the application on port 8765 themselves, `tests/links.sh` a second copy of
+it on 8766, and ask nothing of that port
 until its one listener is the process they started: `e2e/serve.sh` leaves its process id in `e2e/.run/site.pid`
 before it becomes the application, the browser tests hold the port's listener against it before the first test
 (`e2e/site-listens.ts`), and the script does the same with the process it started (`tests/listener.sh` holds that
