@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { FormField } from './forms';
 
-/** The key of a form's problem with the person's own password: `PASSWORD` in form.rs. */
+/** The key of a form's problem with the person's own password: `OWN_PASSWORD` in settings.rs. */
 export const PASSWORD = '_password';
 
 /** A password as the server reads one: a JSON string, quotes included, since it trims every other string. */

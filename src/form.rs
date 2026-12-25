@@ -36,7 +36,7 @@ use crate::resource::{
     Uploads, Values, fingerprint, is_key, say_unchecked, shown,
 };
 use crate::section::{self, Asks};
-use crate::settings::When;
+use crate::settings::{OWN_PASSWORD, When};
 use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
@@ -48,10 +48,6 @@ pub struct Save {
     /// The person's own password, as a JSON string, for a resource that takes it each time.
     pub(crate) password: Option<String>,
 }
-
-/// The key of the form's problem with the person's own password. No field has it: a field's key
-/// starts with a letter.
-const PASSWORD: &str = "_password";
 
 /// The form's problem with the person's own password, for a resource that takes it with each
 /// change ([`Asks::EachTime`]). `typed` is what came with this one.
@@ -67,7 +63,7 @@ pub(crate) async fn unproved<U: AdminUser>(
 
     Ok(section::password(auth, request, Asks::EachTime, typed)
         .await?
-        .map(|why| Invalid::field(PASSWORD, why)))
+        .map(|why| Invalid::field(OWN_PASSWORD, why)))
 }
 
 fn has_control(value: &str, allowed: &[char]) -> bool {

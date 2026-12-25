@@ -1032,7 +1032,7 @@ Three places are open to any package, beside a menu item, a page and a list of r
 password, a section on Profile and Edit User, and a settings screen. For each the package gives data and answers, and
 the admin draws the page, asks for the password, checks who is asking, and holds the locks. No script, stylesheet or
 HTML of a package's is on any of the three, so the content security policy stays as it is. The file that draws them,
-`panels.js` (12 kB; 5 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
+`panels.js` (14 kB; 6 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
 packages add none has no route, no query and no byte of page data more.
 
 The example site has a user of each that is nobody's idea of what they are for: a watchword
@@ -1230,8 +1230,9 @@ It is at `{admin}/settings/reminders`, and its menu item, which `settings` retur
 capability. A field's default is its `initial` value until something is stored. `field_when` shows a field for some
 choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined with `.and(..)` and
 `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
-one that is renamed stays chosen. A password is never sent to the page, and has no value in `save` when it was left
-empty. The fields are texts, addresses, passwords, several lines, drop-downs, tick boxes and times: a screen with
+one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
+has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
+in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, drop-downs, tick boxes and times: a screen with
 another kind, such as a lookup or a file of the library, doesn't open, and the log says which field it is.
 
 **The admin keeps no settings.** It has no table of its own, and an application has its own place for them, so `load`
@@ -1242,11 +1243,19 @@ other, the second finds the settings changed since its form was drawn, and nothi
 asked again behind that lock. `save` is told who saves, and a save that was kept is a line in the log: who, and which
 screen.
 
-`confirms_password` (yes unless the screen says no) asks for the password as the Users screen does, and
-`managers_only` keeps the screen for people who manage users: for settings that decide who may sign in.
+**What takes a while goes into `check`.** It is handed the values before anything is held, has twenty seconds, and says what
+is wrong with them as `save` does: whether a service takes a key, say. `load` and `save` have three seconds together behind
+the lock, since everybody's change to a user or a role waits there. When they take longer the save is given up, nothing of it
+is kept, and the log names the screen.
 
-**When a screen fails**, it is an error page and nothing is saved. **When it is slow**, it alone is, within the
-framework's own limit for a request. **When two have one slug**, the application doesn't start. A resource can't be
+`asks` says when the person types their password for the screen. `Asks::Lately`, unless the screen says otherwise, is as the
+Users screen does it: before the screen opens and before a save, when it wasn't typed in the last fifteen minutes. With
+`Asks::EachTime` the form has a box for it and each save takes it, also in an application that switched the confirmation off:
+for settings that take a protection away from other people. `managers_only` keeps the screen, and its item in the menu, for
+people who manage users: for settings that decide who may sign in.
+
+**When a screen fails**, it is an error page and nothing is saved. **When `groups` or the first `load` is slow**, it alone is,
+within the framework's own limit for a request. **When two have one slug**, the application doesn't start. A resource can't be
 called `settings` where a package has such a screen.
 
 ## Adding a list of records
@@ -1312,11 +1321,43 @@ The names of columns, fields and bulk actions are lowercase letters, digits and 
 application doesn't start with a column or a bulk action named otherwise, and a form with such a field answers
 `500`. A view's key is a value, not a name: any text does, and the pages show it as text.
 
-A resource whose changes decide who may do what can ask for the person's password, as Users and Roles do:
+A resource whose changes decide who may do what can ask for the person's password, and keep its forms and changes for
+people who manage users, as Users and Roles do:
 
 ```rust
-fn confirms_password(&self) -> bool { true }
+fn asks(&self) -> Asks { Asks::Lately }
+fn managers_only(&self) -> bool { true }
 ```
+
+- `Asks::Lately` sends whoever hasn't typed their password in the last fifteen minutes to type it first, and then back.
+  `confirms_password` is the older way to say the same.
+- `Asks::EachTime` takes it with every change: the form has a box for it, a bulk action asks for it, and a script that
+  adds a record sends it as `password`. No password typed a moment ago counts, and `ADMIN_CONFIRM_PASSWORD=false`
+  doesn't switch it off. What is wrong with a field is said first, so a slip there costs none of the five tries. It is
+  for what a session left open must not change even in the minutes after its owner signed in, such as where the
+  site's mail goes. A resource that takes `uploads` can't ask each time, and the application doesn't start.
+- `managers_only` answers everyone else with a `403` at every form and every change, before their password is asked for,
+  whatever capabilities they hold. The list stays with its capability, and offers them none of it.
+
+All of that is true when the request arrives. Where a change must not be made by somebody who stopped being a manager a
+moment ago, `Access::manage` makes it behind the lock that every change to users and roles takes, and asks again there:
+the person is still here, with the password they signed in with, manages users and holds the capability.
+
+```rust
+async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    let Some(access) = Access::of(request) else { laravel::abort!(403) };
+    // Anything slow goes here, before the lock.
+    let (id, host) = (id.to_owned(), values["host"].clone());
+    let what = format!("printer {id}");
+
+    access.manage("manage_printers", what, async move { store(&id, &host).await }).await.map(Some)
+}
+```
+
+It is one transaction, which goes to its end whether or not the browser is still there. A change that was kept leaves a
+line in the log with who made it and `what` changed, so `what` names the thing and holds no secret. Everyone's change to
+users, roles and settings waits meanwhile: it has three seconds, is undone after them, and holds nothing but statements
+on the database.
 
 An edit form carries a fingerprint of what it shows. Before `update` is called, the admin compares it with what
 the form would show now, and a form opened before someone else's change saves nothing. A resource that reads its
@@ -2017,6 +2058,21 @@ messages only, never with what was typed. `.initial(..)` on a password field doe
 password. What any other field starts with reaches the page as that field's value on the add screen and in no
 other way, so an edit screen carries none of it.
 
+**A field for some choices only.** `when` shows a field while other fields hold what it says, as the settings screens do:
+
+```rust
+use otwdesign_admin::When;
+
+Field::select("by", "Connected by", [("usb", "A cable"), ("network", "The network")]).required().initial("usb"),
+Field::text("host", "Address").required().when(When::is("by", "network")),
+```
+
+Conditions are joined with `.and(..)` and `.or(..)`, and a second `when` on one field is another "and". What they ask
+about is a drop-down or a tick box that stands before the field, and one that doesn't show itself counts for nothing. A
+field that doesn't show isn't judged, and has no entry in `values`, as a disabled one hasn't. A choice that is `disabled` counts with what the record holds, so an edit form can show the
+fields of a choice that was made for good. A condition on anything else is an error: the form answers `500` and the log
+names the field.
+
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
 reads it in the zone it keeps its times in. Years 1000 to 9999 are taken, which a `DATETIME` column holds on every
@@ -2473,6 +2529,103 @@ one record applies it to the record it loaded, by that record's own key, and nev
 Cells are plain text; the page shows them as text, never as HTML. The address uses WordPress's names: `s`,
 `orderby`, `order`, `paged`, and `view` for a view.
 
+### A card with buttons, and a record that is looked at
+
+What a page has beside its list or its form, such as "Send a test" under the settings of what sends, or "Delete all"
+under a log, is a card: the one a section on Profile has, with text, lines, a table, a few fields and buttons.
+
+```rust
+use otwdesign_admin::{Answer, Asks, Button, Card, Field, Invalid, Press};
+
+// Under a record's form, or with no id under the list. `None` leaves it out.
+async fn card(&self, _: &Request, id: Option<&str>) -> laravel::Result<Option<Card>> {
+    Ok(id.map(|_| {
+        Card::new()
+            .heading("Print a test page")
+            .field(Field::text("page", "What it says").required())
+            .buttons([Button::new("test", "Print").primary()])
+    }))
+}
+
+// Unless a resource says otherwise, a button takes a password typed in the last fifteen minutes.
+fn press_asks(&self, action: &str) -> Asks {
+    if action == "test" { Asks::Never } else { Asks::Lately }
+}
+
+async fn press(&self, request: &Request, press: &Press) -> laravel::Result<Answer> {
+    match (press.id(), press.action()) {
+        (Some(id), "test") if press.value("page").is_empty() => {
+            Ok(Answer::refused(Invalid::field("page", "Say what to print.")))
+        }
+        (Some(id), "test") => {
+            print(id, press.value("page")).await?;
+            Ok(Answer::done("Printed."))
+        }
+        _ => laravel::abort!(404),
+    }
+}
+```
+
+The admin draws it, and sees to the rest before `press` is called: that the person may open the page the card is on,
+that they hold the capability the resource asks for `Action::Bulk` with the button's name, that they manage users where
+the resource is `managers_only`, and their password. What was sent is the resource's to judge: the action may be one no
+card had, and the record may be gone. After an answer the card is drawn again as it is now. `Answer::to_list("Gone.")`
+sends the person to the list, which says so: for a button that takes the record away.
+
+`viewable` gives a record a page of its own, at `{admin}/print-jobs/7/card`, that shows its card and has no form: for
+what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
+`editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.
+
+**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`: in a frame of its own, as
+it looks, with nothing of it running. No script, no form, no window and nothing of the page round it is open to it. It
+fetches nothing: not a picture, a style or a font, so no counter in it learns that it was opened, and only pictures
+that are part of the text (`data:`) are there. A link says where it leads when it is pointed at, and leads nowhere.
+
+A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
+rest of the page stands and one line on it says that this part can't be shown. The example site's printers
+(`site/src/printing.rs`) have all of it.
+
+## The application's mail
+
+The admin sends no mail. Whoever sends a sign-in code or a link that sets a password has two questions, though, that no
+package can answer for all the others, and `otwdesign_admin::mail` is one place for both.
+
+**Does this site's mail reach people?** A new application writes its mail into the log. A code sent there reaches nobody
+it is for, and whoever reads logs.
+
+```rust
+use otwdesign_admin::mail::{self, Reach};
+
+match mail::reaches_people().await {
+    Reach::People => send_the_code().await?,
+    // Say that no code can be sent now. Never let somebody in for it.
+    Reach::Nobody | Reach::CantTell => return Ok(Err(..)),
+}
+```
+
+`reaches_people` reads it from the application's configuration, and `mailer_reaches_people("name")` does for one mailer:
+
+- the `log` mailer reaches nobody, nor does a name that stands for no mailer;
+- a failover reaches people when every one of its mailers does: one that ends in the log writes there what the others
+  couldn't send;
+- a mailer whose driver a package registered is asked of that package, which registers a `MailCheck` beside it:
+  `app.admin().mail_driver("post", Post)`. Without one it is taken to send, as every other mailer is.
+
+Three answers, because "it can't be told" is not a no. A package that fails, panics or doesn't say within two seconds is
+`CantTell`, with the reason in the log. No mail is sent to find out, so `People` says nothing of a wrong key or an
+address that doesn't exist.
+
+**May this mail be kept?** A package that keeps what is sent must not keep a code or a link that opens an account. The
+mark says so on the mail itself, and goes with it through the queue:
+
+```rust
+mail::to(address).send(Message::new().subject("Your code").text(code).with(otwdesign_admin::mail::Private)).await?;
+```
+
+Whatever keeps mails asks `Private::marks(&email)`, and then keeps neither the content nor the subject. It changes
+nothing about how the mail is sent. The mark is the transport option `mail.private`, so a package that doesn't use the
+admin gives the same mark with a type of its own of that name.
+
 ## How it is put together
 
 - The admin's routes sit outside the `web` middleware group and carry the same session, cookie and CSRF middleware
@@ -2484,7 +2637,7 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
-  tags) and `panels.js` (the code page, sections and settings screens), each of the four built on its own so that no other page carries it, and the brand's pictures. All of it is
+  tags) and `panels.js` (the code page, sections, cards and settings screens), each of the four built on its own so that no other page carries it, and the brand's pictures. All of it is
   committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
   with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.

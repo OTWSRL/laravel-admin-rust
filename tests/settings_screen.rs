@@ -11,17 +11,45 @@ use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::{Field, Group, Invalid, Person, RegistersAdmin, SettingsScreen, Values, When, role_choices};
+use otwdesign_admin::{
+    Asks, Field, Group, Invalid, Person, RegistersAdmin, SettingsScreen, Values, When, role_choices,
+};
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
 
-#[derive(Default)]
 struct State {
     kept: Values,
     managers_only: bool,
-    /// Whom to take the Administrator role from once the request was let in.
+    asks: Option<Asks>,
+    /// Whom to take the Administrator role from once the request was let in, and the role they get.
     demote: Option<i64>,
+    to: &'static str,
+    /// Whether the drop-down is one that a developer didn't mark as required.
+    optional: bool,
+    /// Whether a save never comes to its end.
+    hangs: bool,
+    checked: usize,
+    /// What somebody else saves while the values are checked.
+    meanwhile: Option<Values>,
     saves: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            kept: Values::new(),
+            managers_only: false,
+            asks: None,
+            demote: None,
+            // An editor may enter the admin still, and holds nothing of this screen's.
+            to: "editor",
+            optional: false,
+            hangs: false,
+            checked: 0,
+            meanwhile: None,
+            saves: 0,
+        }
+    }
 }
 
 /// How letters are sent: kept in memory.
@@ -51,21 +79,25 @@ impl SettingsScreen for Letters {
         self.state().managers_only
     }
 
+    fn asks(&self) -> Asks {
+        self.state().asks.unwrap_or(Asks::Lately)
+    }
+
     async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
-        let demote = self.state().demote;
+        let (demote, to) = {
+            let state = self.state();
+            (state.demote, state.to)
+        };
         if let Some(id) = demote {
-            // An editor may enter the admin still, and holds nothing of this screen's.
-            Account::find(id).await?.unwrap().sync_roles(["editor"]).await?;
+            Account::find(id).await?.unwrap().sync_roles([to]).await?;
         }
+        let by = Field::select("by", "Send by", [("mail", "Email"), ("http", "A web service")]).initial("mail");
+        let by = if self.state().optional { by } else { by.required() };
 
         Ok(vec![
             Group::new("Sending")
                 .text("How a letter leaves.")
-                .field(
-                    Field::select("by", "Send by", [("mail", "Email"), ("http", "A web service")])
-                        .required()
-                        .initial("mail"),
-                )
+                .field(by)
                 .field_when(Field::text("address", "Address").required(), When::is("by", "http"))
                 .field_when(Field::password("token", "Token").optional(), When::is("by", "http")),
             Group::new("Who").field(Field::checklist("roles", "Roles", role_choices(request).await?)),
@@ -76,6 +108,22 @@ impl SettingsScreen for Letters {
         Ok(self.state().kept.clone())
     }
 
+    async fn check(&self, values: &Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
+        assert_eq!(by.name(), "Ada", "the screen is told who saves");
+        {
+            let mut state = self.state();
+            state.checked += 1;
+            if let Some(other) = state.meanwhile.take() {
+                state.kept = other;
+            }
+        }
+        if values["address"] == "https://refused.test" {
+            return Ok(Err(Invalid::field("address", "Nobody answers there.")));
+        }
+
+        Ok(Ok(()))
+    }
+
     async fn save(&self, values: Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
         assert_eq!(by.name(), "Ada", "the screen is told who saves");
         // A row of the database's too, for what a refusal leaves of it.
@@ -83,6 +131,9 @@ impl SettingsScreen for Letters {
             .filter(db::col("name").eq("Ada"))
             .update(db::values! { staff: false })
             .await?;
+        if self.state().hangs {
+            std::future::pending::<()>().await;
+        }
         if values["address"].starts_with("http://") {
             return Ok(Err(Invalid::field("address", "The address starts with https://.")));
         }
@@ -353,4 +404,262 @@ async fn two_screens_of_one_name_are_an_application_that_does_not_start() {
         said.contains("two of the admin's settings screens are named `letters`"),
         "{said}"
     );
+}
+
+/// A form's own `password` field goes as a JSON string, as the page sends it.
+async fn save_with(
+    app: &Application,
+    session: &TestResponse,
+    seen: &str,
+    password: &str,
+    values: &[(&str, &str)],
+) -> TestResponse {
+    let mut form = vec![
+        ("seen".to_owned(), seen.to_owned()),
+        ("password".to_owned(), serde_json::to_string(password).unwrap()),
+    ];
+    form.extend(
+        values
+            .iter()
+            .map(|(key, value)| (format!("values[{key}]"), (*value).to_owned())),
+    );
+
+    app.put(PAGE).form(form).with_cookies_from(session).await
+}
+
+/// Each time means each time: however lately it was typed, and whatever the application switched off.
+#[laravel::test]
+async fn a_screen_can_take_the_password_with_every_save() -> laravel::Result<()> {
+    for confirms in ["true", "false"] {
+        let screen = Letters::default();
+        screen.state().asks = Some(Asks::EachTime);
+        let app = with_screen(&screen)
+            .with_env("ADMIN_CONFIRM_PASSWORD", confirms)
+            .create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let session = enter(&app, "Ada").await;
+            let page = inertia(&app, &session, PAGE).await;
+            assert_eq!(options(&page)["password"], true, "the form has a box for it");
+            let seen = seen(&page);
+
+            let without = save(&app, &session, &seen, &[("by", "mail")]).await;
+            without.assert_redirect_to(PAGE);
+            assert!(
+                said(&without).contains("Type your password to go on."),
+                "{}",
+                said(&without)
+            );
+            let wrong = save_with(&app, &session, &seen, "not hers", &[("by", "mail")]).await;
+            wrong.assert_redirect_to(PAGE);
+            assert!(said(&wrong).contains("That isn't your password."), "{}", said(&wrong));
+            assert!(!said(&wrong).contains("not hers"));
+            assert_eq!(screen.state().saves, 0);
+
+            save_with(&app, &session, &seen, PASSWORD, &[("by", "mail")])
+                .await
+                .assert_redirect_to(PAGE);
+            assert_eq!(screen.state().saves, 1);
+            // It was typed a moment ago, and that counts for nothing here.
+            let page = inertia(&app, &session, PAGE).await;
+            let again = save(&app, &session, &self::seen(&page), &[("by", "mail")]).await;
+            assert!(
+                said(&again).contains("Type your password to go on."),
+                "{}",
+                said(&again)
+            );
+            assert_eq!(screen.state().saves, 1);
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// The tries at the password here are the sign-in page's: five a minute.
+#[laravel::test]
+async fn a_password_typed_with_a_save_is_a_try_at_it() -> laravel::Result<()> {
+    let screen = Letters::default();
+    screen.state().asks = Some(Asks::EachTime);
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let seen = seen(&inertia(&app, &session, PAGE).await);
+        for _ in 0..5 {
+            save_with(&app, &session, &seen, "a guess", &[("by", "mail")]).await;
+        }
+        let answer = save_with(&app, &session, &seen, PASSWORD, &[("by", "mail")]).await;
+        assert!(said(&answer).contains("Too many login attempts"), "{}", said(&answer));
+        assert_eq!(screen.state().saves, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_screen_that_never_asks_is_open_to_an_old_session() -> laravel::Result<()> {
+    let screen = Letters::default();
+    screen.state().asks = Some(Asks::Never);
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        app.travel(16.minutes());
+        let page = inertia(&app, &session, PAGE).await;
+        assert_eq!(options(&page).get("password"), None);
+        save(&app, &session, &seen(&page), &[("by", "mail")])
+            .await
+            .assert_redirect_to(PAGE);
+        assert_eq!(screen.state().saves, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What a package does under the admin's lock is everybody's wait, so it has an end.
+#[laravel::test]
+async fn a_save_that_takes_too_long_is_given_up_and_undone() -> laravel::Result<()> {
+    let screen = Letters::default();
+    screen.state().hangs = true;
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let page = inertia(&app, &session, PAGE).await;
+        let from = std::time::Instant::now();
+        let answer = save(&app, &session, &seen(&page), &[("by", "mail")]).await;
+        assert_eq!(answer.status().as_u16(), 504);
+        assert!(from.elapsed().as_secs() < 8, "{:?}", from.elapsed());
+        assert!(named("Ada").await?.staff, "what it had written is undone");
+        // Whoever comes next finds nothing held.
+        screen.state().hangs = false;
+        save(&app, &session, &seen(&page), &[("by", "mail")])
+            .await
+            .assert_redirect_to(PAGE);
+        assert_eq!(screen.state().saves, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A question that takes a while has a place of its own, in front of the locks.
+#[laravel::test]
+async fn a_screen_checks_its_values_before_anything_is_held() -> laravel::Result<()> {
+    let screen = Letters::default();
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let page = inertia(&app, &session, PAGE).await;
+        let values = [("by", "http"), ("address", "https://refused.test")];
+        let answer = save(&app, &session, &seen(&page), &values).await;
+        answer.assert_redirect_to(PAGE);
+        assert!(said(&answer).contains("Nobody answers there."), "{}", said(&answer));
+        assert_eq!(screen.state().saves, 0);
+        assert_eq!(screen.state().checked, 1, "it was handed the values once");
+        // What the form itself refuses isn't asked about.
+        save(&app, &session, &seen(&page), &[("by", "http"), ("address", "")]).await;
+        assert_eq!(screen.state().checked, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Somebody who stops managing users while their save waits, and keeps the screen's capability.
+#[laravel::test]
+async fn a_screen_for_managers_asks_behind_the_lock_whether_they_still_manage() -> laravel::Result<()> {
+    let screen = Letters::default();
+    screen.state().managers_only = true;
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        account("Eve", true).await?;
+        role_with("clerk", &["access_admin", "manage_letters"]).await?;
+        let session = enter(&app, "Ada").await;
+        let page = inertia(&app, &session, PAGE).await;
+        {
+            let mut state = screen.state();
+            state.demote = Some(ada.id);
+            state.to = "clerk";
+        }
+        let answer = save(&app, &session, &seen(&page), &[("by", "mail")]).await;
+        assert_eq!(answer.status().as_u16(), 403);
+        assert_eq!(screen.state().saves, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A drop-down that starts on a choice always has one: an empty one never reaches the package.
+#[laravel::test]
+async fn a_drop_down_that_starts_on_a_choice_is_never_empty() -> laravel::Result<()> {
+    let screen = Letters::default();
+    screen.state().optional = true;
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let page = inertia(&app, &session, PAGE).await;
+        assert_eq!(options(&page)["groups"][0]["fields"][0]["field"]["required"], true);
+        for values in [&[][..], &[("by", "")]] {
+            let answer = save(&app, &session, &seen(&page), values).await;
+            assert!(said(&answer).contains("Send by"), "{values:?}: {}", said(&answer));
+        }
+        assert_eq!(screen.state().saves, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The menu and the door ask one question.
+#[laravel::test]
+async fn a_screen_for_managers_is_in_no_other_menu() -> laravel::Result<()> {
+    let screen = Letters::default();
+    screen.state().managers_only = true;
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        role_with("clerk", &["access_admin", "manage_letters"]).await?;
+        account_as("Cleo", "clerk").await?;
+        for (name, sees) in [("Ada", true), ("Cleo", false)] {
+            let session = enter(&app, name).await;
+            let menu = inertia(&app, &session, "/admin").await["props"]["admin"]["menu"].to_string();
+            assert_eq!(menu.contains("settings/letters"), sees, "{name}: {menu}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_save_that_came_in_between_the_check_and_the_lock_is_not_written_over() -> laravel::Result<()> {
+    let screen = Letters::default();
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let page = inertia(&app, &session, PAGE).await;
+        let theirs =
+            [("by", "http"), ("address", "https://theirs.test")].map(|(key, value)| (key.into(), value.into()));
+        screen.state().meanwhile = Some(Values::from(theirs));
+        let answer = save(&app, &session, &seen(&page), &[("by", "mail")]).await;
+        answer.assert_redirect_to(PAGE);
+        let said = answer.session("admin.notice").unwrap().to_string();
+        assert!(said.contains("was changed after this form was opened"), "{said}");
+        assert_eq!(screen.state().saves, 0);
+        assert_eq!(screen.state().kept["address"], "https://theirs.test");
+
+        Ok(())
+    })
+    .await
 }

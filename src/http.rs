@@ -964,7 +964,7 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
         let mut menu = Vec::new();
         if let Some(access) = &user {
             for item in laravel::resolve::<Admin>().await?.menu_items() {
-                let seen = access.can(&item.capability).await?;
+                let seen = access.can(&item.capability).await? && (!item.managers_only || access.manages().await?);
                 menu.push((item, seen));
             }
         }

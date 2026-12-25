@@ -4,7 +4,7 @@
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use laravel::prelude::Request;
-use otwdesign_admin::{Field, Group, Invalid, Person, SettingsScreen, Values, When, role_choices};
+use otwdesign_admin::{Asks, Field, Group, Invalid, Person, SettingsScreen, Values, When, role_choices};
 
 static REMINDERS: LazyLock<Mutex<Values>> = LazyLock::new(Mutex::default);
 
@@ -24,6 +24,11 @@ impl SettingsScreen for Reminders {
 
     fn capability(&self) -> &str {
         MANAGE
+    }
+
+    /// The form has a box for the person's own password, and each save takes it.
+    fn asks(&self) -> Asks {
+        Asks::EachTime
     }
 
     async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {

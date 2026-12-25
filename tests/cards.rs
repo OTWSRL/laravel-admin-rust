@@ -794,7 +794,7 @@ async fn a_change_that_fails_hangs_or_panics_leaves_nothing_and_holds_nothing() 
             tools.state().change = does;
             let began = std::time::Instant::now();
             assert_eq!(status(&change().await), answer);
-            assert!(began.elapsed().as_secs() < 9, "it held the lock {:?}", began.elapsed());
+            assert!(began.elapsed().as_secs() < 5, "it held the lock {:?}", began.elapsed());
             assert!(named("Ada").await?.staff, "what it had written is undone");
         }
         tools.state().change = Does::Answers;

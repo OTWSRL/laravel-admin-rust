@@ -224,8 +224,8 @@ impl SettingsScreen for Look {
         "see_files"
     }
 
-    fn confirms_password(&self) -> bool {
-        false
+    fn asks(&self) -> otwdesign_admin::Asks {
+        otwdesign_admin::Asks::Never
     }
 
     async fn groups(&self, _: &Request) -> laravel::Result<Vec<Group>> {

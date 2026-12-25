@@ -24,8 +24,9 @@ use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
 
-/// How long a package's change has behind the admin's lock, in seconds.
-const CHANGE_TAKES: i64 = 5;
+/// How long a package's change has behind the admin's lock, in seconds: less than the five that
+/// everybody's own change waits for its turn, so that one slow change doesn't cost another its turn.
+const CHANGE_TAKES: i64 = 3;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -487,7 +488,7 @@ impl Access {
     /// The log gets a line for a change that was kept, with who made it and `what`: a few plain words
     /// that name the thing that was changed, and never a value that is a secret.
     ///
-    /// Everyone else's change to users, roles and settings waits while it runs. So it has five
+    /// Everyone else's change to users, roles and settings waits while it runs. So it has three
     /// seconds and is undone after them, and what is slow, or isn't a statement on the database,
     /// goes before it or after it.
     ///
