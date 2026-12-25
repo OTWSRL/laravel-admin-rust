@@ -1085,7 +1085,7 @@ fn plain_name(name: &str) -> bool {
 
 /// SHA-256 of `text`'s bytes, as sixty-four small hexadecimal digits: what the servers' own
 /// functions answer.
-fn checksum(text: &str) -> String {
+pub(crate) fn checksum(text: &str) -> String {
     use std::fmt::Write;
 
     let digest = <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes());

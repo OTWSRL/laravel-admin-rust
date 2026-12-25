@@ -14,6 +14,7 @@
 mod access;
 mod brand;
 pub mod capability;
+pub mod code;
 mod config;
 pub mod confirm;
 mod first_admin;
@@ -27,6 +28,9 @@ pub mod profile;
 mod registry;
 mod resource;
 mod roles;
+mod section;
+mod settings;
+mod sign_in;
 mod user;
 mod users;
 
@@ -54,6 +58,10 @@ pub use resource::{
     MAX_LOOKUP_OPTIONS, MAX_PER_PAGE, Names, Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values,
     View, fingerprint, kept_as_stored, searched, seen, shown, stored_as_written,
 };
+pub use roles::role_choices;
+pub use section::{About, Act, Answer, Asks, Button, Card, Section};
+pub use settings::{Group, SettingsScreen, When};
+pub use sign_in::{Person, Sending, SignInStep, Visit, Way, Ways};
 pub use user::{AdminUser, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
@@ -161,16 +169,23 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // keeps is remembered in one place.
         let counts = counts(app.config());
         let off = !sessions_end(app.config()) || matches!(counts.kept, Kept::Nowhere);
+        let steps = app.admin().steps();
+        let (sections, screens) = (app.admin().sections(), app.admin().screens());
         let door = http::Door::new(
             off,
             counts.leaves.clone(),
             first_lines(app.config(), &settings, &counts),
+            steps.clone(),
         );
-        let stack = http::stack::<U>(&self.middleware, &door);
+        let stack = http::stack::<U>(&self.middleware, &door, access::LoadAccess::new(steps.clone()));
         // Signing out is answered in front of what the application gave the admin to ask of
         // everyone: someone its rule turns away, with a second factor not yet given or an
         // account that is suspended, must still be able to end the session it turns away.
-        let leaving = http::stack::<U>(&MiddlewareGroup::new(), &door);
+        let leaving = http::stack::<U>(
+            &MiddlewareGroup::new(),
+            &door,
+            access::LoadAccess::leaving(steps.clone()),
+        );
         let pages = app.admin().pages();
         let largest = app.admin().largest_upload();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
@@ -204,6 +219,20 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .middleware(http::SMALL_FORM)
                             .middleware(http::OnItsOwnPage("login"));
                     }
+                    // Where the step after the password asks for its code: also for an
+                    // application with a sign-in page of its own, whose sessions the admin's
+                    // door sends here. This runs once every package has registered.
+                    if !steps.is_empty() {
+                        route.get("/login/code", code::show::<U>);
+                        route
+                            .post("/login/code", code::check::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage(code::PAGE));
+                        route
+                            .post("/login/code/send", code::send::<U>)
+                            .middleware(http::SMALL_FORM)
+                            .middleware(http::OnItsOwnPage(code::PAGE));
+                    }
                     // An address asked for by a method it isn't served by is the framework's to
                     // answer, with its bare `405`. Routes of the admin's own for every other method
                     // would take those addresses from an application that serves a page of its own
@@ -217,6 +246,19 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .middleware(http::SMALL_FORM);
                         route.get("/profile", profile::show::<U>);
                         route.put("/profile", profile::update::<U>).middleware(http::SMALL_FORM);
+                        // What packages add: a section's buttons, and settings screens.
+                        if !sections.is_empty() {
+                            route
+                                .post("/profile/sections/{section}/{action}", section::act_own::<U>)
+                                .middleware(http::SMALL_FORM);
+                            route
+                                .post("/users/{id}/sections/{section}/{action}", section::act_managed::<U>)
+                                .middleware(http::SMALL_FORM);
+                        }
+                        if !screens.is_empty() {
+                            route.get("/settings/{slug}", settings::show);
+                            route.put("/settings/{slug}", settings::update::<U>);
+                        }
                         // The application's own pages, behind all that the admin's are behind.
                         pages.register(route);
                         route.get("/{resource}", list::index);
@@ -462,7 +504,7 @@ fn judged<'a>(cache: &'a Cache, name: &'a str, above: &mut Vec<&'a str>, leaves:
 /// What a process that serves says once, when the first request to the admin arrives: what an
 /// operator should know about the setup the admin runs on, and can still be served on.
 fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<http::Said> {
-    use http::Said::{Info, Warn};
+    use http::Said::{Info, PasswordAlone, Warn};
 
     let mut lines = Vec::new();
     match &config.section::<Session>().driver {
@@ -494,11 +536,12 @@ fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<
     // middleware stands in front of that: an application whose own sign-in asks more has to
     // know that this is a second one. So it is a warning, and the other is not.
     lines.push(match &settings.login {
-        None => Warn(format!(
+        None => PasswordAlone(format!(
             "Admin: people sign in at the admin's own page, `{}`, with a password and nothing else, and that \
-             signs them in to the whole site. An application whose own sign-in asks more than a password (a \
-             second factor, a confirmed address) or turns some accounts away sets ADMIN_LOGIN to that page, \
-             such as ADMIN_LOGIN=/login; the admin then has no sign-in page of its own.",
+             signs them in to the whole site. A package can add a step after the password. An application whose \
+             own sign-in asks more than a password (a second factor, a confirmed address) or turns some accounts \
+             away sets ADMIN_LOGIN to that page, such as ADMIN_LOGIN=/login; the admin then has no sign-in page \
+             of its own.",
             settings.sign_in()
         )),
         Some(login) => Info(format!(

@@ -15,8 +15,10 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
-use crate::capability::{ADMINISTRATOR, UNFILTERED_HTML};
+use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, UNFILTERED_HTML};
+use crate::code::{Stand, Waiting, stand};
 use crate::roles::{self, Known};
+use crate::sign_in::{Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
@@ -57,6 +59,8 @@ struct Inner {
     /// The roles of the user this request's form is about, beside the one the form shows: noted
     /// when the user is read, for the form's own words. They live as long as the request does.
     beside: Mutex<Vec<String>>,
+    /// The user this request's form is about, when a package has a section to show about them.
+    about: Mutex<Option<Person>>,
 }
 
 enum Grants {
@@ -148,7 +152,7 @@ async fn exact_names(subject: &Subject, held: &BTreeSet<String>) -> laravel::Res
 /// digits a number is written with are someone's key: any other text holds nothing, whoever's
 /// number it reads as. [`AdminUser`]'s key is an integer, so a user's own id always is its own
 /// spelling; this is for a subject that came some other way.
-fn key_spelled(id: &str) -> Option<<Role as RoleModel>::ModelKey> {
+pub(crate) fn key_spelled(id: &str) -> Option<<Role as RoleModel>::ModelKey> {
     let key = <Role as RoleModel>::ModelKey::parse(id).ok()?;
 
     (key.to_string() == id).then_some(key)
@@ -229,6 +233,7 @@ impl Access {
             roles: Mutex::default(),
             session: None,
             beside: Mutex::default(),
+            about: Mutex::default(),
         })))
     }
 
@@ -349,7 +354,19 @@ impl Access {
         self.0.beside.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// The signed-in user's access, on any admin route. `None` for a guest.
+    /// Notes the user this request's form is about, for the sections beside the form.
+    pub(crate) fn note_about(&self, person: Person) {
+        *self.0.about.lock().unwrap_or_else(PoisonError::into_inner) = Some(person);
+    }
+
+    /// The user noted in this request.
+    pub(crate) fn about(&self) -> Option<Person> {
+        self.0.about.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The signed-in user's access, on any admin route. `None` for a guest, and for someone
+    /// signed in whose session has not passed the step after the password
+    /// ([`SignInStep`](crate::SignInStep)).
     #[must_use]
     pub fn of(request: &Request) -> Option<Self> {
         request.extension::<Self>().cloned()
@@ -758,6 +775,42 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
         }
         None => None,
     };
+    let (actor, now) = as_let_in::<U>(access, actor).await?;
+    if !now.manages().await? {
+        laravel::abort!(403);
+    }
+
+    Ok((actor, now))
+}
+
+/// The same for someone who changes what is their own, or settings: who they are and what they may do
+/// now, with their own row held until the transaction ends. It asks whether they may still enter, and not
+/// whether the admin edits their account: an application may keep an account out of its Users
+/// screen, and that one has a sign-in of its own to look after too.
+pub(crate) async fn actor_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
+    let actor = match crate::users::key::<U>(access.user_id()) {
+        Some(key) => {
+            let own = everyone::<U>()?.filter(U::META.key.eq(key)).lock_for_update();
+            own.first::<U>().await?
+        }
+        None => None,
+    };
+
+    as_let_in::<U>(access, actor).await
+}
+
+/// The users table itself, without what [`AdminUser::admin_users`] leaves out of it.
+pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
+    Ok(match U::META.connection {
+        Some(connection) => db::connection(connection)?.table(U::META.table),
+        None => db::table(U::META.table),
+    })
+}
+
+/// `actor`, just read for the account this request was let in as, and what it may do now. A
+/// `403` when it is gone, when its password is not the one the request was let in with, and when
+/// it may not enter the admin any more.
+async fn as_let_in<U: AdminUser>(access: &Access, actor: Option<U>) -> laravel::Result<(U, Access)> {
     let Some(actor) = actor else {
         laravel::abort!(403);
     };
@@ -767,7 +820,7 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
         laravel::abort!(403);
     }
     let now = Access::for_user(&actor).await?;
-    if !now.manages().await? {
+    if !now.can(ACCESS_ADMIN).await? {
         laravel::abort!(403);
     }
 
@@ -793,24 +846,72 @@ pub async fn authorize(request: &Request, capability: &str) -> laravel::Result<A
 }
 
 /// Reads the signed-in user's access for every admin route, before anything asks about it.
-pub(crate) struct LoadAccess<U>(PhantomData<fn() -> U>);
+///
+/// Where a package added a step after the password ([`SignInStep`](crate::SignInStep)), this is
+/// the admin's door for it. Whoever may enter and has not passed it gets no [`Access`], and
+/// everything behind this goes by that: a page, an upload, an answer to a script, a package's
+/// own route. So an address that asks nothing about the step is closed, not open. What such a
+/// request carries instead is [`Waiting`], which says where to send it.
+pub(crate) struct LoadAccess<U> {
+    steps: Steps,
+    /// Whether the step may be asked about a session that hasn't been through it.
+    asks: bool,
+    user: PhantomData<fn() -> U>,
+}
 
 impl<U> LoadAccess<U> {
-    pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+    pub(crate) const fn new(steps: Steps) -> Self {
+        Self {
+            steps,
+            asks: true,
+            user: PhantomData,
+        }
+    }
+
+    /// The same for the route that signs out: whoever wants to leave is asked for nothing.
+    pub(crate) const fn leaving(steps: Steps) -> Self {
+        Self {
+            steps,
+            asks: false,
+            user: PhantomData,
+        }
+    }
+
+    pub(crate) fn steps(&self) -> Steps {
+        self.steps.clone()
     }
 }
 
 impl<U: AdminUser> Middleware for LoadAccess<U> {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         let user: Option<U> = request.user().await?;
-        if let Some(user) = user {
-            let session = request.session().ok().map(Session::id);
-            let access = Access::for_user(&user).await?.on_session(session);
-            request.extensions_mut().insert(access);
+        let Some(user) = user else {
+            return Ok(next.run(request).await);
+        };
+        let access = Access::for_user(&user).await?;
+        // Someone who may not enter is told so, and is asked for no code first.
+        let (stand, cookie) = match self.steps.first() {
+            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&*step, &request, &user, self.asks).await?,
+            _ => (Stand::Passed, None),
+        };
+        match stand {
+            Stand::Passed => {
+                let session = request.session().ok().map(Session::id);
+                request.extensions_mut().insert(access.on_session(session));
+            }
+            Stand::Waits => {
+                request.extensions_mut().insert(Waiting::ForACode);
+            }
+            Stand::Unanswered => {
+                request.extensions_mut().insert(Waiting::ForAnAnswer);
+            }
         }
+        let response = next.run(request).await;
 
-        Ok(next.run(request).await)
+        Ok(match cookie {
+            Some(cookie) => response.with_cookie(cookie),
+            None => response,
+        })
     }
 }
 

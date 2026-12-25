@@ -1,0 +1,43 @@
+import { Head, router, usePage } from '@inertiajs/react';
+import { Block } from '../kit';
+import { AdminLayout, AdminNotice } from '../layout';
+import type { SharedProps } from '../types';
+
+interface Props {
+    /** The file that draws the page, and which of its drawings this is. */
+    src: string;
+    draw: string;
+    title: string;
+    /** Whether it stands alone, outside the admin's frame, as the sign-in page does. */
+    alone?: boolean;
+    /** What the drawing is told. */
+    options: object;
+}
+
+/** A page whose content is drawn from data by a file of its own: a package's settings, or the page that asks for a code. */
+export default function Panel({ src, draw, title, alone, options }: Props) {
+    const { admin, errors } = usePage<SharedProps>().props;
+    const { name, logo, root } = admin;
+    const send = (method: 'post' | 'put', url: string, data: Record<string, string>, onFinish: () => void) =>
+        router[method](url, data, { preserveScroll: true, onFinish });
+    const panel = <Block src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
+    const head = <Head title={`${title} · ${name}`} />;
+    if (alone)
+        return (
+            <>
+                {head}
+                {panel}
+            </>
+        );
+
+    return (
+        <div className="wrap">
+            {head}
+            <h1>{title}</h1>
+            <AdminNotice />
+            {panel}
+        </div>
+    );
+}
+
+Panel.layout = ({ alone }: Props) => (alone ? [] : [AdminLayout]);

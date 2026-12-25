@@ -1,9 +1,15 @@
 import { useEffect, useRef } from 'react';
 
+interface Drawing<Options> {
+    update?(options: Options): void;
+    destroy(): void;
+}
+
 /**
  * A building block that is a file of its own (the grid of a list, the upload screen, an attachment field): fetched
  * from `src` by the screens that show one, and by no other. The file draws into the element it is handed. Give the
- * block a `key` made of what it shows, so that it is drawn again when that changes.
+ * block a `key` made of what it shows, so that it is drawn again when that changes. A file whose drawing has an
+ * `update` is told of a change instead, and keeps what was typed into it.
  */
 export function Block<Options>({ src, draw, options }: { src: string; draw: string; options: Options }) {
     const host = useRef<HTMLDivElement>(null);
@@ -11,21 +17,24 @@ export function Block<Options>({ src, draw, options }: { src: string; draw: stri
     const latest = useRef(options);
     latest.current = options;
 
+    const drawing = useRef<Drawing<Options> | undefined>(undefined);
+
     useEffect(() => {
         let gone = false;
-        let drawn: { destroy(): void } | undefined;
-        (import(/* @vite-ignore */ src) as Promise<Record<string, (host: HTMLElement, options: Options) => { destroy(): void }>>)
+        (import(/* @vite-ignore */ src) as Promise<Record<string, (host: HTMLElement, options: Options) => Drawing<Options>>>)
             .then((file) => {
-                if (!gone && host.current) drawn = file[draw]?.(host.current, latest.current);
+                if (!gone && host.current) drawing.current = file[draw]?.(host.current, latest.current);
             })
             // Without the file the screen stands as it is, with the block's place empty.
             .catch(() => undefined);
 
         return () => {
             gone = true;
-            drawn?.destroy();
+            drawing.current?.destroy();
+            drawing.current = undefined;
         };
     }, [src, draw]);
+    useEffect(() => drawing.current?.update?.(options), [options]);
 
     return <div ref={host} />;
 }

@@ -9,7 +9,10 @@ mod files;
 mod genres;
 pub mod models;
 mod notes;
+mod reminders;
 mod shelves;
+mod signatures;
 mod tasks;
+mod watchword;
 
 pub use app::configure;

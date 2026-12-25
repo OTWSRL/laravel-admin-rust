@@ -69,6 +69,31 @@ pub(crate) async fn load() -> laravel::Result<Vec<Known>> {
         .collect())
 }
 
+/// Every role of the guard the admin uses, by its id and the name the Roles screen shows: the
+/// choices for a field that names some of them, as in
+/// `Field::checklist("roles", "Roles that need a code", role_choices(request).await?)`.
+///
+/// The value is the role's id, so a role that is renamed stays chosen, and
+/// [`Person::roles`](crate::Person::roles) says which of them somebody holds. Two statements,
+/// once for a request however often it is asked.
+///
+/// # Errors
+///
+/// Fails with a `403` on a request the admin has let nobody in for, and when Spatie's tables
+/// can't be read.
+pub async fn role_choices(request: &Request) -> laravel::Result<Vec<(String, String, usize)>> {
+    let Some(access) = Access::of(request) else {
+        laravel::abort!(403);
+    };
+
+    Ok(access
+        .roles()
+        .await?
+        .iter()
+        .map(|known| (known.role.id.to_string(), known.label().to_owned(), 0))
+        .collect())
+}
+
 async fn find(access: &Access, id: &str) -> laravel::Result<Option<Known>> {
     // The id is the key's own spelling: `3`, never `+3` or `03`.
     Ok(access

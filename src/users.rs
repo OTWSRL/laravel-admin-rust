@@ -10,6 +10,7 @@ use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
 use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
+use crate::registry::Admin;
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
     seen, shown,
@@ -582,6 +583,13 @@ impl<U: AdminUser> Resource for Users<U> {
             && person.roles.len() > 1
         {
             access.note_roles_beside(person.roles[1..].to_vec());
+        }
+        // For the sections beside the form. One's own are on one's Profile.
+        if let Some(person) = &person
+            && id != access.user_id()
+            && !laravel::resolve::<Admin>().await?.sections().is_empty()
+        {
+            access.note_about(crate::sign_in::Person::of(&person.user).await?);
         }
 
         Ok(person.map(|person| person.shown()))

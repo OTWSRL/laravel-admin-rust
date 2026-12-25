@@ -32,6 +32,7 @@ use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
     Uploads, Values, fingerprint, is_key, say_unchecked, shown,
 };
+use crate::section;
 use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
@@ -843,15 +844,7 @@ async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&st
             field.key
         )));
     }
-    // It would be read as two values, neither of them a choice.
-    let split = fields.iter().find_map(|field| match &field.kind {
-        FieldKind::Checklist(choices) => choices
-            .iter()
-            .find(|(value, ..)| parts(value).next() != Some(value.as_str()))
-            .map(|(value, ..)| (field, value)),
-        _ => None,
-    });
-    if let Some((field, value)) = split {
+    if let Some((field, value)) = unreadable_choice(&fields) {
         return Err(laravel::Error::msg(format!(
             "the field `{}` of the admin resource `{}` offers the value `{value}`, but a tick box's value is not empty \
              and has no comma or outer space in it",
@@ -873,6 +866,17 @@ pub(crate) fn refuse(form: String, invalid: &Invalid) -> Redirect {
     Redirect::to(form).with_errors(&errors)
 }
 
+/// A tick box's value that would be read as two, neither of them a choice, or as none.
+pub(crate) fn unreadable_choice(fields: &[Field]) -> Option<(&Field, &str)> {
+    fields.iter().find_map(|field| match &field.kind {
+        FieldKind::Checklist(choices) => choices
+            .iter()
+            .find(|(value, ..)| parts(value).next() != Some(value.as_str()))
+            .map(|(value, ..)| (field, value.as_str())),
+        _ => None,
+    })
+}
+
 pub(crate) fn misshapen() -> Invalid {
     Invalid::form("That form can't be read. Reload the page and try again.")
 }
@@ -886,7 +890,7 @@ pub(crate) fn bounded(id: &str) -> bool {
 
 /// A resource's own failure may be the framework's validation error. Passed on, it would keep
 /// what was typed in the session. It goes back as a message instead.
-fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>> {
+pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>> {
     match result {
         Ok(value) => Ok(Ok(value)),
         Err(error) => match error.downcast_ref::<InvalidInput>() {
@@ -1195,6 +1199,13 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     };
     if let Some(boxes) = boxes {
         props.insert("boxes", boxes);
+    }
+    // What packages show of a user, for whoever manages users.
+    if let Some(person) = access.about() {
+        let at = section::at_user(person.id());
+        if let Some(sections) = section::shown(&section::About::new(person, false), at).await? {
+            props.insert("sections", sections);
+        }
     }
     let page = inertia::render("Edit", props).into_response();
 

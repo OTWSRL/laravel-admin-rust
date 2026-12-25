@@ -20,6 +20,8 @@ interface Props extends NewRecord {
     library?: Library | null;
     /** For the form that adds a record beside its list: how that list is shown, as the query of its address. */
     beside?: string;
+    /** What packages show of a person under the form, drawn by the file `src`. */
+    sections?: { src: string };
     /** What this person may do to the record itself, beside saving it: delete it, say. */
     actions?: ListResource['bulk_actions'];
 }
@@ -399,7 +401,18 @@ function own(record: Record<string, string | undefined>, key: string): string | 
  * record as it was would otherwise be sent again, as a change to the record as it is now.
  */
 export default function Edit(props: Props) {
-    return <EditForm key={props.seen ?? 'new'} {...props} />;
+    const { sections, ...form } = props;
+
+    return (
+        <>
+            <EditForm key={props.seen ?? 'new'} {...form} />
+            {sections && (
+                <div className="wrap">
+                    <Block key={JSON.stringify(sections)} src={sections.src} draw="sections" options={sections} />
+                </div>
+            )}
+        </>
+    );
 }
 
 /** WordPress's form table, one row for each field, or the narrow form of its Categories screen, beside a list. */

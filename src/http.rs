@@ -26,13 +26,15 @@ use tokio::sync::watch;
 
 use crate::access::{Access, LoadAccess};
 use crate::capability::ACCESS_ADMIN;
+use crate::code::{self, Begun, Waiting};
 use crate::config::AdminConfig;
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
+use crate::sign_in::Steps;
 use crate::user::AdminUser;
 
 /// The session key of the admin page a guest asked for before signing in.
-const INTENDED: &str = "admin.intended";
+pub(crate) const INTENDED: &str = "admin.intended";
 
 /// The session key of the message the next admin page shows.
 pub(crate) const NOTICE: &str = "admin.notice";
@@ -102,8 +104,9 @@ fn look(settings: &AdminConfig) -> String {
 /// or send it elsewhere: a second factor, an address list, a check for suspended accounts. The
 /// route that signs out is given a stack with none of it.
 ///
-/// `door` stands in front of everything but the headers: see [`Door`].
-pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door) -> MiddlewareGroup {
+/// `door` stands in front of everything but the headers: see [`Door`]. `load` reads who is
+/// signed in, and whether their session has passed the step after the password.
+pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, load: LoadAccess<U>) -> MiddlewareGroup {
     let stack = MiddlewareGroup::new()
         .with(Headers)
         .with(door.clone())
@@ -120,13 +123,13 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door) -> Middl
         // this far with such a form.
         .with(crate::form::FormsWithFilesProveOrigin)
         // In front of the forgery check, which reads a request's body to look for a token in it.
-        .with(LongBodies::<U>(PhantomData))
+        .with(LongBodies::<U>(load.steps(), PhantomData))
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
 
     stack
         // Read once, here, so the pages' shared values and every check below see one answer.
-        .with(LoadAccess::<U>::new())
+        .with(load)
         .with(Refusals)
         .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
         .with(History)
@@ -159,6 +162,8 @@ struct Behind {
     off: bool,
     /// What the first request under the admin's path says in the log.
     lines: Vec<Said>,
+    /// The step after the password, when there is one.
+    steps: Steps,
     said: Once,
     /// Whether the cache store has answered that it keeps what it is given. It is the one
     /// answer that is remembered: "it kept nothing" and "no answer" are true of the moment
@@ -185,6 +190,9 @@ struct Behind {
 pub(crate) enum Said {
     Warn(String),
     Info(String),
+    /// A warning that people sign in with a password and nothing else. Where a package added a
+    /// step after the password, a line that names it is said in its place.
+    PasswordAlone(String),
 }
 
 /// One asking of the cache store, which runs by itself: no request carries it, so none that
@@ -272,7 +280,7 @@ fn switched_off() -> Response {
     unavailable(SWITCHED_OFF)
 }
 
-fn unavailable(said: &'static str) -> Response {
+pub(crate) fn unavailable(said: &'static str) -> Response {
     said.into_response()
         .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -338,10 +346,11 @@ impl Door {
     /// `off` is what the settings say: whether the admin can't be served on them. `leaves` are
     /// the stores behind the default cache store when that is a list of stores tried in turn.
     /// `lines` are said by the first request.
-    pub(crate) fn new(off: bool, leaves: Vec<String>, lines: Vec<Said>) -> Self {
+    pub(crate) fn new(off: bool, leaves: Vec<String>, lines: Vec<Said>, steps: Steps) -> Self {
         Self(Arc::new(Behind {
             off,
             lines,
+            steps,
             said: Once::new(),
             kept: AtomicBool::new(false),
             asking: Mutex::default(),
@@ -576,10 +585,17 @@ impl Middleware for Door {
             return Ok(switched_off());
         }
         door.said.call_once(|| {
+            let step = door.steps.first();
             for line in &door.lines {
-                match line {
-                    Said::Warn(line) => tracing::warn!("{line}"),
-                    Said::Info(line) => tracing::info!("{line}"),
+                match (line, &step) {
+                    (Said::PasswordAlone(_), Some(step)) => {
+                        tracing::info!(
+                            step = step.name(),
+                            "Admin: after the password, everyone's sign-in to the admin goes through this step"
+                        );
+                    }
+                    (Said::Warn(line) | Said::PasswordAlone(line), _) => tracing::warn!("{line}"),
+                    (Said::Info(line), _) => tracing::info!("{line}"),
                 }
             }
         });
@@ -705,7 +721,11 @@ pub(crate) struct Made;
 
 /// `to` as the answer of a form that did what it was asked.
 pub(crate) fn made(to: String) -> Response {
-    let mut response = Redirect::to(to).into_response();
+    elsewhere(Redirect::to(to).into_response())
+}
+
+/// Marks an answer that leads somewhere else than the form's own page, and means to.
+pub(crate) fn elsewhere(mut response: Response) -> Response {
     response.extensions_mut().insert(Made);
 
     response
@@ -784,7 +804,10 @@ pub(crate) const BULK_FORM: LimitBody =
 /// It costs a request with a long body nothing more: the framework keeps who is signed in for
 /// the rest of the request, so the admin's own look, further on, is answered from this one. A
 /// guest costs no query. Every other request passes without a look.
-pub(crate) struct LongBodies<U>(PhantomData<fn() -> U>);
+///
+/// Where the admin asks for a code after the password, someone whose session has not passed
+/// that is a guest here: a password alone opens nothing.
+pub(crate) struct LongBodies<U>(Steps, PhantomData<fn() -> U>);
 
 impl<U: AdminUser> Middleware for LongBodies<U> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
@@ -804,7 +827,11 @@ impl<U: AdminUser> Middleware for LongBodies<U> {
         // may send it, with words of its own. A guest's is refused there unread, as `401`.
         if !reads && !short && !crate::form::says_multipart(request.headers()) {
             let user: Option<U> = request.user().await?;
-            if user.is_none() {
+            let let_in = match (&user, self.0.first()) {
+                (Some(user), Some(_)) => code::was_let_in(request.session()?, user),
+                (user, _) => user.is_some(),
+            };
+            if !let_in {
                 laravel::abort!(413);
             }
         }
@@ -1001,7 +1028,9 @@ fn browser_can_encrypt(https: bool, host: &str) -> bool {
 }
 
 /// Lets through only a signed-in user who holds the capability to enter the admin. A guest
-/// goes to the admin's sign-in page, and a signed-in user without it gets a `403`.
+/// goes to the admin's sign-in page, and a signed-in user without it gets a `403`. Someone
+/// whose session has not passed the step after the password goes to the page that asks for a
+/// code, and is a guest to everything else.
 ///
 /// Either refusal throws the browser's history key away. The browser may hold pages from before
 /// the session ended or the capability was taken, and this is where it learns of it.
@@ -1010,7 +1039,11 @@ pub(crate) struct RequireAdmin;
 impl Middleware for RequireAdmin {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let Some(access) = Access::of(&request) else {
-            return guest(&request);
+            return match request.extension::<Waiting>() {
+                Some(Waiting::ForAnAnswer) => Ok(unavailable(code::NOT_NOW)),
+                Some(Waiting::ForACode) => guest(&request, &settings().url(code::PAGE)),
+                None => guest(&request, &settings().sign_in()),
+            };
         };
         if !access.can(ACCESS_ADMIN).await? {
             inertia::clear_history()?;
@@ -1027,7 +1060,9 @@ impl Middleware for RequireAdmin {
     }
 }
 
-fn guest(request: &Request) -> laravel::Result<Response> {
+/// Sends someone who isn't let in to `page`, where they can be, and keeps the page they asked
+/// for. A script is told by a `401`.
+fn guest(request: &Request, page: &str) -> laravel::Result<Response> {
     if request.expects_json() {
         laravel::abort!(401);
     }
@@ -1040,7 +1075,7 @@ fn guest(request: &Request) -> laravel::Result<Response> {
         session.put(INTENDED, request.path());
     }
 
-    leave(&settings.sign_in())
+    leave(page)
 }
 
 /// Sends the browser to `address` as a page loaded afresh. A visit made inside the open page
@@ -1217,7 +1252,7 @@ async fn within_its_lines(client: &str) -> bool {
 
 /// Whether the account may enter the admin. When that can't be read the answer is no, and the
 /// reason goes to the log: an error here would tell whoever typed the password that it was right.
-async fn may_enter<U: AdminUser>(user: &U) -> bool {
+pub(crate) async fn may_enter<U: AdminUser>(user: &U) -> bool {
     let asked = async { Access::for_user(user).await?.can(ACCESS_ADMIN).await };
 
     asked.await.unwrap_or_else(|error| {
@@ -1295,6 +1330,9 @@ pub async fn show_login(request: Request) -> laravel::Result<Response> {
 /// Only an account that may enter the admin is signed in here. The password is checked without
 /// opening a session, and an account that may not enter is refused before one is opened, so its
 /// refusal is a wrong password's in every way: the same message, the same count, and no cookie.
+///
+/// With a step after the password ([`SignInStep`](crate::SignInStep)), whoever has to pass it is
+/// led to the page that asks for a code, and is signed in there.
 pub async fn login<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
@@ -1376,8 +1414,23 @@ pub async fn login<U: AdminUser>(
             return Err(refused::<U>(REFUSED));
         }
     };
+    // With a step after the password, whoever has to pass it is not signed in here.
+    let step = laravel::resolve::<Admin>().await?.step();
+    if let Some(step) = &step {
+        match code::begin(&**step, &request, &session, &user, form.remember).await? {
+            Begun::Through => {}
+            Begun::Held => {
+                rate_limit::clear(&key).await?;
+                return Ok(made(settings().url(code::PAGE)));
+            }
+            Begun::Refused(why) => return Err(refused::<U>(why)),
+        }
+    }
     auth.login(&user).remember(form.remember).await?;
     rate_limit::clear(&key).await?;
+    if step.is_some() {
+        code::asked_nothing(&session, &user);
+    }
     // Signing in here is typing the password: the screens that ask for it again don't, for a while.
     crate::confirm::typed_now(&session, &user);
     tracing::info!(client, user = %user.auth_id().to_string(), "Admin sign-in");
