@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use crate::access::{Access, LoadAccess};
 use crate::capability::ACCESS_ADMIN;
 use crate::code::{self, Begun, Waiting};
-use crate::config::AdminConfig;
+use crate::config::{AdminConfig, LostPassword};
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::sign_in::Steps;
@@ -41,6 +41,9 @@ pub(crate) const INTENDED: &str = "admin.intended";
 
 /// The session key of the message the next admin page shows.
 pub(crate) const NOTICE: &str = "admin.notice";
+
+/// The session key of what the sign-in page says once, above its form.
+pub(crate) const AT_SIGN_IN: &str = "admin.login_said";
 
 /// The longest path kept for after sign-in, in bytes. Anyone can ask for any path, and what is
 /// kept is stored for a visitor who hasn't signed in.
@@ -73,7 +76,7 @@ pub(crate) fn settings() -> AdminConfig {
 /// Both were judged when the application started, and are judged here again, where they become
 /// markup: an icon that is not a plain path or a colour that is not six hexadecimal digits is
 /// left out.
-fn look(settings: &AdminConfig) -> String {
+pub(crate) fn look(settings: &AdminConfig) -> String {
     let mut head = String::new();
     if let Some(icon) = settings.icon.as_deref().filter(|_| settings.has_pictures_here()) {
         head.push_str("<link rel=\"icon\" href=\"");
@@ -1148,7 +1151,7 @@ pub(crate) fn inside_admin(path: &str, settings: &AdminConfig) -> bool {
 /// Whether the address is one a visitor from the internet has. A loopback, private or carrier
 /// address is this machine, its own network, or a proxy the application hasn't named, which then
 /// stands for every visitor at once.
-fn public(address: IpAddr) -> bool {
+pub(crate) fn public(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(address) => {
             let [first, second, ..] = address.octets();
@@ -1205,7 +1208,12 @@ pub(crate) async fn password_try(login: &str, client: &str) -> laravel::Result<R
 
 /// Counts a try against `limit`. Over it, the refusal is logged once a minute for the client,
 /// so a client that keeps trying can't fill the log.
-async fn within(key: &str, limit: Limit, client: &str, said: &str) -> laravel::Result<Result<(), ExactDuration>> {
+pub(crate) async fn within(
+    key: &str,
+    limit: Limit,
+    client: &str,
+    said: &str,
+) -> laravel::Result<Result<(), ExactDuration>> {
     let Err(over) = rate_limit::attempt(key, limit).await? else {
         return Ok(Ok(()));
     };
@@ -1285,7 +1293,7 @@ async fn account_id<U: AdminUser>(login: &str) -> laravel::Result<String> {
 
 /// Tells the application's listeners of a sign-in event, as the framework's own sign-in does. A
 /// listener that fails is logged, and doesn't decide the sign-in.
-async fn emit<E: Send + Sync + 'static>(event: E) {
+pub(crate) async fn emit<E: Send + Sync + 'static>(event: E) {
     if let Err(error) = laravel::event::dispatch(event).await {
         tracing::error!(%error, "A listener for an admin sign-in event failed");
     }
@@ -1301,7 +1309,7 @@ async fn emit<E: Send + Sync + 'static>(event: E) {
 /// capitalisation would be a count of its own. PostgreSQL and SQLite read two capitalisations as
 /// two accounts: named in lowercase, the two would share a count, and one's right password
 /// would give the other's guesser new tries.
-async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<String> {
+pub(crate) async fn stored_spelling<U: AdminUser>(typed: &str) -> laravel::Result<String> {
     let stored: Option<String> = db::table(U::META.table)
         .filter(db::col(U::LOGIN_FIELD).eq(typed.to_owned()))
         .value(U::LOGIN_FIELD)
@@ -1335,7 +1343,21 @@ pub async fn show_login(request: Request) -> laravel::Result<Response> {
         return Ok(Redirect::to(settings().root()).into_response());
     }
 
-    Ok(inertia::render("Login", ()).into_response())
+    let lost = match settings().lost_password() {
+        LostPassword::Own => Some(settings().url(crate::lost_password::PAGE)),
+        LostPassword::Page(page) => Some(page),
+        LostPassword::Off => None,
+    };
+
+    Ok(inertia::render(
+        "Login",
+        props! {
+            // Where someone goes who lost their password, when there is such a page.
+            lost => lost,
+            said => request.session()?.get::<String>(AT_SIGN_IN),
+        },
+    )
+    .into_response())
 }
 
 /// `POST {admin}/login`: signs the user in through the application's session guard. A client
@@ -1429,10 +1451,10 @@ pub async fn login<U: AdminUser>(
         }
     };
     // With a step after the password, whoever has to pass it is not signed in here.
-    let step = laravel::resolve::<Admin>().await?.step();
-    if let Some(step) = &step {
-        match code::begin(&**step, &request, &session, &user, form.remember).await? {
-            Begun::Through => {}
+    let mut asked_about = None;
+    if let Some(step) = laravel::resolve::<Admin>().await?.step() {
+        match code::begin(&*step, &request, &session, &user, form.remember).await? {
+            Begun::Through(person) => asked_about = Some(person),
             Begun::Held => {
                 rate_limit::clear(&key).await?;
                 return Ok(made(settings().url(code::PAGE)));
@@ -1442,8 +1464,8 @@ pub async fn login<U: AdminUser>(
     }
     auth.login(&user).remember(form.remember).await?;
     rate_limit::clear(&key).await?;
-    if step.is_some() {
-        code::asked_nothing(&session, &user);
+    if let Some(person) = &asked_about {
+        code::asked_nothing(&session, person, &user);
     }
     // Signing in here is typing the password: the screens that ask for it again don't, for a while.
     crate::confirm::typed_now(&session, &user);
@@ -1497,6 +1519,7 @@ mod tests {
             confirm_password: true,
             unfiltered_html: true,
             uploads_at_once: "4".to_owned(),
+            lost_password: None,
         }
     }
 

@@ -485,7 +485,7 @@ impl Act {
             };
             let changed = match room {
                 Room::Managers(_) => one_after_another(&allowed, made).await?,
-                Room::Own(_) | Room::Settings(_) => one_change(&allowed, made).await?,
+                _ => one_change(&allowed, made).await?,
             };
 
             changed.said(|_, kept| {

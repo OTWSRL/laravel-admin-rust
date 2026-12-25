@@ -33,6 +33,9 @@ pub(crate) const FOR_A_PACKAGE: i64 = 3;
 /// How long whoever asked waits for the database to keep a change, and for what the application does once
 /// it is kept, together, in seconds.
 const AFTERWARDS: i64 = 5;
+/// How long what the application does afterwards may go on by itself, in seconds. It keeps the place the change
+/// had, and may hold a connection.
+const GOES_ON: i64 = 60;
 /// How long the database has to undo a change, or to say that nothing runs on its connection, in seconds.
 const UNDOES: i64 = 2;
 /// How long it may take to end a connection from another one, in seconds.
@@ -444,12 +447,19 @@ async fn kept(
     let outcome = tx.observe();
     let place = allowed.clone();
     // It goes to its end whoever waits, and what the change was let in with is held until then: so what the
-    // application does afterwards, however slowly, never holds more connections than there are places.
+    // application does afterwards, however slowly, never holds more connections than there are places. What never
+    // ends would keep its place from everybody after it, so it is ended.
     let mut committing = pin!(spawn(async move {
-        let kept = tx.commit().await;
+        let kept = timeout((AFTERWARDS + GOES_ON).seconds(), tx.commit()).await;
         drop(place);
+        if kept.is_err() {
+            tracing::error!(
+                "Admin: what the application does after a change was not through a minute later, and was ended: \
+                 what takes long belongs in a job"
+            );
+        }
 
-        kept
+        kept?
     }));
     let ended = timeout_at(allowed.answer_by(whole(AFTERWARDS)), committing.as_mut()).await;
     let error = match ended {

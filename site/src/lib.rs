@@ -9,6 +9,7 @@ mod files;
 mod genres;
 pub mod models;
 mod notes;
+mod outbox;
 pub mod printing;
 mod reminders;
 mod shelves;

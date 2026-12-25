@@ -876,6 +876,59 @@ set_role(GUS, None)
 assert press(ada, f"{THEIRS}/remove", password=PASSWORD)[0] == 200, "Cara's word could not be taken away"
 sql("delete from cache")
 
+# While this file is there, the example site's mailer says its mail reaches people, and writes it here.
+OUTBOX = CONFIG.parent / "e2e" / ".run" / "storage" / "app" / "outbox.jsonl"
+OUTBOX.touch()
+
+
+def links():
+    """The links that were mailed to Cara."""
+    mails = [json.loads(line) for line in OUTBOX.read_text().splitlines()]
+    return [found.group(1) for mail in mails if mail["to"] == PEOPLE[CARA][1]
+            for found in [re.search(r"new-password#(\S+)", mail["text"])] if found]
+
+
+def link():
+    """Has one mailed to her, however lately there was another."""
+    sql("delete from admin_password_links")
+    before = len(links())
+    call(client(), "POST", "/admin/login/lost-password", {"email": PEOPLE[CARA][1]})
+    until = time.monotonic() + 15
+    while len(links()) == before and time.monotonic() < until:
+        time.sleep(0.05)
+    assert len(links()) == before + 1, "no link was mailed to Cara"
+    return links()[-1]
+
+
+def set_by(secret):
+    """What the page behind a link is told when it sets a password by it."""
+    body = json.dumps({"link": secret, "password": json.dumps("what the link set")}).encode()
+    request = urllib.request.Request(BASE + "/admin/login/new-password", data=body, method="POST")
+    for name, value in (("Content-Type", "application/json"), ("Accept", "application/json"),
+                        ("Sec-Fetch-Site", "same-origin"), ("Origin", BASE)):
+        request.add_header(name, value)
+    with client().open(request) as answer:
+        return json.loads(answer.read())
+
+
+# A link is looked at, and then her row is waited for. What was changed meanwhile ends it: the role that let her in,
+# or the address it was mailed to.
+for what, change in (("loses her role", f"delete from model_has_roles where model_id = {CARA}"),
+                     ("is given another address", f"update accounts set email = 'cara.new@example.test' where id = {CARA}")):
+    wrong, rounds = 0, max(ROUNDS // 8, 3)
+    for _ in range(rounds):
+        sql(f"update accounts set email = '{PEOPLE[CARA][1]}', password = '{HASH}' where id = {CARA}")
+        set_role(CARA, "editor")
+        secret, answers = link(), {}
+        waited = sent_while_held(held(change, lock=CARAS_ROW), lambda: answers.update(set=set_by(secret)))
+        kept = one(f"select password from accounts where id = {CARA}") == HASH
+        wrong += answers["set"] != {"dead": True} or not kept or not waited
+    check(f"Cara {what} while a link of hers waits for her row: it sets nothing", wrong, rounds)
+sql(f"update accounts set email = '{PEOPLE[CARA][1]}' where id = {CARA}")
+set_role(CARA, "editor")
+
+OUTBOX.unlink()
+
 put_back(ADA), put_back(CARA), put_back(GUS)
 set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, None)
 sys.exit(1 if failures else 0)

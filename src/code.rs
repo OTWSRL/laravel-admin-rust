@@ -260,7 +260,12 @@ pub(crate) async fn stand<U: AdminUser>(
     Ok((
         match ways(step, &person, &visit(request, user, false)).await {
             Some(ways) if ways.ask_nothing() => {
-                put(session, user, How::Nothing);
+                // Said once for a session, and not again each time the step is.
+                if kept(session, user).is_none() {
+                    asked_nothing(session, &person, user);
+                } else {
+                    put(session, user, How::Nothing);
+                }
                 Stand::AskedNothing
             }
             Some(_) => {
@@ -453,8 +458,8 @@ async fn no_try_left(count: &str) -> laravel::Result<bool> {
 
 /// What a right password leads to when there is a step.
 pub(crate) enum Begun {
-    /// The step asks for nothing.
-    Through,
+    /// The step asks for nothing of this person.
+    Through(Person),
     /// The sign-in waits for a code, and the code page is next.
     Held,
     /// It can't go on, and why.
@@ -477,7 +482,7 @@ pub(crate) async fn begin<U: AdminUser>(
         return Ok(Begun::Refused(NOT_NOW));
     };
     if ways.ask_nothing() {
-        return Ok(Begun::Through);
+        return Ok(Begun::Through(person));
     }
     session.regenerate()?;
     session.forget(WAY);
@@ -515,9 +520,10 @@ pub(crate) async fn begin<U: AdminUser>(
     Ok(Begun::Held)
 }
 
-/// Notes that the step asked nothing of `user`, who was just signed in.
-pub(crate) fn asked_nothing<U: AdminUser>(session: &Session, user: &U) {
+/// Notes that the step asked nothing of `user`, who was just signed in and is `person` to it.
+pub(crate) fn asked_nothing<U: AdminUser>(session: &Session, person: &Person, user: &U) {
     put(session, user, How::Nothing);
+    crate::by_mail::signed_in(person, user);
 }
 
 /// Has the step send a code, and shows its way on the code page from then on. `Err` says why
@@ -687,7 +693,7 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
             session.forget(HELD);
             return start_again(true);
         }
-        put(session, &user, How::Nothing);
+        asked_nothing(session, &person, &user);
         return Ok(Redirect::to(onward(session)).into_response());
     }
     let settings = settings();
@@ -836,6 +842,7 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
         put(session, &user, How::Code);
         tracing::info!(client = %request.ip(), user = person.id(), "Admin: a signed-in user typed the code the admin asks for");
     }
+    crate::by_mail::signed_in(&person, &user);
     session.forget(WAY);
     let value = own_value(&request, &user).unwrap_or_else(|| laravel::str::random(BROWSER_LENGTH));
     if form.trust && ways.remember_days > 0 {

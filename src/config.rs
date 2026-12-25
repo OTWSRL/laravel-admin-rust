@@ -55,6 +55,31 @@ pub struct AdminConfig {
     /// has two of these places at most, whatever this says.
     #[env("ADMIN_UPLOADS_AT_ONCE", default = "4")]
     pub uploads_at_once: String,
+    /// Where someone goes who lost their password, one of three:
+    ///
+    /// - left unset, the admin's own pages, which mail them a link to set a new one, wherever
+    ///   the admin has a sign-in page of its own. `true` has them beside the application's
+    ///   sign-in page ([`login`](Self::login)) as well, which then links to
+    ///   `{admin}/login/lost-password` itself;
+    /// - `false`, nowhere: the sign-in page has no link, no page of the admin's sends or takes
+    ///   one, and no manager can have one sent;
+    /// - a path on this site such as `/forgot-password`, or an address that starts with
+    ///   `https://`: the application's own page. The sign-in page links to it, and the admin
+    ///   has none.
+    #[env("ADMIN_LOST_PASSWORD")]
+    pub lost_password: Option<String>,
+}
+
+/// What the admin does for someone who lost their password: [`AdminConfig::lost_password`], read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LostPassword {
+    /// Nothing, and no route of the admin's answers.
+    Off,
+    /// It mails them a link, and has the page behind it.
+    Own,
+    /// It leads to this page of the application's.
+    Page(String),
 }
 
 /// First segments the framework serves itself, as its 0.5 does: packages' files under `vendor`,
@@ -86,6 +111,29 @@ fn file_here(path: &str) -> bool {
         })
 }
 
+/// Whether `page` is one the sign-in page can lead to: a plain path on this site that isn't the
+/// admin's own, which would lead a guest round in a circle, or the address of a page that is
+/// served over HTTPS. It is held to what is read the same way by everyone who reads it: no name
+/// or password in it, nothing after a `#`, no character that a browser takes out or reads as
+/// another.
+fn page_elsewhere(page: &str, root: &str) -> bool {
+    if page.len() > LONGEST {
+        return false;
+    }
+    if let Some(path) = page.strip_prefix('/') {
+        return path.split('/').all(plain)
+            && page
+                .strip_prefix(root)
+                .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    }
+    let written = |c: char| c.is_ascii_alphanumeric() || "-._~:/?&=%+,".contains(c);
+
+    page.strip_prefix("https://")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        && page.chars().all(written)
+        && url::Url::parse(page).is_ok_and(|address| address.has_host())
+}
+
 /// The admin's switches: the variable, its default, and the side it is read as when the
 /// variable is set to nothing, which is the side that asks more of people.
 const SWITCHES: [(&str, bool, bool); 3] = [
@@ -93,6 +141,10 @@ const SWITCHES: [(&str, bool, bool); 3] = [
     ("ADMIN_CONFIRM_PASSWORD", true, true),
     ("ADMIN_UNFILTERED_HTML", true, false),
 ];
+
+/// The variable that says where a lost password is dealt with. It takes an address as well as
+/// `true` and `false`, and set to nothing it is `false`.
+const LOST_PASSWORD: &str = "ADMIN_LOST_PASSWORD";
 
 /// The switches that were read as their closed side for want of a value, by their variables:
 /// what the admin's provider keeps from the moment the settings are read until the application
@@ -150,6 +202,10 @@ impl AdminConfig {
                 variables.push(variable);
             }
         }
+        if env.get::<String>(LOST_PASSWORD).is_none() && (!told || names(env, LOST_PASSWORD)) {
+            self.lost_password = Some(false.to_string());
+            variables.push(LOST_PASSWORD);
+        }
 
         SetToNothing { variables, told }
     }
@@ -171,8 +227,13 @@ impl AdminConfig {
             .variables
             .iter()
             .filter_map(|variable| {
-                let closed = SWITCHES.iter().find(|(name, ..)| name == variable)?.2;
-                (*settings.switch(variable) == closed).then(|| {
+                let (closed, stands) = if *variable == LOST_PASSWORD {
+                    (false, settings.lost_password() == LostPassword::Off)
+                } else {
+                    let closed = SWITCHES.iter().find(|(name, ..)| name == variable)?.2;
+                    (closed, *settings.switch(variable) == closed)
+                };
+                stands.then(|| {
                     if nothing.told {
                         format!(
                             "{variable} is set to nothing, which is read as `{closed}`. Write `true` or `false`, or \
@@ -266,6 +327,28 @@ impl AdminConfig {
         })
     }
 
+    /// What becomes of someone who lost their password. A setting that is none of the three
+    /// ([`has_plain_lost_password`](Self::has_plain_lost_password)) is read as nothing at all:
+    /// the application doesn't start with one.
+    #[must_use]
+    pub fn lost_password(&self) -> LostPassword {
+        match self.lost_password.as_deref() {
+            None if self.login.is_none() => LostPassword::Own,
+            Some("true") => LostPassword::Own,
+            Some(page) if page_elsewhere(page, &self.root()) => LostPassword::Page(page.to_owned()),
+            _ => LostPassword::Off,
+        }
+    }
+
+    /// Whether [`lost_password`](Self::lost_password), when it is set, is `true`, `false`, a
+    /// plain path on this site outside the admin, or a plain `https://` address.
+    #[must_use]
+    pub fn has_plain_lost_password(&self) -> bool {
+        self.lost_password
+            .as_deref()
+            .is_none_or(|said| matches!(said, "true" | "false") || page_elsewhere(said, &self.root()))
+    }
+
     /// Where a guest signs in: the application's own page when one is named, or the admin's.
     #[must_use]
     pub fn sign_in(&self) -> String {
@@ -307,6 +390,84 @@ mod tests {
             confirm_password: true,
             unfiltered_html: true,
             uploads_at_once: "4".to_owned(),
+            lost_password: None,
+        }
+    }
+
+    #[test]
+    fn a_lost_password_is_the_admins_own_the_applications_or_nobodys() {
+        let read = |said: Option<&str>, login: Option<&str>| {
+            let mut named = settings("admin", login);
+            named.lost_password = said.map(str::to_owned);
+            (named.has_plain_lost_password(), named.lost_password())
+        };
+
+        // Beside a sign-in page of the application's own, the admin's pages are there when asked for.
+        assert_eq!(read(None, None), (true, LostPassword::Own));
+        assert_eq!(read(None, Some("/login")), (true, LostPassword::Off));
+        for login in [None, Some("/login")] {
+            assert_eq!(read(Some("true"), login), (true, LostPassword::Own));
+            assert_eq!(read(Some("false"), login), (true, LostPassword::Off));
+            for page in [
+                "/forgot-password",
+                "/account/password/new",
+                "/administrator/lost",
+                "https://id.example.com/lost?app=site&x=1",
+                "https://example.com",
+            ] {
+                assert_eq!(
+                    read(Some(page), login),
+                    (true, LostPassword::Page(page.to_owned())),
+                    "{page}"
+                );
+            }
+            for refused in [
+                "",
+                "yes",
+                "TRUE",
+                "forgot-password",
+                "/",
+                "//evil.example/x",
+                "/a//b",
+                "/a/../b",
+                "/lost?x=1",
+                "/admin",
+                "/admin/login/lost-password",
+                "http://example.com/lost",
+                "https://",
+                "https:///lost",
+                "https://user@example.com/",
+                "https://example.com/#x",
+                "https://example.com/a b",
+                "https://example.com/\\x",
+                "https://example.com/\"onclick=x",
+                "javascript:alert(1)",
+                "data:text/html,x",
+            ] {
+                assert_eq!(read(Some(refused), login), (false, LostPassword::Off), "{refused:?}");
+            }
+        }
+        let long = format!("/{}", "a".repeat(200));
+        assert_eq!(read(Some(&long), None), (false, LostPassword::Off));
+    }
+
+    #[test]
+    fn a_lost_password_set_to_nothing_is_nobodys_and_the_start_says_so() {
+        for (env, off) in [
+            (vec![], false),
+            (vec![("ADMIN_LOST_PASSWORD", "")], true),
+            (vec![("ADMIN_LOST_PASSWORD", "null")], true),
+            (vec![("ADMIN_LOST_PASSWORD", "true")], false),
+        ] {
+            let mut named = settings("admin", None);
+            let nothing = named.close_what_is_set_to_nothing(&Env::from_iter(env.clone()));
+            assert_eq!(named.lost_password() == LostPassword::Off, off, "{env:?}");
+            let said = named.said_of(&nothing);
+            assert_eq!(said.len(), usize::from(off), "{said:?}");
+            assert!(said.iter().all(|line| line.contains("ADMIN_LOST_PASSWORD")), "{said:?}");
+            // The application's own code comes after, and stands.
+            named.lost_password = Some("/forgot-password".to_owned());
+            assert!(named.said_of(&nothing).is_empty());
         }
     }
 
@@ -379,9 +540,10 @@ mod tests {
         let mut named = settings("admin", None);
         let nothing = named.close_without_a_value(&Env::default(), false);
         assert!(!named.unfiltered_html && named.confirm_password && !named.cookie_sessions);
-        // Only the switch this changed is spoken of.
+        assert_eq!(named.lost_password(), LostPassword::Off);
+        // Only what this changed is spoken of.
         let said = named.said_of(&nothing);
-        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
         assert!(
             said[0].contains("ADMIN_UNFILTERED_HTML") && said[0].contains("`false`"),
             "{}",
@@ -393,7 +555,9 @@ mod tests {
             ("ADMIN_UNFILTERED_HTML", "true"),
             ("ADMIN_CONFIRM_PASSWORD", "false"),
             ("ADMIN_COOKIE_SESSIONS", "true"),
+            ("ADMIN_LOST_PASSWORD", "true"),
         ]);
+        named.lost_password = Some("true".to_owned());
         named.unfiltered_html = true;
         named.confirm_password = false;
         named.cookie_sessions = true;

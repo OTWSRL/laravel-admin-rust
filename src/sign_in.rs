@@ -30,6 +30,7 @@
 
 use std::fmt;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 use laravel::db::{self, col};
 use serde::Serialize;
@@ -148,6 +149,8 @@ pub struct Person {
     subject: Subject,
     /// Asks the application's users table for a key.
     there: fn(String) -> Pending<'static, bool>,
+    /// Whether their password came by mail, once that was asked.
+    by_mail: Arc<OnceLock<bool>>,
 }
 
 impl Person {
@@ -164,6 +167,7 @@ impl Person {
             email: user.admin_email(),
             subject: registrar().await?.for_model(user)?.subject().clone(),
             there: |id| Box::pin(is_a_user::<U>(id)),
+            by_mail: Arc::default(),
         })
     }
 
@@ -217,6 +221,48 @@ impl Person {
     /// Fails with the database.
     pub async fn is_there(&self) -> laravel::Result<bool> {
         (self.there)(self.id.clone()).await
+    }
+
+    /// Whether the password they have was set by a link that was mailed to them, and they haven't
+    /// signed in all the way with it yet. Whoever types it has shown that they have the mailbox,
+    /// and a code or a link sent to the same mailbox shows nothing more. So a step that has such a
+    /// way leaves it out while this is true, and says what else helps when nothing is left:
+    ///
+    /// ```ignore
+    /// async fn ways(&self, person: &Person, _: &Visit) -> laravel::Result<Ways> {
+    ///     let mut ways = ways_of(person).await?;
+    ///     // Asked only where it matters: it is a statement.
+    ///     if ways.iter().any(|way| way.goes_to(person.email())) && person.password_came_by_mail().await? {
+    ///         ways.retain(|way| !way.goes_to(person.email()));
+    ///         if ways.is_empty() {
+    ///             return Ok(Ways::closed("Ask an administrator to set a new password for you."));
+    ///         }
+    ///     }
+    ///     Ok(Ways::of(ways))
+    /// }
+    /// ```
+    ///
+    /// It is true from the moment such a password is set, at the admin's page or at one of the
+    /// application's that uses the framework's `Passwords`, until they pass the step, a manager sets
+    /// a new password for them, or a package ends it ([`by_mail::forget`](crate::by_mail::forget)).
+    /// It is known while the application has a step, and asked for anew at every sign-in: one
+    /// statement, however often this person is asked about in one request.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the database. Not knowing is no "no": hand the error on, and nobody is let in on it.
+    pub async fn password_came_by_mail(&self) -> laravel::Result<bool> {
+        if let Some(known) = self.by_mail.get() {
+            return Ok(*known);
+        }
+        let so = crate::by_mail::is_so(&self.id).await?;
+
+        Ok(*self.by_mail.get_or_init(|| so))
+    }
+
+    /// What [`password_came_by_mail`](Self::password_came_by_mail) answered, when it was asked.
+    pub(crate) fn known_by_mail(&self) -> Option<bool> {
+        self.by_mail.get().copied()
     }
 
     /// Their key in the users table, as text.

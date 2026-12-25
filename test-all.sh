@@ -3,17 +3,18 @@
 # It stops at the first failure and exits with that step's status.
 #
 # ./test-all.sh --quick runs the part that needs no database server and no browser, in a few
-# minutes: the frontend's types and build, format, lint, the Rust tests on SQLite, the crate
-# under another brand and the crate as it is packed. It is the check before a push; the whole
+# minutes: the frontend's types and build, format, lint, the Rust tests on SQLite, two copies of the
+# example site with links to a new password on SQLite, the crate under another brand and the crate
+# as it is packed. It is the check before a push; the whole
 # script is the check before a release.
 #
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB. The three servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
 #
-# The browser tests run in Chromium, and the six files named in playwright.config.ts (adding, extensions,
-# library, places, pictures and printing) in Firefox and WebKit as well. All three have to be installed: the script says how when one is not, and never
-# runs without one.
+# The browser tests run in Chromium, and the seven files named in playwright.config.ts (adding,
+# extensions, library, lost-password, places, pictures and printing) in Firefox and WebKit as well.
+# All three have to be installed: the script says how when one is not, and never runs without one.
 set -eu
 # A shell that sets this would send `cd` to another folder of the same name.
 unset CDPATH
@@ -139,6 +140,8 @@ fresh_install() {
 if [ -n "$quick" ]; then
     step "Rust tests on SQLite"
     cargo test --workspace
+    step "Links to a new password at the same moment, on SQLite"
+    ./tests/links.sh sqlite
     other_brand
     packed_crate
     printf '\nQuick: the three database servers and the browser tests were not run.\n'
@@ -215,10 +218,14 @@ fi
 
 step "Rust tests on SQLite"
 cargo test --workspace
+step "Links to a new password at the same moment, on SQLite"
+./tests/links.sh sqlite
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url _ <&3; do
     step "Rust tests on $name"
     ADMIN_TEST_DATABASE_URL="$url/admin_tests" cargo test --workspace
+    step "Links to a new password at the same moment, on $name"
+    ./tests/links.sh "$name"
 done 3<<LIST
 $SERVERS
 LIST
@@ -229,7 +236,7 @@ packed_crate
 
 fresh_install
 
-step "Browser tests on SQLite, with adding, extensions, library, places and pictures.spec.ts in Chromium, Firefox and WebKit"
+step "Browser tests on SQLite, seven files of them in Chromium, Firefox and WebKit"
 # The engines are asked for once: what they do with an upload, a page loaded as a document or the focus
 # does not depend on the database.
 E2E_ENGINES=all npx playwright test
