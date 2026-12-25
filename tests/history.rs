@@ -2,11 +2,14 @@
 //! without harm, and that restoring one is a save like any other.
 
 mod common;
+#[path = "common/fussy.rs"]
+mod fussy_store;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use common::*;
+use fussy_store::store_that_refuses;
 use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
@@ -1284,6 +1287,31 @@ async fn a_history_that_forgot_a_call_keeps_nothing_and_says_so() -> laravel::Re
         // A record without another version has a screen all the same.
         let page = inertia(&app, &session, "/admin/careless/7/revisions").await;
         assert_eq!(page["props"]["options"]["versions"].as_array().unwrap().len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The draft is there once the resource has made it. That its form's name can't be noted then is for the log: told as
+/// a failure, the page would send the form again and have a second one.
+#[laravel::test]
+async fn a_draft_that_cannot_be_noted_is_a_draft_all_the_same() -> laravel::Result<()> {
+    let _alone = LOG.lock().await;
+    keep_the_log();
+    let letters = letters(|_| {});
+    let notes = |what: &str, key: &str| what == "put" && key.contains("admin-autosave:");
+    let app = store_that_refuses(with(&letters), notes).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let typed = json!({ "form": NAME, "values": { "title": "Dear", "text": "", "note": "" } });
+        warned("");
+        let made = post(&app, &session, "/admin/letters/autosave", typed).await;
+        made.assert_ok();
+        let id = made.json()["id"].as_str().expect("the page goes on with it").to_owned();
+        assert_eq!(letters.state().letters[&id]["title"], "Dear");
+        assert_eq!(warned("the draft a form became couldn't be noted").len(), 1);
 
         Ok(())
     })
