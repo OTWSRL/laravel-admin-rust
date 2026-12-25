@@ -593,6 +593,8 @@ pub(crate) struct Rooms {
     pub(crate) own: Arc<Semaphore>,
     /// Whose turn it is among one person's saves of their own profile.
     pub(crate) turns: crate::access::Turns,
+    /// Links to set a new password: the ones asked for, and the mails on their way.
+    pub(crate) lanes: crate::lost_password::Lanes,
 }
 
 impl Default for Rooms {
@@ -601,6 +603,7 @@ impl Default for Rooms {
             managers: Arc::new(Semaphore::new(3)),
             own: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::default(),
+            lanes: crate::lost_password::Lanes::default(),
         }
     }
 }

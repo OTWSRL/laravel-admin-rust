@@ -12,7 +12,9 @@ categories = ["web-programming"]
 # builds them: the licence asks that whoever gets the built script can get its source with it.
 include = [
     "/src/",
+    "/build.rs",
     "/brand/",
+    "/database/migrations/",
     "/resources/",
     "/dist/",
     "/package.json",
@@ -40,6 +42,9 @@ form_urlencoded = "1"
 # Ends an upload's body once more of it was asked for than its resource takes, with the error
 # the framework's own reader knows a body over its limit by. It is the framework's own limiter.
 http-body-util = "0.1"
+# Signs the links that set a new password. The framework signs with the same crate, which nothing
+# of its own hands on, so nothing is added to an application's build.
+hmac = "0.13"
 # Every feature of the framework the admin's own code needs, asked for here: `minijinja` draws
 # the document its pages are loaded in. An application that switches the framework's default
 # features off would otherwise start, and answer every admin page with an error.

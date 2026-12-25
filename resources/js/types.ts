@@ -32,7 +32,7 @@ export interface ListResource {
     noun: [string, string];
     columns: { key: string; label: string; sortable: boolean; numeric: boolean }[];
     searchable: boolean;
-    bulk_actions: { key: string; label: string; confirm: string | null; row: boolean }[];
+    bulk_actions: { key: string; label: string; confirm: string | null; row: boolean; plain?: boolean }[];
     /** Whether the list has an "Add" button and each row an edit screen. */
     creatable: boolean;
     editable: boolean;

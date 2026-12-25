@@ -525,7 +525,7 @@ export function EditForm(props: Props) {
                   <button
                       key={offered.key}
                       type="button"
-                      className="button-link button-link-delete submitdelete"
+                      className={offered.plain ? 'button' : 'button-link button-link-delete submitdelete'}
                       onClick={() => {
                           if (offered.confirm && !window.confirm(offered.confirm)) return;
                           router.post(

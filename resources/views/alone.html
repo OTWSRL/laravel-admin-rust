@@ -1,0 +1,23 @@
+{#- The frame of a page that stands alone beside the sign-in page and is no page of the admin's script. -#}
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="robots" content="noindex">
+        <title>{% block title %}{% endblock %} · {{ name }}</title>
+        {#- Named by path alone, as in the admin's own document. -#}
+        <link rel="stylesheet" href="{{ "/vendor/" ~ (vendor_asset("admin", "style.css") | split("/vendor/") | last) }}">
+        {{ look }}
+        {% block head %}{% endblock %}
+    </head>
+    <body>
+        <main class="cms-login">
+            <div id="login">
+                <h1 class="login-title">{% if logo %}<img class="login-logo" src="{{ logo }}" alt="{{ name }}">{% else %}{{ name }}{% endif %}</h1>
+                {% block content %}{% endblock %}
+                <p class="login-links"><a href="{{ sign_in }}">Log in</a></p>
+            </div>
+        </main>
+    </body>
+</html>

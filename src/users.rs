@@ -10,6 +10,10 @@ use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
 use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
+use crate::config::LostPassword;
+use crate::http::settings;
+use crate::lost_password;
+use crate::mail::{Reach, reaches_people};
 use crate::registry::Admin;
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
@@ -18,7 +22,10 @@ use crate::resource::{
 use crate::user::{AdminUser, EmailChangedByManager, NewUser, UserChanges, UserColumn};
 
 /// The fewest characters a password set on the Users screen may have.
-const MIN_PASSWORD: usize = 8;
+pub(crate) const MIN_PASSWORD: usize = 8;
+
+/// The key of the action that has a link to set a new password mailed to people.
+const SEND_RESET: &str = "send_reset";
 
 /// How many administrators are read at a time, to ask each whether they can still manage.
 const ASKED: u64 = 25;
@@ -320,6 +327,68 @@ struct Change {
     direct_grants_removed: bool,
 }
 
+/// Whether the admin mails links that set a new password, for the Users screen to offer it.
+fn mails_links() -> bool {
+    settings().lost_password() == LostPassword::Own
+}
+
+/// Has a link to set a new password mailed to the ticked users, for a manager: the same mail, with
+/// the same link, that "Lost your password?" sends. Whoever sends it never sees the link.
+async fn send_links<U: AdminUser>(access: Access, keys: Vec<U::Key>) -> laravel::Result<Notice> {
+    // Asked in front of everything, and said as it is: a link in a log would be a way in.
+    if reaches_people().await == Reach::Nobody {
+        return Ok(Notice::error(lost_password::NO_MAIL_FOR_MANAGERS));
+    }
+    let (me, ticked) = to_the_end(Room::Managers(access.clone()), async move {
+        db::transaction(async |_| {
+            // Who is asking is read again, right before: a session that ended or a right that was
+            // taken away since the request arrived sends nothing. Nothing of a user is changed, so the
+            // lock that changes to users take isn't.
+            let (actor, now) = manager_now::<U>(&access).await?;
+            if !now.can(EDIT_USERS).await? {
+                laravel::abort!(403);
+            }
+            let ticked: Vec<U> = U::admin_users()
+                .filter(U::META.key.is_in(keys.clone()))
+                .order_by(U::META.key.asc())
+                .get()
+                .await?;
+
+            Ok((actor.auth_id().to_string(), ticked))
+        })
+        .await
+    })
+    .await?;
+    let all = ticked.len();
+    let going: Vec<U> = ticked
+        .into_iter()
+        .filter(|user| user.auth_id().to_string() != me)
+        .collect();
+    let own = if going.len() < all {
+        " Your own account was left out: set your password on your profile."
+    } else {
+        ""
+    };
+    let to = match &going[..] {
+        [] if own.is_empty() => return Ok(Notice::error("No link was sent.")),
+        [] => {
+            return Ok(Notice::error(
+                "Set your own password on your profile. No link was sent.",
+            ));
+        }
+        [one] => format!("A link to set a new password is on its way to {}.", one.admin_name()),
+        several => format!(
+            "Links to set a new password are on their way to {} users. Whoever can't sign in to the admin gets none.",
+            several.len()
+        ),
+    };
+
+    Ok(match lost_password::send_to(going, me).await? {
+        Ok(()) => Notice::success(format!("{to}{own}")),
+        Err(why) => Notice::error(format!("{why}{own}")),
+    })
+}
+
 impl<U: AdminUser> Resource for Users<U> {
     fn slug(&self) -> &str {
         "users"
@@ -339,7 +408,8 @@ impl<U: AdminUser> Resource for Users<U> {
         match action {
             Action::List => LIST_USERS,
             Action::Create => CREATE_USERS,
-            Action::Edit => EDIT_USERS,
+            // Whoever may set somebody's password may have them set it themselves.
+            Action::Edit | Action::Bulk(SEND_RESET) => EDIT_USERS,
             Action::Bulk(_) => DELETE_USERS,
         }
     }
@@ -364,7 +434,17 @@ impl<U: AdminUser> Resource for Users<U> {
     }
 
     fn bulk_actions(&self) -> Vec<BulkAction> {
-        vec![BulkAction::new("delete", "Delete").confirm("Delete the selected users? This can't be undone.")]
+        let delete = BulkAction::new("delete", "Delete").confirm("Delete the selected users? This can't be undone.");
+        let send = BulkAction::new(SEND_RESET, "Send password reset").on_row().plain();
+
+        [delete].into_iter().chain(mails_links().then_some(send)).collect()
+    }
+
+    /// One's own password is set on one's Profile.
+    async fn withholds(&self, request: &Request, id: &str) -> laravel::Result<Vec<String>> {
+        let own = Access::of(request).is_some_and(|access| access.user_id() == id);
+
+        Ok(own.then(|| SEND_RESET.to_owned()).into_iter().collect())
     }
 
     fn creatable(&self) -> bool {
@@ -452,9 +532,9 @@ impl<U: AdminUser> Resource for Users<U> {
     }
 
     async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
-        if Access::of(request).is_none() {
+        let Some(access) = Access::of(request) else {
             laravel::abort!(403);
-        }
+        };
         let mut users = U::admin_users();
         if let Some(view) = &query.view {
             let registrar = registrar().await?;
@@ -492,10 +572,15 @@ impl<U: AdminUser> Resource for Users<U> {
                     1 => shown.push("+1 capability given directly".to_owned()),
                     more => shown.push(format!("+{more} capabilities given directly")),
                 }
-                Row::new(U::META.key.get(&person.user))
+                let row = Row::new(U::META.key.get(&person.user))
                     .cell("name", person.user.admin_name())
                     .cell("email", person.user.admin_email())
-                    .cell("role", shown.join(", "))
+                    .cell("role", shown.join(", "));
+                if person.id() == access.user_id() {
+                    row.without(SEND_RESET)
+                } else {
+                    row
+                }
             })
             .collect();
 
@@ -505,13 +590,15 @@ impl<U: AdminUser> Resource for Users<U> {
     /// Deletes the ticked users, for a manager: never themselves, and never the last
     /// administrator who can manage.
     async fn bulk(&self, request: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
-        if action != "delete" {
-            laravel::abort!(403);
-        }
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
+        match action {
+            "delete" => {}
+            SEND_RESET if mails_links() => return send_links::<U>(access, keys).await,
+            _ => laravel::abort!(403),
+        }
         // Everything that decides is read here, behind the lock, and nowhere before it.
         let outcome = to_the_end(Room::Managers(access.clone()), async move {
             let outcome = db::transaction(async |_| {
@@ -754,7 +841,12 @@ impl<U: AdminUser> Resource for Users<U> {
                     email: changes.email.clone(),
                     by: change.actor.clone(),
                 });
+                let sets_password = changes.password.is_some();
                 person.user.admin_update(changes).await?;
+                // Whatever set the last one, this one is a manager's.
+                if sets_password {
+                    crate::by_mail::forget(id).await?;
+                }
                 if let Some(told) = told {
                     laravel::event::dispatch(told).await?;
                 }

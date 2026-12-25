@@ -1,0 +1,1166 @@
+//! "Lost your password?": who is sent a link, what everybody is told, how often, and what the link
+//! does.
+
+mod common;
+#[path = "common/post.rs"]
+mod post;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::*;
+use laravel::auth::UserProvider;
+use laravel::db;
+use laravel::foundation::ApplicationBuilder;
+use laravel::hash::PasswordHash;
+use laravel::model::update;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use otwdesign_admin::AdminConfig;
+use otwdesign_admin::capability::ACCESS_ADMIN;
+use post::*;
+use serde_json::{Value, json};
+use spatie_permission::HasRoles;
+
+/// A password that begins and ends with what the framework takes off every value of a request.
+const ANOTHER: &str = " a new one, with spaces ";
+
+fn host(post: &Post) -> Application {
+    with_post(bare(), post).create()
+}
+
+/// `app` with this in its settings.
+fn that_says(app: ApplicationBuilder, lost_password: &'static str) -> ApplicationBuilder {
+    app.with_env("ADMIN_LOST_PASSWORD", lost_password)
+}
+
+/// Whether the sign-in form lets this account in with `password`.
+async fn signs_in(app: &Application, email: &str, password: &str) -> bool {
+    let answer = app
+        .post("/admin/login")
+        .form([("email", email), ("password", password)])
+        .await;
+
+    answer.header("location") == Some("/admin")
+}
+
+fn dead() -> Value {
+    json!({ "dead": true })
+}
+
+#[laravel::test]
+async fn a_link_sets_a_new_password_once_and_signs_nobody_in() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        session.assert_authenticated_as(&ada);
+
+        app.get("/admin/login").await.assert_see("lost-password");
+        app.get(LOST).await.assert_ok().assert_see("Get New Password");
+        let letter = link_for(&app, &post, "ada@example.test").await;
+        let secret = letter.secret();
+        assert_eq!(letter.address(), format!("{SITE}{NEW}#{secret}"));
+        assert!(letter.private, "a log of the site's mails may not keep the link");
+        assert_eq!(letter.subject, "[OTW Admin] Password reset");
+        for body in [&letter.text, &letter.html] {
+            for told in [
+                "Someone asked for a link to set a new password",
+                "127.0.0.1",
+                "ada@example.test",
+                "OTW Admin",
+                "24 hours",
+                "ignore this email",
+                &secret,
+            ] {
+                assert!(body.contains(told), "{told}: {body}");
+            }
+        }
+
+        // Opening the page, and asking whether the link works, change nothing, however often.
+        for _ in 0..3 {
+            let page = app.get(NEW).await;
+            page.assert_ok().assert_see("Save Password");
+            assert_eq!(looked_at(&app, &secret).await, "ada@example.test");
+        }
+        assert_eq!(named("Ada").await?.password.as_str(), ada.password.as_str());
+
+        let done = set(&app, &secret, ANOTHER).await;
+        done.assert_ok()
+            .assert_exact_json(json!({ "to": "/admin/login" }))
+            .assert_guest();
+        // The sign-in page says so once.
+        let page = app.get("/admin/login").with_cookies_from(&done).await;
+        page.assert_see("Your password has been reset.").assert_guest();
+
+        // Its owner is told, by a mail without a link that opens anything.
+        let told = post.letter().await;
+        assert_eq!(
+            (&*told.to, &*told.subject),
+            ("ada@example.test", "[OTW Admin] Your password was changed")
+        );
+        assert!(
+            told.text.contains(&format!("{SITE}{LOST}")) && !told.text.contains('#'),
+            "{}",
+            told.text
+        );
+
+        // Used up, and so is every session the old password opened.
+        assert_eq!(looked_at(&app, &secret).await, Value::Null);
+        set(&app, &secret, "yet another one").await.assert_exact_json(dead());
+        app.get("/admin")
+            .with_cookies_from(&session)
+            .await
+            .assert_redirect_to("/admin/login");
+        assert!(!signs_in(&app, "ada@example.test", PASSWORD).await);
+        assert!(signs_in(&app, "ada@example.test", ANOTHER).await, "spaces and all");
+        post.none().await;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_remembered_sign_in_ends_with_the_password() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = app
+            .post("/admin/login")
+            .form([("email", "ada@example.test"), ("password", PASSWORD), ("remember", "1")])
+            .await;
+        let remembered = session.cookie("remember_web").expect("a cookie that remembers");
+        let by_cookie = async || app.get("/admin").cookie("remember_web", &remembered).await;
+        by_cookie().await.assert_ok();
+
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        set(&app, &secret, ANOTHER).await.assert_ok();
+        by_cookie().await.assert_redirect_to("/admin/login");
+
+        Ok(())
+    })
+    .await
+}
+
+// ── Nobody learns whose address it is ───────────────────────────────────────────────────────
+
+/// A statement, and the task that ran it.
+type Ran = (Option<tokio::task::Id>, String);
+
+/// Every statement that was run: an answer's own, and those of the work that is done once it is on
+/// its way.
+#[derive(Clone, Default)]
+struct Statements(Arc<Mutex<Vec<Ran>>>);
+
+impl Statements {
+    fn listen() -> Self {
+        let statements = Self::default();
+        let heard = statements.clone();
+        db::listen(move |query| {
+            heard
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((tokio::task::try_id(), query.sql.clone()));
+        });
+
+        statements
+    }
+
+    /// Since the last look: the ones of the task that asks, and the ones of all others.
+    fn taken(&self) -> (Vec<String>, Vec<String>) {
+        let here = tokio::task::try_id();
+        let ran = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let (answers, others): (Vec<Ran>, Vec<Ran>) = ran.into_iter().partition(|(task, _)| *task == here);
+        let sql = |ran: Vec<Ran>| ran.into_iter().map(|(_, sql)| sql).collect();
+
+        (sql(answers), sql(others))
+    }
+}
+
+/// All of an answer that a stranger gets to see, but for the values that are random in every one.
+fn seen(answer: &TestResponse) -> (String, BTreeMap<String, Vec<String>>, String) {
+    let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, value) in answer.headers() {
+        let mut value = value.to_str().unwrap().to_owned();
+        if name == "set-cookie" {
+            // The name, what the browser is told of it, and how long the value is.
+            let (name, rest) = value.split_once('=').unwrap();
+            let (held, told) = rest.split_once(';').unwrap();
+            let told: Vec<&str> = told.split(';').filter(|part| !part.contains("xpires")).collect();
+            value = format!("{name}={};{}", held.len(), told.join(";"));
+        }
+        headers.entry(name.to_string()).or_default().push(value);
+    }
+    headers.remove("date");
+    headers.remove("x-request-id");
+    let body = answer.text();
+    let body = match body.split_once("name=\"_token\" value=\"") {
+        Some((before, after)) => format!("{before}{}", after.split_once('"').unwrap().1),
+        None => body,
+    };
+
+    (answer.status().to_string(), headers, body)
+}
+
+#[laravel::test]
+async fn every_address_gets_one_answer() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        account_as("Ed", "editor").await?;
+        account("Nora", false).await?;
+        let statements = Statements::listen();
+        let mut answers = Vec::new();
+        // An account that is sent a link, the same again, one that is held back; one that may not
+        // enter; nobody; and an address longer than any there is a column for.
+        let long = format!("{}@example.test", "n".repeat(64));
+        for email in [
+            "ada@example.test",
+            "ada@example.test",
+            "ed@example.test",
+            "nora@example.test",
+            "nobody@example.test",
+            "ADA@example.test",
+            &long,
+        ] {
+            app.get(LOST).await;
+            statements.taken();
+            let answer = ask(&app, email).await;
+            let ran = statements.taken().0;
+            // What the browser asks for next, in the session it was given.
+            let page = app.get(LOST).with_cookies_from(&answer).await;
+            let next = statements.taken().0;
+            // And a second request, a moment later.
+            let again = ask(&app, email).await;
+            let ran_again = statements.taken().0;
+            assert_eq!(said(&answer), said(&again));
+            laravel::task::sleep(150.milliseconds()).await;
+            let beside = statements.taken().1;
+            assert!(beside.iter().any(|sql| sql.contains("accounts")), "{email}: {beside:?}");
+            answers.push((email, (seen(&answer), ran, seen(&page), next, seen(&again), ran_again)));
+            laravel::task::sleep(150.milliseconds()).await;
+        }
+        let (_, first) = &answers[0];
+        assert!(
+            first.2.2.contains("If an account with that address can sign in here"),
+            "{}",
+            first.2.2
+        );
+        for (email, answer) in &answers[1..] {
+            assert_eq!(answer, first, "{email}");
+        }
+        assert!(
+            first
+                .1
+                .iter()
+                .chain(&first.5)
+                .all(|sql| !sql.contains("accounts") && !sql.contains("admin_password_links")),
+            "the answer looks nobody up: {:?}",
+            first.1
+        );
+        // The two who may, once each.
+        let mut to: Vec<String> = post.letters(2).await.into_iter().map(|letter| letter.to).collect();
+        to.sort();
+        assert_eq!(to, ["ada@example.test", "ed@example.test"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What each page and form costs the database. Raising a number here is a decision, not a fix.
+#[laravel::test]
+async fn each_page_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let statements = Statements::listen();
+        let ran = async || {
+            laravel::task::sleep(250.milliseconds()).await;
+            let (answers, beside) = statements.taken();
+            (answers.len(), beside.len())
+        };
+        for page in ["/admin/login", LOST, NEW] {
+            app.get(page).await.assert_ok();
+            assert_eq!(ran().await, (0, 0), "{page}");
+        }
+        // Beside: the address, the account, what it may, the session's own question, the count, and
+        // the turn that is taken.
+        ask(&app, "ada@example.test").await;
+        let secret = post.letter().await.secret();
+        assert_eq!(ran().await, (0, 6), "asking");
+        ask(&app, "nobody@example.test").await;
+        assert_eq!(ran().await, (0, 2), "asking with nobody's address");
+        // The account, what it may, and the session's own question.
+        looked_at(&app, &secret).await;
+        assert_eq!(ran().await, (3, 0), "looking");
+        set(&app, &secret, ANOTHER).await.assert_ok();
+        post.letter().await;
+        // The same, and in a transaction that nothing breaks off: the account held, what it may, the
+        // password, and the account as it is then.
+        assert_eq!(ran().await, (3, 6), "setting");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn what_is_no_address_is_said_whoever_has_one() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        assert_eq!(said(&ask(&app, "").await), "Type your email address.");
+        assert_eq!(
+            said(&app.post(LOST).form([("name", "Ada")]).await),
+            "Type your email address."
+        );
+        let not_one = "That isn't an email address. Write it out in full, such as name@example.com.";
+        for odd in [
+            "ada",
+            "ada@",
+            "ada@example",
+            "ada@example.test, ed@example.test",
+            "ada@example.test\nbcc: ed@example.test",
+            "Ada <ada@example.test>",
+            "adá@example.test",
+            "ada@example.test\u{200b}",
+            &format!("{}@example.test", "a".repeat(20_000)),
+        ] {
+            let answer = ask(&app, odd).await;
+            assert_eq!(said(&answer), not_one, "{odd}");
+            // And nothing of it is on the page, or kept for it.
+            let page = app.get(LOST).with_cookies_from(&answer).await;
+            page.assert_see(not_one)
+                .assert_dont_see("ada@")
+                .assert_session_missing("_old_input");
+        }
+        // White space round an address is no part of it, as at sign-in.
+        ask(&app, "  ada@example.test ").await;
+        post.letter().await;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_link_leads_to_the_configured_address_whatever_a_request_claims() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = with_post(bare(), &post)
+        // Even where a proxy is believed about the host.
+        .with_env("TRUSTED_PROXIES", "*")
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        app.post(LOST)
+            .header("host", "evil.example")
+            .header("x-forwarded-host", "evil.example")
+            .header("x-forwarded-proto", "http")
+            .header("x-original-host", "evil.example")
+            .header("forwarded", "host=evil.example")
+            .form([("email", "ada@example.test")])
+            .await;
+        let letter = post.letter().await;
+        for body in [&letter.text, &letter.html, &letter.subject] {
+            assert!(!body.contains("evil"), "{body}");
+        }
+        assert!(
+            letter.address().starts_with(&format!("{SITE}{NEW}#")),
+            "{}",
+            letter.address()
+        );
+        app.post(NEW)
+            .header("host", "evil.example")
+            .header("x-forwarded-host", "evil.example")
+            .json(sent(&letter.secret(), ANOTHER))
+            .await
+            .assert_ok();
+        let told = post.letter().await;
+        assert!(
+            !told.text.contains("evil") && !told.html.contains("evil"),
+            "{}",
+            told.html
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+// ── Who gets one: whoever the sign-in form lets in ──────────────────────────────────────────
+
+/// The application's own way to find its users, which leaves some out.
+#[derive(Clone, Default)]
+struct Open {
+    /// Left out at sign-in, and of a session that is open.
+    suspended: Arc<Mutex<BTreeSet<i64>>>,
+    /// Found at sign-in, but their session is over at the next request.
+    sessions_end: Arc<Mutex<BTreeSet<i64>>>,
+}
+
+impl UserProvider for Open {
+    type User = Account;
+
+    async fn find(&self, id: &i64) -> laravel::Result<Option<Account>> {
+        let out = self.suspended.lock().unwrap().contains(id) || self.sessions_end.lock().unwrap().contains(id);
+
+        Ok(Account::find(*id).await?.filter(|_| !out))
+    }
+
+    async fn find_for_login(&self, login: &str) -> laravel::Result<Option<Account>> {
+        let found = Account::query().filter(Account::email.eq(login)).first().await?;
+
+        Ok(found.filter(|account| !self.suspended.lock().unwrap().contains(&account.id)))
+    }
+
+    async fn update_password(&self, user: &Account, password: &PasswordHash) -> laravel::Result<()> {
+        let mut user = user.clone();
+        update!(user {
+            password: password.clone()
+        })
+        .await
+    }
+
+    async fn update_remember_token(&self, user: &Account, token: &str) -> laravel::Result<()> {
+        db::table("accounts")
+            .filter(db::col("id").eq(user.id))
+            .update(db::values! { remember_token: token })
+            .await?;
+
+        Ok(())
+    }
+}
+
+/// A host that finds its users by [`Open`].
+fn that_suspends(post: &Post, open: &Open) -> Application {
+    let open = open.clone();
+    with_post(base(), post)
+        .with_auth(|auth, _| {
+            auth.session::<Open>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .with_services(move |app| {
+            app.singleton(move |_| {
+                let open = open.clone();
+                async move { Ok(open) }
+            });
+        })
+        .create()
+}
+
+#[laravel::test]
+async fn whoever_can_sign_in_gets_a_link_and_nobody_else() -> laravel::Result<()> {
+    let post = Post::default();
+    let open = Open::default();
+    let app = that_suspends(&post, &open);
+    app.scope(async || {
+        account("Admin", true).await?;
+        role_with("team", &[ACCESS_ADMIN]).await?;
+        role_with("outside", &["list_users"]).await?;
+        account_as("Team", "team").await?;
+        account_as("Outside", "outside").await?;
+        account("Direct", false).await?.give_permission_to(ACCESS_ADMIN).await?;
+        account("None", false).await?;
+        let gone = account("Gone", true).await?;
+        gone.delete().await?;
+        let suspended = account("Suspended", true).await?;
+        open.suspended.lock().unwrap().insert(suspended.id);
+        // An address the application stored with capitals, which is typed so as well.
+        let mut capitals = account("Capitals", true).await?;
+        update!(capitals {
+            email: "Capitals@Example.test"
+        })
+        .await?;
+
+        for (email, enters) in [
+            ("admin@example.test", true),
+            ("team@example.test", true),
+            ("outside@example.test", false),
+            ("direct@example.test", true),
+            ("none@example.test", false),
+            ("gone@example.test", false),
+            ("suspended@example.test", false),
+            ("Capitals@Example.test", true),
+        ] {
+            assert_eq!(signs_in(&app, email, PASSWORD).await, enters, "{email} at the form");
+            ask(&app, email).await.assert_redirect_to(LOST);
+            let letters = post.letters(usize::from(enters)).await;
+            if let [letter] = &letters[..] {
+                // A mail server's name has no case.
+                assert!(letter.to.eq_ignore_ascii_case(email), "{}", letter.to);
+                assert_eq!(looked_at(&app, &letter.secret()).await, email);
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn who_has_no_password_or_no_lasting_session_gets_none() -> laravel::Result<()> {
+    let post = Post::default();
+    let open = Open::default();
+    let app = that_suspends(&post, &open);
+    app.scope(async || {
+        // No session of theirs is let in at the next request, though the form takes the password.
+        let brief = account("Brief", true).await?;
+        open.sessions_end.lock().unwrap().insert(brief.id);
+        ask(&app, "brief@example.test").await;
+        // An account another service signs in has no hash here: a link would give it a password.
+        let other = account("Other", true).await?;
+        db::table("accounts")
+            .filter(db::col("id").eq(other.id))
+            .update(db::values! { password: "" })
+            .await?;
+        ask(&app, "other@example.test").await;
+        post.none().await;
+
+        Ok(())
+    })
+    .await
+}
+
+// ── A link after something changed ──────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn a_link_is_dead_once_the_account_is_another() -> laravel::Result<()> {
+    let post = Post::default();
+    let open = Open::default();
+    let app = that_suspends(&post, &open);
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let changes: [&str; 7] = [
+            "the profile",
+            "a manager",
+            "another link",
+            "the address",
+            "the role",
+            "a suspension",
+            "a deletion",
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            let name = format!("Ben{number}");
+            let ben = account(&name, true).await?;
+            let secret = link_for(&app, &post, &ben.email).await.secret();
+            assert_eq!(looked_at(&app, &secret).await, json!(ben.email), "{change}");
+            match change {
+                "the profile" => {
+                    let own = enter(&app, &name).await;
+                    let saved = app
+                        .put("/admin/profile")
+                        .with_cookies_from(&own)
+                        .json(json!({ "values": {
+                            "name": name,
+                            "current_password": format!("\"{PASSWORD}\""),
+                            "password": format!("\"{ANOTHER}\""),
+                        } }))
+                        .await;
+                    saved.assert_redirect_to("/admin/profile");
+                }
+                "a manager" => {
+                    let saved = app
+                        .put(format!("/admin/users/{}/edit", ben.id))
+                        .with_cookies_from(&session)
+                        .json(json!({ "values": {
+                            "name": name,
+                            "email": ben.email,
+                            "role": "administrator",
+                            "password": format!("\"{ANOTHER}\""),
+                        } }))
+                        .await;
+                    saved.assert_redirect_to(format!("/admin/users/{}/edit", ben.id));
+                }
+                "another link" => {
+                    app.travel(61.seconds());
+                    let second = link_for(&app, &post, &ben.email).await.secret();
+                    // The first works beside it, until one of them is used.
+                    assert_eq!(looked_at(&app, &secret).await, json!(ben.email));
+                    set(&app, &second, ANOTHER).await.assert_ok();
+                    post.letter().await;
+                }
+                "the address" => {
+                    let mut ben = ben.clone();
+                    update!(ben {
+                        email: "ben@elsewhere.test"
+                    })
+                    .await?;
+                }
+                "the role" => ben.remove_role("administrator").await?,
+                "a suspension" => {
+                    open.suspended.lock().unwrap().insert(ben.id);
+                    open.sessions_end.lock().unwrap().insert(ben.id);
+                }
+                _ => ben.clone().delete().await?,
+            }
+            let before = db::table("accounts")
+                .filter(db::col("id").eq(ben.id))
+                .value::<Option<String>>("password")
+                .await?;
+            assert_eq!(looked_at(&app, &secret).await, Value::Null, "{change}");
+            set(&app, &secret, "taken by an old link")
+                .await
+                .assert_exact_json(dead());
+            let after = db::table("accounts")
+                .filter(db::col("id").eq(ben.id))
+                .value::<Option<String>>("password")
+                .await?;
+            assert_eq!(before, after, "{change}");
+        }
+        assert_eq!(named("Ada").await?.password.as_str(), ada.password.as_str());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_link_works_for_a_day() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        app.travel((24 * 60 * 60 - 5).seconds());
+        assert_eq!(looked_at(&app, &secret).await, "ada@example.test");
+        app.travel(6.seconds());
+        assert_eq!(looked_at(&app, &secret).await, Value::Null);
+        set(&app, &secret, ANOTHER).await.assert_exact_json(dead());
+
+        Ok(())
+    })
+    .await
+}
+
+/// A new key of the application kills no link while the old one is among its previous ones.
+#[laravel::test]
+async fn a_link_is_signed_with_the_applications_key() -> laravel::Result<()> {
+    let key = |letter: &str| format!("base64:{}", letter.repeat(43) + "=");
+    let post = Post::default();
+    let first = with_post(bare(), &post).with_env("APP_KEY", key("A")).create();
+    let (secret, hash) = first
+        .scope(async || {
+            let ada = account("Ada", true).await?;
+            let secret = link_for(&first, &post, "ada@example.test").await.secret();
+
+            Ok::<_, laravel::Error>((secret, ada.password))
+        })
+        .await?;
+    for (previous, works) in [(Some(key("A")), true), (None, false)] {
+        let mut app = with_post(bare(), &post).with_env("APP_KEY", key("E"));
+        if let Some(previous) = previous {
+            app = app.with_env("APP_PREVIOUS_KEYS", previous);
+        }
+        let app = app.create();
+        app.scope(async || {
+            let mut ada = account("Ada", true).await?;
+            update!(ada { password: hash.clone() }).await?;
+            let seen = looked_at(&app, &secret).await;
+            assert_eq!(seen, if works { json!("ada@example.test") } else { Value::Null });
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_link_is_one_persons_in_one_spelling() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let eve = account("Eve", true).await?;
+        let ada = named("Ada").await?;
+        let secret = link_for(&app, &post, "eve@example.test").await.secret();
+        let [id, end, signature] = secret.split('.').collect::<Vec<_>>()[..] else {
+            panic!("{secret}")
+        };
+        assert_eq!(id, eve.id.to_string());
+        let later = end.parse::<i64>().unwrap() + 1;
+        let turned = if signature.starts_with('0') { "1" } else { "0" };
+        for other in [
+            // Somebody else's id, a later end, another signature.
+            format!("{}.{end}.{signature}", ada.id),
+            format!("{id}.{later}.{signature}"),
+            format!("{id}.{end}.{turned}{}", &signature[1..]),
+            // The same in another spelling.
+            format!("0{secret}"),
+            format!("+{secret}"),
+            format!("{id}.0{end}.{signature}"),
+            format!("{id}.{end}.{}", signature.to_uppercase()),
+            format!("{secret}.x"),
+            format!("{secret}0"),
+            format!("{id}.{end}.{}", &signature[..62]),
+            format!("{id}.{end}."),
+            format!("{id}.{end}"),
+            format!("#{secret}"),
+            format!("{id}\u{0660}.{end}.{signature}"),
+            String::new(),
+            "x".repeat(60_000),
+            format!("{}.{end}.{signature}", "9".repeat(20)),
+            format!("{id}.{}.{signature}", "9".repeat(40_000)),
+        ] {
+            // An upper-case signature is another text, though it is the same number.
+            assert_eq!(looked_at(&app, &other).await, Value::Null, "{:.90}", other);
+            set(&app, &other, ANOTHER).await.assert_exact_json(dead());
+        }
+        // A form of another shape sets nothing.
+        for body in [
+            json!({}),
+            json!({ "link": null, "password": null }),
+            json!({ "link": [secret], "password": "x" }),
+        ] {
+            let answer = app.post(NEW).json(body).await;
+            assert!(answer.status() == 422 || answer.json() == dead(), "{}", answer.text());
+        }
+        assert_eq!(looked_at(&app, &secret).await, "eve@example.test");
+        // Over the limit of a small form, whoever sends it.
+        let answer = app.post(LOOK).json(json!({ "link": "x".repeat(100_000) })).await;
+        answer.assert_status(413);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_password_is_held_to_the_rule_and_the_link_waits_for_a_better_one() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        let long = "é".repeat(40);
+        for (password, why) in [
+            ("", "Type a new password."),
+            ("short", "Password must be at least 8 characters."),
+            ("          ", "A password can't be spaces alone."),
+            (
+                long.as_str(),
+                "Password can be at most 72 bytes, which is fewer characters when they aren't plain letters.",
+            ),
+        ] {
+            let answer = set(&app, &secret, password).await;
+            answer.assert_ok().assert_exact_json(json!({ "wrong": why }));
+        }
+        // Sent as it is, and not as the page sends it.
+        let answer = app
+            .post(NEW)
+            .json(json!({ "link": secret, "password": "not in quotes" }))
+            .await;
+        answer.assert_exact_json(json!({ "wrong": "Type a new password." }));
+        set(&app, &secret, ANOTHER)
+            .await
+            .assert_exact_json(json!({ "to": "/admin/login" }));
+
+        Ok(())
+    })
+    .await
+}
+
+// ── The browser it is opened in ─────────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn somebody_else_who_is_signed_in_stays_so_and_becomes_nobody_else() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        account("Ben", true).await?;
+        let adas = enter(&app, "Ada").await;
+        let secret = link_for(&app, &post, "ben@example.test").await.secret();
+        app.get(NEW).with_cookies_from(&adas).await.assert_ok();
+        let done = app
+            .post(NEW)
+            .with_cookies_from(&adas)
+            .json(sent(&secret, ANOTHER))
+            .await;
+        // The page says it is done.
+        done.assert_exact_json(json!({ "to": null }));
+        let next = app.get("/admin/profile").with_cookies_from(&adas).await;
+        next.assert_ok().assert_authenticated_as(&ada);
+        assert!(signs_in(&app, "ben@example.test", ANOTHER).await);
+        assert!(signs_in(&app, "ada@example.test", PASSWORD).await);
+
+        // Their own: the session ends with the password that opened it.
+        post.letters(1).await;
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        let done = app
+            .post(NEW)
+            .with_cookies_from(&adas)
+            .json(sent(&secret, ANOTHER))
+            .await;
+        done.assert_exact_json(json!({ "to": "/admin/login" })).assert_guest();
+        let page = app.get("/admin/login").with_cookies_from(&done).await;
+        page.assert_ok().assert_see("Your password has been reset.");
+        app.get("/admin")
+            .with_cookies_from(&adas)
+            .await
+            .assert_redirect_to("/admin/login");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_form_from_another_site_does_nothing() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        app.travel(61.seconds());
+        for site in ["cross-site", "same-site"] {
+            let asked = app
+                .post(LOST)
+                .header("sec-fetch-site", site)
+                .form([("email", "ada@example.test")])
+                .await;
+            asked.assert_status(403);
+            let set = app
+                .post(NEW)
+                .header("sec-fetch-site", site)
+                .json(sent(&secret, ANOTHER))
+                .await;
+            set.assert_status(403);
+            let looked = app
+                .post(LOOK)
+                .header("sec-fetch-site", site)
+                .json(json!({ "link": secret }))
+                .await;
+            looked.assert_status(403);
+        }
+        post.none().await;
+        assert_eq!(named("Ada").await?.password.as_str(), ada.password.as_str());
+
+        Ok(())
+    })
+    .await
+}
+
+// ── How often ───────────────────────────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn a_flood_neither_fills_a_mailbox_nor_keeps_the_person_from_a_link() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let mut sent_at = Vec::new();
+        let mut newest = String::new();
+        // Somebody asks every four minutes for two days, each time from another address.
+        for number in 0..(2 * 24 * 15_u32) {
+            let from = format!("203.0.{}.{}", number / 250, number % 250 + 1);
+            app.post(LOST)
+                .with_ip(from.parse::<std::net::IpAddr>().unwrap())
+                .form([("email", "ada@example.test")])
+                .await
+                .assert_redirect_to(LOST);
+            for _ in 0..40 {
+                tokio::task::yield_now().await;
+            }
+            laravel::task::sleep(4.milliseconds()).await;
+            let letters = post.taken();
+            if let Some(letter) = letters.last() {
+                sent_at.push(number * 4);
+                newest = letter.secret();
+            }
+            // Whatever they do, the newest link in her mailbox works.
+            if number % 24 == 0 {
+                assert_eq!(
+                    looked_at(&app, &newest).await,
+                    "ada@example.test",
+                    "after {} minutes",
+                    number * 4
+                );
+            }
+            app.travel(4.minutes());
+        }
+        assert_eq!(sent_at, [0, 4, 12, 44, 164, 884, 2084], "minutes");
+        // She uses it, and asking counts afresh: her new password is another account to a link.
+        set(&app, &newest, ANOTHER)
+            .await
+            .assert_exact_json(json!({ "to": "/admin/login" }));
+        post.letter().await;
+        link_for(&app, &post, "ada@example.test").await;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_count_for_a_person_outlives_the_cache() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        link_for(&app, &post, "ada@example.test").await;
+        laravel::cache::flush().await?;
+        ask(&app, "ada@example.test").await;
+        post.none().await;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_visitor_has_twenty_at_once_and_nobody_elses_are_counted_with_them() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        let from = |ip: &str, email: String| {
+            app.post(LOST)
+                .with_ip(ip.parse::<std::net::IpAddr>().unwrap())
+                .form([("email", email)])
+        };
+        for number in 0..20 {
+            let answer = from("203.0.113.7", format!("nobody{number}@example.test")).await;
+            assert!(
+                said(&answer).starts_with("If an account"),
+                "{number}: {}",
+                said(&answer)
+            );
+        }
+        let over = "You asked for many links in a short time. Try again in a few minutes.";
+        assert_eq!(said(&from("203.0.113.7", "ada@example.test".to_owned()).await), over);
+        post.none().await;
+        // Everybody else gets theirs, one of the same block among them.
+        for other in ["203.0.113.8", "2001:db8::1"] {
+            let answer = from(other, "nobody@example.test".to_owned()).await;
+            assert!(said(&answer).starts_with("If an account"), "{other}");
+        }
+        // An IPv6 line is one visitor, however many addresses it has.
+        for number in 0..19 {
+            from(&format!("2001:db8::{number:x}"), "nobody@example.test".to_owned()).await;
+        }
+        assert_eq!(said(&from("2001:db8::ffff", "ada@example.test".to_owned()).await), over);
+        // Three minutes later there is one more.
+        app.travel(181.seconds());
+        let answer = from("203.0.113.7", "ada@example.test".to_owned()).await;
+        assert!(said(&answer).starts_with("If an account"));
+        post.letter().await;
+        assert_eq!(said(&from("203.0.113.7", "ada@example.test".to_owned()).await), over);
+
+        // Behind a proxy nobody named, every visitor comes from one address: nobody is counted.
+        for _ in 0..60 {
+            let answer = from("10.0.0.2", "nobody@example.test".to_owned()).await;
+            assert!(said(&answer).starts_with("If an account"));
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+// ── The mail service ────────────────────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn a_slow_mail_service_holds_nobody_up() -> laravel::Result<()> {
+    let post = Post::default();
+    // The queue that sends while something is queued.
+    let app = with_post(bare(), &post).with_env("QUEUE_CONNECTION", "sync").create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account("Ben", true).await?;
+        post.state().mood = Mood::Hangs;
+        let started = std::time::Instant::now();
+        for email in ["ada@example.test", "nobody@example.test", "ada@example.test"] {
+            assert!(said(&ask(&app, email).await).starts_with("If an account"));
+        }
+        assert!(started.elapsed().as_secs() < 5);
+        for _ in 0..200 {
+            if post.state().asked == 1 {
+                break;
+            }
+            laravel::task::sleep(10.milliseconds()).await;
+        }
+        assert_eq!(post.state().asked, 1);
+        // While that mail hangs, somebody else gets theirs, and signing in works.
+        post.state().mood = Mood::Well;
+        link_for(&app, &post, "ben@example.test").await;
+        assert!(signs_in(&app, "ada@example.test", PASSWORD).await);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_mail_that_fails_does_not_count() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = with_post(bare(), &post).with_env("QUEUE_CONNECTION", "sync").create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        post.state().mood = Mood::Fails;
+        for _ in 0..3 {
+            assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
+            post.none().await;
+        }
+        assert_eq!(post.state().asked, 3);
+        post.state().mood = Mood::Well;
+        link_for(&app, &post, "ada@example.test").await;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn where_mail_reaches_nobody_everybody_is_told_and_no_link_is_made() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        post.state().reaches = Reaches::Nobody;
+        let why = "This site can't send email at the moment, so no link can be sent. Ask an administrator of the site";
+        let page = app.get(LOST).await;
+        page.assert_ok().assert_see(why).assert_dont_see("Get New Password");
+        for email in ["ada@example.test", "nobody@example.test"] {
+            let answer = ask(&app, email).await;
+            assert!(said(&answer).starts_with(why));
+            let page = app.get(LOST).with_cookies_from(&answer).await;
+            assert_eq!(page.text().matches("so no link can be sent").count(), 1);
+        }
+        post.none().await;
+        assert_eq!(post.state().asked, 0);
+
+        // Not knowing is no "no": the usual answer, and the mail.
+        post.state().reaches = Reaches::CantTell;
+        let answer = ask(&app, "ada@example.test").await;
+        assert!(said(&answer).starts_with("If an account"));
+        post.letter().await;
+
+        Ok(())
+    })
+    .await
+}
+
+// ── Switched off, and an application's own ──────────────────────────────────────────────────
+
+#[laravel::test]
+async fn switched_off_there_is_no_link_and_no_page() -> laravel::Result<()> {
+    for (setting, login, link) in [
+        (Some("false"), None, None),
+        (Some(""), None, None),
+        (Some("/forgot-password"), None, Some("/forgot-password")),
+        (
+            Some("https://id.example.com/lost?site=1"),
+            None,
+            Some("https://id.example.com/lost?site=1"),
+        ),
+        (None, None, Some(LOST)),
+        // Beside a sign-in page of the application's own, only when it is asked for.
+        (None, Some("/login"), None),
+        (Some("true"), Some("/login"), Some("")),
+    ] {
+        let post = Post::default();
+        let mut app = with_post(bare(), &post);
+        if let Some(setting) = setting {
+            app = that_says(app, setting);
+        }
+        if let Some(login) = login {
+            app = app.with_env("ADMIN_LOGIN", login);
+        }
+        let app = app.create();
+        app.scope(async || {
+            let ada = account("Ada", true).await?;
+            let ben = account("Ben", true).await?;
+            let own = link == Some(LOST) || link == Some("");
+            if login.is_none() {
+                let page = app.get("/admin/login").await;
+                page.assert_inertia().equals("lost", json!(link));
+            }
+            for path in [LOST, NEW] {
+                let status = app.get(path).await.status();
+                assert_eq!(status == 200, own, "{setting:?} {login:?} {path}: {status}");
+            }
+            for path in [LOST, NEW, LOOK] {
+                let status = app.post(path).json(json!({ "email": ada.email })).await.status();
+                assert_eq!(
+                    status == 404 || status == 405 || status == 302,
+                    !own || path == LOST,
+                    "{setting:?} {path}: {status}"
+                );
+            }
+            // Nor can a manager have one sent.
+            let sent = app
+                .post("/admin/users/bulk")
+                .acting_as(&ada)
+                .with_session(typed_by(&ada))
+                .form([("action", "send_reset"), ("ids[0]", &ben.id.to_string())])
+                .await;
+            assert_eq!(sent.status() == 302, own, "{setting:?} {login:?}: {}", sent.status());
+            post.letters(if own { 2 } else { 0 }).await;
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_application_sets_it_in_code_and_a_wrong_setting_stops_the_start() -> laravel::Result<()> {
+    let app = bare()
+        .with_config(|config, _| {
+            config.section_mut::<AdminConfig>().lost_password = Some("/account/lost".to_owned());
+        })
+        .create();
+    app.scope(async || {
+        let page = app.get("/admin/login").await;
+        page.assert_inertia().equals("lost", json!("/account/lost"));
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    for wrong in ["yes", "http://example.com/lost", "/admin/lost", "//example.com"] {
+        let refused = that_says(bare(), wrong).create().boot().await;
+        let why = refused.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            why.contains("ADMIN_LOST_PASSWORD is") && why.contains(wrong),
+            "{wrong}: {why}"
+        );
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn beside_the_applications_own_sign_in_the_page_says_it_is_done() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = that_says(with_post(bare(), &post), "true")
+        .with_env("ADMIN_LOGIN", "/login")
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        app.get(LOST).await.assert_see("href=\"/login\"");
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        app.get(NEW).await.assert_see("href=\"/login\"");
+        let done = set(&app, &secret, ANOTHER).await;
+        done.assert_exact_json(json!({ "to": null })).assert_guest();
+
+        Ok(())
+    })
+    .await
+}

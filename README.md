@@ -146,6 +146,9 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 }
 ```
 
+The admin has one table of its own, `admin_password_links` ("A lost password" says what is in it). Its migration comes
+with the provider, so `migrate` makes it with the application's own.
+
 The application needs its `APP_KEY`, as every Laravel application does: `cargo run -- key:generate` writes one into
 `.env`, and where there is no `.env`, a container say, it is set in the environment. Without it the application
 starts and its health address answers, and every page of the admin is a `500`. Every copy of the application
@@ -211,8 +214,9 @@ users and roles, and where the answer is no (an `admin_users()` that leaves out 
 an Administrator role that holds nothing) the user is taken back and nothing is kept. To make an administrator
 of a user the application already has, Spatie's own command gives the role:
 `cargo run -- permission:assign-role administrator <the user's id>`. When the only administrator's password is
-lost, or the application no longer lets the holder in, nothing here gives a way back: set a new hash on their
-row in the database by hand, or give another user the role with Spatie's command.
+lost, "Lost your password?" on the sign-in page gives a new one, where the site's mail reaches people. Where it
+doesn't, or where the application no longer lets the holder in, nothing here gives a way back: set a new hash on
+their row in the database by hand, or give another user the role with Spatie's command.
 
 **Where people sign in.** Unless `ADMIN_LOGIN` is set, the admin has a sign-in page of its own, at
 `{admin}/login`, and it is a sign-in to the whole site: it takes an email address and a password, asks for nothing
@@ -268,11 +272,92 @@ A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name t
 The layer compresses the admin's files and pages alike, on each request that isn't answered from the browser's
 cache.
 
+## A lost password
+
+Under the sign-in form stands "Lost your password?". Its page asks for an email address and says one thing to
+everybody: if an account with that address can sign in here, a link is on its way. The link opens a page that takes a
+new password, twice, by the rule the Profile and Users screens hold one to. Then the person signs in with it, in the
+browser it was set in or in any other: the page signs nobody in, and it opens no step after the password.
+
+It needs three things of the application, and nothing is switched on for it:
+
+- **The table**: `cargo run -- migrate`.
+- **Mail that reaches people** ("The application's mail"). While it reaches nobody, the page says so to everybody and
+  no link is made, since a link in a log would let in whoever reads the log.
+- **`APP_URL`**, the address people reach the site at. The link leads there, and never to the address a request came
+  to, which whoever sends the request can choose. In production, while `APP_URL` leads to `localhost` or can't be
+  used, the log says so once.
+
+**Who gets one.** Whoever can sign in to the admin with the right password, and nobody else: the account is found by
+the application's own user provider, holds `access_admin` where the sign-in asks for it, and has a password. Somebody
+the application suspends or deletes, or who may not enter the admin, is told what everybody is told, and gets no mail.
+An account that `admin_users()` leaves out can sign in, so it gets a link too, though nobody can change it on the Users
+screen and it can't change itself on its Profile. An application that wants its accounts to keep out of this turns the
+page off, or leaves them out where its provider finds people.
+
+**What the link does.**
+
+- It works for 24 hours and once. It stops working when the person's password or address is changed, by whatever way,
+  and when they may no longer enter the admin. Several links to one person work beside each other until one is used.
+- Opening it changes nothing, so a mail service that opens links to look at them uses none up.
+- Its secret stands behind the `#` of the address. A browser sends that part to no server, so it is in no log of a
+  server or a proxy and in no `Referer`. The page's script takes it out of the address at once and sends it in the body
+  of a request. The page needs JavaScript for that, and says so.
+- A mail service that counts clicks sends people through an address of its own. That works while the service keeps the
+  whole address, the part behind the `#` included, and also when it hangs something of its own on either end. One that
+  drops that part leads to a page that says to copy the address from the mail, which has it written out.
+- Nothing that opens an account is stored: the link is signed with `APP_KEY` over the account as it is. A link made
+  under an earlier key works while that key is in `APP_PREVIOUS_KEYS`.
+
+**After it** every session of the person ends, and every browser that remembered the sign-in or skipped the step after
+the password. They are told by a mail, without a link that opens anything. The log has a line with their id, and the
+framework's `PasswordReset<User>` event is dispatched. Somebody else who is signed in in that browser stays so.
+
+**What an honest person meets at each limit.**
+
+| Limit | Kept in | What it is for | Who meets it |
+| --- | --- | --- | --- |
+| After a link to one person the next one waits 1 minute, then 5, 30, 2 hours, 12 hours, and 20 hours from then on | the admin's table | A stranger who knows an address can't fill the mailbox: six mails in the first day, then about one a day | Somebody who asks again meanwhile. The page tells them to use the link they have: no wait is as long as a link works. A new password or address starts the count again, and so does a week without a link |
+| 20 asks at once for one visitor, then one every 3 minutes | the cache | One visitor can't ask for everybody | An office behind one address in which twenty people forgot their passwords at once. The page says to wait a few minutes. An IPv6 line is one visitor, as at sign-in. A visitor with a private address is a proxy nobody named (`trust_proxies`), and isn't counted; the log says so once |
+| 5 links at once that managers have sent to one person, then one every 12 minutes | the cache | Nobody fills a mailbox by accident | The manager, who is told, and can set a password instead |
+| 1,000 asks that wait to be looked at, in one copy of the application | its memory | A flood can't use up the memory | Everybody, for as long as the flood is that large: "Try again in a minute" |
+
+There is no limit on all visitors together, which any one of them could use up. A mail that fails is in the log with the
+person's id, without the link or the address, and doesn't count.
+
+**A manager has a link sent** with "Send password reset": under a row of the Users screen, for the ticked rows, and
+beside the button that saves a user. It asks for what setting the person's password asks for, `edit_users` and managing
+users, again right before the mail goes. The mail and the link are the same. The manager never sees the link. Somebody
+who can't sign in gets none, and one's own password is set on one's Profile.
+
+**Another page, or none.** `ADMIN_LOST_PASSWORD=false` takes the link, the pages and the managers' action away: none of
+the addresses answers. A path of the application's own (`/forgot-password`) or an `https://` address puts that page
+behind the link instead. Where `ADMIN_LOGIN` names a sign-in page of the application's own, the admin's pages are off
+unless the setting is `true`: they are then at `{admin}/login/lost-password`, for the application to link to. In code:
+
+```rust
+.with_config(|config, _| {
+    config.section_mut::<otwdesign_admin::AdminConfig>().lost_password = Some("/forgot-password".into());
+})
+```
+
+**The mails** are the views `admin::mail.password-link` and `admin::mail.password-changed`, inside the framework's mail
+layout. They carry the admin's name (`ADMIN_NAME`), and an application changes them as any view of a package's, with a
+file of its own at `resources/views/vendor/admin/mail/password-link.html`. The link is marked `mail::Private`.
+
+**What is different from the framework's `Passwords` and from WordPress.** The framework's link works for an hour, has its
+token in the path, where a server's log has it, and is kept in the cache, so emptying the cache or a cache of each
+copy's own loses it. It mails whomever its provider finds, asked or not whether they may enter the admin. WordPress says
+whether an address has an account, sends as often as it is asked, puts the key in the address and moves it to a cookie,
+and takes a user name as well. Its link works for a day too.
+
 ## Upgrading from 0.1
 
 What changes for an application that ran 0.1.0. Everything else works as it did. One that runs 0.1.1 has done all of
-this but four things: the first three, and that a page of its own that takes a file is made with `takes_files` now
-(the sixth point).
+this but five things: the first four, and that a page of its own that takes a file is made with `takes_files` now
+(the seventh point).
+
+- **The admin has a table of its own, and "Lost your password?" on its sign-in page.** Run `cargo run -- migrate` with the deploy, before the new version answers: without the table no link is sent, a manager can't set a user's password, and a step after the password that asks where the password came from lets nobody in. Set `APP_URL` to the address people reach the site at. An application that has a page for lost passwords already names it in `ADMIN_LOST_PASSWORD`, and one that wants none sets that to `false`; one with `ADMIN_LOGIN` set has none until it asks for it.
 
 - **A request that adds a record and asks for JSON is answered in JSON.** `POST {admin}/{resource}` with
   `Accept: application/json` was answered with a redirect, as the form is, whatever became of it. Now it is `201` with
@@ -447,8 +532,12 @@ However many capabilities, roles, screens or packages there are, it stays two.
 | Users | 10 |
 | A user's form | 9 |
 
+The page for a lost password and the one behind the link run none, and neither does the answer to somebody who asks for a
+link: six run beside it, once the answer is on its way, for somebody who gets one. Opening a link runs three and setting
+the password nine.
+
 A step after the password that a package adds runs what it runs at a sign-in and at the code page, and nothing on
-these; so do the sections a package adds, on Profile and on a user's form, and nowhere else.
+these; beside the answer of a sign-in that is through, the admin looks once whether the password came by mail; so do the sections a package adds, on Profile and on a user's form, and nowhere else.
 
 The numbers don't grow with the number of users or roles. `tests/queries.rs` holds each page to its number, so a
 change that adds a query fails there.
@@ -530,6 +619,7 @@ dependencies, not providers.
 | `ADMIN_COLOR` | the brand's | The colour of buttons, links and the current menu item, as `#rrggbb`. In a `.env` file put it in quotes: `"#0a7d5c"`. |
 | `ADMIN_FOOTER` | the brand's | The line at the foot of every screen, in place of "Thank you for creating with …". |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
+| `ADMIN_LOST_PASSWORD` | the admin's page | Where "Lost your password?" leads: an own page, such as `/forgot-password` or `https://id.example.com/lost`; `false` for no link and no page; `true` for the admin's page beside an `ADMIN_LOGIN` (see "A lost password"). |
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin run on cookie sessions, which signing out can't end. Without it the admin answers `503` on them. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
@@ -539,7 +629,8 @@ The last three are switches: `true`, `1`, `on` and `yes` switch one on, `false`,
 and any other word stops the application from starting. A switch that is set to nothing (`ADMIN_UNFILTERED_HTML=`,
 or a word the framework reads as no value, such as `null`) is not read as its default, as the framework's own
 settings are: it is read as the side that asks more of people, which is `false` for `ADMIN_COOKIE_SESSIONS` and
-`ADMIN_UNFILTERED_HTML` and `true` for `ADMIN_CONFIRM_PASSWORD`, and the start says so in the log. A line that is
+`ADMIN_UNFILTERED_HTML` and `true` for `ADMIN_CONFIRM_PASSWORD`, and the start says so in the log. `ADMIN_LOST_PASSWORD`
+set to nothing is `false` in the same way. A line that is
 taken out gives the default. What an application sets in its own code, with `config.section_mut::<AdminConfig>()`
 in `with_config`, comes after the environment and stands.
 
@@ -649,7 +740,7 @@ off.
 
 A limit given the same way, such as `LimitBody::megabytes(8)` for lists that take long texts, raises what the
 admin reads of a request for the forms of its lists: adding and editing a record. The admin's own forms of a few
-fields (signing in and out, the password asked for again, a person's own profile) keep a limit of 64 kB each, and
+fields (signing in and out, the ones for a lost password, the password asked for again, a person's own profile) keep a limit of 64 kB each, and
 a list's bulk action one that fits a full page of ticked rows. And a change whose body is longer than 64 kB, or
 doesn't say how long it is, is taken only from someone who is signed in: from anyone else it is refused with a
 `413` before any of it is read, at every address the admin serves. (Before the admin reads any of it: a plain form
@@ -1141,6 +1232,31 @@ if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
 
 It is `true` where there is no step, for somebody the step asks nothing of, and for somebody who may not enter the admin;
 `false` when the step can't answer.
+
+**When the password came by mail**, a code sent to the same mailbox proves nothing more: whoever reads somebody's mail has
+their password by "Lost your password?", and would have the code as well. The admin therefore tells the step where the
+password came from, and a step with a way that goes to that mailbox leaves the way out for as long:
+
+```rust
+async fn ways(&self, person: &Person, _: &Visit) -> laravel::Result<Ways> {
+    let own = Way::new("word", "Your watchword", "Type your watchword.");
+    // Asked only where it matters: it is a statement.
+    if person.password_came_by_mail().await? {
+        return Ok(Ways::of([own]).say("No word can be mailed to you before you have signed in with your own."));
+    }
+
+    Ok(Ways::of([own, Way::new("mail", "A word by email", "Type the word we just mailed you.").sends()]))
+}
+```
+
+It is true from the moment such a password is set, at the admin's page or at one of the application's own that uses the
+framework's `Passwords`, until the person passes the step, or until a manager sets a new password for them on the Users
+screen. Another password of the person's own doesn't end it, since a page of the application's own may take one without a
+code. Where a person has no other way left, the step says who can help: `Ways::closed("Ask somebody who manages users to
+set a new password for you.")`. A package's own way to help such a person ends it with
+`otwdesign_admin::by_mail::forget(person.id())`, behind whatever that way asks of who uses it. It is noted while the
+application has a step, so a password from before the step was added counts as any other. The example site's watchword
+(`site/src/watchword.rs`) uses all of it.
 
 **When somebody's address changes**, the framework's own `Updated<User>` event tells a package that listens, whoever
 changed it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
@@ -1718,7 +1834,8 @@ attacks; that package's README says what nginx still does with an answer given w
 
 **An action for one record.** `BulkAction::new("delete", "Delete permanently").confirm("…").on_row()` is also
 offered under each row of the table and beside the button that saves on the record's own screen. It runs through
-`bulk` with that one id, behind the same checks.
+`bulk` with that one id, behind the same checks. It is drawn in red, as WordPress draws "Delete"; one that takes nothing
+away says `.plain()`, as "Send password reset" on the Users screen does.
 
 For a record it is never run on, as WordPress never deletes its default category, the resource leaves it off that
 record alone. The other actions stay, and so does the action on every other record:
@@ -2629,8 +2746,9 @@ rest of the page stands and one line on it says that this part can't be shown. T
 
 ## The application's mail
 
-The admin sends no mail. Whoever sends a sign-in code or a link that sets a password has two questions, though, that no
-package can answer for all the others, and `otwdesign_admin::mail` is one place for both.
+The admin sends two mails of its own, both about a lost password. Whoever sends a sign-in code or a link that opens an
+account has two questions that no package can answer for all the others, and `otwdesign_admin::mail` is one place for
+both.
 
 **Does this site's mail reach people?** A new application writes its mail into the log. A code sent there reaches nobody
 it is for, and whoever reads logs.
@@ -2679,7 +2797,7 @@ admin gives the same mark with a type of its own of that name.
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
-  tags) and `panels.js` (the code page, sections, cards and settings screens), each of the four built on its own so that no other page carries it, and the brand's pictures. All of it is
+  tags) `panels.js` (the code page, sections, cards and settings screens) and `password.js` (the page behind the link of a lost password), each of the five built on its own so that no other page carries it, and the brand's pictures. All of it is
   committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
   with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.
