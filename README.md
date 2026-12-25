@@ -1230,8 +1230,9 @@ It is at `{admin}/settings/reminders`, and its menu item, which `settings` retur
 capability. A field's default is its `initial` value until something is stored. `field_when` shows a field for some
 choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined with `.and(..)` and
 `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
-one that is renamed stays chosen. A password is never sent to the page, and has no value in `save` when it was left
-empty. The fields are texts, addresses, passwords, several lines, drop-downs, tick boxes and times: a screen with
+one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
+has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
+in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, drop-downs, tick boxes and times: a screen with
 another kind, such as a lookup or a file of the library, doesn't open, and the log says which field it is.
 
 **The admin keeps no settings.** It has no table of its own, and an application has its own place for them, so `load`
@@ -1242,11 +1243,19 @@ other, the second finds the settings changed since its form was drawn, and nothi
 asked again behind that lock. `save` is told who saves, and a save that was kept is a line in the log: who, and which
 screen.
 
-`confirms_password` (yes unless the screen says no) asks for the password as the Users screen does, and
-`managers_only` keeps the screen for people who manage users: for settings that decide who may sign in.
+**What takes a while goes into `check`.** It is handed the values before anything is held, has twenty seconds, and says what
+is wrong with them as `save` does: whether a service takes a key, say. `load` and `save` have three seconds together behind
+the lock, since everybody's change to a user or a role waits there. When they take longer the save is given up, nothing of it
+is kept, and the log names the screen.
 
-**When a screen fails**, it is an error page and nothing is saved. **When it is slow**, it alone is, within the
-framework's own limit for a request. **When two have one slug**, the application doesn't start. A resource can't be
+`asks` says when the person types their password for the screen. `Asks::Lately`, unless the screen says otherwise, is as the
+Users screen does it: before the screen opens and before a save, when it wasn't typed in the last fifteen minutes. With
+`Asks::EachTime` the form has a box for it and each save takes it, also in an application that switched the confirmation off:
+for settings that take a protection away from other people. `managers_only` keeps the screen, and its item in the menu, for
+people who manage users: for settings that decide who may sign in.
+
+**When a screen fails**, it is an error page and nothing is saved. **When `groups` or the first `load` is slow**, it alone is,
+within the framework's own limit for a request. **When two have one slug**, the application doesn't start. A resource can't be
 called `settings` where a package has such a screen.
 
 ## Adding a list of records

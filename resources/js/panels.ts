@@ -614,7 +614,12 @@ interface Settings {
     values: Record<string, string>;
     /** A fingerprint of what the form shows, which a save sends back. */
     seen: string;
+    /** Whether every save takes the person's own password. */
+    password?: boolean;
 }
+
+/** Their own password's place among what is wrong: no field of a screen can have this name. See `OWN_PASSWORD` in settings.rs. */
+const OWN_PASSWORD = '_password';
 
 function holds(when: When | undefined, showing: Map<string, string>): boolean {
     if (!when) return true;
@@ -650,6 +655,17 @@ export function settings(host: HTMLElement, first: Settings): Mounted<Settings> 
             });
             form.append(element('h2', {}, title), ...(text ? [element('p', {}, text)] : []), table(...rows));
         }
+        let own_password: Drawn | undefined;
+        if (options.password) {
+            const box = element('input', { id: OWN_PASSWORD, type: 'password', class: 'regular-text', autocomplete: 'current-password' });
+            own_password = row('Your password', true, 'Saving these settings takes it each time.', box.id, {
+                root: box,
+                value: () => (box.value ? JSON.stringify(box.value) : ''),
+                clear: () => void (box.value = ''),
+            });
+            fields.set(OWN_PASSWORD, own_password);
+            form.append(table(own_password.row));
+        }
         form.append(element('p', { class: 'submit' }, save));
         const show = () => {
             const showing = new Map<string, string>();
@@ -665,8 +681,8 @@ export function settings(host: HTMLElement, first: Settings): Mounted<Settings> 
             event.preventDefault();
             if (save.disabled) return;
             save.disabled = true;
-            const values = Object.fromEntries([...fields].map(([key, field]) => [key, field.value()]));
-            options.send('put', options.action, { seen: options.seen, values }, () => {
+            const values = Object.fromEntries([...fields].filter(([, field]) => field !== own_password).map(([key, field]) => [key, field.value()]));
+            options.send('put', options.action, { seen: options.seen, values, ...(own_password && { password: own_password.value() }) }, () => {
                 save.disabled = false;
                 // Passwords leave the form once it is sent, whether or not it was accepted.
                 for (const field of fields.values()) field.clear();

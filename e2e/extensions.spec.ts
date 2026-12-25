@@ -236,18 +236,34 @@ test('a settings screen shows a field for the choices it is for', async ({ page 
     await every.selectOption('Every few days');
     await days.fill('0');
     await page.getByLabel('Editor').check();
+    // This screen takes the person's own password with each save. It is said beside its box, and nothing typed is lost.
+    const password = page.getByLabel('Your password');
+    const alert = page.getByRole('alert').filter({ hasText: /./ });
     await page.getByRole('button', { name: 'Save Changes' }).click();
-    await expect(page.getByRole('alert').filter({ hasText: /./ })).toHaveText('A whole number of days, from 1 to 365.');
+    await expect(alert).toHaveText('Type your password to go on.');
+    await expect(password).toBeFocused();
+    await password.fill('not theirs');
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(alert).toHaveText("That isn't your password.");
+    await expect(password).toHaveValue('');
+    await expect(days).toHaveValue('0');
+    await password.fill(PASSWORD);
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(alert).toHaveText('A whole number of days, from 1 to 365.');
+    await expect(password).toHaveValue('');
     await expect(days).toHaveValue('0');
     await expect(page.getByLabel('Editor')).toBeChecked();
     await days.fill('5');
+    await password.fill(PASSWORD);
     await page.getByRole('button', { name: 'Save Changes' }).click();
     await expect(page.getByRole('status')).toHaveText('Settings saved.');
     await page.reload();
     await expect(days).toHaveValue('5');
     await expect(page.getByLabel('Editor')).toBeChecked();
     await reminds.uncheck();
-    await page.getByRole('button', { name: 'Save Changes' }).click();
+    // Enter in the box saves, as in any form.
+    await password.fill(PASSWORD);
+    await password.press('Enter');
     await expect(page.getByRole('status')).toHaveText('Settings saved.');
     expect(heard).toEqual([]);
 });

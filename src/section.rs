@@ -104,8 +104,8 @@ pub trait Section: Send + Sync + 'static {
     fn act(&self, act: &Act) -> impl Future<Output = laravel::Result<Answer>> + Send;
 }
 
-/// When an action of a section takes the password: see [`Section::asks`]. On Edit User it is the
-/// manager's own.
+/// When an action of a section takes the password, or a settings screen: see [`Section::asks`] and
+/// [`SettingsScreen::asks`](crate::SettingsScreen::asks). On Edit User it is the manager's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asks {
     /// Never: for a button that changes nothing worth a password.
@@ -887,7 +887,7 @@ async fn act<U: AdminUser>(
 
 /// What is said to somebody whose password is wanted for an action, or `None` when it goes on.
 /// A password that is typed is a try at the account's, counted with the ones at the sign-in page.
-async fn password<U: AdminUser>(
+pub(crate) async fn password<U: AdminUser>(
     auth: &Auth<U>,
     request: &Request,
     asks: Asks,

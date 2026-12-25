@@ -49,19 +49,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use laravel::auth::Auth;
 use laravel::db;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
+use laravel::time::ToSpan;
 use serde::Serialize;
 
 use crate::access::{Access, Room, actor_now, authorize, lock_management, manager_now, to_the_end};
 use crate::confirm;
-use crate::form::{Save, changed_since, clean, contained, misshapen, refuse, unreadable_choice};
+use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
 use crate::http::{NOTICE, settings};
 use crate::registry::Admin;
 use crate::resource::{Field, FieldKind, Invalid, Notice, Values, fingerprint, is_key, shown};
+use crate::section::{Asks as Password, password};
 use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
+
+/// How long a screen has to check its values with nothing held, in seconds: it may have to ask a
+/// service.
+const CHECK_TAKES: i64 = 20;
+/// How long it has to read what is stored and to store the values, in seconds. Every change to
+/// users and roles waits meanwhile, and two of these at once take the places for everybody's own
+/// changes, whose turn comes within five seconds or not at all.
+const SAVE_TAKES: i64 = 3;
+
+/// What is wrong with the person's own password, in the form's errors. No field of a screen can have
+/// this name.
+const OWN_PASSWORD: &str = "_password";
 
 /// A settings screen. Register it with [`Admin::settings`](crate::Admin::settings).
 ///
@@ -85,10 +100,15 @@ pub trait SettingsScreen: Send + Sync + 'static {
         false
     }
 
-    /// Whether the person types their password first, when they haven't in the last fifteen
-    /// minutes. A screen whose settings are worth nothing to a thief says no.
-    fn confirms_password(&self) -> bool {
-        true
+    /// When the person types their own password for this screen: see [`Asks`](crate::Asks).
+    ///
+    /// Unless a screen says otherwise it is asked for as the Users screen asks for it, before the
+    /// screen opens and before a save, when it wasn't typed in the last fifteen minutes. With
+    /// [`EachTime`](crate::Asks::EachTime) the form has a box for it and every save takes it, whatever
+    /// the application switched off: for settings that take a protection away from others. A screen
+    /// whose settings are worth nothing to a thief says [`Never`](crate::Asks::Never).
+    fn asks(&self) -> Password {
+        Password::Lately
     }
 
     /// The fields, in their groups. A field's default is its [`initial`](Field::initial) value,
@@ -105,10 +125,25 @@ pub trait SettingsScreen: Send + Sync + 'static {
     /// The stored values, by field. A field without one has its default.
     fn load(&self) -> impl Future<Output = laravel::Result<Values>> + Send;
 
+    /// Says what is wrong with the values, before anything is held for the save. It has twenty
+    /// seconds, and is the place for what takes a while: asking a service whether a key works.
+    /// Nothing is written here, and nothing it answered is certain to be so still when
+    /// [`save`](Self::save) runs.
+    ///
+    /// The values are the ones `save` is handed after it, judged in the same way. When somebody
+    /// else's save comes in between, they are not saved.
+    fn check(&self, values: &Values, by: &Person) -> impl Future<Output = laravel::Result<Result<(), Invalid>>> + Send {
+        let _ = (values, by);
+
+        async { Ok(Ok(())) }
+    }
+
     /// Stores the values, or says what is wrong with them. `by` is who saves them.
     ///
     /// By now the admin has judged each value by its field: one of a drop-down's choices, no
-    /// longer than its length, there when it is required. A field that doesn't show for the
+    /// longer than its length, there when it is required. A drop-down that is neither
+    /// [`required`](Field::required) nor starts on a choice ([`initial`](Field::initial)) can be
+    /// left on "none", which is the empty text here. A field that doesn't show for the
     /// choices made ([`Group::field_when`]) is not judged and comes as it is stored. A password
     /// is never sent to the page: left empty it is missing here, which means "as it was".
     ///
@@ -117,6 +152,10 @@ pub trait SettingsScreen: Send + Sync + 'static {
     /// The lock on every change to users and roles is held in it, and the person's rights were
     /// read again behind that lock. So two saves come one after the other, and the second finds
     /// the settings changed and saves nothing.
+    ///
+    /// Everybody's change waits behind that lock, so this and the [`load`](Self::load) in front of
+    /// it have three seconds together. What takes longer is given up and undone. Whatever may be
+    /// slow, a service that is asked something, belongs in [`check`](Self::check).
     fn save(&self, values: Values, by: &Person) -> impl Future<Output = laravel::Result<Result<(), Invalid>>> + Send;
 }
 
@@ -238,9 +277,10 @@ pub(crate) trait AnyScreen: Send + Sync {
     fn label(&self) -> &str;
     fn capability(&self) -> &str;
     fn managers_only(&self) -> bool;
-    fn confirms_password(&self) -> bool;
+    fn asks(&self) -> Password;
     fn groups<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Group>>;
     fn load(&self) -> Pending<'_, Values>;
+    fn check<'a>(&'a self, values: &'a Values, by: &'a Person) -> Pending<'a, Result<(), Invalid>>;
     fn save<'a>(&'a self, values: Values, by: &'a Person) -> Pending<'a, Result<(), Invalid>>;
 }
 
@@ -261,8 +301,8 @@ impl<S: SettingsScreen> AnyScreen for S {
         SettingsScreen::managers_only(self)
     }
 
-    fn confirms_password(&self) -> bool {
-        SettingsScreen::confirms_password(self)
+    fn asks(&self) -> Password {
+        SettingsScreen::asks(self)
     }
 
     fn groups<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Group>> {
@@ -271,6 +311,10 @@ impl<S: SettingsScreen> AnyScreen for S {
 
     fn load(&self) -> Pending<'_, Values> {
         Box::pin(SettingsScreen::load(self))
+    }
+
+    fn check<'a>(&'a self, values: &'a Values, by: &'a Person) -> Pending<'a, Result<(), Invalid>> {
+        Box::pin(SettingsScreen::check(self, values, by))
     }
 
     fn save<'a>(&'a self, values: Values, by: &'a Person) -> Pending<'a, Result<(), Invalid>> {
@@ -390,14 +434,22 @@ async fn screen(request: &Request, slug: &str) -> laravel::Result<(Arc<dyn AnySc
 }
 
 async fn groups_of(screen: &dyn AnyScreen, request: &Request) -> laravel::Result<Vec<Group>> {
-    let groups = screen.groups(request).await?;
-
-    match problem(&groups) {
-        Some(problem) => Err(laravel::Error::msg(format!(
+    let mut groups = screen.groups(request).await?;
+    if let Some(problem) = problem(&groups) {
+        return Err(laravel::Error::msg(format!(
             "the admin's settings screen `{}` has {problem}",
             screen.slug()
-        ))),
-        None => Ok(groups),
+        )));
+    }
+    settled(&mut groups);
+
+    Ok(groups)
+}
+
+/// A drop-down that starts on a choice always has one: "none" isn't offered, and isn't taken.
+fn settled(groups: &mut [Group]) {
+    for Shows { field, .. } in groups.iter_mut().flat_map(|group| &mut group.fields) {
+        field.required |= matches!(field.kind, FieldKind::Select(_)) && !field.initial.is_empty();
     }
 }
 
@@ -418,13 +470,26 @@ struct Asks {
     groups: Vec<Group>,
     values: Values,
     seen: String,
+    /// Whether the form has a box for the person's own password.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    password: bool,
+}
+
+/// What the form sends: its fields' values, by field key.
+#[laravel::input]
+pub struct Sent {
+    values: Option<BTreeMap<String, Option<String>>>,
+    /// The fingerprint of the settings the form showed.
+    seen: Option<String>,
+    /// The person's own password, as a JSON string, when the screen takes it with each save.
+    password: Option<String>,
 }
 
 /// `GET {admin}/settings/{slug}`: a settings screen.
 pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
     let (screen, _) = screen(&request, &slug).await?;
     let action = address(&slug);
-    if screen.confirms_password()
+    if screen.asks() != Password::Never
         && let Some(confirm) = confirm::required(&request, &action)?
     {
         return Ok(confirm.into_response());
@@ -444,6 +509,7 @@ pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Re
                 seen: fingerprint(&values),
                 groups,
                 values,
+                password: screen.asks() == Password::EachTime,
             },
         },
     )
@@ -451,31 +517,50 @@ pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Re
 }
 
 /// `PUT {admin}/settings/{slug}`: saves it, and shows it again.
-pub async fn update<U: AdminUser>(Params(slug): Params<String>, request: Request) -> laravel::Result<Redirect> {
+pub async fn update<U: AdminUser>(
+    auth: Auth<U>,
+    Params(slug): Params<String>,
+    request: Request,
+) -> laravel::Result<Redirect> {
     let (screen, access) = screen(&request, &slug).await?;
     let form = address(&slug);
-    if screen.confirms_password()
+    if screen.asks() == Password::Lately
         && let Some(confirm) = confirm::required(&request, &form)?
     {
         return Ok(confirm);
     }
-    let Ok(sent) = request.parse::<Save>() else {
+    let Ok(sent) = request.parse::<Sent>() else {
         return Ok(refuse(form, &misshapen()));
     };
+    if screen.asks() == Password::EachTime
+        && let Some(wanted) = password(&auth, &request, Password::EachTime, sent.password).await?
+    {
+        return Ok(refuse(form, &Invalid::field(OWN_PASSWORD, wanted)));
+    }
+    let Some(me) = auth.user().await? else {
+        laravel::abort!(403);
+    };
     let groups = groups_of(&*screen, &request).await?;
+    let (values, seen) = (sent.values.unwrap_or_default(), sent.seen.unwrap_or_default());
     let label = screen.label().to_owned();
-    let saved = to_the_end(Room::Own(access.user_id().to_owned()), async move {
-        db::transaction(async |_| save::<U>(&*screen, &access, &groups, sent).await).await?;
-        tracing::info!(
-            actor = access.user_id(),
-            screen = screen.slug(),
-            "Admin: settings were saved"
-        );
+    let saved = async {
+        let checked = judge(&*screen, &groups, values.clone(), &seen).await?;
+        let by = Person::of(&me).await?;
+        laravel::task::timeout(CHECK_TAKES.seconds(), screen.check(&checked, &by)).await???;
 
-        Ok(())
-    })
-    .await;
-    match contained(saved)? {
+        to_the_end(Room::Own(access.user_id().to_owned()), async move {
+            db::transaction(async |_| save::<U>(&*screen, &access, &groups, values, &seen).await).await?;
+            tracing::info!(
+                actor = access.user_id(),
+                screen = screen.slug(),
+                "Admin: settings were saved"
+            );
+
+            Ok(())
+        })
+        .await
+    };
+    match contained(saved.await)? {
         Ok(()) => {}
         Err(invalid) if invalid.is_stale() => return changed_since(&request, &label, form),
         Err(invalid) => return Ok(refuse(form, &invalid)),
@@ -485,13 +570,30 @@ pub async fn update<U: AdminUser>(Params(slug): Params<String>, request: Request
     Ok(Redirect::to(form))
 }
 
+/// Judges what a form sent against what is stored now. A form drawn before somebody else saved is
+/// refused: it would put back what they changed.
+async fn judge(
+    screen: &dyn AnyScreen,
+    groups: &[Group],
+    sent: BTreeMap<String, Option<String>>,
+    seen: &str,
+) -> laravel::Result<Values> {
+    let stored = with_defaults(groups, screen.load().await?);
+    if seen != fingerprint(&shows(groups, &stored)) {
+        return Err(Invalid::stale().into());
+    }
+
+    Ok(judged(groups, sent, &stored)?)
+}
+
 /// Saves behind the locks. A refusal is an error here, so that whatever the screen had written
 /// before it is undone.
 async fn save<U: AdminUser>(
     screen: &dyn AnyScreen,
     access: &Access,
     groups: &[Group],
-    sent: Save,
+    sent: BTreeMap<String, Option<String>>,
+    seen: &str,
 ) -> laravel::Result<()> {
     lock_management().await?;
     let (actor, now) = if screen.managers_only() {
@@ -502,15 +604,21 @@ async fn save<U: AdminUser>(
     if !now.can(screen.capability()).await? {
         laravel::abort!(403);
     }
-    let stored = with_defaults(groups, screen.load().await?);
-    let seen = sent.seen.unwrap_or_default();
-    // A form drawn before somebody else saved would put back what they changed.
-    if seen != fingerprint(&shows(groups, &stored)) {
-        return Err(Invalid::stale().into());
-    }
-    let values = judged(groups, sent.values.unwrap_or_default(), &stored)?;
+    let by = Person::of(&actor).await?;
+    let stored = async {
+        // The settings are still the ones the form showed, so these are the values that were checked.
+        let values = judge(screen, groups, sent, seen).await?;
 
-    Ok(screen.save(values, &Person::of(&actor).await?).await??)
+        Ok::<_, laravel::Error>(screen.save(values, &by).await??)
+    };
+
+    laravel::task::timeout(SAVE_TAKES.seconds(), stored).await.inspect_err(|_| {
+        tracing::error!(
+            screen = screen.slug(),
+            "Admin: a settings screen took longer than {SAVE_TAKES} seconds to store its values, so nothing was saved: \
+             what is slow belongs in its `check`, in front of the lock"
+        );
+    })?
 }
 
 #[cfg(test)]

@@ -42,6 +42,9 @@ pub struct MenuItem {
     /// it does its own check.
     #[serde(skip)]
     pub capability: String,
+    /// Whether only people who manage users see it, for a page that is theirs alone.
+    #[serde(skip)]
+    pub managers_only: bool,
 }
 
 impl MenuItem {
@@ -78,6 +81,13 @@ impl MenuItem {
     /// enter the admin sees it.
     pub fn capability(&mut self, capability: impl Into<String>) -> &mut Self {
         self.capability = capability.into();
+        self
+    }
+
+    /// Shows the item only to people who manage users, whatever else they hold: for a page that
+    /// refuses everyone else.
+    pub fn managers_only(&mut self, managers_only: bool) -> &mut Self {
+        self.managers_only = managers_only;
         self
     }
 }
@@ -640,6 +650,7 @@ impl Admin {
             icon: "admin".to_owned(),
             order: 50,
             capability: ACCESS_ADMIN.to_owned(),
+            managers_only: false,
         });
         let last = self.menu.len() - 1;
         &mut self.menu[last]
@@ -734,10 +745,13 @@ impl Admin {
     pub fn settings(&mut self, screen: impl SettingsScreen) -> &mut MenuItem {
         let screen: Arc<dyn AnyScreen> = Arc::new(screen);
         let (label, path) = (screen.label().to_owned(), format!("settings/{}", screen.slug()));
-        let needed = screen.capability().to_owned();
+        let (needed, managers_only) = (screen.capability().to_owned(), screen.managers_only());
         self.screens.add(screen);
 
-        self.menu(label, path).icon("settings").capability(needed)
+        self.menu(label, path)
+            .icon("settings")
+            .capability(needed)
+            .managers_only(managers_only)
     }
 
     /// The settings screens added so far and from here on.
