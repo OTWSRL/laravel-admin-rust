@@ -591,7 +591,12 @@ pub(crate) struct Rooms {
     /// People's saves of their own profile. Each holds only its own row, and is done in
     /// milliseconds unless something else holds that row.
     pub(crate) own: Arc<Semaphore>,
-    /// Whose turn it is among one person's saves of their own profile.
+    /// Saves of settings, which wait for the managers' lock too.
+    pub(crate) settings: Arc<Semaphore>,
+    /// What the application does after a change that is made, once it has taken so long that nobody waits for
+    /// it any more.
+    pub(crate) afterwards: Arc<Semaphore>,
+    /// Whose turn it is among one person's saves of their own profile, or of settings.
     pub(crate) turns: crate::access::Turns,
 }
 
@@ -600,6 +605,8 @@ impl Default for Rooms {
         Self {
             managers: Arc::new(Semaphore::new(3)),
             own: Arc::new(Semaphore::new(2)),
+            settings: Arc::new(Semaphore::new(1)),
+            afterwards: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::default(),
         }
     }
@@ -641,16 +648,18 @@ impl Admin {
         &self.uploading
     }
 
-    /// How many changes to users, roles and people's own profiles are on their way now. A
+    /// How many changes to users, roles, settings and people's own profiles are on their way now. A
     /// change goes on after its client has left, so a test that cuts a request waits for this
     /// to be nothing before it looks at what was changed and logged.
     #[doc(hidden)]
     #[must_use]
     pub fn changes_on_their_way(&self) -> usize {
         let rooms = Rooms::default();
-        let free = self.rooms.managers.available_permits() + self.rooms.own.available_permits();
+        let free = |rooms: &Rooms| {
+            rooms.managers.available_permits() + rooms.own.available_permits() + rooms.settings.available_permits()
+        };
 
-        (rooms.managers.available_permits() + rooms.own.available_permits()).saturating_sub(free)
+        free(&rooms).saturating_sub(free(&self.rooms))
     }
 
     /// Adds an item to the menu. `path` is inside the admin, such as `users`.

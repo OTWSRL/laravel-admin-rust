@@ -33,6 +33,9 @@ use crate::resource::Notice;
 use crate::sign_in::Steps;
 use crate::user::AdminUser;
 
+/// How long a page of the admin's that changes something has for its answer.
+pub(crate) const PAGE_TIME: Duration = Duration::from_secs(30);
+
 /// The session key of the admin page a guest asked for before signing in.
 pub(crate) const INTENDED: &str = "admin.intended";
 

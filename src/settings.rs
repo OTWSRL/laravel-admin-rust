@@ -60,7 +60,7 @@ use crate::access::{Access, Room, actor_now, authorize, manager_now, to_the_end}
 use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another};
 use crate::confirm;
 use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
-use crate::http::{NOTICE, settings};
+use crate::http::{NOTICE, PAGE_TIME, settings};
 use crate::registry::Admin;
 use crate::resource::{Field, FieldKind, Invalid, Notice, Values, checksum, fingerprint, is_key, shown};
 use crate::section::{Asks as Password, password};
@@ -543,6 +543,7 @@ pub async fn update<U: AdminUser>(
     request: Request,
 ) -> laravel::Result<Redirect> {
     let (screen, access) = screen(&request, &slug).await?;
+    access.answers_within(PAGE_TIME);
     let form = address(&slug);
     if screen.asks() == Password::Lately
         && let Some(confirm) = confirm::required(&request, &form)?
@@ -568,15 +569,20 @@ pub async fn update<U: AdminUser>(
         let by = Person::of(&me).await?;
         laravel::task::timeout(CHECK_TAKES.seconds(), screen.check(&checked, &by)).await???;
 
-        to_the_end(Room::Own(access.user_id().to_owned()), async move {
-            one_after_another(async || save::<U>(&*screen, &access, &groups, values, &seen).await).await?;
-            tracing::info!(
-                actor = access.user_id(),
-                screen = screen.slug(),
-                "Admin: settings were saved"
-            );
+        to_the_end(Room::Settings(access.clone()), |allowed| async move {
+            let saved = one_after_another(&allowed, async || {
+                save::<U>(&*screen, &access, &groups, values, &seen).await
+            })
+            .await?;
 
-            Ok(())
+            saved.said(|(), kept| {
+                tracing::info!(
+                    actor = access.user_id(),
+                    screen = screen.slug(),
+                    kept,
+                    "Admin: settings were saved"
+                );
+            })
         })
         .await
     };

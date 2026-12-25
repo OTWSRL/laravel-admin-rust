@@ -13,8 +13,8 @@ use laravel::db::{self, AssertSqlSafe, Driver};
 use laravel::model::Model;
 use spatie_permission::{Role, RoleModel};
 
-use crate::access::{Access, registrar};
-use crate::behind::one_after_another;
+use crate::access::{Access, Allowed, registrar};
+use crate::behind::{NotKnown, one_after_another};
 use crate::capability::ADMINISTRATOR;
 use crate::form::clean;
 use crate::install::marked;
@@ -89,6 +89,9 @@ const NOT_A_MANAGER: &str = "Nothing was created. With the Administrator role th
                              users and roles here: the role doesn't hold what the admin's own does, or the \
                              application's rules turn the user away. Run `admin:install` again and look at the role.";
 
+const NOT_KNOWN: &str = "The database didn't say whether the administrator was made. Run this again: it says so when \
+                         there is one, and makes one when there is none.";
+
 const TAKEN: &str = "A user with that email address already exists. Nothing was changed.";
 
 /// Create the first administrator.
@@ -160,7 +163,7 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
         // Behind the lock every change to users and roles takes: of two runs at the same
         // moment one makes the administrator and the other finds them, and a manager's
         // change at that moment comes before this or after it.
-        let made = one_after_another(async || {
+        let made = one_after_another(&Allowed::default(), async || {
             match administrators::<U>().await? {
                 None => return Err(laravel::Error::msg(NOT_INSTALLED)),
                 Some(0) => {}
@@ -200,7 +203,14 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
 
             Ok(Made::Created(user.auth_id().to_string()))
         })
-        .await;
+        .await
+        .and_then(|made| {
+            made.said(|made, kept| {
+                if let Made::Created(user) = made {
+                    tracing::info!(user = %user, kept, "Admin: the first administrator was made from the console");
+                }
+            })
+        });
         // A user taken back is an outcome, and not a failure of the database's.
         let made = match made {
             Err(error) => match error.downcast_ref::<TakenBack>() {
@@ -211,8 +221,7 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
         };
 
         match made {
-            Ok(Made::Created(user)) => {
-                tracing::info!(user = %user, "Admin: the first administrator was made from the console");
+            Ok(Made::Created(_)) => {
                 console.success("The administrator was created. Sign in at the admin.");
                 Ok(0)
             }
@@ -232,6 +241,10 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
             // the application, stored in this moment.
             Err(error) if db::is_unique_violation(&error) => {
                 console.error(TAKEN);
+                Ok(1)
+            }
+            Err(error) if error.is::<NotKnown>() => {
+                console.error(NOT_KNOWN);
                 Ok(1)
             }
             Err(error) => Err(error),

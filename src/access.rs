@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use laravel::container::Inject;
 use laravel::db::{self, col};
@@ -26,6 +28,7 @@ use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -65,6 +68,10 @@ struct Inner {
     beside: Mutex<Vec<String>>,
     /// The user this request's form is about, when a package has a section to show about them.
     about: Mutex<Option<Person>>,
+    /// When this was read, which for a request is as it came in.
+    since: Instant,
+    /// By when the request is answered, on the admin's own pages: [`Access::answers_within`].
+    answer_by: Mutex<Option<Instant>>,
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
@@ -243,6 +250,8 @@ impl Access {
             session: None,
             beside: Mutex::default(),
             about: Mutex::default(),
+            since: Instant::now(),
+            answer_by: Mutex::default(),
             manager: manager_again::<U>,
             asked_nothing: None,
         })))
@@ -351,6 +360,10 @@ impl Access {
         let now = Self::for_user(&actor).await?.on_session(self.0.session.clone(), None);
         if !now.can(crate::capability::ACCESS_ADMIN).await? {
             laravel::abort!(403);
+        }
+        // It is the same request still.
+        if let Some(answer_by) = self.answer_by() {
+            now.answers_by(answer_by);
         }
 
         Ok(now)
@@ -526,8 +539,8 @@ impl Access {
         let access = self.clone();
         let (capability, what) = (capability.to_owned(), what.into());
 
-        to_the_end(Room::Managers(self.clone()), async move {
-            let changed = one_after_another(async || {
+        to_the_end(Room::Managers(self.clone()), |allowed| async move {
+            let changed = one_after_another(&allowed, async || {
                 let now = (access.0.manager)(access.clone()).await?;
                 if !now.can(&capability).await? {
                     laravel::abort!(403);
@@ -536,13 +549,15 @@ impl Access {
                 at_most(FOR_A_PACKAGE, change).await
             })
             .await?;
-            tracing::info!(
-                actor = access.user_id(),
-                what,
-                "Admin: a manager made a change to a package's records"
-            );
 
-            Ok(changed)
+            changed.said(|_, kept| {
+                tracing::info!(
+                    actor = access.user_id(),
+                    what,
+                    kept,
+                    "Admin: a manager made a change to a package's records"
+                );
+            })
         })
         .await
     }
@@ -566,6 +581,24 @@ impl Access {
     /// role that holds nothing makes nobody a manager.
     pub(crate) async fn holds_all(&self, capabilities: &BTreeSet<String>) -> laravel::Result<bool> {
         Ok(!capabilities.is_empty() && self.can_all(capabilities.iter().map(String::as_str)).await?)
+    }
+
+    /// Says that whoever sent this request is answered within `time` from when it came in, whatever it does:
+    /// so a change it makes is made by then or not at all. An address of a package's has a limit of its own,
+    /// which nothing tells the admin, and there nothing is said.
+    pub(crate) fn answers_within(&self, time: Duration) {
+        // The framework gives the request up at the end of it.
+        self.answers_by(self.0.since + time.saturating_sub(Duration::from_secs(1)));
+    }
+
+    /// The same for a part of the request that is given up sooner.
+    pub(crate) fn answers_by(&self, moment: Instant) {
+        let mut answer_by = self.0.answer_by.lock().unwrap_or_else(PoisonError::into_inner);
+        *answer_by = Some(answer_by.map_or(moment, |sooner| sooner.min(moment)));
+    }
+
+    fn answer_by(&self) -> Option<Instant> {
+        *self.0.answer_by.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The signed-in user's key, as text.
@@ -634,21 +667,22 @@ fn names_a_session(id: &str) -> bool {
 /// the task. A client that leaves takes the wait away and nothing else.
 ///
 /// A change holds a database connection for as long as it runs, which is some seconds at most
-/// ([`behind`](crate::behind)), and other changes wait behind it. So only a few are let run at once:
-/// three changes to users and roles, two saves of people's own profiles. However long a lock is held,
-/// by the admin or by something outside it, the changes waiting for it never hold more than these few
+/// ([`behind`](crate::behind)), and other changes wait behind it. So only a few are let run at once: three
+/// changes to users and roles, two saves of people's own profiles, one save of settings. However long a lock is
+/// held, by the admin or by something outside it, the changes waiting for it never hold more than these few
 /// of the application's connections, and the rest of the application goes on being served.
 ///
 /// Who may take one of those places is asked before it is taken, each kind in its own way: see
-/// [`Room`].
-pub(crate) async fn to_the_end<T, F>(room: Room, change: F) -> laravel::Result<T>
+/// [`Room`]. A place is given back when all of the change is through, what the application does once it is kept
+/// included: that may hold a connection too. See [`Allowed`].
+pub(crate) async fn to_the_end<T, F>(room: Room, change: impl FnOnce(Allowed) -> F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
     let admin = laravel::resolve::<crate::registry::Admin>().await?;
     let rooms = admin.rooms();
-    let held = match room {
+    let (access, held) = match room {
         Room::Managers(access) => {
             // Asked of what the request already carries, before anything is taken. Taken first,
             // a place would be held by everyone the look behind the lock then refuses, for as
@@ -657,15 +691,33 @@ where
             if !access.manages().await? {
                 laravel::abort!(403);
             }
-            a_managers_place(rooms)?
+
+            (access, a_managers_place(rooms)?)
         }
-        Room::Own(person) => a_place_of_ones_own(rooms, &person).await?,
+        Room::Own(access) => {
+            let held = a_place_of_ones_own(rooms, &rooms.own, access.user_id()).await?;
+
+            (access, held)
+        }
+        Room::Settings(access) => {
+            let held = a_place_of_ones_own(rooms, &rooms.settings, access.user_id()).await?;
+
+            (access, held)
+        }
     };
-    // What is held goes with the task, and is given back when the change has ended, not when
+    let allowed = Allowed {
+        answer_by: access.answer_by(),
+        place: Some(Arc::new(Place {
+            held: Mutex::new(Some(held)),
+            afterwards: Arc::clone(&rooms.afterwards),
+        })),
+        ..Allowed::default()
+    };
+    // What is held goes with the change, and is given back when that has ended, not when
     // the request that asked for it has.
+    let change = change(allowed);
     let (running, mut ended) = watch::channel(());
     let change = laravel::task::spawn(async move {
-        let _held = held;
         // Dropped when the change has ended, has failed or has panicked.
         let _running = running;
         change.await
@@ -694,6 +746,73 @@ where
     }
 }
 
+/// What a change was let in with: its place among those on their way, which is given back when the last copy of
+/// this is dropped, and the moment by which whoever asked for it is told what became of it. A change that
+/// nobody asked for in a request, as a command's is, has neither.
+#[derive(Clone, Default)]
+pub(crate) struct Allowed {
+    answer_by: Option<Instant>,
+    place: Option<Arc<Place>>,
+    has_gone_on: Arc<AtomicBool>,
+}
+
+impl Allowed {
+    /// How many of `seconds` a change may still take, one of them left for the database to keep it in. With
+    /// none left it is not begun: it would be made after its answer, which can't say so.
+    pub(crate) fn seconds_left(&self, seconds: i64) -> laravel::Result<i64> {
+        let Some(answer_by) = self.answer_by else {
+            return Ok(seconds);
+        };
+        let left = answer_by.saturating_duration_since(Instant::now()).as_secs();
+        let left = i64::try_from(left).unwrap_or(i64::MAX) - 1;
+        if left < 1 {
+            tracing::error!(
+                "Admin: a change was not begun, since what its request did before it took all of the request's time"
+            );
+            laravel::abort!(504);
+        }
+
+        Ok(seconds.min(left))
+    }
+
+    /// Until when whoever asked waits for something that takes `at_most`: a second in any case.
+    pub(crate) fn answer_by(&self, at_most: Duration) -> Instant {
+        let now = Instant::now();
+        let by = now + at_most;
+
+        self.answer_by
+            .map_or(by, |answer_by| by.min(answer_by.max(now + Duration::from_secs(1))))
+    }
+
+    /// Whether what the application does after a change made with this goes on still, with nobody waiting for it.
+    pub(crate) fn has_gone_on(&self) -> bool {
+        self.has_gone_on.load(Ordering::Acquire)
+    }
+
+    /// For a change that is made, while what the application does after it goes on: that moves to one of the few
+    /// places there are for it, and the change's own is free for the next. With all of those taken it stays where it
+    /// is. So a listener that never ends doesn't keep everybody from changing anything at once, and any number of
+    /// them never holds more connections than there are places.
+    pub(crate) fn goes_on(&self) {
+        self.has_gone_on.store(true, Ordering::Release);
+        if let Some(place) = &self.place
+            && let Ok(afterwards) = Arc::clone(&place.afterwards).try_acquire_owned()
+        {
+            let held = place.held.lock().unwrap_or_else(PoisonError::into_inner).replace(Held {
+                _place: afterwards,
+                _turn: None,
+            });
+            drop(held);
+        }
+    }
+}
+
+/// A place that is held, and where what comes after the change may move to.
+struct Place {
+    held: Mutex<Option<Held>>,
+    afterwards: Arc<Semaphore>,
+}
+
 /// Ends a change when it is dropped. A change that has ended by itself is left as it is.
 struct Ends(AbortHandle);
 
@@ -717,13 +836,17 @@ fn a_managers_place(rooms: &crate::registry::Rooms) -> laravel::Result<Held> {
     })
 }
 
-/// `person`'s turn among their own saves of their profile, and then one of the places for such
-/// saves, each waited for in the order of arrival, for [`OWN_WAIT`] seconds in all; `503` when
-/// that runs out. Nothing of the database is held while it waits.
-async fn a_place_of_ones_own(rooms: &crate::registry::Rooms, person: &str) -> laravel::Result<Held> {
+/// `person`'s turn among their own saves, and then one of the places in `room`, each waited for in the order of
+/// arrival, for [`OWN_WAIT`] seconds in all; `503` when that runs out. Nothing of the database is held while it
+/// waits.
+async fn a_place_of_ones_own(
+    rooms: &crate::registry::Rooms,
+    room: &Arc<Semaphore>,
+    person: &str,
+) -> laravel::Result<Held> {
     let waited = laravel::task::timeout(OWN_WAIT.seconds(), async {
         let turn = rooms.turns.take(person).await;
-        let place = Arc::clone(&rooms.own).acquire_owned().await;
+        let place = Arc::clone(room).acquire_owned().await;
 
         (turn, place)
     })
@@ -738,7 +861,7 @@ async fn a_place_of_ones_own(rooms: &crate::registry::Rooms, person: &str) -> la
     })
 }
 
-/// How long a save of someone's own profile waits for its turn and for a place, in seconds,
+/// How long a save of someone's own profile, or of settings, waits for its turn and for a place, in seconds,
 /// before it is answered `503`. It holds no database connection while it waits.
 const OWN_WAIT: i64 = 5;
 
@@ -748,7 +871,7 @@ struct Held {
     _turn: Option<Turn>,
 }
 
-/// Which of the two kinds of change is asking for a place, and for whom.
+/// Which kind of change is asking for a place, and for whom.
 #[derive(Debug, Clone)]
 pub(crate) enum Room {
     /// A change to users or roles, for the person this request was let in as. Only someone who
@@ -756,13 +879,17 @@ pub(crate) enum Room {
     /// go one after another behind one lock, so more of them waiting is a longer queue for a
     /// lock and nothing else.
     Managers(Access),
-    /// A person's save of their own profile, named by their id. Anyone who may enter the admin
-    /// sends these, so nobody gets more than their share: one person's saves go one after
+    /// A person's save of their own profile. Anyone who may enter the admin sends these, so nobody gets more than their share: one person's saves go one after
     /// another, and only the one whose turn it is stands in line for a place. A save waits for
     /// both in the order it arrived, for a few seconds at most. So however many connections one
     /// account sends on, it is one in the line, and everyone else's save comes after one of
     /// theirs and not after all of them.
-    Own(String),
+    Own(Access),
+    /// A save of settings, by whoever holds the screen's capability. It waits for the lock of the changes to users
+    /// and roles, which can be long, so it has a place of its own: in one of the two above it would keep people from
+    /// saving their own profile. There is one, since these go one after another in any case, and whoever finds it
+    /// taken waits for it as above.
+    Settings(Access),
 }
 
 /// Whose saves of their own profile are on their way or waiting: a line for each such person,
@@ -1120,7 +1247,7 @@ mod tests {
 
     /// Whether a place of `person`'s own is had within a moment.
     async fn own_in_a_moment(rooms: &crate::registry::Rooms, person: &str) -> Option<Held> {
-        laravel::task::timeout(50.milliseconds(), a_place_of_ones_own(rooms, person))
+        laravel::task::timeout(50.milliseconds(), a_place_of_ones_own(rooms, &rooms.own, person))
             .await
             .ok()
             .and_then(Result::ok)

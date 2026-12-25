@@ -44,6 +44,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use laravel::auth::Auth;
 use laravel::hash::Password;
@@ -51,13 +52,14 @@ use laravel::http::Json;
 use laravel::prelude::*;
 use laravel::time::ToSpan;
 use serde::Serialize;
+use tokio::time::Instant;
 
 use crate::access::{Access, Room, actor_now, manager_now, to_the_end};
 use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another, one_change};
 use crate::capability::EDIT_USERS;
 use crate::confirm::{self, Typed};
 use crate::form::contained;
-use crate::http::{TOO_MANY, client, settings};
+use crate::http::{PAGE_TIME, TOO_MANY, client, settings};
 use crate::registry::Admin;
 use crate::resource::{Field, FieldKind, Invalid, Notice, is_key};
 use crate::sign_in::{Pending, Person};
@@ -67,6 +69,12 @@ use crate::user::AdminUser;
 pub(crate) const SHOW_TAKES: i64 = 5;
 /// How long an action has, in seconds: it may have to send a mail.
 pub(crate) const ACT_TAKES: i64 = 20;
+
+/// By when a change made in one that begins now is made: whoever pressed is told then that it took too long, and
+/// a change made after that would be one nobody was told of.
+pub(crate) fn acts_until() -> Instant {
+    Instant::now() + Duration::from_secs(ACT_TAKES.unsigned_abs() - 1)
+}
 /// The most values one action brings, and the longest of them, in characters.
 const MOST_VALUES: usize = 20;
 const LONGEST_VALUE: usize = 1000;
@@ -469,25 +477,27 @@ impl Act {
         let user = self.about.person().id().to_owned();
 
         let room = holds.room();
-        to_the_end(room.clone(), async move {
+        to_the_end(room.clone(), |allowed| async move {
             let made = async || {
                 holds.hold().await?;
 
                 at_most(FOR_A_PACKAGE, change).await
             };
             let changed = match room {
-                Room::Managers(_) => one_after_another(made).await?,
-                Room::Own(_) => one_change(made).await?,
+                Room::Managers(_) => one_after_another(&allowed, made).await?,
+                Room::Own(_) | Room::Settings(_) => one_change(&allowed, made).await?,
             };
-            tracing::info!(
-                actor = holds.actor(),
-                user,
-                section,
-                action,
-                "Admin: a package's section made a change"
-            );
 
-            Ok(changed)
+            changed.said(|_, kept| {
+                tracing::info!(
+                    actor = holds.actor(),
+                    user,
+                    section,
+                    action,
+                    kept,
+                    "Admin: a package's section made a change"
+                );
+            })
         })
         .await
     }
@@ -495,8 +505,11 @@ impl Act {
 
 /// What the admin holds while a section changes something, for whoever asked for it.
 trait Holds: Send + Sync {
+    fn access(&self) -> &Access;
     /// The id of who asked.
-    fn actor(&self) -> &str;
+    fn actor(&self) -> &str {
+        self.access().user_id()
+    }
     fn room(&self) -> Room;
     fn hold(&self) -> Pending<'_, ()>;
 }
@@ -508,12 +521,12 @@ struct Own<U> {
 }
 
 impl<U: AdminUser> Holds for Own<U> {
-    fn actor(&self) -> &str {
-        self.access.user_id()
+    fn access(&self) -> &Access {
+        &self.access
     }
 
     fn room(&self) -> Room {
-        Room::Own(self.access.user_id().to_owned())
+        Room::Own(self.access.clone())
     }
 
     fn hold(&self) -> Pending<'_, ()> {
@@ -533,8 +546,8 @@ struct Managed<U> {
 }
 
 impl<U: AdminUser> Holds for Managed<U> {
-    fn actor(&self) -> &str {
-        self.access.user_id()
+    fn access(&self) -> &Access {
+        &self.access
     }
 
     fn room(&self) -> Room {
@@ -944,6 +957,8 @@ async fn act<U: AdminUser>(
         values,
         holds,
     };
+    act.holds.access().answers_within(PAGE_TIME);
+    act.holds.access().answers_by(acts_until());
     let answer = match contained(laravel::task::timeout(ACT_TAKES.seconds(), section.act(&act)).await?)? {
         Ok(answer) => answer,
         Err(invalid) => return Ok(refused(&invalid)),

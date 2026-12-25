@@ -25,7 +25,7 @@ use crate::access::{Access, Room, password_mark, to_the_end};
 use crate::behind::one_change;
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
-use crate::http::{NOTICE, TOO_MANY, settings};
+use crate::http::{NOTICE, PAGE_TIME, TOO_MANY, settings};
 use crate::registry::Admin;
 use crate::resource::{self, Field, FieldKind, Invalid, Notice, Values, fingerprint};
 use crate::section::{self, About};
@@ -142,6 +142,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     let (Some(key), Some(access)) = (users::key::<U>(&me.auth_id().to_string()), Access::of(&request)) else {
         laravel::abort!(403);
     };
+    access.answers_within(PAGE_TIME);
     let Ok(sent) = request.parse::<Save>() else {
         return Ok(form::refuse(path, &form::misshapen()).into_response());
     };
@@ -187,8 +188,8 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     }
 
     let actor = me.auth_id().to_string();
-    let saved = to_the_end(Room::Own(actor.clone()), async move {
-        let saved = one_change(async || {
+    let saved = to_the_end(Room::Own(access.clone()), |allowed| async move {
+        let saved = one_change(&allowed, async || {
             // The account as it is now, among the users the admin edits, and held: a manager's
             // change to the same account, on the Users screen, comes before this or after it, each
             // reading what the other wrote. Only this account's row is held, not the lock every
@@ -243,15 +244,16 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
         .await?;
         // Said once the change is kept, and by the task that made it: the framework stops a
         // handler when its client leaves, and a change must not be left without its record.
-        if let Saved::Done { with_new_password } = &saved {
-            tracing::info!(
-                user = %actor,
-                password_changed = with_new_password.is_some(),
-                "Admin: a user changed their own profile"
-            );
-        }
-
-        Ok(saved)
+        saved.said(|saved, kept| {
+            if let Saved::Done { with_new_password } = saved {
+                tracing::info!(
+                    user = %actor,
+                    password_changed = with_new_password.is_some(),
+                    kept,
+                    "Admin: a user changed their own profile"
+                );
+            }
+        })
     })
     .await?;
 

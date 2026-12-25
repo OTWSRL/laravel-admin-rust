@@ -513,69 +513,52 @@ impl<U: AdminUser> Resource for Users<U> {
             laravel::abort!(403);
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
-        // Everything that decides is read here, behind the lock, and nowhere before it.
-        let outcome = to_the_end(Room::Managers(access.clone()), async move {
-            let outcome = one_after_another(async || {
-                let (actor, now) = manager_now::<U>(&access).await?;
-                let me = actor.auth_id().to_string();
-                let mut own = false;
-                let mut going = Vec::new();
-                // Everyone's row at once and in one order, before any of them goes: what a package does as
-                // one of them is deleted may take a lock of its own, and a person's own change
-                // holds their row while it waits for that one.
-                let ticked = U::admin_users()
-                    .filter(U::META.key.is_in(keys))
-                    .order_by(U::META.key.asc())
-                    .lock_for_update();
-                for person in people(ticked).await? {
-                    if person.id() == me {
-                        own = true;
-                    } else {
-                        going.push(person);
+        // Each is a change of its own, and what the application does once somebody is deleted is done for each: of
+        // several in one change, the framework stops at the first for whom that fails.
+        let deleted = to_the_end(Room::Managers(access.clone()), |allowed| async move {
+            let (mut deleted, mut with_them) = (Deleted::default(), keys.clone());
+            for key in keys {
+                let one = one_after_another(&allowed, async || delete::<U>(&access, key, &with_them).await).await;
+                with_them.clear();
+                // Said once the deletion is kept, and by the task that made it: one that is taken
+                // back leaves no record, and one that is kept can't be left without.
+                let said = one.and_then(|one| {
+                    one.said(|one, kept| {
+                        if let One::Gone { actor, user } = one {
+                            tracing::info!(actor = %actor, user = %user, kept, "Admin: a user was deleted");
+                        }
+                    })
+                });
+                match said {
+                    Ok(One::Gone { .. }) => deleted.gone += 1,
+                    Ok(One::NotThere) => {}
+                    Ok(One::Own) => deleted.own = true,
+                    Ok(One::LastManager) => {
+                        deleted.last_manager = true;
+                        if deleted.gone == 0 {
+                            break;
+                        }
+                    }
+                    Err(error) if deleted.gone == 0 => return Err(error),
+                    Err(error) => {
+                        laravel::report(error);
+                        deleted.stopped = true;
+                        break;
                     }
                 }
-                if going.is_empty() {
-                    return Ok(Err(if own {
-                        "You can't delete your own account."
-                    } else {
-                        "No users were deleted."
-                    }));
-                }
-                // Whoever is deleting stays, and is a manager. What could go is the last holder of
-                // the Administrator role.
-                let leaving: Vec<String> = going.iter().map(Person::id).collect();
-                if going.iter().any(Person::is_administrator) && !a_manager_remains::<U>(&now, &leaving).await? {
-                    return Ok(Err(
-                        "That would leave no administrator who can manage users and roles, so nothing was deleted.",
-                    ));
-                }
-                for person in going {
-                    person.user.admin_delete().await?;
-                }
-
-                Ok(Ok((me, leaving, own)))
-            })
-            .await?;
-            // Said once the deletion is kept, and by the task that made it: one that is taken
-            // back leaves no record, and one that is kept can't be left without.
-            if let Ok((me, gone, _)) = &outcome {
-                for user in gone {
-                    tracing::info!(actor = %me, user = %user, "Admin: a user was deleted");
+                // What the application does for this one goes on, and may hold a connection. It is not
+                // joined by the next one's.
+                if allowed.has_gone_on() {
+                    deleted.stopped = true;
+                    break;
                 }
             }
 
-            Ok(outcome)
+            Ok(deleted)
         })
         .await?;
-        let (gone, own) = match outcome {
-            Ok((_, gone, own)) => (gone, own),
-            Err(refusal) => return Ok(Notice::error(refusal)),
-        };
-        let deleted = gone.len();
-        let noun = if deleted == 1 { "user" } else { "users" };
-        let kept = if own { " Your own account was kept." } else { "" };
 
-        Ok(Notice::success(format!("{deleted} {noun} deleted.{kept}")))
+        Ok(deleted.told(ids.len()))
     }
 
     async fn find(&self, request: &Request, id: &str) -> laravel::Result<Option<Values>> {
@@ -622,9 +605,9 @@ impl<U: AdminUser> Resource for Users<U> {
             email,
             password,
         };
-        let created = to_the_end(Room::Managers(access.clone()), async move {
+        let created = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let role = role.as_deref();
-            let created = one_after_another(async || {
+            let created = one_after_another(&allowed, async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 // The roles there are now, not the ones the form was drawn with.
                 if let Some(role) = role
@@ -640,12 +623,13 @@ impl<U: AdminUser> Resource for Users<U> {
                 Ok(Ok((actor.auth_id().to_string(), user)))
             })
             .await?;
-            // Said once the user is kept, and by the task that added them.
-            if let Ok((actor, user)) = &created {
-                tracing::info!(actor = %actor, user = %user.auth_id().to_string(), "Admin: a user was added");
-            }
 
-            Ok(created)
+            // Said once the user is kept, and by the task that added them.
+            created.said(|created, kept| {
+                if let Ok((actor, user)) = created {
+                    tracing::info!(actor = %actor, user = %user.auth_id().to_string(), kept, "Admin: a user was added");
+                }
+            })
         })
         .await;
 
@@ -674,9 +658,9 @@ impl<U: AdminUser> Resource for Users<U> {
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
-        let saved = to_the_end(Room::Managers(access.clone()), async move {
+        let saved = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let (values, id) = (&values, id.as_str());
-            let saved = one_after_another(async || {
+            let saved = one_after_another(&allowed, async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let me = actor.auth_id().to_string();
                 let Some(person) = find_and_hold::<U>(id).await? else {
@@ -762,19 +746,20 @@ impl<U: AdminUser> Resource for Users<U> {
             .await?;
             // Said once the change is kept, and by the task that made it: a save that fails or
             // is taken back leaves no record, and one that is kept can't be left without.
-            if let Saved::Done(change) = &saved {
-                tracing::info!(
-                    actor = %change.actor,
-                    user = %change.user,
-                    password_changed = change.password,
-                    email_changed = change.email,
-                    role_changed = change.role,
-                    direct_grants_removed = change.direct_grants_removed,
-                    "Admin: a user was changed"
-                );
-            }
-
-            Ok(saved)
+            saved.said(|saved, kept| {
+                if let Saved::Done(change) = saved {
+                    tracing::info!(
+                        actor = %change.actor,
+                        user = %change.user,
+                        password_changed = change.password,
+                        email_changed = change.email,
+                        role_changed = change.role,
+                        direct_grants_removed = change.direct_grants_removed,
+                        kept,
+                        "Admin: a user was changed"
+                    );
+                }
+            })
         })
         .await;
 
@@ -783,5 +768,87 @@ impl<U: AdminUser> Resource for Users<U> {
             Ok(Saved::Gone) => None,
             Ok(Saved::Refused(invalid)) | Err(invalid) => Some(Err(invalid)),
         })
+    }
+}
+
+/// What came of deleting one of the ticked users.
+enum One {
+    Gone { actor: String, user: String },
+    NotThere,
+    Own,
+    LastManager,
+}
+
+/// Deletes one user, for a manager, inside a change. Everything that decides is read here, behind the lock, and
+/// nowhere before it. `with_them` are the ones who are to go with this one: together they may be all who could
+/// manage, and then nobody is deleted.
+async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]) -> laravel::Result<One> {
+    let (actor, now) = manager_now::<U>(access).await?;
+    let me = actor.auth_id().to_string();
+    if !with_them.is_empty() {
+        let ticked = U::admin_users().filter(U::META.key.is_in(with_them.to_vec()));
+        let ticked: Vec<Person<U>> = people(ticked).await?;
+        let going: Vec<&Person<U>> = ticked.iter().filter(|person| person.id() != me).collect();
+        let leaving: Vec<String> = going.iter().map(|person| person.id()).collect();
+        if going.iter().any(|person| person.is_administrator()) && !a_manager_remains::<U>(&now, &leaving).await? {
+            return Ok(One::LastManager);
+        }
+    }
+    let theirs = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
+    let Some(person) = people(theirs).await?.into_iter().next() else {
+        return Ok(One::NotThere);
+    };
+    let user = person.id();
+    if user == me {
+        return Ok(One::Own);
+    }
+    // Whoever is deleting stays, and is a manager. What could go is the last holder of
+    // the Administrator role.
+    if person.is_administrator() && !a_manager_remains::<U>(&now, std::slice::from_ref(&user)).await? {
+        return Ok(One::LastManager);
+    }
+    person.user.admin_delete().await?;
+
+    Ok(One::Gone { actor: me, user })
+}
+
+/// What came of deleting the ticked users.
+#[derive(Default)]
+struct Deleted {
+    gone: usize,
+    own: bool,
+    last_manager: bool,
+    /// It ended before all of them were asked for.
+    stopped: bool,
+}
+
+impl Deleted {
+    fn told(&self, of: usize) -> Notice {
+        let noun = |count: usize| if count == 1 { "user" } else { "users" };
+        if self.stopped {
+            return Notice::error(format!(
+                "{} of {of} {} deleted. It stopped there, and the log says why. Look at who is left before you delete them.",
+                self.gone,
+                noun(of)
+            ));
+        }
+        if self.gone == 0 {
+            return Notice::error(if self.last_manager {
+                "That would leave no administrator who can manage users and roles, so nothing was deleted."
+            } else if self.own {
+                "You can't delete your own account."
+            } else {
+                "No users were deleted."
+            });
+        }
+        let mut told = format!("{} {} deleted.", self.gone, noun(self.gone));
+        if self.last_manager {
+            told.push_str(" The last administrator who can manage users and roles was kept.");
+        }
+        if self.own {
+            told.push_str(" Your own account was kept.");
+        }
+
+        Notice::success(told)
     }
 }
