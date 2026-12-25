@@ -13,9 +13,10 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
+use crate::mail::{AnyCheck, MailCheck};
 use crate::packages::Packages;
 use crate::resource::{Action, AnyResource, Resource};
-use crate::section::{AnySection, Section};
+use crate::section::{AnySection, Asks, Section};
 use crate::settings::{AnyScreen, SettingsScreen};
 use crate::sign_in::{self, AnyStep, SignInStep, Steps};
 
@@ -99,6 +100,17 @@ pub struct Admin {
     steps: Steps,
     sections: Added<dyn AnySection>,
     screens: Added<dyn AnyScreen>,
+    mail_checks: MailChecks,
+}
+
+/// What packages say of the mail drivers they registered, by the driver's name.
+#[derive(Default)]
+struct MailChecks(BTreeMap<String, Vec<Arc<dyn AnyCheck>>>);
+
+impl fmt::Debug for MailChecks {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
 }
 
 /// What packages added of one kind, in the order they did. It is shared with the admin's routes
@@ -755,6 +767,22 @@ impl Admin {
         self.routes.clone()
     }
 
+    /// Says of the mail driver `driver`, which the package registered with the framework
+    /// (`app.mail().extend(driver, ..)`), whether mail given to it reaches people: what
+    /// [`mail::reaches_people`](crate::mail::reaches_people) then answers for an application that
+    /// sends its mail through it.
+    pub fn mail_driver(&mut self, driver: impl Into<String>, check: impl MailCheck) -> &mut Self {
+        // The framework tells no two drivers apart by the size of a letter.
+        let driver = driver.into().to_lowercase();
+        self.mail_checks.0.entry(driver).or_default().push(Arc::new(check));
+        self
+    }
+
+    /// What was registered for the mail driver `driver`.
+    pub(crate) fn mail_check(&self, driver: &str) -> Option<Arc<dyn AnyCheck>> {
+        self.mail_checks.0.get(&driver.to_lowercase())?.first().cloned()
+    }
+
     /// Registers a capability: a Spatie permission named `name`, which the Roles screen shows
     /// as `label`. `admin:install` creates it and gives it to the Administrator role, and to
     /// the roles named with [`Capability::roles`].
@@ -1075,6 +1103,22 @@ impl Admin {
             } else if let Some(earlier) = named.insert((what, name), title) {
                 problems.push(format!(
                     "two of the admin's {what}s are named `{name}`: `{earlier}` and `{title}`"
+                ));
+            }
+        }
+        for resource in &self.resources {
+            if resource.uploads().is_some() && resource.asks() == Asks::EachTime {
+                problems.push(format!(
+                    "the admin resource `{}` takes uploads and asks for the password with each change, and a file has \
+                     no way to bring one: ask for it as typed lately",
+                    resource.slug()
+                ));
+            }
+        }
+        for (driver, checks) in &self.mail_checks.0 {
+            if checks.len() > 1 {
+                problems.push(format!(
+                    "two packages say whether the mail driver `{driver}` reaches people, and one of them has to"
                 ));
             }
         }

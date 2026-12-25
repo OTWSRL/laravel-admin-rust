@@ -19,6 +19,7 @@ use crate::access::{Access, password_mark};
 
 use crate::http::{TOO_MANY, inside_admin, password_try, settings};
 use crate::resource::AnyResource;
+use crate::section::Asks;
 use crate::user::AdminUser;
 
 /// The session key of what is kept of a typed password: [`Typed`].
@@ -98,31 +99,38 @@ pub(crate) fn carried_to<U: AdminUser>(request: &Request, written: &U) -> larave
 ///
 /// Someone the screen would refuse whatever they typed is refused here, before they are asked:
 /// on a screen that only a manager uses, a person who holds its capabilities and doesn't manage
-/// gets their `403` now, and types no password for it. It is asked only where a password
-/// would be asked for, of what the request already carries.
+/// gets their `403` now ([`for_managers`]), and types no password for it.
+///
+/// Where the password is typed with each change ([`Asks::EachTime`]) nobody is sent anywhere: the
+/// change itself is refused without it.
 pub(crate) async fn needed(
     resource: &dyn AnyResource,
     request: &Request,
     back: &str,
 ) -> laravel::Result<Option<Redirect>> {
-    if !resource.confirms_password() {
-        return Ok(None);
-    }
-    if !asks(request) {
-        return Ok(None);
-    }
     // Before anything is kept for the way back.
-    if resource.managers_only() {
-        let manages = match Access::of(request) {
-            Some(access) => access.manages().await?,
-            None => false,
-        };
-        if !manages {
-            laravel::abort!(403);
-        }
+    for_managers(resource, request).await?;
+    if resource.asks() != Asks::Lately {
+        return Ok(None);
     }
 
     required(request, back)
+}
+
+/// Refuses with a `403` whoever doesn't manage users, where `resource` is for managers and nobody
+/// else ([`Resource::managers_only`](crate::Resource::managers_only)). It is answered from what the
+/// request already carries, so it says what was true when the request arrived.
+pub(crate) async fn for_managers(resource: &dyn AnyResource, request: &Request) -> laravel::Result<()> {
+    let manages = match Access::of(request) {
+        _ if !resource.managers_only() => true,
+        Some(access) => access.manages().await?,
+        None => false,
+    };
+    if !manages {
+        laravel::abort!(403);
+    }
+
+    Ok(())
 }
 
 /// Whether this request would be sent to type a password: the confirmation is on, and the

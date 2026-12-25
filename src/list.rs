@@ -6,18 +6,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use laravel::auth::Auth;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 use serde::Serialize;
 
 use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
-use crate::form::{beside_list, stands_beside};
+use crate::card;
+use crate::form::{beside_list, edit_address, refuse, stands_beside, unproved};
 use crate::http::{NOTICE, leave, plain_path, settings};
 use crate::registry::Admin;
 use crate::resource::{
     Action, AnyResource, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View, is_key,
 };
+use crate::section::Asks;
+use crate::user::AdminUser;
 
 /// The longest search the admin passes on, in characters.
 const MAX_SEARCH: usize = 200;
@@ -182,6 +186,12 @@ struct About<'a> {
     bulk_actions: Vec<BulkAction>,
     creatable: bool,
     editable: bool,
+    /// Whether a row that isn't editable leads to a page that shows it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    viewable: bool,
+    /// Whether each bulk action takes the person's password.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    password: bool,
     views: Vec<View>,
     filters: Vec<Filter>,
     /// Whether the list can be shown as a grid of tiles.
@@ -253,13 +263,14 @@ pub async fn index(
         .map(|row| row.showing(&columns))
         .collect();
     // The page offers only what this person may do. Each of those routes checks for itself.
+    let manages = !resource.managers_only() || access.manages().await?;
     let mut bulk_actions = Vec::new();
     for action in resource.bulk_actions() {
-        if access.can(resource.capability(Action::Bulk(&action.key))).await? {
+        if manages && access.can(resource.capability(Action::Bulk(&action.key))).await? {
             bulk_actions.push(action);
         }
     }
-    let may_add = access.can(resource.capability(Action::Create)).await?;
+    let may_add = manages && access.can(resource.capability(Action::Create)).await?;
     let uploads = resource.uploads().is_some() && may_add;
     // The form for a new record stands on this page, or a button leads to its own.
     let adding = if stands_beside(&*resource, &access).await? {
@@ -268,7 +279,8 @@ pub async fn index(
         None
     };
     let creatable = (resource.creatable() && may_add && adding.is_none()) || uploads;
-    let editable = resource.editable() && access.can(resource.capability(Action::Edit)).await?;
+    let editable = manages && resource.editable() && access.can(resource.capability(Action::Edit)).await?;
+    let viewable = !editable && resource.viewable();
     let grid = resource.grid();
     let about = About {
         slug: &slug,
@@ -279,6 +291,8 @@ pub async fn index(
         bulk_actions,
         creatable,
         editable,
+        viewable,
+        password: resource.asks() == Asks::EachTime,
         views,
         filters,
         grid,
@@ -304,6 +318,9 @@ pub async fn index(
     let mut props = props! { resource => about, rows => rows, shown => shown, blocks => blocks };
     if let Some(adding) = adding {
         props.insert("adding", adding);
+    }
+    if let Some(card) = card::under(&*resource, &request, None).await {
+        props.insert("card", card);
     }
     let page = inertia::render("List", props).into_response();
 
@@ -532,6 +549,11 @@ pub struct Bulk {
     /// Absent when no action was chosen: the framework reads an empty field as none.
     action: Option<String>,
     ids: Option<Vec<String>>,
+    /// The person's own password, as a JSON string, for a resource that takes it each time.
+    password: Option<String>,
+    /// Whether the button stands on the form of the one row it names, where what is wrong is then
+    /// said.
+    on_form: Option<bool>,
 }
 
 /// What a bulk request that can't be read, or names rows that can't be, is told.
@@ -568,7 +590,8 @@ pub(crate) async fn as_it_was(
 
 /// `POST {admin}/{resource}/bulk`: runs a bulk action on the ticked rows, then shows the list
 /// the person was on with what happened.
-pub async fn bulk(
+pub async fn bulk<U: AdminUser>(
+    auth: Auth<U>,
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
     request: Request,
@@ -605,6 +628,14 @@ pub async fn bulk(
         (None, Some(ids)) => {
             if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug)).await? {
                 return Ok(confirm);
+            }
+            let (typed, on_form) = sent.map(|sent| (sent.password, sent.on_form)).unwrap_or_default();
+            if let Some(invalid) = unproved(&auth, &*resource, &request, typed).await? {
+                let form = match &*ids {
+                    [id] if on_form == Some(true) && resource.editable() => edit_address(&slug, id),
+                    _ => back,
+                };
+                return Ok(refuse(form, &invalid));
             }
             resource.bulk(&request, &action, &ids).await?
         }

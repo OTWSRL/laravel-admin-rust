@@ -9,7 +9,8 @@
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
 
 import { token } from './token';
-import type { FormField } from './types';
+import type { FormField, When } from './types';
+import { holds } from './when';
 
 interface Mounted<Options> {
     update?(options: Options): void;
@@ -31,6 +32,8 @@ const STYLE = `
 .panel-row span{overflow-wrap:anywhere}
 .panel-section .panel-ask{margin:16px 0;padding:12px 16px;border:1px solid #c3c4c7;background:#fff}
 .panel-section .panel-ask p{margin:0 0 10px}
+.panel-lines{max-height:480px;margin:12px 0;padding:12px 16px;border:1px solid #dcdcde;background:#fff;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
+.panel-frame{display:block;box-sizing:border-box;width:100%;height:480px;margin:12px 0;border:1px solid #dcdcde;background:#fff}
 .panel-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:16px 0}
 .panel-squares{display:block;width:220px;max-width:100%;height:auto;margin:12px 0;border:1px solid #dcdcde;background:#fff}
 .panel-codes{display:grid;grid-template-columns:repeat(2,max-content);gap:6px 28px;margin:12px 0;padding:14px 18px;border:1px solid #dcdcde;background:#fff;list-style:none;font:14px/1.6 Consolas,Monaco,monospace;width:max-content;max-width:100%;box-sizing:border-box}
@@ -389,7 +392,10 @@ type Part =
     | { part: 'code'; key: string; label: string }
     | { part: 'buttons'; buttons: Button[] }
     | { part: 'squares'; label: string; across: number; dark: string }
-    | { part: 'codes'; codes: string[] };
+    | { part: 'codes'; codes: string[] }
+    | { part: 'heading'; text: string }
+    | { part: 'lines'; label: string; text: string }
+    | { part: 'frame'; label: string; html: string };
 
 interface Card {
     parts: Part[];
@@ -397,8 +403,13 @@ interface Card {
 
 interface Sections {
     /** Where a section's buttons are asked for: `{at}/{section}/{action}`. */
-    at: string;
-    sections: { id: string; title: string; card: Card | null }[];
+    at?: string;
+    /** Where every button is asked for, with its action among what is sent: the card of a resource (card.rs). */
+    to?: string;
+    /** A section without a title has a label, which is read out in its place. */
+    sections: { id: string; title?: string; label?: string; card: Card | null }[];
+    /** A way back, on a page that shows nothing else. */
+    back?: { href: string; label: string };
 }
 
 /** What a pressed button is answered with: see `Told` in section.rs. */
@@ -407,6 +418,8 @@ interface Told {
     card?: Card | null;
     errors?: Record<string, string>;
     password?: string;
+    /** The page to go to in place of this one, loaded afresh. */
+    leave?: string;
 }
 
 const SIGNED_OUT = 'You are signed out. Reload the page and sign in again.';
@@ -415,7 +428,7 @@ const UNKNOWN = "It can't be told whether that was done. Reload the page to see 
 /** How long a button waits for its answer, in milliseconds. */
 const UNHEARD = 30_000;
 
-async function press(url: string, sent: Record<'values' | 'secrets', Record<string, string>>, password?: string): Promise<Told> {
+async function press(url: string, sent: { action?: string } & Record<'values' | 'secrets', Record<string, string>>, password?: string): Promise<Told> {
     try {
         const response = await fetch(url, {
             method: 'POST',
@@ -479,10 +492,52 @@ function codes(list: string[]): Node[] {
     return [shown, element('p', { class: 'panel-buttons' }, copy, said)];
 }
 
-function section(at: string, { id, title, card: first }: Sections['sections'][number]): HTMLElement {
+/**
+ * `html` with no address left on anything. A link says where it leads when it is pointed at, and leads nowhere. With
+ * its address on it a browser may look the name up when the page is drawn, or connect when the link is pressed, and
+ * either tells whoever wrote it that it was opened; so does a hint to connect beforehand, which no policy covers. What
+ * is written down again can be read another way than it was, so it is read until nothing is left to take out; what
+ * never gets there isn't shown.
+ */
+function unlinked(html: string): string {
+    for (let round = 0; round < 5; round++) {
+        const read = new DOMParser().parseFromString(html, 'text/html');
+        const links = read.querySelectorAll('[href],[*|href]:not([href])');
+        if (!links.length) return html;
+        for (const link of links) {
+            for (const { name, localName, value } of [...link.attributes]) {
+                if (localName !== 'href' && name !== 'xlink:href') continue;
+                link.removeAttribute(name);
+                if (link.localName === 'a') link.setAttribute('title', value);
+            }
+        }
+        html = read.documentElement.outerHTML;
+    }
+
+    return '';
+}
+
+/**
+ * HTML from elsewhere, in a frame that runs nothing, sends nothing and fetches nothing. The sandbox keeps it from
+ * scripts, forms, new windows, from sending itself on and from the page round it. The policy is in front of all it
+ * says, so nothing in it comes before that: it may use its own styles and the pictures it carries.
+ */
+function frame({ label, html }: { label: string; html: string }): HTMLElement {
+    const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+
+    return element('iframe', {
+        class: 'panel-frame',
+        title: label,
+        sandbox: '',
+        referrerpolicy: 'no-referrer',
+        srcdoc: `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>a{color:#2271b1;text-decoration:underline}</style>${unlinked(html)}`,
+    });
+}
+
+function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]): HTMLElement {
     const body = element('div');
-    const heading = element('h2', { tabindex: '-1' }, title);
-    const root = element('section', { class: 'panel-section', 'aria-label': title }, heading, body);
+    const heading = title ? element('h2', { tabindex: '-1' }, title) : element('div', { tabindex: '-1' });
+    const root = element('section', { class: 'panel-section', 'aria-label': title ?? label ?? '' }, heading, body);
     let busy = false;
 
     const draw = (card: Card | null, said?: Notice) => {
@@ -499,11 +554,13 @@ function section(at: string, { id, title, card: first }: Sections['sections'][nu
             for (const button of root.querySelectorAll('button')) button.classList.add('disabled');
             const typed = (secret: boolean) =>
                 Object.fromEntries([...fields].filter(([, field]) => field.secret === secret && (!secret || field.value())).map(([key, field]) => [key, field.value()]));
-            const told = await press(`${at}/${id}/${action}`, { values: { ...typed(false), ...more }, secrets: typed(true) }, password);
+            const sent = { ...(to && { action }), values: { ...typed(false), ...more }, secrets: typed(true) };
+            const told = await press(to ?? `${at}/${id}/${action}`, sent, password);
             busy = false;
             for (const button of root.querySelectorAll('button')) button.classList.remove('disabled');
             // The page was left, or drawn again, while the answer was on its way.
             if (!form.isConnected) return;
+            if (told.leave !== undefined) return location.assign(told.leave);
             top.replaceChildren();
             if (told.password !== undefined) return ask({ action, label: '', ...(more && { with: more }) }, told.password, password !== undefined);
             asks.replaceChildren();
@@ -574,6 +631,9 @@ function section(at: string, { id, title, card: first }: Sections['sections'][nu
                 else if (part.part === 'notice') form.append(notice(part.notice));
                 else if (part.part === 'squares') form.append(squares(part));
                 else if (part.part === 'codes') form.append(...codes(part.codes));
+                else if (part.part === 'heading') form.append(element('h2', {}, part.text));
+                else if (part.part === 'lines') form.append(element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': part.label }, part.text));
+                else if (part.part === 'frame') form.append(frame(part));
                 else {
                     // Enter in a field presses the first of the card's own buttons.
                     const buttons = part.buttons.map((button) => pressable(button, first === undefined && (first = button) ? 'submit' : 'button'));
@@ -596,15 +656,13 @@ function section(at: string, { id, title, card: first }: Sections['sections'][nu
 /** What packages show of a person, each under its heading. */
 export function sections(host: HTMLElement, options: Sections): Mounted<Sections> {
     style();
-    host.replaceChildren(...options.sections.map((one) => section(options.at, one)));
+    const back = options.back ? [element('p', {}, element('a', { href: options.back.href }, `← ${options.back.label}`))] : [];
+    host.replaceChildren(...back, ...options.sections.map((one) => section(options, one)));
 
     return { destroy: () => host.replaceChildren() };
 }
 
 // ── A settings screen ──────────────────────────────────────────────────────────────────────────────────────────────
-
-/** For which choices a field shows: see `When` in settings.rs. */
-type When = { is: [string, string] } | { all: When[] } | { any: When[] };
 
 interface Settings {
     errors: Record<string, string>;
@@ -614,14 +672,6 @@ interface Settings {
     values: Record<string, string>;
     /** A fingerprint of what the form shows, which a save sends back. */
     seen: string;
-}
-
-function holds(when: When | undefined, showing: Map<string, string>): boolean {
-    if (!when) return true;
-    if ('is' in when) return showing.get(when.is[0]) === when.is[1];
-    if ('all' in when) return when.all.every((one) => holds(one, showing));
-
-    return when.any.some((one) => holds(one, showing));
 }
 
 /** A package's settings: groups of fields under headings, each shown for the choices it is for. */

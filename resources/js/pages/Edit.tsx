@@ -1,8 +1,9 @@
 import { Head, router, useForm, usePage } from '@inertiajs/react';
-import { Block, FormField as Row, FormTable, Notice, SubmitButton } from '../kit';
+import { Block, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdminNotice } from '../layout';
 import type { FormField, Library, ListResource, NewRecord, SharedProps } from '../types';
+import { holds } from '../when';
 
 interface Props extends NewRecord {
     resource: { slug: string; label: string; noun: [string, string] };
@@ -24,6 +25,10 @@ interface Props extends NewRecord {
     sections?: { src: string };
     /** What this person may do to the record itself, beside saving it: delete it, say. */
     actions?: ListResource['bulk_actions'];
+    /** Whether each change here takes the person's own password. */
+    password?: boolean;
+    /** What the resource shows under the form of this record, drawn by the file `src`. */
+    card?: { src: string };
 }
 
 interface ControlProps {
@@ -401,15 +406,18 @@ function own(record: Record<string, string | undefined>, key: string): string | 
  * record as it was would otherwise be sent again, as a change to the record as it is now.
  */
 export default function Edit(props: Props) {
-    const { sections, ...form } = props;
+    const { sections, card, ...form } = props;
 
     return (
         <>
             <EditForm key={props.seen ?? 'new'} {...form} />
-            {sections && (
-                <div className="wrap">
-                    <Block key={JSON.stringify(sections)} src={sections.src} draw="sections" options={sections} />
-                </div>
+            {[card, sections].map(
+                (shown, index) =>
+                    shown && (
+                        <div className="wrap" key={index}>
+                            <Block key={JSON.stringify(shown)} src={shown.src} draw="sections" options={shown} />
+                        </div>
+                    ),
             )}
         </>
     );
@@ -417,13 +425,22 @@ export default function Edit(props: Props) {
 
 /** WordPress's form table, one row for each field, or the narrow form of its Categories screen, beside a list. */
 export function EditForm(props: Props) {
-    const { resource, fields, values, id, seen, action, editor, unfiltered, library, boxes, beside: list, actions } = props;
-    const { name, root } = usePage<SharedProps>().props.admin;
+    const { resource, values, id, seen, action, editor, unfiltered, library, boxes, beside: list, actions, password: asks } = props;
+    const { admin, errors: said } = usePage<SharedProps>().props;
+    const { name, root } = admin;
     const form = useForm({ values });
+    const [password, setPassword] = useState('');
     const errors = form.errors as Record<string, string | undefined>;
     const base = `${root}/${resource.slug}`;
     const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
     const title = id === null ? `Add ${singular}` : `Edit ${singular}`;
+    // The fields that show for the choices made. The server asks the same of what it is sent.
+    const showing = new Map<string, string>();
+    const fields = props.fields.filter((field) => {
+        const shows = holds(field.when, showing);
+        if (shows) showing.set(field.key, own(form.data.values, field.key) ?? '');
+        return shows;
+    });
     // A value the button that was pressed chose for a field, over what its box holds: Publish, on a
     // screen whose status is still Draft.
     const chosen = useRef<Record<string, string>>({});
@@ -434,7 +451,8 @@ export function EditForm(props: Props) {
         chosen.current = {};
         // Passwords leave the form once it is sent, whether or not it was accepted.
         const forget = () => {
-            for (const field of fields) {
+            setPassword('');
+            for (const field of props.fields) {
                 if (field.type === 'password') form.setData((data) => ({ values: { ...data.values, [field.key]: '' } }));
             }
         };
@@ -443,6 +461,7 @@ export function EditForm(props: Props) {
         form.transform((data) => ({
             // What this form showed, so that the server can tell a form drawn before someone else's change.
             ...(seen === undefined ? {} : { seen }),
+            ...(asks && { password: asTyped(password) }),
             values: Object.fromEntries(
                 fields.map((field) => {
                     const value = own(pressed, field.key) ?? own(data.values, field.key) ?? '';
@@ -509,13 +528,20 @@ export function EditForm(props: Props) {
                       className="button-link button-link-delete submitdelete"
                       onClick={() => {
                           if (offered.confirm && !window.confirm(offered.confirm)) return;
-                          router.post(`${base}/bulk`, { action: offered.key, ids: [id] });
+                          router.post(
+                              `${base}/bulk`,
+                              { action: offered.key, ids: [id], ...(asks && { password: asTyped(password), on_form: true }) },
+                              { onFinish: () => setPassword('') },
+                          );
                       }}
                   >
                       {offered.label}
                   </button>
               ));
 
+    const proof = asks && (
+        <PasswordBox id="own-password" value={password} problem={own(said, PASSWORD)} onChange={setPassword} />
+    );
     const wrong = own(errors, FORM) && (
         <Notice type="error" role="alert">
             {own(errors, FORM)}
@@ -562,6 +588,7 @@ export function EditForm(props: Props) {
                         heading={heading}
                         part={part}
                         save={save}
+                        proof={proof}
                         beside={beside}
                         saving={form.processing}
                         stored={id === null ? null : values}
@@ -587,6 +614,7 @@ export function EditForm(props: Props) {
                                     </Row>
                                 );
                             })}
+                            {proof && <PasswordRow id="own-password">{proof}</PasswordRow>}
                         </FormTable>
                         <SubmitButton disabled={form.processing}>{save}</SubmitButton>
                         {beside}
@@ -633,6 +661,7 @@ function PostScreen({
     heading,
     part,
     save,
+    proof,
     beside,
     saving,
     stored,
@@ -642,6 +671,8 @@ function PostScreen({
     heading: FormField;
     part(field: FormField): Part;
     save: string;
+    /** The box for the person's own password, where each change takes it. */
+    proof: ReactNode;
     /** What may be done to the record itself, shown beside the button that saves. */
     beside: ReactNode;
     saving: boolean;
@@ -760,6 +791,11 @@ function PostScreen({
                                                 </div>
                                             );
                                         })}
+                                        {index === 0 && proof && (
+                                            <div className="misc-pub-section">
+                                                <label htmlFor="own-password">Your password:</label> {proof}
+                                            </div>
+                                        )}
                                     </div>
                                     {index === 0 && (
                                         <div id="major-publishing-actions">

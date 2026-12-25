@@ -16,12 +16,16 @@ use spatie_permission::{
 };
 
 use crate::capability::{ACCESS_ADMIN, ADMINISTRATOR, UNFILTERED_HTML};
+use crate::caught::caught;
 use crate::code::{Stand, Waiting, stand};
 use crate::roles::{self, Known};
-use crate::sign_in::{Person, Steps};
+use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
+
+/// How long a package's change has behind the admin's lock, in seconds.
+const CHANGE_TAKES: i64 = 5;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -61,6 +65,9 @@ struct Inner {
     beside: Mutex<Vec<String>>,
     /// The user this request's form is about, when a package has a section to show about them.
     about: Mutex<Option<Person>>,
+    /// Reads the account again behind the lock, by the application's type of user, which nothing
+    /// else here names: [`manager_now`].
+    manager: fn(Access) -> Pending<'static, Access>,
 }
 
 enum Grants {
@@ -234,6 +241,7 @@ impl Access {
             session: None,
             beside: Mutex::default(),
             about: Mutex::default(),
+            manager: manager_again::<U>,
         })))
     }
 
@@ -455,6 +463,70 @@ impl Access {
         };
 
         self.holds_all(&administrator.capabilities).await
+    }
+
+    /// Makes a change of a package's that only someone who manages users may make, as one
+    /// transaction that goes to its end once it has begun, whether or not the browser is still there.
+    ///
+    /// ```ignore
+    /// async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    ///     let Some(access) = Access::of(request) else { laravel::abort!(403) };
+    ///     // Anything slow goes here, before the lock.
+    ///     let (id, host) = (id.to_owned(), values["host"].clone());
+    ///     let what = format!("printer {id}");
+    ///
+    ///     access.manage("manage_printers", what, async move { store(&id, &host).await }).await.map(Some)
+    /// }
+    /// ```
+    ///
+    /// `change` runs once the admin holds the lock on every change to users and roles, and has
+    /// looked again behind it: the person is still there, with the password this request was let in
+    /// with, manages users and holds `capability`. Anyone else gets a `403` and nothing is written.
+    /// So two such changes come one after the other, and what one reads is true until it has written.
+    ///
+    /// The log gets a line for a change that was kept, with who made it and `what`: a few plain words
+    /// that name the thing that was changed, and never a value that is a secret.
+    ///
+    /// Everyone else's change to users, roles and settings waits while it runs. So it has five
+    /// seconds and is undone after them, and what is slow, or isn't a statement on the database,
+    /// goes before it or after it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as said above, with a `503` when too many such changes are on their way, a `504` when
+    /// `change` takes too long, and with what `change` failed with. Nothing is kept then. An
+    /// [`Invalid`](crate::Invalid) is an error too: `Err(Invalid::field(..).into())` inside `change`
+    /// undoes what it had written, and handed on by a resource it is the form's problem with that
+    /// field.
+    pub async fn manage<T: Send + 'static>(
+        &self,
+        capability: &str,
+        what: impl Into<String>,
+        change: impl Future<Output = laravel::Result<T>> + Send + 'static,
+    ) -> laravel::Result<T> {
+        let access = self.clone();
+        let (capability, what) = (capability.to_owned(), what.into());
+
+        to_the_end(Room::Managers(self.clone()), async move {
+            let changed = db::transaction(async |_| {
+                lock_management().await?;
+                let now = (access.0.manager)(access.clone()).await?;
+                if !now.can(&capability).await? {
+                    laravel::abort!(403);
+                }
+
+                laravel::task::timeout(CHANGE_TAKES.seconds(), caught(change)).await?
+            })
+            .await?;
+            tracing::info!(
+                actor = access.user_id(),
+                what,
+                "Admin: a manager made a change to a package's records"
+            );
+
+            Ok(changed)
+        })
+        .await
     }
 
     /// Whether the user holds every one of `capabilities`, and there is at least one to hold: a
@@ -758,6 +830,11 @@ pub(crate) async fn lock_management() -> laravel::Result<()> {
         .await?;
 
     Ok(())
+}
+
+/// [`manager_now`], for an access that doesn't name the type of its user.
+fn manager_again<U: AdminUser>(access: Access) -> Pending<'static, Access> {
+    Box::pin(async move { Ok(manager_now::<U>(&access).await?.1) })
 }
 
 /// The signed-in user as they are now, read again: themselves and what they may do. A request

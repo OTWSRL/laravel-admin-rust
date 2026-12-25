@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use http_body_util::Limited;
+use laravel::auth::Auth;
 use laravel::http::middleware::LimitUploads;
 use laravel::http::{HeaderMap, Middleware, Next, UploadedFile, header};
 use laravel::inertia::{self, props};
@@ -23,6 +24,7 @@ use subtle::ConstantTimeEq;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::access::{Access, authorize};
+use crate::card;
 use crate::confirm;
 use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, local, settings};
@@ -33,7 +35,8 @@ use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
     Uploads, Values, fingerprint, is_key, say_unchecked, shown,
 };
-use crate::section;
+use crate::section::{self, Asks};
+use crate::settings::When;
 use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
@@ -42,6 +45,29 @@ pub struct Save {
     pub(crate) values: Option<BTreeMap<String, Option<String>>>,
     /// The fingerprint of the record the form showed, on an edit form.
     pub(crate) seen: Option<String>,
+    /// The person's own password, as a JSON string, for a resource that takes it each time.
+    pub(crate) password: Option<String>,
+}
+
+/// The key of the form's problem with the person's own password. No field has it: a field's key
+/// starts with a letter.
+const PASSWORD: &str = "_password";
+
+/// The form's problem with the person's own password, for a resource that takes it with each
+/// change ([`Asks::EachTime`]). `typed` is what came with this one.
+pub(crate) async fn unproved<U: AdminUser>(
+    auth: &Auth<U>,
+    resource: &dyn AnyResource,
+    request: &Request,
+    typed: Option<String>,
+) -> laravel::Result<Option<Invalid>> {
+    if resource.asks() != Asks::EachTime {
+        return Ok(None);
+    }
+
+    Ok(section::password(auth, request, Asks::EachTime, typed)
+        .await?
+        .map(|why| Invalid::field(PASSWORD, why)))
 }
 
 fn has_control(value: &str, allowed: &[char]) -> bool {
@@ -464,12 +490,21 @@ fn clean_noting(
     let mut kept = Vec::new();
     let mut written = Vec::new();
     let mut invalid = Invalid::default();
+    // What each field that shows holds, for the ones whose showing depends on it.
+    let mut showing = Values::new();
     for field in fields {
         let typed = sent.remove(&field.key).flatten().unwrap_or_default();
+        // A field that isn't on the form for the choices made is no part of it: dropped like a
+        // disabled one, whatever was sent under its name.
+        if field.when.as_ref().is_some_and(|when| !when.holds(&showing)) {
+            continue;
+        }
         // A disabled field is shown, never read: whatever the browser sent for it is dropped,
         // and the resource is handed nothing under its key. Handed an empty value, a resource
         // that writes back what it is given would empty what it stored.
         if field.disabled {
+            let held = stored.map_or(Some(&field.initial), |stored| stored.get(&field.key));
+            showing.insert(field.key.clone(), held.cloned().unwrap_or_default());
             continue;
         }
         // Sent back as the record holds it, a formatted text is passed on untouched, like any
@@ -502,6 +537,7 @@ fn clean_noting(
             && !as_sent(held).is_empty()
             && as_sent(held) == as_sent(&typed)
         {
+            showing.insert(field.key.clone(), held.clone());
             values.insert(field.key.clone(), held.clone());
             continue;
         }
@@ -555,6 +591,9 @@ fn clean_noting(
             && stored.and_then(|stored| stored.get(&field.key)) == Some(&value);
         if !as_stored && let Some(problem) = problem(field, &value, adding, Room::of(field, stored)) {
             invalid = invalid.and(&field.key, problem);
+        }
+        if matches!(field.kind, FieldKind::Select(_) | FieldKind::Checkbox) {
+            showing.insert(field.key.clone(), value.clone());
         }
         values.insert(field.key.clone(), value);
     }
@@ -670,7 +709,7 @@ impl<'a> About<'a> {
 }
 
 /// `user` as a heading's word: `User`.
-fn capitalised(noun: &str) -> String {
+pub(crate) fn capitalised(noun: &str) -> String {
     let mut letters = noun.chars();
     letters
         .next()
@@ -683,15 +722,15 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'
 
 /// The address of a record's edit screen. The id is encoded as a path segment: encoded as a
 /// form value, a space would come back as `+`, which is another id.
-fn edit_address(slug: &str, id: &str) -> String {
-    let id = utf8_percent_encode(id, SEGMENT);
-
-    settings().url(&format!("{slug}/{id}/edit"))
+pub(crate) fn edit_address(slug: &str, id: &str) -> String {
+    settings().url(&format!("{}/edit", record_path(slug, id)))
 }
 
-/// A resource's fields, once their keys are known to be plain. A key is a name in the form's
-/// data and in the page's own objects, where `__proto__` or `constructor` would name something
-/// else.
+/// The path of the record `id` inside the admin.
+pub(crate) fn record_path(slug: &str, id: &str) -> String {
+    format!("{slug}/{}", utf8_percent_encode(id, SEGMENT))
+}
+
 /// Where the page loads the editor from, when the form has a field that needs it. The editor is
 /// a file of its own, so that a screen without one never fetches it. Only the path and the hash
 /// of its content are given: the host is whatever the request claimed.
@@ -815,7 +854,7 @@ async fn offer_adding(request: &Request, fields: &mut [Field]) -> laravel::Resul
             && !field.disabled
             && to.creatable()
             && to.uploads().is_none()
-            && !to.confirms_password();
+            && to.asks() == Asks::Never;
         if takes
             && let Some(access) = Access::of(request)
             && access.can(to.capability(Action::Create)).await?
@@ -862,6 +901,9 @@ async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool
     }
 }
 
+/// A resource's fields, once their keys are known to be plain. A key is a name in the form's
+/// data and in the page's own objects, where `__proto__` or `constructor` would name something
+/// else.
 async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
     let fields = resource.fields(request, id).await?;
     if let Some(field) = fields.iter().find(|field| !is_key(&field.key)) {
@@ -880,8 +922,37 @@ async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&st
             resource.slug(),
         )));
     }
+    if let Some((field, asked)) = unanswered(&fields) {
+        return Err(laravel::Error::msg(format!(
+            "the field `{}` of the admin resource `{}` shows by the value of `{asked}`, but that is no drop-down or \
+             tick box that stands before it",
+            field.key,
+            resource.slug(),
+        )));
+    }
 
     Ok(fields)
+}
+
+/// A field whose condition asks about something that is no drop-down or tick box before it, and
+/// what it asks about.
+fn unanswered(fields: &[Field]) -> Option<(&Field, &str)> {
+    let mut choices: BTreeSet<&str> = BTreeSet::new();
+    for field in fields {
+        let asked = field
+            .when
+            .iter()
+            .flat_map(When::keys)
+            .find(|asked| !choices.contains(asked));
+        if let Some(asked) = asked {
+            return Some((field, asked));
+        }
+        if matches!(field.kind, FieldKind::Select(_) | FieldKind::Checkbox) {
+            choices.insert(&field.key);
+        }
+    }
+
+    None
 }
 
 /// Sends the person back to the form with what was wrong, and nothing of what they typed.
@@ -963,7 +1034,8 @@ pub(crate) async fn stands_beside(resource: &dyn AnyResource, access: &Access) -
     Ok(resource.adds_beside_list()
         && resource.creatable()
         && resource.uploads().is_none()
-        && !resource.confirms_password()
+        && resource.asks() == Asks::Never
+        && (!resource.managers_only() || access.manages().await?)
         && access.can(resource.capability(Action::Create)).await?
         && access.can(resource.capability(Action::List)).await?)
 }
@@ -1056,6 +1128,9 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
         values => values,
         id => None::<String>,
     };
+    if resource.asks() == Asks::EachTime {
+        props.insert("password", true);
+    }
     if let Some(boxes) = boxes {
         props.insert("boxes", boxes);
     }
@@ -1069,7 +1144,8 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
 ///
 /// A field that `starts` names and the request doesn't has that value: for a request that sends a
 /// few of the form's fields and not the whole form.
-async fn add_record(
+async fn add_record<U: AdminUser>(
+    auth: &Auth<U>,
     resource: &dyn AnyResource,
     request: &Request,
     starts: impl FnOnce(&[Field]) -> Values,
@@ -1093,6 +1169,10 @@ async fn add_record(
     if let Some(invalid) = unchecked(resource, &written) {
         return Ok(Err(invalid));
     }
+    // Last, so that a slip in a field costs nobody their password a second time.
+    if let Some(invalid) = unproved(auth, resource, request, sent.password).await? {
+        return Ok(Err(invalid));
+    }
 
     Ok(contained(resource.create(request, &values).await)?.and_then(|id| id))
 }
@@ -1113,7 +1193,11 @@ struct Problems {
 
 /// Adds a record for a page's script, which stays where it is: [`Field::adds`]. The next page is
 /// told nothing of it, neither what was wrong nor that it went well.
-async fn add_for_a_script(resource: &dyn AnyResource, request: &Request) -> laravel::Result<Response> {
+async fn add_for_a_script<U: AdminUser>(
+    auth: &Auth<U>,
+    resource: &dyn AnyResource,
+    request: &Request,
+) -> laravel::Result<Response> {
     if confirm::needed(resource, request, &settings().url(resource.slug()))
         .await?
         .is_some()
@@ -1121,7 +1205,7 @@ async fn add_for_a_script(resource: &dyn AnyResource, request: &Request) -> lara
         return Ok(refused(403, UNCONFIRMED));
     }
 
-    Ok(match add_record(resource, request, first_values).await? {
+    Ok(match add_record(auth, resource, request, first_values).await? {
         Ok(id) => laravel::http::Json(NewId { id }).into_response().with_status(201),
         Err(Invalid(problems)) => laravel::http::Json(Problems {
             message: problems.values().next().cloned().unwrap_or_default(),
@@ -1135,7 +1219,8 @@ async fn add_for_a_script(resource: &dyn AnyResource, request: &Request) -> lara
 /// `POST {admin}/{resource}`: adds a record, then shows the list with what happened. `params` is
 /// how the list was shown, for a form that stands beside it. A script that asks for JSON is
 /// answered with the new record's id, or with what is wrong.
-pub async fn create(
+pub async fn create<U: AdminUser>(
+    auth: Auth<U>,
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
     request: Request,
@@ -1146,7 +1231,7 @@ pub async fn create(
         laravel::abort!(404);
     }
     if request.wants_json() {
-        return add_for_a_script(&*resource, &request).await;
+        return add_for_a_script(&auth, &*resource, &request).await;
     }
     let beside = stands_beside(&*resource, &access).await?;
     let form = if beside {
@@ -1158,7 +1243,7 @@ pub async fn create(
         return Ok(confirm.into_response());
     }
     // A whole form says what each of its fields holds.
-    let id = match add_record(&*resource, &request, |_| Values::new()).await? {
+    let id = match add_record(&auth, &*resource, &request, |_| Values::new()).await? {
         Ok(id) => id,
         Err(invalid) => return Ok(refuse(form, &invalid).into_response()),
     };
@@ -1222,9 +1307,15 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
         actions => row_actions(&*resource, &access, &resource.withholds(&request, &id).await?).await?,
         fields => fields,
         values => values,
-        id => Some(id),
+        id => Some(id.clone()),
         seen => seen,
     };
+    if resource.asks() == Asks::EachTime {
+        props.insert("password", true);
+    }
+    if let Some(card) = card::under(&*resource, &request, Some(&id)).await {
+        props.insert("card", card);
+    }
     if let Some(boxes) = boxes {
         props.insert("boxes", boxes);
     }
@@ -1255,7 +1346,11 @@ pub(crate) fn changed_since(request: &Request, noun: &str, form: String) -> lara
 }
 
 /// `PUT {admin}/{resource}/{id}/edit`: saves a record, then shows its edit screen again.
-pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: Request) -> laravel::Result<Redirect> {
+pub async fn update<U: AdminUser>(
+    auth: Auth<U>,
+    Params((slug, id)): Params<(String, String)>,
+    mut request: Request,
+) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
     authorize(&request, resource.capability(Action::Edit)).await?;
     if !resource.editable() || !bounded(&id) {
@@ -1298,6 +1393,9 @@ pub async fn update(Params((slug, id)): Params<(String, String)>, mut request: R
         return Ok(refuse(form, &invalid));
     }
     if let Some(invalid) = unchecked(&*resource, &written) {
+        return Ok(refuse(form, &invalid));
+    }
+    if let Some(invalid) = unproved(&auth, &*resource, &request, sent.password).await? {
         return Ok(refuse(form, &invalid));
     }
     // Handed on, for a resource that looks again once it holds its own lock.
