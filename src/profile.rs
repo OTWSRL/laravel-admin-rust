@@ -22,7 +22,7 @@ use laravel::hash::Password;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
-use crate::access::{Room, password_mark, to_the_end};
+use crate::access::{Access, Room, password_mark, to_the_end};
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
 use crate::http::{NOTICE, TOO_MANY, settings};
@@ -139,7 +139,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     let Some(me) = auth.user().await? else {
         laravel::abort!(403);
     };
-    let Some(key) = users::key::<U>(&me.auth_id().to_string()) else {
+    let (Some(key), Some(access)) = (users::key::<U>(&me.auth_id().to_string()), Access::of(&request)) else {
         laravel::abort!(403);
     };
     let Ok(sent) = request.parse::<Save>() else {
@@ -204,6 +204,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             if password_mark(&user) != password_mark(&me) {
                 return Ok(Saved::Evicted);
             }
+            access.step_goes_on(&user).await?;
             // A form drawn before the account was changed elsewhere would save it as it was. This is
             // the one place that is asked: here the account has just been read, and is held.
             if seen

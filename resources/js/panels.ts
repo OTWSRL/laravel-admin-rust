@@ -232,6 +232,8 @@ interface CodePage {
     days: number;
     back: string | null;
     said: Notice | null;
+    /** The step's own words: under the form, or in its place when there is no way to pass now. */
+    note: string | null;
 }
 
 /** The step after the password, in the frame of the sign-in page: the code, and the person's other ways to pass. */
@@ -243,25 +245,26 @@ export function code(host: HTMLElement, first: CodePage): Mounted<CodePage> {
     let trusted = false;
     let busy = false;
 
-    const draw = () => {
-        const { name, logo, root, title, errors, action, ways, days, back } = options;
-        const way = ways.find(({ id }) => id === (chosen ?? options.way)) ?? ways[0]!;
-        const sent = !way.sends || way.id === options.way;
-        const send = (url: string, data: object) => {
-            if (busy) return;
-            busy = true;
-            for (const button of host.querySelectorAll('button')) button.classList.add('disabled');
-            options.send('post', url, data, () => {
-                busy = false;
-                for (const button of host.querySelectorAll('button')) button.classList.remove('disabled');
-            });
-        };
-        const link = (label: string, press: () => void) => {
-            const button = element('button', { type: 'button', class: 'button-link' }, label);
-            button.addEventListener('click', press);
+    const send = (url: string, data: object) => {
+        if (busy) return;
+        busy = true;
+        for (const button of host.querySelectorAll('button')) button.classList.add('disabled');
+        options.send('post', url, data, () => {
+            busy = false;
+            for (const button of host.querySelectorAll('button')) button.classList.remove('disabled');
+        });
+    };
+    const link = (label: string, press: () => void) => {
+        const button = element('button', { type: 'button', class: 'button-link' }, label);
+        button.addEventListener('click', press);
 
-            return button;
-        };
+        return button;
+    };
+
+    /** The form for `way` with the person's other ways under it, and what gets the focus. */
+    const asking = (way: Way): { parts: HTMLElement[]; first: HTMLElement } => {
+        const { action, ways, days } = options;
+        const sent = !way.sends || way.id === options.way;
         const ask = (id: string) => {
             chosen = null;
             send(`${action}/send`, { way: id });
@@ -300,67 +303,56 @@ export function code(host: HTMLElement, first: CodePage): Mounted<CodePage> {
             else ask(way.id);
         });
 
+        const parts: HTMLElement[] = [form];
+        if (sent && way.sends) parts.push(element('p', { class: 'login-links' }, link('Send a new code', () => ask(way.id))));
+        const others = ways.filter(({ id }) => id !== way.id);
+        if (others.length > 0) {
+            const choices = others.map((other) =>
+                element(
+                    'li',
+                    {},
+                    // One that sends asks the server. The others only change what is shown.
+                    link(other.label, () => {
+                        if (other.sends) return ask(other.id);
+                        chosen = other.id;
+                        options = { ...options, errors: {}, said: null };
+                        draw();
+                    }),
+                ),
+            );
+            const list = element('ul', { class: 'login-ways' }, ...choices);
+            parts.push(element('nav', { class: 'login-links', 'aria-label': 'Other ways to verify' }, 'Try another way:', list));
+        }
+
+        return { parts, first: sent ? box : press };
+    };
+
+    const draw = () => {
+        const { name, logo, root, title, errors, ways, back, note } = options;
         const problem = own(errors, 'code') || Object.values(errors)[0];
         const said = problem ? { kind: 'error' as const, message: problem } : options.said;
-        const others = ways.filter(({ id }) => id !== way.id);
         const heading = element('div', { class: 'login-title' }, name);
         if (logo) heading.replaceChildren(element('img', { class: 'login-logo', src: logo, alt: name }));
-        host.replaceChildren(
-            element(
-                'main',
-                { class: 'cms-login' },
-                element(
-                    'div',
-                    { id: 'login' },
-                    heading,
-                    element('h1', { class: 'login-title' }, title),
-                    ...(said ? [notice(said)] : []),
-                    form,
-                    ...(sent && way.sends
-                        ? [element('p', { class: 'login-links' }, link('Send a new code', () => ask(way.id)))]
-                        : []),
-                    ...(others.length > 0
-                        ? [
-                              element(
-                                  'nav',
-                                  { class: 'login-links', 'aria-label': 'Other ways to verify' },
-                                  'Try another way:',
-                                  element(
-                                      'ul',
-                                      { class: 'login-ways' },
-                                      ...others.map((other) =>
-                                          element(
-                                              'li',
-                                              {},
-                                              // One that sends asks the server. The others only change what is shown.
-                                              link(other.label, () => {
-                                                  if (other.sends) return ask(other.id);
-                                                  chosen = other.id;
-                                                  options = { ...options, errors: {}, said: null };
-                                                  draw();
-                                              }),
-                                          ),
-                                      ),
-                                  ),
-                              ),
-                          ]
-                        : []),
-                    element(
-                        'p',
-                        { class: 'login-links' },
-                        back === null ? link('← Log out', () => send(`${root}/logout`, {})) : element('a', { href: back }, '← Back to log in'),
-                    ),
-                ),
-            ),
-        );
-        (sent ? box : press).focus();
+        // With no way to pass now there is no form: the step's own words say what the person can do.
+        const way = ways.find(({ id }) => id === (chosen ?? options.way)) ?? ways[0];
+        const asked = way && asking(way);
+        const words = note && element('p', { class: asked ? 'login-links' : 'login-prompt' }, note);
+        const out =
+            back === null ? link('← Log out', () => send(`${root}/logout`, {})) : element('a', { href: back }, '← Back to log in');
+        const page = element('div', { id: 'login' }, heading, element('h1', { class: 'login-title' }, title));
+        if (said) page.append(notice(said));
+        page.append(...(asked ? asked.parts : []));
+        if (words) page.append(asked ? words : element('form', {}, words));
+        page.append(element('p', { class: 'login-links' }, out));
+        host.replaceChildren(element('main', { class: 'cms-login' }, page));
+        (asked ? asked.first : out).focus();
     };
     draw();
 
     return {
         update(now) {
             // The answer to a form is a page with something to say, or with another way: nothing else draws it again.
-            const same = (page: CodePage) => JSON.stringify([page.errors, page.said, page.ways, page.way, page.days]);
+            const same = (page: CodePage) => JSON.stringify([page.errors, page.said, page.ways, page.way, page.days, page.note]);
             const changed = same(now) !== same(options) || Object.keys(now.errors).length > 0;
             options = now;
             if (!changed) return;

@@ -48,6 +48,7 @@ use spatie_permission::Role;
 
 pub use access::{Access, authorize};
 pub use capability::Capability;
+pub use code::has_passed_sign_in_step;
 pub use config::AdminConfig;
 pub use form::takes_files;
 pub use html::{ends_inside_a_tag, filter_html};
@@ -63,8 +64,8 @@ pub use resource::{
 pub use roles::role_choices;
 pub use section::{About, Act, Answer, Asks, Button, Card, Section};
 pub use settings::{Group, SettingsScreen, When};
-pub use sign_in::{Person, Sending, SignInStep, Visit, Way, Ways};
-pub use user::{AdminUser, IntegerKey, NewUser, UserChanges, UserColumn};
+pub use sign_in::{Checked, Person, Sending, SignInStep, Visit, Way, Ways};
+pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
 #[doc(hidden)]

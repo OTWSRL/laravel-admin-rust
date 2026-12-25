@@ -6,6 +6,12 @@
 //! kept in a cookie can be copied and sent again. So nothing a copy could give anybody more of
 //! is in it: a sign-in that waits carries the moment it began, which a copy carries too, and the
 //! wrong codes are counted in the application's cache store, by account.
+//!
+//! Whoever has only the password must not be able to use up the person's own tries either. So a
+//! browser that passed before has a count of its own ([`own_value`]), and so has each address that
+//! codes nobody could guess come from.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use laravel::auth::Auth;
 use laravel::cookie::Cookie;
@@ -22,7 +28,7 @@ use crate::form::refuse;
 use crate::http::{INTENDED, client, elsewhere, inside_admin, leave, local, made, may_enter, settings, unavailable};
 use crate::registry::Admin;
 use crate::resource::{Invalid, Notice, checksum, is_key};
-use crate::sign_in::{AnyStep, Person, Sending, Visit, Ways};
+use crate::sign_in::{AnyStep, Checked, Person, Sending, Visit, Way, Ways};
 use crate::user::AdminUser;
 
 /// The session key of a sign-in that waits for its code: [`Held`].
@@ -38,7 +44,10 @@ const SAID: &str = "admin.code_said";
 const HELD_FOR: i64 = 10 * 60;
 /// How long "no code is needed" counts, in seconds.
 const ASKED_AGAIN: i64 = 15 * 60;
-/// How many wrong codes an account has in any [`TRIES_KEPT`] minutes, over all its sign-ins.
+/// How far behind another copy's clock this one's may be, in seconds: what that copy wrote a moment
+/// ago lies in the future here.
+const CLOCKS_APART: i64 = 60;
+/// How many wrong codes are looked at in any [`TRIES_KEPT`] minutes in one [`count`].
 const TRIES: usize = 5;
 const TRIES_KEPT: i64 = 15;
 /// The longest code a step is asked about, in characters.
@@ -53,9 +62,14 @@ const SEND_TAKES: i64 = 20;
 const REMEMBER_ME: &str = "remember_web";
 /// The admin's own, beside it: that the remembered sign-in passed the step.
 const REMEMBERED: &str = "admin_passed";
-/// The random value a browser is known by once the person ticked "Don't ask again".
-const BROWSER: &str = "admin_browser";
+/// The random value a browser is known by once a person typed a right code in it, by the person's id:
+/// two people who share a browser have one each.
+const BROWSER: &str = "admin_browser_";
 const BROWSER_LENGTH: usize = 40;
+/// How long a browser keeps it, in days: the longest any browser keeps a cookie.
+const BROWSER_KEPT: i64 = 400;
+/// The longest mark of a step that is remembered as it is.
+const MARK_LENGTH: usize = 16;
 
 /// The code page, inside the admin.
 pub(crate) const PAGE: &str = "login/code";
@@ -73,12 +87,20 @@ fn now() -> i64 {
     laravel::now().timestamp().as_second()
 }
 
+/// Whether `at`, a moment some copy of the application wrote down, is less than `lasts` seconds ago.
+pub(crate) fn lately(at: i64, lasts: i64) -> bool {
+    (-CLOCKS_APART..lasts).contains(&(now() - at))
+}
+
 /// A sign-in at the admin's own page whose password was right, and which waits for its code.
-/// It names the account's password as well: a password reset ends it.
+/// It names the account's password as well: a password reset ends it. And the session it was written
+/// in: when somebody is signed in here meanwhile, by a page of the application's, the session has a
+/// new id and this is nobody's.
 #[derive(Clone, Serialize, Deserialize)]
 struct Held {
     user: String,
     password: u64,
+    session: String,
     at: i64,
     remember: bool,
 }
@@ -110,17 +132,18 @@ enum How {
     Asked,
 }
 
+fn passed<U: AdminUser>(session: &Session, user: &U, how: How) -> Passed {
+    Passed {
+        user: user.auth_id().to_string(),
+        password: password_mark(user),
+        session: session.id(),
+        at: now(),
+        how,
+    }
+}
+
 fn put<U: AdminUser>(session: &Session, user: &U, how: How) {
-    session.put(
-        PASSED,
-        Passed {
-            user: user.auth_id().to_string(),
-            password: password_mark(user),
-            session: session.id(),
-            at: now(),
-            how,
-        },
-    );
+    session.put(PASSED, passed(session, user, how));
 }
 
 /// What this session has passed as `user`, fresh or not.
@@ -132,11 +155,15 @@ fn kept<U: AdminUser>(session: &Session, user: &U) -> Option<Passed> {
     })
 }
 
-/// Whether this session was let past the step as `user`, a while ago or now. It is what a
-/// request with a long body is asked before the body is read, and stands in for nothing else:
-/// the door behind it asks again whatever has to be asked again.
-pub(crate) fn was_let_in<U: AdminUser>(session: &Session, user: &U) -> bool {
-    kept(session, user).is_some_and(|passed| passed.how != How::Asked)
+/// Whether this browser was let past the step as `user`, a while ago or now: in this session, or in
+/// one before it that is still remembered. It is what a request with a long body is asked before the
+/// body is read, and stands in for nothing else: the door behind it asks again whatever has to be
+/// asked again.
+pub(crate) fn was_let_in<U: AdminUser>(request: &Request, user: &U) -> laravel::Result<bool> {
+    Ok(match kept(request.session()?, user) {
+        Some(passed) => passed.how != How::Asked,
+        None => pass(request, user).is_some(),
+    })
 }
 
 /// Keeps what the session has passed for the account as it was just written with a new
@@ -166,8 +193,10 @@ pub(crate) fn passed_now<U: AdminUser>(session: &Session, user: &U) {
 
 /// Where a signed-in session stands at the admin's door.
 pub(crate) enum Stand {
-    /// It has passed the step, or the step asks nothing of this person.
+    /// It has passed the step.
     Passed,
+    /// The step asked nothing of this person, a while ago or now.
+    AskedNothing,
     /// A code is wanted first.
     Waits,
     /// The step couldn't be asked. Nobody is let in on that.
@@ -200,36 +229,39 @@ pub(crate) async fn stand<U: AdminUser>(
         Some(Passed { how: How::Remember, .. }) => {
             // The cookie that remembers the sign-in left with the answer that made it, and is
             // back for the first time: the admin's own names it, so it can only be made now.
-            let cookie = remembered(request, user).map(|(proof, left)| {
-                put(session, user, How::Code);
-                own_cookie(REMEMBERED, proof).max_age(left.seconds())
-            });
+            let Some(cookie) = request.cookie(REMEMBER_ME) else {
+                return Ok((Stand::Passed, None));
+            };
+            // Whatever the step says of its mark, it is asked once.
+            put(session, user, How::Code);
+            let cookie = mark(step, &Person::of(user).await?)
+                .await
+                .and_then(|mark| remembered(&cookie, user, &mark))
+                .map(|(proof, left)| own_cookie(REMEMBERED, proof).max_age(left.seconds()));
             return Ok((Stand::Passed, cookie));
         }
         Some(Passed {
             how: How::Nothing, at, ..
-        }) if (0..ASKED_AGAIN).contains(&(now() - at)) => return Ok((Stand::Passed, None)),
+        }) if lately(at, ASKED_AGAIN) => return Ok((Stand::AskedNothing, None)),
         Some(Passed { how: How::Asked, .. }) => return Ok((Stand::Waits, None)),
         _ => {}
     }
     if !asks {
         return Ok((Stand::Waits, None));
     }
-    if remembers_a_pass(request, user) {
+    let person = Person::of(user).await?;
+    if let Some(proven) = pass(request, user)
+        && mark(step, &person).await.is_some_and(|mark| mark == proven)
+    {
         put(session, user, How::Code);
         return Ok((Stand::Passed, None));
     }
-    let person = Person::of(user).await?;
-    let visit = Visit {
-        browser: browser(request),
-        at_sign_in: false,
-    };
 
     Ok((
-        match ways(step, &person, &visit).await {
-            Some(ways) if ways.ways.is_empty() => {
+        match ways(step, &person, &visit(request, user, false)).await {
+            Some(ways) if ways.ask_nothing() => {
                 put(session, user, How::Nothing);
-                Stand::Passed
+                Stand::AskedNothing
             }
             Some(_) => {
                 put(session, user, How::Asked);
@@ -248,19 +280,19 @@ fn own_cookie(name: &str, value: String) -> Cookie {
     Cookie::new(name, value).path(settings().root()).http_only(true)
 }
 
-/// What the admin's cookie says beside the one that remembers this sign-in, and how many seconds
-/// that one has left.
+/// What the admin's cookie says beside `cookie`, the one that remembers this sign-in, and how many
+/// seconds that one has left.
 ///
-/// It is made of the account, its password, its remember token and all that the cookie which
-/// remembers the sign-in says, the second it was made in among it. So it counts beside that cookie
-/// and no other: one the application's own sign-in made is another cookie. And it ends when that
-/// one does: signing out changes the token, and a new password changes the password.
-fn remembered<U: AdminUser>(request: &Request, user: &U) -> Option<(String, i64)> {
-    let cookie = request.cookie(REMEMBER_ME)?;
+/// It is made of the account, its password, its remember token, the step's mark and all that the cookie
+/// which remembers the sign-in says, the second it was made in among it. So it counts beside that
+/// cookie and no other: one the application's own sign-in made is another cookie. And it ends when
+/// that one does: signing out changes the token, and a new password changes the password. The mark
+/// stands in front of it, so that what it was made of can be told without asking the step.
+fn remembered<U: AdminUser>(cookie: &str, user: &U, mark: &str) -> Option<(String, i64)> {
     let token = user.remember_token().filter(|token| !token.is_empty())?;
     // Until when the framework takes that cookie, as it is written in it. Where that can't be
     // read, nothing is remembered.
-    let left = serde_json::from_str::<serde_json::Value>(&cookie)
+    let left = serde_json::from_str::<serde_json::Value>(cookie)
         .ok()?
         .get("expires")?
         .as_i64()?
@@ -269,28 +301,61 @@ fn remembered<U: AdminUser>(request: &Request, user: &U) -> Option<(String, i64)
         user.auth_id().to_string(),
         user.auth_password().map(|hash| hash.as_str()),
         token,
-        &cookie,
+        cookie,
+        mark,
     ))
     .ok()?;
 
-    (left > 0).then(|| (checksum(&made_of), left))
+    (left > 0).then(|| (format!("{mark}.{}", checksum(&made_of)), left))
 }
 
-/// Whether this browser remembers a sign-in that passed the step.
-fn remembers_a_pass<U: AdminUser>(request: &Request, user: &U) -> bool {
-    let Some(sent) = request.cookie(REMEMBERED) else {
-        return false;
-    };
+/// The step's mark at the time this browser's remembered sign-in passed it, when there is such a
+/// pass and it is genuine. Whether the mark is still the same is asked of the step.
+fn pass<U: AdminUser>(request: &Request, user: &U) -> Option<String> {
+    let sent = request.cookie(REMEMBERED)?;
+    let (mark, _) = sent.split_once('.')?;
+    let (proof, _) = remembered(&request.cookie(REMEMBER_ME)?, user, mark)?;
 
-    remembered(request, user).is_some_and(|(proof, _)| bool::from(proof.as_bytes().ct_eq(sent.as_bytes())))
+    bool::from(proof.as_bytes().ct_eq(sent.as_bytes())).then(|| mark.to_owned())
 }
 
-/// What a step knows this browser by, when it was remembered once.
-fn browser(request: &Request) -> Option<String> {
-    request
-        .cookie(BROWSER)
-        .filter(|value| value.len() == BROWSER_LENGTH && value.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        .map(|value| checksum(&value))
+/// The step's mark for `person` as it is now, short and in letters and digits. `None` when the step
+/// couldn't say.
+async fn mark(step: &dyn AnyStep, person: &Person) -> Option<String> {
+    let mark = answered(step, person, "for its mark", WAYS_TAKE, step.mark(person)).await?;
+
+    Some(checksum(&mark)[..MARK_LENGTH].to_owned())
+}
+
+fn browser_cookie<U: AdminUser>(user: &U) -> String {
+    format!("{BROWSER}{}", user.auth_id().to_string())
+}
+
+/// The value this browser was given when `user` typed a right code in it. The cookie is this person's by
+/// its name, and one of another name can't stand in for it: the framework encrypts the two together.
+fn own_value<U: AdminUser>(request: &Request, user: &U) -> Option<String> {
+    let value = request.cookie(&browser_cookie(user))?;
+
+    (value.len() == BROWSER_LENGTH && value.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(value)
+}
+
+/// What a step remembers the browser with this value by, for as long as the person has the password
+/// they have.
+fn known_by<U: AdminUser>(value: &str, user: &U) -> String {
+    let password = user.auth_password().map_or("", |hash| hash.as_str());
+
+    checksum(&format!("remembered:{value}:{password}"))
+}
+
+/// What a step is told of this browser as `user`.
+fn visit<U: AdminUser>(request: &Request, user: &U, at_sign_in: bool) -> Visit {
+    let value = own_value(request, user);
+
+    Visit {
+        browser: value.as_deref().map(|value| known_by(value, user)),
+        passed_before: value.map(|value| checksum(&format!("passed:{value}"))),
+        at_sign_in,
+    }
 }
 
 /// The step's answer, when it gave one in its time. The log says what it was that failed: the
@@ -341,11 +406,26 @@ async fn ways(step: &dyn AnyStep, person: &Person, visit: &Visit) -> Option<Ways
     Some(ways)
 }
 
-fn place(user: &str, place: usize) -> String {
-    format!("admin-code:{user}:{place}")
+/// Which count a wrong code goes into. An account has one for all the browsers nobody passed in yet,
+/// so that no number of them gives anybody more guesses. A browser its owner passed in has one of its
+/// own, which nobody else can fill. And codes beyond guessing are counted by where they come from.
+fn count(request: &Request, person: &Person, way: &Way, visit: &Visit) -> String {
+    let user = person.id();
+    if way.beyond_guessing {
+        return format!("{user}:from:{}", client(request));
+    }
+
+    match visit.passed_before() {
+        Some(browser) => format!("{user}:in:{browser}"),
+        None => user.to_owned(),
+    }
 }
 
-/// Takes one of the account's tries before a code is looked at, and says which. `None` when all
+fn place(count: &str, place: usize) -> String {
+    format!("admin-code:{count}:{place}")
+}
+
+/// Takes one of the tries of `count` before a code is looked at, and says which. `None` when all
 /// five were taken in the last fifteen minutes.
 ///
 /// Each place is one value in the application's cache store that lives fifteen minutes, taken by
@@ -353,9 +433,9 @@ fn place(user: &str, place: usize) -> String {
 /// gets, whichever copy of the application they reach. So a thousand codes sent together are five
 /// looked at. The framework's own limiter fills up again while it is used, which would let ten be
 /// tried in the first fifteen minutes.
-async fn take_a_try(user: &str) -> laravel::Result<Option<String>> {
+async fn take_a_try(count: &str) -> laravel::Result<Option<String>> {
     for number in 0..TRIES {
-        let key = place(user, number);
+        let key = place(count, number);
         if laravel::cache::add(&key, 1, TRIES_KEPT.minutes()).await? {
             return Ok(Some(key));
         }
@@ -364,9 +444,9 @@ async fn take_a_try(user: &str) -> laravel::Result<Option<String>> {
     Ok(None)
 }
 
-/// Whether the account has no try left, asked before a code is sent to it.
-async fn no_try_left(user: &str) -> laravel::Result<bool> {
-    let taken: Vec<Option<i64>> = laravel::cache::many((0..TRIES).map(|number| place(user, number))).await?;
+/// Whether `count` has no try left, asked before a code is sent.
+async fn no_try_left(count: &str) -> laravel::Result<bool> {
+    let taken: Vec<Option<i64>> = laravel::cache::many((0..TRIES).map(|number| place(count, number))).await?;
 
     Ok(taken.iter().all(Option::is_some))
 }
@@ -392,20 +472,12 @@ pub(crate) async fn begin<U: AdminUser>(
     remember: bool,
 ) -> laravel::Result<Begun> {
     let person = Person::of(user).await?;
-    let visit = Visit {
-        browser: browser(request),
-        at_sign_in: true,
-    };
+    let visit = visit(request, user, true);
     let Some(ways) = ways(step, &person, &visit).await else {
         return Ok(Begun::Refused(NOT_NOW));
     };
-    let Some(first) = ways.ways.first() else {
+    if ways.ask_nothing() {
         return Ok(Begun::Through);
-    };
-    // Before a code is sent: an account that has had its wrong codes gets no more mail.
-    if no_try_left(person.id()).await? {
-        too_many(request, person.id()).await?;
-        return Ok(Begun::Refused(TOO_MANY_CODES));
     }
     session.regenerate()?;
     session.forget(WAY);
@@ -414,6 +486,7 @@ pub(crate) async fn begin<U: AdminUser>(
         Held {
             user: person.id().to_owned(),
             password: password_mark(user),
+            session: session.id(),
             at: now(),
             remember,
         },
@@ -424,10 +497,19 @@ pub(crate) async fn begin<U: AdminUser>(
         step = step.name(),
         "Admin sign-in: the password was right, and a code is wanted"
     );
-    if first.sends
-        && let Err(why) = send_by(step, &person, session, &first.id).await
-    {
-        session.flash(SAID, Notice::error(why));
+    if let Some(first) = ways.ways.first().filter(|way| way.sends) {
+        // The page comes all the same: another of the person's ways may have tries of its own. An
+        // account that has had its wrong codes gets no more mail.
+        let refusal = if no_try_left(&count(request, &person, first, &visit)).await? {
+            session.put(WAY, &first.id);
+            too_many(request, person.id()).await?;
+            Some(TOO_MANY_CODES.to_owned())
+        } else {
+            send_by(step, &person, &visit, session, &first.id).await.err()
+        };
+        if let Some(why) = refusal {
+            session.flash(SAID, Notice::error(why));
+        }
     }
 
     Ok(Begun::Held)
@@ -440,9 +522,16 @@ pub(crate) fn asked_nothing<U: AdminUser>(session: &Session, user: &U) {
 
 /// Has the step send a code, and shows its way on the code page from then on. `Err` says why
 /// none was sent: the box is there all the same, since a code of a moment ago may still be good.
-async fn send_by(step: &dyn AnyStep, person: &Person, session: &Session, way: &str) -> Result<(), String> {
+async fn send_by(
+    step: &dyn AnyStep,
+    person: &Person,
+    visit: &Visit,
+    session: &Session,
+    way: &str,
+) -> Result<(), String> {
     session.put(WAY, way);
-    match answered(step, person, "to send a code", SEND_TAKES, step.send(person, way)).await {
+    let asked = step.send(person, way, visit);
+    match answered(step, person, "to send a code", SEND_TAKES, asked).await {
         Some(Sending::Sent) => Ok(()),
         Some(Sending::Refused(why)) => Err(why),
         None => Err("The code can't be sent right now. Try again in a minute.".to_owned()),
@@ -458,7 +547,7 @@ async fn too_many(request: &Request, user: &str) -> laravel::Result<()> {
         tracing::warn!(
             client = client(request),
             user,
-            "Admin sign-in: too many wrong codes at one account, so none is looked at for a while"
+            "Admin sign-in: too many wrong codes at one account, so none is looked at there for a while"
         );
     }
 
@@ -480,8 +569,10 @@ enum Who<U> {
 async fn who<U: AdminUser>(request: &Request, session: &Session) -> laravel::Result<Who<U>> {
     let mut ran_out = false;
     if let Some(held) = session.get::<Held>(HELD) {
-        // The account as it is now: a reset password, or a capability taken away, ends the wait.
-        if (0..HELD_FOR).contains(&(now() - held.at))
+        // The account as it is now: a reset password, or a capability taken away, ends the wait. So
+        // does whatever signed somebody else in here since: the page is theirs then.
+        if held.session == session.id()
+            && lately(held.at, HELD_FOR)
             && let Some(user) = account::<U>(&held.user).await?
             && password_mark(&user) == held.password
             && may_enter(&user).await
@@ -559,7 +650,7 @@ fn again(message: &str) -> laravel::Result<Response> {
 struct Asks {
     /// Where its two forms go.
     action: String,
-    ways: Vec<crate::sign_in::Way>,
+    ways: Vec<Way>,
     /// The way a code was last sent or typed for.
     way: Option<String>,
     /// How many days "Don't ask again on this device" is for. The box is there for more than 0.
@@ -567,6 +658,8 @@ struct Asks {
     /// Where "Back to log in" leads. Someone signed in already is offered to sign out.
     back: Option<String>,
     said: Option<Notice>,
+    /// The step's own words, under the form or in its place.
+    note: Option<String>,
 }
 
 /// `GET {admin}/login/code`: the page that asks for the code. It sends none: following a link
@@ -584,14 +677,10 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
         Who::Nobody { ran_out } => return start_again(ran_out),
     };
     let person = Person::of(&user).await?;
-    let visit = Visit {
-        browser: browser(&request),
-        at_sign_in: held,
-    };
-    let Some(ways) = ways(&*step, &person, &visit).await else {
+    let Some(ways) = ways(&*step, &person, &visit(&request, &user, held)).await else {
         return Ok(unavailable(NOT_NOW));
     };
-    if ways.ways.is_empty() {
+    if ways.ask_nothing() {
         // Nothing is wanted any more: a manager took the ways away, say. Following a link signs
         // nobody in, so a sign-in that waits is made again.
         if held {
@@ -618,6 +707,7 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
                 ways: ways.ways,
                 back: held.then(|| settings.sign_in()),
                 said: session.get(SAID),
+                note: ways.said,
             },
         },
     )
@@ -652,21 +742,18 @@ pub async fn send<U: AdminUser>(request: Request) -> laravel::Result<Response> {
     };
     let asked = request.parse::<Code>()?.way.unwrap_or_default();
     let person = Person::of(&user).await?;
-    let visit = Visit {
-        browser: browser(&request),
-        at_sign_in: held,
-    };
+    let visit = visit(&request, &user, held);
     let Some(ways) = ways(&*step, &person, &visit).await else {
         return again(NOT_NOW);
     };
-    if ways.find(&asked).is_none_or(|way| !way.sends) {
+    let Some(way) = ways.find(&asked).filter(|way| way.sends) else {
         return again(NOT_A_WAY);
-    }
-    if no_try_left(person.id()).await? {
+    };
+    if no_try_left(&count(&request, &person, way, &visit)).await? {
         too_many(&request, person.id()).await?;
         return again(TOO_MANY_CODES);
     }
-    match send_by(&*step, &person, session, &asked).await {
+    match send_by(&*step, &person, &visit, session, &asked).await {
         Ok(()) => session.flash(SAID, Notice::success(NEW_CODE)),
         Err(why) => return again(&why),
     }
@@ -687,10 +774,7 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     };
     let form = request.parse::<Code>()?;
     let person = Person::of(&user).await?;
-    let visit = Visit {
-        browser: browser(&request),
-        at_sign_in: held.is_some(),
-    };
+    let visit = visit(&request, &user, held.is_some());
     let Some(ways) = ways(&*step, &person, &visit).await else {
         return again(NOT_NOW);
     };
@@ -708,28 +792,35 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     if code.is_empty() {
         return again(NO_CODE);
     }
-    let Some(taken) = take_a_try(person.id()).await? else {
+    let Some(taken) = take_a_try(&count(&request, &person, way, &visit)).await? else {
         too_many(&request, person.id()).await?;
         return again(TOO_MANY_CODES);
     };
-    let right = if code.chars().count() > MAX_CODE {
-        false
+    let found = if code.chars().count() > MAX_CODE {
+        Checked::Wrong
     } else {
-        let asked = step.check(&person, &way.id, &code);
+        let asked = step.check(&person, &way.id, &code, &visit);
         match answered(&*step, &person, "about a code", CHECK_TAKES, asked).await {
-            Some(right) => right,
+            Some(found) => found,
             // The try stays taken: what the step found, it didn't say.
             None => return again(NOT_NOW),
         }
     };
-    let from = client(&request);
-    if !right {
-        tracing::warn!(
-            client = from,
-            user = person.id(),
-            "Admin sign-in: a wrong code was typed after the right password"
-        );
-        return again(WRONG_CODE);
+    match found {
+        Checked::Right => {}
+        Checked::Wrong => {
+            tracing::warn!(
+                client = client(&request),
+                user = person.id(),
+                "Admin sign-in: a wrong code was typed after the right password"
+            );
+            return again(WRONG_CODE);
+        }
+        Checked::Refused(why) => {
+            // It was no guess.
+            laravel::cache::forget(&taken).await?;
+            return again(&why);
+        }
     }
     // A right code gives its own try back, and none that a wrong one took.
     laravel::cache::forget(&taken).await?;
@@ -746,19 +837,107 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
         tracing::info!(client = %request.ip(), user = person.id(), "Admin: a signed-in user typed the code the admin asks for");
     }
     session.forget(WAY);
-    let mut answer = made(onward(session));
+    let value = own_value(&request, &user).unwrap_or_else(|| laravel::str::random(BROWSER_LENGTH));
     if form.trust && ways.remember_days > 0 {
-        let value = laravel::str::random(BROWSER_LENGTH);
-        let (known_by, days) = (checksum(&value), ways.remember_days);
-        let asked = step.remember(&person, &known_by, days);
+        let by = known_by(&value, &user);
+        let asked = step.remember(&person, &by, ways.remember_days);
         // The person has passed whatever comes of this: without it they are asked again.
-        if answered(&*step, &person, "to remember a browser", WAYS_TAKE, asked)
-            .await
-            .is_some()
-        {
-            answer = answer.with_cookie(own_cookie(BROWSER, value).max_age(i64::from(days).days()));
+        answered(&*step, &person, "to remember a browser", WAYS_TAKE, asked).await;
+    }
+
+    Ok(made(onward(session)).with_cookie(own_cookie(&browser_cookie(&user), value).max_age(BROWSER_KEPT.days())))
+}
+
+/// A session the step asked nothing of, on its way through a request. What was so when the session
+/// was opened may not be any more: the person set a way up since, or a role of theirs needs one now.
+/// Reading goes on for a quarter of an hour. A change of users, roles, settings or something of the
+/// person's own asks the step again, behind the change's own locks ([`Self::still_nothing`]).
+pub(crate) struct AskedNothing {
+    step: std::sync::Arc<dyn AnyStep>,
+    visit: Visit,
+    session: Session,
+    /// What the session keeps once a code is wanted.
+    asked: Passed,
+    wants: AtomicBool,
+}
+
+impl AskedNothing {
+    pub(crate) fn here<U: AdminUser>(
+        step: std::sync::Arc<dyn AnyStep>,
+        request: &Request,
+        user: &U,
+    ) -> laravel::Result<Self> {
+        let session = request.session()?;
+
+        Ok(Self {
+            step,
+            visit: visit(request, user, false),
+            session: session.clone(),
+            asked: passed(session, user, How::Asked),
+            wants: AtomicBool::new(false),
+        })
+    }
+
+    /// Fails unless the step still asks nothing of `user`, who was just read again.
+    pub(crate) async fn still_nothing<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
+        match ways(&*self.step, &Person::of(user).await?, &self.visit).await {
+            Some(ways) if ways.ask_nothing() => Ok(()),
+            Some(_) => {
+                self.wants.store(true, Ordering::SeqCst);
+                laravel::abort!(401, "A code is needed first.")
+            }
+            None => laravel::abort!(503, NOT_NOW),
         }
     }
 
-    Ok(answer)
+    /// Whether a change was refused for want of a code. The session is asked for one from here on.
+    pub(crate) fn wants_a_code(&self) -> bool {
+        let wants = self.wants.load(Ordering::SeqCst);
+        if wants {
+            self.session.put(PASSED, &self.asked);
+        }
+
+        wants
+    }
+}
+
+/// Whether the session of `request` has passed the step after the password that is registered with
+/// the admin ([`Admin::sign_in_step`](crate::Admin::sign_in_step)), as `user`, who is signed in.
+///
+/// It is for a page of the application's own, outside the admin, that can take the step away from its
+/// owner: above all one where people change the address their codes are sent to, or their password.
+/// The admin guards its own pages; it knows nothing of that one, and whoever has the password alone
+/// can open it.
+///
+/// ```ignore
+/// let Some(me) = auth.user().await? else { laravel::abort!(403) };
+/// if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
+///     // The admin's page that asks for the code. `/admin` is wherever the admin is.
+///     return Ok(Redirect::to("/admin/login/code"));
+/// }
+/// ```
+///
+/// It is true where no step is registered, for somebody the step asks nothing of, and for somebody
+/// who may not enter the admin, whom it never asks. The step is asked for each session that hasn't
+/// typed a code. When it can't answer, this is false.
+///
+/// # Errors
+///
+/// Fails without a session, and when Spatie's tables can't be read.
+pub async fn has_passed_sign_in_step<U: AdminUser>(request: &Request, user: &U) -> laravel::Result<bool> {
+    let Some(step) = laravel::resolve::<Admin>().await?.step() else {
+        return Ok(true);
+    };
+    if !may_enter(user).await {
+        return Ok(true);
+    }
+    let session = request.session()?;
+    if kept(session, user).is_some_and(|passed| passed.how == How::Nothing) {
+        session.forget(PASSED);
+    }
+
+    Ok(matches!(
+        stand(&*step, request, user, true).await?.0,
+        Stand::Passed | Stand::AskedNothing
+    ))
 }

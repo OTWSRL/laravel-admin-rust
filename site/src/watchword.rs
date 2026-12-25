@@ -7,7 +7,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::hash::{self, PasswordHash};
 use otwdesign_admin::{
-    About, Act, Answer, Asks, Button, Card, Field, Invalid, Person, Section, SignInStep, Visit, Way, Ways,
+    About, Act, Answer, Asks, Button, Card, Checked, Field, Invalid, Person, Section, SignInStep, Visit, Way, Ways,
 };
 
 /// Each person's word, by their id.
@@ -34,13 +34,14 @@ impl SignInStep for Watchword {
         })
     }
 
-    async fn check(&self, person: &Person, _way: &str, code: &str) -> laravel::Result<bool> {
+    async fn check(&self, person: &Person, _way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
         let word = words().get(person.id()).cloned();
 
         Ok(match word {
             Some(word) => hash::check(code, word).await,
             None => false,
-        })
+        }
+        .into())
     }
 }
 

@@ -828,7 +828,7 @@ impl<U: AdminUser> Middleware for LongBodies<U> {
         if !reads && !short && !crate::form::says_multipart(request.headers()) {
             let user: Option<U> = request.user().await?;
             let let_in = match (&user, self.0.first()) {
-                (Some(user), Some(_)) => code::was_let_in(request.session()?, user),
+                (Some(user), Some(_)) => code::was_let_in(&request, user)?,
                 (user, _) => user.is_some(),
             };
             if !let_in {
@@ -1056,7 +1056,16 @@ impl Middleware for RequireAdmin {
             laravel::abort!(403);
         }
 
-        Ok(next.run(request).await)
+        let script = request.expects_json();
+        let response = next.run(request).await;
+        // A change was refused for want of a code, which this person needs by now. A page is sent to
+        // where it is typed, and a script has its `401`.
+        if access.wants_a_code() && !script {
+            inertia::clear_history()?;
+            return leave(&settings().url(code::PAGE));
+        }
+
+        Ok(response)
     }
 }
 

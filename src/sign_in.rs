@@ -19,8 +19,8 @@
 //!         })
 //!     }
 //!
-//!     async fn check(&self, person: &Person, _way: &str, code: &str) -> laravel::Result<bool> {
-//!         watchword_is(person.id(), code).await
+//!     async fn check(&self, person: &Person, _way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
+//!         Ok(watchword_is(person.id(), code).await?.into())
 //!     }
 //! }
 //!
@@ -37,7 +37,7 @@ use spatie_permission::{Role, RoleModel, Subject};
 
 use crate::access::registrar;
 use crate::registry::Added;
-use crate::user::AdminUser;
+use crate::user::{AdminUser, IntegerKey};
 
 /// A step every sign-in to the admin passes after the password. An application has one: with two
 /// it doesn't start, and says which two. Register it with
@@ -56,14 +56,21 @@ pub trait SignInStep: Send + Sync + 'static {
     /// It is asked once at a sign-in, and again whenever the code page is shown or used. Someone
     /// it answered "none" for is asked about again a quarter of an hour later, at their next
     /// request, so somebody who sets a way up, or whose role needs one from now on, isn't left
-    /// out for the life of a session. No other admin page asks.
+    /// out for the life of a session. Before that they are asked about again for whatever changes a
+    /// user, a role, a setting or something of a person's own: inside that change, behind its
+    /// locks. No other admin page asks.
+    ///
+    /// Someone who has to pass a code and can't get one now is [`Ways::closed`], never
+    /// [`Ways::none`].
     fn ways(&self, person: &Person, visit: &Visit) -> impl Future<Output = laravel::Result<Ways>> + Send;
 
     /// Sends a code by `way`, one of the ways [`ways`](Self::ways) gave that
     /// [sends](Way::sends). How often a code may be sent, to an address and to a person, is the
-    /// step's own to limit: whoever holds a password can ask for one again and again.
-    fn send(&self, person: &Person, way: &str) -> impl Future<Output = laravel::Result<Sending>> + Send {
-        let _ = (person, way);
+    /// step's own to limit: whoever holds a password can ask for one again and again. Give a browser
+    /// that passed before ([`Visit::passed_before`]) a share of its own, so that nobody who only has
+    /// the password can use up the person's.
+    fn send(&self, person: &Person, way: &str, visit: &Visit) -> impl Future<Output = laravel::Result<Sending>> + Send {
+        let _ = (person, way, visit);
 
         async { Ok(Sending::Refused("Nothing can be sent this way.".to_owned())) }
     }
@@ -73,18 +80,62 @@ pub trait SignInStep: Send + Sync + 'static {
     ///
     /// A code that is right is used up here: the admin doesn't ask twice, and two requests may
     /// bring the same code at the same moment, to two copies of the application. Compare in
-    /// constant time. The admin counts wrong codes, five in fifteen minutes for an account over
-    /// all its sign-ins, before it asks this.
-    fn check(&self, person: &Person, way: &str, code: &str) -> impl Future<Output = laravel::Result<bool>> + Send;
+    /// constant time.
+    ///
+    /// The admin counts wrong codes before it asks this: five in fifteen minutes for an account,
+    /// over all its sign-ins, and five for each browser that passed before. The count is kept in the
+    /// application's cache store and starts again when that is emptied, and it never grows. So a step whose codes can be
+    /// guessed in time, as six digits can, keeps a count of its own as well, makes the wait longer
+    /// while no right code comes, and says so with [`Checked::Refused`].
+    fn check(
+        &self,
+        person: &Person,
+        way: &str,
+        code: &str,
+        visit: &Visit,
+    ) -> impl Future<Output = laravel::Result<Checked>> + Send;
 
     /// Remembers a browser for `days`, after a pass in which the person ticked "Don't ask again
-    /// on this device". `browser` is what [`Visit::browser`] gives from then on: the SHA-256 of a
-    /// random value only that browser has. The page has the tick box when [`ways`](Self::ways)
-    /// says so with [`Ways::remember_for`].
+    /// on this device". `browser` is what [`Visit::browser`] gives from then on: a SHA-256 of a
+    /// random value only that browser has, and of the person's password as it is, so a new password
+    /// ends it. The page has the tick box when [`ways`](Self::ways) says so with
+    /// [`Ways::remember_for`].
     fn remember(&self, person: &Person, browser: &str, days: u16) -> impl Future<Output = laravel::Result<()>> + Send {
         let _ = (person, browser, days);
 
         async { Ok(()) }
+    }
+
+    /// A text that changes when every browser should be asked for a code again, although it still
+    /// remembers a sign-in that passed one: when the person says so, when what they had set up was
+    /// taken away, when the settings remember for a shorter time. The admin makes it part of what it
+    /// remembers beside "Remember Me", and a pass made while it was another is none.
+    ///
+    /// It is asked when such a pass is made, and when a browser comes back with one after its
+    /// session has ended. No page asks. Five seconds; without an answer the browser is asked for a
+    /// code.
+    fn mark(&self, person: &Person) -> impl Future<Output = laravel::Result<String>> + Send {
+        let _ = person;
+
+        async { Ok(String::new()) }
+    }
+}
+
+/// What a step says of a code that was typed. `true` and `false` turn into the first two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// It lets the person in, and is used up.
+    Right,
+    /// It doesn't.
+    Wrong,
+    /// It wasn't looked at, and why, in words for the person: "Too many wrong codes. Try again in an
+    /// hour." It is no wrong code to the admin.
+    Refused(String),
+}
+
+impl From<bool> for Checked {
+    fn from(right: bool) -> Self {
+        if right { Self::Right } else { Self::Wrong }
     }
 }
 
@@ -95,17 +146,36 @@ pub struct Person {
     name: String,
     email: String,
     subject: Subject,
+    /// Asks the application's users table for a key.
+    there: fn(String) -> Pending<'static, bool>,
 }
 
 impl Person {
-    /// `user` as the admin's packages see them.
-    pub(crate) async fn of<U: AdminUser>(user: &U) -> laravel::Result<Self> {
+    /// `user` as the admin's packages see them, for a package that meets one somewhere else than in a
+    /// call of the admin's: in a command, or in a listener of an event. No statement.
+    ///
+    /// # Errors
+    ///
+    /// Fails outside the application.
+    pub async fn of<U: AdminUser>(user: &U) -> laravel::Result<Self> {
         Ok(Self {
             id: user.auth_id().to_string(),
             name: user.admin_name(),
             email: user.admin_email(),
             subject: registrar().await?.for_model(user)?.subject().clone(),
+            there: |id| Box::pin(is_a_user::<U>(id)),
         })
+    }
+
+    /// Whether they are in the application's users table still. A package that writes a row about
+    /// somebody asks this behind a lock that its own listener for their deletion takes as well: a row
+    /// written after that would stay for ever. One statement, asked of the database that is written to.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the database.
+    pub async fn is_there(&self) -> laravel::Result<bool> {
+        (self.there)(self.id.clone()).await
     }
 
     /// Their key in the users table, as text.
@@ -138,11 +208,27 @@ impl Person {
         };
         let held: Vec<i64> = db::table(Role::MODEL_ROLES)
             .filter(col("model_type").eq(self.subject.model_type.clone()) & col(Role::MODEL_MORPH_KEY).eq(key))
+            // A copy that lags behind could still say what was so before a role was given.
+            .use_write_connection()
             .pluck(Role::ROLE_PIVOT_KEY)
             .await?;
 
         Ok(held.into_iter().map(|role| role.to_string()).collect())
     }
+}
+
+async fn is_a_user<U: AdminUser>(id: String) -> laravel::Result<bool> {
+    let Some(key) = <U::Key as IntegerKey>::spelled(&id) else {
+        return Ok(false);
+    };
+
+    // The table itself, and not `admin_users`: whom the application leaves out there signs in as well.
+    let users = match U::META.connection {
+        Some(connection) => db::connection(connection)?.table(U::META.table),
+        None => db::table(U::META.table),
+    };
+
+    users.filter(U::META.key.eq(key)).use_write_connection().exists().await
 }
 
 /// Who it is, by their id alone: a log line that quotes a person says no address.
@@ -156,6 +242,7 @@ impl fmt::Debug for Person {
 #[derive(Debug, Clone)]
 pub struct Visit {
     pub(crate) browser: Option<String>,
+    pub(crate) passed_before: Option<String>,
     pub(crate) at_sign_in: bool,
 }
 
@@ -165,6 +252,15 @@ impl Visit {
     #[must_use]
     pub fn browser(&self) -> Option<&str> {
         self.browser.as_deref()
+    }
+
+    /// What this browser is known by when this person typed a right code in it before, whatever they
+    /// ticked: the SHA-256 of a random value only that browser has. It proves nothing about who sits
+    /// there now, so nobody is let in on it. It is for counts of its own: with those, somebody else
+    /// who has the password can't use up the tries, or the codes sent, of the person's own browsers.
+    #[must_use]
+    pub fn passed_before(&self) -> Option<&str> {
+        self.passed_before.as_deref()
     }
 
     /// Whether the person typed their password at the admin's own sign-in page for this. `false`
@@ -186,6 +282,8 @@ pub struct Way {
     pub(crate) sends: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     numeric: bool,
+    #[serde(skip)]
+    pub(crate) beyond_guessing: bool,
 }
 
 impl Way {
@@ -202,6 +300,7 @@ impl Way {
             prompt: prompt.into(),
             sends: false,
             numeric: false,
+            beyond_guessing: false,
         }
     }
 
@@ -219,6 +318,16 @@ impl Way {
         self.numeric = true;
         self
     }
+
+    /// Says that its codes are random and too long to be found by trying, as backup codes are: ten
+    /// letters or more. Wrong ones are counted for each address they come from, beside the count for
+    /// the account and not in it. So nobody who only has the password can use up the tries somebody
+    /// needs who has lost their phone.
+    #[must_use]
+    pub const fn beyond_guessing(mut self) -> Self {
+        self.beyond_guessing = true;
+        self
+    }
 }
 
 /// The ways a person can pass the step.
@@ -226,6 +335,9 @@ impl Way {
 pub struct Ways {
     pub(crate) ways: Vec<Way>,
     pub(crate) remember_days: u16,
+    /// Whether a code is needed although there is no way to pass one.
+    closed: bool,
+    pub(crate) said: Option<String>,
 }
 
 impl Ways {
@@ -235,6 +347,20 @@ impl Ways {
         Self {
             ways: Vec::new(),
             remember_days: 0,
+            closed: false,
+            said: None,
+        }
+    }
+
+    /// A code is needed, and there is no way to pass one now: a service is out of order, say. Nobody
+    /// is let in. `why` is what the page says, and it is all the person sees, so it says what they
+    /// can do: "Ask somebody who manages users to reset your two-step sign-in."
+    pub fn closed(why: impl Into<String>) -> Self {
+        Self {
+            ways: Vec::new(),
+            remember_days: 0,
+            closed: true,
+            said: Some(why.into()),
         }
     }
 
@@ -244,7 +370,22 @@ impl Ways {
         Self {
             ways: ways.into_iter().collect(),
             remember_days: 0,
+            closed: false,
+            said: None,
         }
+    }
+
+    /// Words of the step's under the code page's form: which of the person's ways can't be used now,
+    /// say, and who can help them.
+    #[must_use]
+    pub fn say(mut self, words: impl Into<String>) -> Self {
+        self.said = Some(words.into());
+        self
+    }
+
+    /// Whether the password was enough.
+    pub(crate) const fn ask_nothing(&self) -> bool {
+        self.ways.is_empty() && !self.closed
     }
 
     /// Gives the page a box to tick, "Don't ask again on this device for 30 days", which leads to
@@ -276,9 +417,10 @@ pub(crate) type Pending<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>>
 pub(crate) trait AnyStep: Send + Sync {
     fn name(&self) -> &str;
     fn ways<'a>(&'a self, person: &'a Person, visit: &'a Visit) -> Pending<'a, Ways>;
-    fn send<'a>(&'a self, person: &'a Person, way: &'a str) -> Pending<'a, Sending>;
-    fn check<'a>(&'a self, person: &'a Person, way: &'a str, code: &'a str) -> Pending<'a, bool>;
+    fn send<'a>(&'a self, person: &'a Person, way: &'a str, visit: &'a Visit) -> Pending<'a, Sending>;
+    fn check<'a>(&'a self, person: &'a Person, way: &'a str, code: &'a str, visit: &'a Visit) -> Pending<'a, Checked>;
     fn remember<'a>(&'a self, person: &'a Person, browser: &'a str, days: u16) -> Pending<'a, ()>;
+    fn mark<'a>(&'a self, person: &'a Person) -> Pending<'a, String>;
 }
 
 impl<S: SignInStep> AnyStep for S {
@@ -290,16 +432,20 @@ impl<S: SignInStep> AnyStep for S {
         Box::pin(SignInStep::ways(self, person, visit))
     }
 
-    fn send<'a>(&'a self, person: &'a Person, way: &'a str) -> Pending<'a, Sending> {
-        Box::pin(SignInStep::send(self, person, way))
+    fn send<'a>(&'a self, person: &'a Person, way: &'a str, visit: &'a Visit) -> Pending<'a, Sending> {
+        Box::pin(SignInStep::send(self, person, way, visit))
     }
 
-    fn check<'a>(&'a self, person: &'a Person, way: &'a str, code: &'a str) -> Pending<'a, bool> {
-        Box::pin(SignInStep::check(self, person, way, code))
+    fn check<'a>(&'a self, person: &'a Person, way: &'a str, code: &'a str, visit: &'a Visit) -> Pending<'a, Checked> {
+        Box::pin(SignInStep::check(self, person, way, code, visit))
     }
 
     fn remember<'a>(&'a self, person: &'a Person, browser: &'a str, days: u16) -> Pending<'a, ()> {
         Box::pin(SignInStep::remember(self, person, browser, days))
+    }
+
+    fn mark<'a>(&'a self, person: &'a Person) -> Pending<'a, String> {
+        Box::pin(SignInStep::mark(self, person))
     }
 }
 

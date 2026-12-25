@@ -39,6 +39,23 @@ pub struct UserChanges {
     pub password: Option<Password>,
 }
 
+/// Somebody who manages users gave another person a new email address on the Users screen. It is an
+/// event for packages, dispatched inside the change: a listener registered with
+/// `app.events().listen_at_dispatch(..)` writes with it or not at all.
+///
+/// It says what the framework's own `Updated<U>` can't, which tells of every change through the model:
+/// that a manager did it, and not the person themselves or somebody who has their password. A change of
+/// the manager's own address isn't one.
+#[derive(Debug, Clone)]
+pub struct EmailChangedByManager<U> {
+    /// The person, as they were before.
+    pub user: U,
+    /// The address they have now.
+    pub email: String,
+    /// The manager's id.
+    pub by: String,
+}
+
 mod sealed {
     pub trait Sealed {}
 }

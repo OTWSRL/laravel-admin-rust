@@ -353,6 +353,30 @@ check("A user is made an administrator while being deleted: all of one, or all o
 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
 for _ in range(rounds):
+    put_back(CARA), put_back(GUS)
+    set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, "editor")
+    ada = login(PEOPLE[ADA][1])
+    answers = {}
+    # Gus's own change holds his row, as a button on his Profile does, and takes a second lock after it. Ada deletes
+    # Cara and Gus meanwhile. She must stand at his row with nothing done yet: had she deleted Cara first, whatever that
+    # took would be held while she waits, and one of them would be undone as a deadlock.
+    holder = held(lock=f"select id from accounts where id = {GUS} for update")
+    sender = threading.Thread(target=lambda: delete(ada, [CARA, GUS], answers, "delete"))
+    sender.start()
+    stood = once_waiting(unless=lambda: not sender.is_alive())
+    try:
+        untouched = holder.run(f"select role_id from model_has_roles where model_id = {CARA} for update nowait") != []
+    except AssertionError:
+        untouched = False
+    holder.let_go()
+    sender.join()
+    wrong += not (stood and untouched) or answers["delete"] not in (302, 303) or there(CARA) or there(GUS)
+put_back(CARA), put_back(GUS)
+check("Two people are deleted while one of them changes something of their own: nothing goes before both are held",
+      wrong, rounds)
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
     put_back(GUS)
     set_role(ADA, "administrator"), set_role(CARA, "administrator"), set_role(GUS, None)
     cara = login(PEOPLE[CARA][1])
