@@ -786,9 +786,10 @@ pub(crate) const FORM_WITH_FILES: LimitUploads = LimitUploads::bytes(SMALL_FORM_
 
 /// The most the admin reads of a list's bulk action: room for every row of the fullest page,
 /// each named by the longest id there is, written as a form writes it at its longest (three
-/// characters to the byte, and its field's name before each), and a little for the action.
+/// characters to the byte, and its field's name before each), and a little for the action and the
+/// person's password.
 pub(crate) const BULK_FORM: LimitBody =
-    LimitBody::bytes(crate::resource::MAX_PER_PAGE as usize * (crate::resource::MAX_ID * 3 + 16) + 1024);
+    LimitBody::bytes(crate::resource::MAX_PER_PAGE as usize * (crate::resource::MAX_ID * 3 + 16) + 8 * 1024);
 
 /// Refuses a change with a long body from anyone who isn't signed in, before any of it is read.
 ///

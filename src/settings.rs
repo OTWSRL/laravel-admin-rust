@@ -73,7 +73,7 @@ const CHECK_TAKES: i64 = 20;
 
 /// What is wrong with the person's own password, in the form's errors. No field of a screen can have
 /// this name.
-const OWN_PASSWORD: &str = "_password";
+pub(crate) const OWN_PASSWORD: &str = "_password";
 
 /// A settings screen. Register it with [`Admin::settings`](crate::Admin::settings).
 ///
@@ -191,23 +191,20 @@ impl Group {
 
     /// Adds a field.
     #[must_use]
-    pub fn field(mut self, field: Field) -> Self {
-        self.fields.push(Shows { field, when: None });
+    pub fn field(mut self, mut field: Field) -> Self {
+        let when = field.when.take();
+        self.fields.push(Shows { field, when });
         self
     }
 
     /// Adds a field that shows only while `when` holds.
     #[must_use]
-    pub fn field_when(mut self, field: Field, when: When) -> Self {
-        self.fields.push(Shows {
-            field,
-            when: Some(when),
-        });
-        self
+    pub fn field_when(self, field: Field, when: When) -> Self {
+        self.field(field.when(when))
     }
 }
 
-/// For which choices a field shows: see [`Group::field_when`].
+/// For which choices a field shows: see [`Field::when`] and [`Group::field_when`].
 ///
 /// ```
 /// use otwdesign_admin::When;
@@ -251,7 +248,7 @@ impl When {
     }
 
     /// Whether it holds for `values`, which has the fields that show.
-    fn holds(&self, values: &Values) -> bool {
+    pub(crate) fn holds(&self, values: &Values) -> bool {
         match self {
             Self::Is(key, value) => values.get(key).is_some_and(|now| now == value),
             Self::All(all) => all.iter().all(|when| when.holds(values)),
@@ -260,7 +257,7 @@ impl When {
     }
 
     /// The fields it asks about.
-    fn keys(&self) -> Vec<&str> {
+    pub(crate) fn keys(&self) -> Vec<&str> {
         match self {
             Self::Is(key, _) => vec![key],
             Self::All(of) | Self::Any(of) => of.iter().flat_map(Self::keys).collect(),

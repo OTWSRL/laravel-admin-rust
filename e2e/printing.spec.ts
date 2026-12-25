@@ -1,0 +1,210 @@
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { expect, test, type Page } from '@playwright/test';
+import { PASSWORD } from '../playwright.config';
+
+/**
+ * What a resource may have beside its list and its form, with the example site's printers: fields that show for a
+ * choice, the person's password with each change, a card with buttons under a form and under a list, a page for a
+ * record that is looked at, and HTML from elsewhere in a frame that does nothing.
+ */
+
+async function signIn(page: Page) {
+    await page.goto('/admin/login');
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page).toHaveURL('/admin');
+}
+
+/** A name no other test, and no other engine's run of the same test, gave a printer. */
+const named = (name: string) => `${name} ${Date.now()}`;
+
+/** Adds a printer with a name of its own and opens its form. */
+async function addPrinter(page: Page, name: string) {
+    await page.goto('/admin/printers/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Add Printer' }).click();
+    await expect(page).toHaveURL('/admin/printers');
+    await page.getByRole('link', { name: `Edit ${name}` }).click();
+    await expect(page.getByLabel('Name')).toHaveValue(name);
+}
+
+test('a form has the fields of the choice made, and takes the password with each change', async ({ page }) => {
+    const hall = named('Hall');
+    // The form's own: a card under it has a place for what it says, too.
+    const alert = page.locator('form').first().getByRole('alert');
+    await signIn(page);
+    await page.goto('/admin/printers/new');
+    const address = page.getByLabel('Address');
+    await expect(page.getByLabel('Connected by')).toHaveValue('usb');
+    await expect(address).toHaveCount(0);
+    await page.getByLabel('Name').fill(hall);
+    await page.getByLabel('Connected by').selectOption('network');
+    await address.fill('10.0.0.9');
+    await page.getByLabel('PIN').fill('4711');
+    await page.getByLabel('Connected by').selectOption('usb');
+    await expect(address).toHaveCount(0);
+    // What was typed is there when the choice comes back.
+    await page.getByLabel('Connected by').selectOption('network');
+    await expect(address).toHaveValue('10.0.0.9');
+
+    const add = page.getByRole('button', { name: 'Add Printer' });
+    const password = page.getByLabel('Your password');
+    await expect(password).toHaveAttribute('autocomplete', 'current-password');
+    await add.click();
+    await expect(alert).toHaveText('Type your password to go on.');
+    await expect(address).toHaveValue('10.0.0.9');
+    await password.fill('not it');
+    await page.getByLabel('PIN').fill('4711');
+    await add.click();
+    await expect(alert).toHaveText("That isn't your password.");
+    await expect(password).toHaveValue('');
+    await password.fill(PASSWORD);
+    await page.getByLabel('PIN').fill('4711');
+    await add.click();
+    await expect(page.getByRole('status')).toHaveText(/Printer added/);
+
+    await page.getByRole('link', { name: `Edit ${hall}` }).click();
+    // It is settled how a printer is connected, and its fields are there all the same.
+    await expect(page.getByLabel('Connected by')).toBeDisabled();
+    await expect(address).toHaveValue('10.0.0.9');
+    await expect(page.getByText("this site's mail reaches nobody")).toBeVisible();
+    // Deleting it from its own form takes the password too, and says so there.
+    page.on('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await expect(alert).toHaveText('Type your password to go on.');
+    await expect(page).toHaveURL(/\/admin\/printers\/\d+\/edit$/);
+    await password.fill(PASSWORD);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByRole('status')).toHaveText(/Printers deleted: 1/);
+});
+
+test('a list asks for the password before it deletes', async ({ page }) => {
+    await signIn(page);
+    const both = [named('Attic'), named('Cellar')];
+    for (const name of both) await addPrinter(page, name);
+    await page.goto('/admin/printers');
+    page.on('dialog', (dialog) => void dialog.accept());
+    for (const name of both) await page.getByRole('checkbox', { name }).check();
+    await page.getByLabel('Select bulk action').selectOption({ label: 'Delete' });
+    await page.getByRole('button', { name: 'Apply' }).click();
+    const password = page.getByLabel('Type your password to go on with Delete for 2 printers.');
+    await expect(password).toBeFocused();
+    // Nothing has happened yet, and Cancel leaves it so.
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await expect(password).toHaveCount(0);
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await password.fill('not it');
+    await password.press('Enter');
+    await expect(page.getByRole('alert')).toHaveText("That isn't your password.");
+    await expect(page.getByRole('link', { name: `Edit ${both[0]}` })).toBeVisible();
+    await password.fill(PASSWORD);
+    await password.press('Enter');
+    await expect(page.getByRole('status')).toHaveText(/Printers deleted: 2/);
+    await expect(password).toHaveCount(0);
+    await expect(page.getByRole('link', { name: `Edit ${both[0]}` })).toHaveCount(0);
+});
+
+test('a card under a form does its work, and a record that is looked at has a page', async ({ page }) => {
+    await signIn(page);
+    await addPrinter(page, named('Desk'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByLabel('What it says').fill('');
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByRole('alert')).toHaveText('Say what to print.');
+    await card.getByLabel('What it says').fill('<h1>Hello from the desk</h1>');
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByRole('status')).toHaveText('Printed.');
+
+    await page.goto('/admin/print-jobs');
+    await page.getByRole('link', { name: /^View Job/ }).first().click();
+    await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
+    await expect(page.frameLocator('iframe').getByRole('heading', { name: 'Hello from the desk' })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'The page as it was sent' })).toHaveText('<h1>Hello from the desk</h1>');
+    await page.getByRole('link', { name: 'Back to Print Jobs' }).click();
+
+    page.on('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Forget every job' }).click();
+    await expect(page.getByRole('status')).toHaveText(/Every print job is forgotten/);
+    await expect(page.getByText('No print jobs found.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Forget every job' })).toHaveCount(0);
+});
+
+/** Something that listens, and counts who comes. */
+async function listener() {
+    const visits: string[] = [];
+    const server = createServer((socket) => {
+        visits.push('connected');
+        socket.on('data', (data) => visits.push(String(data).split('\r\n')[0]!));
+        socket.on('error', () => undefined);
+        socket.end('HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
+    });
+    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+
+    return { visits, at: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
+}
+
+const RED = 'data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==';
+
+/** Prints `html` as a test page of a printer of its own, and opens the job's page. */
+async function print(page: Page, html: string) {
+    await addPrinter(page, named('Odd'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByLabel('What it says').fill(html);
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByRole('status')).toHaveText('Printed.');
+    await page.goto('/admin/print-jobs');
+    await page.getByRole('link', { name: /^View Job/ }).first().click();
+
+    return page.frameLocator('iframe[title="The page"]');
+}
+
+test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, context }) => {
+    const { visits, at, close } = await listener();
+    await signIn(page);
+
+    const loads = [
+        `<html><head><base href="${at}/base/"><meta http-equiv="refresh" content="0;url=${at}/refresh">`,
+        `<link rel="stylesheet" href="${at}/style.css"><link rel="preconnect" href="${at}">`,
+        `<style>@import url(${at}/import.css);h1{color:rgb(1,2,3);background:url(${at}/background)}</style></head>`,
+        `<body><h1>A page</h1><img id="own" src="${RED}"><img src="${at}/pixel" srcset="${at}/large 2x">`,
+        `<iframe src="${at}/frame"></iframe><object data="${at}/object"></object><video poster="${at}/poster"></video>`,
+    ].join('');
+    const inside = await print(page, loads);
+    await expect(inside.getByRole('heading', { name: 'A page' })).toHaveCSS('color', 'rgb(1, 2, 3)');
+    // A picture the text brings along is there.
+    await expect.poll(() => inside.locator('#own').evaluate((picture: HTMLImageElement) => picture.naturalWidth)).toBe(1);
+
+    const acts = [
+        `<h1>Acts</h1><script>parent.document.title='taken';fetch('${at}/script')</script>`,
+        `<img src="x" onerror="top.location='${at}/onerror'"><form action="${at}/form"><button>Send</button></form>`,
+        `<a href="${at}/out">Out</a> <a target="_top" href="${at}/top">Top</a> <a href="/admin/notes">In</a>`,
+        `<svg width="50" height="20"><a xlink:href="${at}/drawn"><text y="15">Drawn</text></a></svg>`,
+        // Read once this is a style. Written down and read again it is a link, and a page that sends itself on.
+        `<form><math><mtext></form><form><mglyph><style></math><a href="${at}/hidden">Hidden</a>`,
+        `<meta http-equiv="refresh" content="0;url=${at}/later">`,
+    ].join('');
+    const acting = await print(page, acts);
+    await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
+    await expect(page).toHaveTitle(/^Print job/);
+    const title = await page.title();
+    await acting.getByRole('button', { name: 'Send' }).click();
+    // A link says where it leads. No address is on it: a browser may look the name up as soon as the page is drawn,
+    // and connect when the link is pressed.
+    await expect(acting.getByText('Out', { exact: true })).toHaveAttribute('title', `${at}/out`);
+    expect(await acting.locator('html').evaluate((page) => page.outerHTML)).not.toMatch(/<[^>]*\shref=/i);
+    for (const name of ['Out', 'Top', 'In', 'Drawn']) await acting.getByText(name, { exact: true }).click();
+    await page.waitForTimeout(1500);
+    await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
+    expect(await page.title()).toBe(title);
+    await expect(page).toHaveURL(/\/admin\/print-jobs\/\d+\/card$/);
+    expect(context.pages()).toHaveLength(1);
+    expect(visits).toEqual([]);
+
+    // And the listener was there all the time.
+    await fetch(at);
+    expect(visits.length).toBeGreaterThan(0);
+    close();
+});

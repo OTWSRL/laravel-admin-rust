@@ -63,9 +63,9 @@ use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
 
 /// How long a section has to say what it shows, in seconds. The page waits for it.
-const SHOW_TAKES: i64 = 5;
+pub(crate) const SHOW_TAKES: i64 = 5;
 /// How long an action has, in seconds: it may have to send a mail.
-const ACT_TAKES: i64 = 20;
+pub(crate) const ACT_TAKES: i64 = 20;
 /// The most values one action brings, and the longest of them, in characters.
 const MOST_VALUES: usize = 20;
 const LONGEST_VALUE: usize = 1000;
@@ -196,6 +196,17 @@ enum Part {
     Codes {
         codes: Vec<String>,
     },
+    Heading {
+        text: String,
+    },
+    Lines {
+        label: String,
+        text: String,
+    },
+    Frame {
+        label: String,
+        html: String,
+    },
 }
 
 impl Card {
@@ -214,6 +225,37 @@ impl Card {
     #[must_use]
     pub fn text(self, text: impl Into<String>) -> Self {
         self.with(Part::Text { text: text.into() })
+    }
+
+    /// Adds a heading, for a card with more than one thing on it.
+    #[must_use]
+    pub fn heading(self, text: impl Into<String>) -> Self {
+        self.with(Part::Heading { text: text.into() })
+    }
+
+    /// Adds a longer text as it was written, with its own lines and spaces: a plain mail, or what a
+    /// program said. `label` is read out for it.
+    #[must_use]
+    pub fn lines(self, label: impl Into<String>, text: impl Into<String>) -> Self {
+        self.with(Part::Lines {
+            label: label.into(),
+            text: text.into(),
+        })
+    }
+
+    /// Adds HTML from elsewhere as it would look, such as a mail the site sent. `label` is read out
+    /// for it.
+    ///
+    /// Give it any HTML: it is drawn in a frame of its own that knows nothing of the page. There no
+    /// script runs, no form is sent and no link leads anywhere, and nothing is fetched: a picture
+    /// shows only when it is in the text itself (`data:`). So whoever sent it doesn't learn that it
+    /// was looked at either.
+    #[must_use]
+    pub fn html(self, label: impl Into<String>, html: impl Into<String>) -> Self {
+        self.with(Part::Frame {
+            label: label.into(),
+            html: html.into(),
+        })
     }
 
     /// Adds a message in a box of its own, green or red.
@@ -517,10 +559,12 @@ impl<U: AdminUser> Holds for Managed<U> {
 /// What an action is answered with.
 #[derive(Debug, Default)]
 pub struct Answer {
-    notice: Option<Notice>,
-    card: Option<Card>,
-    invalid: Option<Invalid>,
+    pub(crate) notice: Option<Notice>,
+    pub(crate) card: Option<Card>,
+    pub(crate) invalid: Option<Invalid>,
     passed: bool,
+    /// See [`Answer::to_list`].
+    pub(crate) leaves: bool,
 }
 
 impl Answer {
@@ -529,6 +573,17 @@ impl Answer {
         Self {
             notice: Some(Notice::success(message)),
             ..Self::default()
+        }
+    }
+
+    /// It was done, and the page is left for the resource's list, afresh, with `message` at its top:
+    /// for a button of a [resource's card](crate::Resource::card) that took away the record it stood
+    /// under, or that changed what the list shows. On a section, which has no list, it is the same as
+    /// [`done`](Self::done).
+    pub fn to_list(message: impl Into<String>) -> Self {
+        Self {
+            leaves: true,
+            ..Self::done(message)
         }
     }
 
@@ -619,7 +674,7 @@ struct Drawn {
 }
 
 /// The field of a card that a section doesn't draw, for the developer whose it is.
-fn undrawn(card: &Card) -> Option<&Field> {
+pub(crate) fn undrawn(card: &Card) -> Option<&Field> {
     card.parts.iter().find_map(|part| match part {
         Part::Field { field, .. } => (!matches!(
             field.kind,
@@ -629,7 +684,7 @@ fn undrawn(card: &Card) -> Option<&Field> {
                 | FieldKind::Textarea
                 | FieldKind::Checkbox
                 | FieldKind::Select(_)
-        ))
+        ) || field.when.is_some())
         .then_some(&**field),
         _ => None,
     })
@@ -652,7 +707,7 @@ fn drawable(section: &dyn AnySection, card: Card) -> Option<Card> {
 
 /// What `ask` answers, with a panic in it as an error like any other: one section's mistake about one
 /// person's data must not keep everyone from that person's page.
-async fn standing<'a, T>(ask: impl FnOnce() -> Pending<'a, T>) -> laravel::Result<T> {
+pub(crate) async fn standing<'a, T>(ask: impl FnOnce() -> Pending<'a, T>) -> laravel::Result<T> {
     let panicked = |_| laravel::Error::msg("it panicked: the panic's own message is in the log");
     let mut asked = catch_unwind(AssertUnwindSafe(ask)).map_err(panicked)?;
 
@@ -733,24 +788,27 @@ pub struct Pressed {
 
 /// What a pressed button is answered with.
 #[derive(Default, Serialize)]
-struct Told {
+pub(crate) struct Told {
     #[serde(skip_serializing_if = "Option::is_none")]
-    notice: Option<Notice>,
+    pub(crate) notice: Option<Notice>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    card: Option<Card>,
+    pub(crate) card: Option<Card>,
     /// What is wrong, by field.
     #[serde(skip_serializing_if = "Option::is_none")]
-    errors: Option<BTreeMap<String, String>>,
+    pub(crate) errors: Option<BTreeMap<String, String>>,
     /// The password is wanted first, and why, when it was typed and was not right.
     #[serde(skip_serializing_if = "Option::is_none")]
-    password: Option<&'static str>,
+    pub(crate) password: Option<&'static str>,
+    /// The page to go to in place of this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) leave: Option<String>,
 }
 
-fn told(status: u16, told: Told) -> Response {
+pub(crate) fn told(status: u16, told: Told) -> Response {
     Json(told).into_response().with_status(status)
 }
 
-fn refused(invalid: &Invalid) -> Response {
+pub(crate) fn refused(invalid: &Invalid) -> Response {
     told(
         422,
         Told {
@@ -761,7 +819,7 @@ fn refused(invalid: &Invalid) -> Response {
 }
 
 /// What the browser sent for the fields, each a plain text of a bounded length.
-fn values(
+pub(crate) fn values(
     mut sent: BTreeMap<String, Option<String>>,
     secrets: BTreeMap<String, Option<String>>,
 ) -> Result<BTreeMap<String, String>, Invalid> {

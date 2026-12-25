@@ -1,3 +1,4 @@
+use laravel::config::mail::MailerConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::middleware::LimitBody;
 use laravel::{Application, model};
@@ -9,6 +10,7 @@ use crate::files::{self, Covers, Files, Scans};
 use crate::genres::Genres;
 use crate::models::Account;
 use crate::notes::Notes;
+use crate::printing::{self, Drawer, Jobs, Printers};
 use crate::reminders::{self, Reminders};
 use crate::shelves::Shelves;
 use crate::signatures::Signatures;
@@ -20,6 +22,9 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(migrations())
+        .with_config(|config, _| {
+            config.mail.add_mailer("drawer", MailerConfig::custom("drawer"));
+        })
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })
@@ -80,6 +85,14 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().section(Signatures);
             app.admin().capability(reminders::MANAGE, "Change when notes remind");
             app.admin().settings(Reminders).under("notes");
+            // What a resource may have beside its list and its form, and a mailer that says of itself
+            // whether what it is given reaches people.
+            app.admin().capability(printing::MANAGE, "Set up printers");
+            app.admin().capability(printing::READ, "See what was printed");
+            app.admin().resource(Printers).icon("admin-generic").order(87);
+            app.admin().resource(Jobs).under("printers");
+            app.admin().mail_driver("drawer", Drawer);
+            app.mail().extend("drawer", async |_, _| Ok(Drawer));
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })

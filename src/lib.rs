@@ -15,6 +15,7 @@ mod access;
 mod behind;
 mod brand;
 pub mod capability;
+mod card;
 pub mod code;
 mod config;
 pub mod confirm;
@@ -25,6 +26,7 @@ pub mod http;
 mod install;
 mod library;
 mod list;
+pub mod mail;
 mod packages;
 pub mod profile;
 mod registry;
@@ -49,6 +51,7 @@ use spatie_permission::Role;
 
 pub use access::{Access, authorize};
 pub use capability::Capability;
+pub use card::Press;
 pub use code::has_passed_sign_in_step;
 pub use config::AdminConfig;
 pub use form::takes_files;
@@ -266,8 +269,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         // The application's own pages, behind all that the admin's are behind.
                         pages.register(route);
                         route.get("/{resource}", list::index);
-                        route.post("/{resource}", form::create);
-                        route.post("/{resource}/bulk", list::bulk).middleware(http::BULK_FORM);
+                        route.post("/{resource}", form::create::<U>);
+                        route
+                            .post("/{resource}/bulk", list::bulk::<U>)
+                            .middleware(http::BULK_FORM);
                         route.get("/{resource}/pick", list::pick);
                         // One address shape for every resource's uploads, and one limit on it,
                         // the largest any resource takes: the framework answers a length that is
@@ -286,7 +291,15 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .middleware(form::MayUpload);
                         route.get("/{resource}/new", form::new);
                         route.get("/{resource}/{id}/edit", form::edit);
-                        route.put("/{resource}/{id}/edit", form::update);
+                        route.put("/{resource}/{id}/edit", form::update::<U>);
+                        // A record that is looked at and not changed, and the buttons of a card.
+                        route.get("/{resource}/{id}/card", card::show);
+                        route
+                            .post("/{resource}/{id}/card", card::press_on_record::<U>)
+                            .middleware(http::SMALL_FORM);
+                        route
+                            .post("/{resource}/card", card::press_on_list::<U>)
+                            .middleware(http::SMALL_FORM);
                         // A page under the admin that isn't there is answered through the admin's
                         // middleware too, not by the framework's bare `404`.
                         route.fallback(http::unknown);

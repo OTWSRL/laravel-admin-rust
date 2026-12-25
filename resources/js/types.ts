@@ -36,6 +36,10 @@ export interface ListResource {
     /** Whether the list has an "Add" button and each row an edit screen. */
     creatable: boolean;
     editable: boolean;
+    /** Whether a row that has no edit screen leads to a page that shows it. */
+    viewable?: boolean;
+    /** Whether each bulk action takes the person's password. */
+    password?: boolean;
     /** The ways of narrowing the list, shown as links above it. */
     views: { key: string; label: string; count: number | null }[];
     /** The drop-downs that narrow the list: what each shows while nothing is chosen, and its choices. */
@@ -98,7 +102,12 @@ export interface FormField {
     status: { draft: string; pending: string; published: string } | null;
     /** The file an attachment field shows. What else it is told is for the file that draws it (media.ts). */
     attachment?: Attachment;
+    /** For which choices it shows, when it doesn't always. */
+    when?: When;
 }
+
+/** For which choices a field shows: see `When` in settings.rs. */
+export type When = { is: [string, string] } | { all: When[] } | { any: When[] };
 
 /** The form that adds a record. */
 export interface NewRecord {

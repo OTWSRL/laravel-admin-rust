@@ -16,6 +16,10 @@ use laravel::prelude::Request;
 use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
+use crate::card::Press;
+use crate::section::{Answer, Asks, Card};
+use crate::settings::When;
+
 /// The most rows one page of a list may hold, whatever a resource asks for.
 pub const MAX_PER_PAGE: u64 = 200;
 
@@ -130,7 +134,10 @@ pub enum Action<'a> {
     Create,
     /// Opening a record's edit screen and saving it.
     Edit,
-    /// Running the bulk action with this key.
+    /// Running the bulk action with this key, or pressing the button of a
+    /// [card](Resource::card) that asks for it. A button's name comes from the browser, and may be
+    /// one no card ever had: so answer the capability of what changes records for a name that
+    /// isn't known.
     Bulk(&'a str),
 }
 
@@ -638,6 +645,9 @@ pub struct Field {
     /// whoever may add one, and of nobody else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adds: Option<Adds>,
+    /// For which choices the field shows, when it doesn't always: see [`when`](Self::when).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
 }
 
 impl Field {
@@ -658,6 +668,7 @@ impl Field {
             pictures: false,
             buttons: None,
             adds: None,
+            when: None,
         }
     }
 
@@ -945,6 +956,34 @@ impl Field {
     #[must_use]
     pub const fn disabled(mut self) -> Self {
         self.disabled = true;
+        self
+    }
+
+    /// Shows the field only while `when` holds: the fields of the one service that was chosen, say.
+    ///
+    /// ```
+    /// use otwdesign_admin::{Field, When};
+    ///
+    /// let fields = [
+    ///     Field::select("by", "Sent by", [("van", "A van"), ("ship", "A ship")]).required(),
+    ///     Field::text("plate", "Number plate").required().when(When::is("by", "van")),
+    ///     Field::text("harbour", "Harbour").required().when(When::is("by", "ship")),
+    /// ];
+    /// ```
+    ///
+    /// The server decides, by the values that came: what is sent for a field that doesn't show is
+    /// dropped and not judged, and the resource is handed nothing under its key, as for a
+    /// [disabled](Self::disabled) one. So read such a key as one that may be missing, and leave
+    /// what is stored for it as it is, or empty it, as the choice means it.
+    ///
+    /// A condition asks about a drop-down or a tick box that stands before the field. For a
+    /// disabled one that is what the record holds. Used twice, both have to hold.
+    #[must_use]
+    pub fn when(mut self, when: When) -> Self {
+        self.when = Some(match self.when.take() {
+            Some(already) => already.and(when),
+            None => when,
+        });
         self
     }
 
@@ -1546,6 +1585,17 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether a record has a page that shows it and has no form: each row then links to it, and
+    /// [`card`](Self::card) says what is on it. It is for records that are looked at and not
+    /// changed, such as the lines of a log. It is for whoever may see the list; a resource that
+    /// shows a record to fewer answers `None` for its card.
+    ///
+    /// Where the resource is [editable](Self::editable) too, a row leads whoever may edit it to its
+    /// form, and everyone else to this page.
+    fn viewable(&self) -> bool {
+        false
+    }
+
     /// Whether the list can be shown as a grid of tiles, as WordPress's media library is: each
     /// row is then a tile that shows the row's [`Attachment`]. The grid is what a plain visit
     /// shows, and the table is one click away.
@@ -1662,8 +1712,33 @@ pub trait Resource: Send + Sync + 'static {
     /// the last fifteen minutes. Anyone else is sent to type it first, and then back. It is for
     /// screens that decide who may do what, where an open session alone shouldn't be enough:
     /// the admin's own Users and Roles screens ask for it.
+    ///
+    /// It is the short way to say [`Asks::Lately`] in [`asks`](Self::asks), which is what counts.
     fn confirms_password(&self) -> bool {
         false
+    }
+
+    /// When the resource's forms and changes take the person's own password: adding a record,
+    /// saving one, and every bulk action, on one row or on many.
+    ///
+    /// - [`Asks::Never`], unless the resource says otherwise.
+    /// - [`Asks::Lately`]: whoever hasn't typed it in the last fifteen minutes is sent to type it
+    ///   first, and then back. It is what [`confirms_password`](Self::confirms_password) says.
+    /// - [`Asks::EachTime`]: the form has a box for it, a bulk action asks for it, and no change is
+    ///   made without it, however lately it was typed and whatever the application switched off.
+    ///   Opening a form asks for nothing. It is for what a stolen session must never change, not
+    ///   even in the minutes after its owner typed their password: where the site's mail goes, say.
+    ///   A resource that takes [uploads](Self::uploads) can't say it, and the application doesn't
+    ///   start.
+    ///
+    /// The buttons of a [`card`](Self::card) are asked about by themselves, in
+    /// [`press_asks`](Self::press_asks).
+    fn asks(&self) -> Asks {
+        if self.confirms_password() {
+            Asks::Lately
+        } else {
+            Asks::Never
+        }
     }
 
     /// Whether this resource checks, after each statement that writes a formatted text and inside
@@ -1686,12 +1761,60 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
-    /// Whether the screen's forms and changes are for someone who manages users and roles and
-    /// for nobody else, whatever capabilities a person holds: the admin's own Users and Roles
-    /// screens. Such a person is refused before they are asked for a password.
-    #[doc(hidden)]
+    /// Whether the resource's forms and changes are for someone who manages users and roles and
+    /// for nobody else, whatever capabilities a person holds: for what decides who gets into the
+    /// site, or could be turned into it. The admin's own Users and Roles screens say yes.
+    ///
+    /// Everyone else gets a `403` for every form, every change, every bulk action and every button
+    /// of a card, before they are asked for a password. The list, and the page of a
+    /// [viewable](Self::viewable) record, stay with their own capabilities.
+    ///
+    /// It was true when the request arrived. A change that must not be made by somebody who stopped
+    /// being a manager a moment ago is made inside [`Access::manage`](crate::Access::manage), which
+    /// asks again behind the lock on every change to users and roles.
     fn managers_only(&self) -> bool {
         false
+    }
+
+    /// What stands under the record `id`'s form, or on the page of a [viewable](Self::viewable)
+    /// one; with no id, what stands under the list. It is a [`Card`], as a [`Section`](crate::Section)
+    /// has one: text, lines of a table, a few fields and buttons, for what is no part of the
+    /// record's own form, such as "Send a test" under the settings of what sends.
+    ///
+    /// `None` leaves it out, and is "not found" for the page of a viewable record: answer so for a
+    /// record that isn't there, or isn't this person's to see. The id comes from the address, so
+    /// nothing is known about it but its length.
+    ///
+    /// It has five seconds. When it fails or takes longer, a line on the page says so and the rest
+    /// of the page stands.
+    fn card(&self, request: &Request, id: Option<&str>) -> impl Future<Output = laravel::Result<Option<Card>>> + Send {
+        let _ = (request, id);
+        async { Ok(None) }
+    }
+
+    /// Whether the button `action` of a [`card`](Self::card) takes the person's password. Unless the
+    /// resource says otherwise it is asked for when it wasn't typed in the last fifteen minutes.
+    fn press_asks(&self, action: &str) -> Asks {
+        let _ = action;
+
+        Asks::Lately
+    }
+
+    /// Does what a button of a [`card`](Self::card) says. It has twenty seconds.
+    ///
+    /// By now the admin has seen that the person may open the page the card is on, that they hold
+    /// the capability for [`Action::Bulk`] with the button's name, that they manage users where the resource is
+    /// [for managers only](Self::managers_only), and that they typed their password where it is
+    /// asked for. What is sent is the resource's to judge: the action may be one no card had, and
+    /// the record may be gone or not this person's.
+    ///
+    /// It was true of the person when the request came, and a request can be long on its way. So
+    /// right before something is changed or leaves the site, ask again: make the change inside
+    /// [`Access::manage`](crate::Access::manage), or look with [`Access::now`](crate::Access::now)
+    /// and ask that one for the capability.
+    fn press(&self, request: &Request, press: &Press) -> impl Future<Output = laravel::Result<Answer>> + Send {
+        let _ = (request, press);
+        async { Ok(Answer::refused(Invalid::form("There is nothing to do here."))) }
     }
 
     /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
@@ -1810,7 +1933,8 @@ pub(crate) trait AnyResource: Send + Sync {
     fn creatable(&self) -> bool;
     fn adds_beside_list(&self) -> bool;
     fn editable(&self) -> bool;
-    fn confirms_password(&self) -> bool;
+    fn viewable(&self) -> bool;
+    fn asks(&self) -> Asks;
     fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>>;
     fn grid(&self) -> bool;
     fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>>;
@@ -1819,6 +1943,9 @@ pub(crate) trait AnyResource: Send + Sync {
     fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
     fn checks_what_it_stored(&self) -> bool;
     fn managers_only(&self) -> bool;
+    fn card<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Option<Card>>;
+    fn press_asks(&self, action: &str) -> Asks;
+    fn press<'a>(&'a self, request: &'a Request, press: &'a Press) -> Pending<'a, Answer>;
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing>;
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice>;
     fn find<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Values>>;
@@ -1896,8 +2023,12 @@ impl<R: Resource> AnyResource for R {
         Resource::editable(self)
     }
 
-    fn confirms_password(&self) -> bool {
-        Resource::confirms_password(self)
+    fn viewable(&self) -> bool {
+        Resource::viewable(self)
+    }
+
+    fn asks(&self) -> Asks {
+        Resource::asks(self)
     }
 
     fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>> {
@@ -1930,6 +2061,18 @@ impl<R: Resource> AnyResource for R {
 
     fn managers_only(&self) -> bool {
         Resource::managers_only(self)
+    }
+
+    fn card<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Option<Card>> {
+        Box::pin(Resource::card(self, request, id))
+    }
+
+    fn press_asks(&self, action: &str) -> Asks {
+        Resource::press_asks(self, action)
+    }
+
+    fn press<'a>(&'a self, request: &'a Request, press: &'a Press) -> Pending<'a, Answer> {
+        Box::pin(Resource::press(self, request, press))
     }
 
     fn list<'a>(&'a self, request: &'a Request, query: &'a ListQuery) -> Pending<'a, Listing> {

@@ -1,6 +1,6 @@
 import { Head, router, usePage } from '@inertiajs/react';
-import { Block, Button, ListTable, TableNav, Views, type Column } from '../kit';
-import type { FormEvent } from 'react';
+import { Block, Button, ListTable, Notice, PASSWORD, PasswordBox, TableNav, Views, asTyped, type Column } from '../kit';
+import { useState, type FormEvent } from 'react';
 import { AdminNotice } from '../layout';
 import type { ListResource, ListRow, ListShown, NewRecord, SharedProps } from '../types';
 import { EditForm } from './Edit';
@@ -13,6 +13,14 @@ interface Props {
     blocks?: string | null;
     /** The form that adds a record, when it stands beside this list. */
     adding?: NewRecord;
+    /** What the resource shows under the list, drawn by the file `src`. */
+    card?: { src: string };
+}
+
+/** An action of a list that waits for the person's password. */
+interface Waiting {
+    action: ListResource['bulk_actions'][number];
+    ids: string[];
 }
 
 /** The part of a list's address that says how it is shown. */
@@ -58,8 +66,12 @@ function own(record: Record<string, string>, key: string): string | undefined {
 }
 
 /** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
-export default function List({ resource, rows, shown, blocks, adding }: Props) {
-    const { name, root } = usePage<SharedProps>().props.admin;
+export default function List({ resource, rows, shown, blocks, adding, card }: Props) {
+    const { admin, errors } = usePage<SharedProps>().props;
+    const { name, root } = admin;
+    /** What was asked for and waits for the person's password, and what they typed so far. */
+    const [waiting, setWaiting] = useState<Waiting | null>(null);
+    const [password, setPassword] = useState('');
     const base = `${root}/${resource.slug}`;
     const here: Address = {
         view: shown.view,
@@ -72,7 +84,10 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
     };
     const url = (change: Partial<Address>) => base + queryOf({ ...here, ...change });
     const [primary] = resource.columns;
-    const editUrl = (row: ListRow) => `${base}/${encodeURIComponent(row.id)}/edit`;
+    const editUrl = (row: ListRow) => `${base}/${encodeURIComponent(row.id)}/${resource.editable ? 'edit' : 'card'}`;
+    /** Whether the row leads anywhere, and the word for it. */
+    const opens = (row: ListRow) => !row.locked && (resource.editable || resource.viewable);
+    const open = resource.editable ? 'Edit' : 'View';
     const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
 
     const columns: Column<ListRow>[] = resource.columns.map((column) => {
@@ -100,8 +115,8 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
                                 <img src={small} alt="" width={60} height={60} loading="lazy" />
                             </span>
                         )}
-                        {resource.editable && !row.locked ? (
-                            <a className="row-title" href={editUrl(row)} aria-label={`Edit ${text}`}>
+                        {opens(row) ? (
+                            <a className="row-title" href={editUrl(row)} aria-label={`${open} ${text}`}>
                                 {text}
                             </a>
                         ) : (
@@ -125,17 +140,67 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
         const data = new FormData(form);
         const action = String(data.get('action') ?? '');
         const ids = data.getAll('ids').map(String);
-        const question = resource.bulk_actions.find((candidate) => candidate.key === action)?.confirm;
-        if (question && ids.length > 0 && !window.confirm(question)) return;
+        const known = resource.bulk_actions.find((candidate) => candidate.key === action);
+        if (known?.confirm && ids.length > 0 && !window.confirm(known.confirm)) return;
+        if (resource.password && known && ids.length > 0) return setWaiting({ action: known, ids });
 
-        router.post(`${base}/bulk${queryOf(here)}`, { action, ids }, { preserveScroll: true, onFinish: () => form.reset() });
+        send(action, ids, () => form.reset());
     };
+
+    const send = (action: string, ids: string[], onFinish?: () => void, password?: string) =>
+        router.post(
+            `${base}/bulk${queryOf(here)}`,
+            { action, ids, ...(password !== undefined && { password: asTyped(password) }) },
+            { preserveScroll: true, onSuccess: () => setWaiting(null), onFinish },
+        );
 
     /** Runs one of the actions offered for a row alone on that row. */
     const runOn = (row: ListRow, action: ListResource['bulk_actions'][number]) => {
         if (action.confirm && !window.confirm(action.confirm)) return;
-        router.post(`${base}/bulk${queryOf(here)}`, { action: action.key, ids: [row.id] }, { preserveScroll: true });
+        if (resource.password) setWaiting({ action, ids: [row.id] });
+        else send(action.key, [row.id]);
     };
+
+    /** The box that asks for the password before what waits is done. */
+    const asking = waiting && (
+        <form
+            noValidate
+            onSubmit={(event) => {
+                event.preventDefault();
+                send(waiting.action.key, waiting.ids, () => setPassword(''), password);
+            }}
+        >
+            <Notice type="warning" inline>
+                <p>
+                    <label htmlFor="own-password">
+                        Type your password to go on with <strong>{waiting.action.label}</strong> for {waiting.ids.length}{' '}
+                        {resource.noun[waiting.ids.length === 1 ? 0 : 1]}.
+                    </label>
+                </p>
+                <PasswordBox
+                    id="own-password"
+                    value={password}
+                    problem={own(errors, PASSWORD)}
+                    autoFocus
+                    onChange={setPassword}
+                />
+                <p>
+                    <Button type="submit" variant="primary">
+                        {waiting.action.label}
+                    </Button>{' '}
+                    <Button
+                        variant="link"
+                        onClick={() => {
+                            setPassword('');
+                            setWaiting(null);
+                        }}
+                    >
+                        Cancel
+                    </Button>
+                </p>
+            </Notice>
+        </form>
+    );
 
     /** The drop-downs narrow the list as they stand when "Filter" is pressed, from its first page. */
     const filter = (form: HTMLFormElement) => {
@@ -216,10 +281,10 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
                 rows={rows}
                 rowKey={(row) => row.id}
                 rowActions={(row) => [
-                    ...(resource.editable && !row.locked
+                    ...(opens(row)
                         ? [
                               <a key="edit" href={editUrl(row)}>
-                                  Edit
+                                  {open}
                               </a>,
                           ]
                         : []),
@@ -280,6 +345,7 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
             )}
             <hr className="wp-header-end" />
             <AdminNotice />
+            {asking}
             {resource.views.length > 0 && (
                 <Views
                     label={`${resource.label} views`}
@@ -317,6 +383,7 @@ export default function List({ resource, rows, shown, blocks, adding }: Props) {
             ) : (
                 table
             )}
+            {card && <Block key={JSON.stringify(card)} src={card.src} draw="sections" options={card} />}
         </div>
     );
 }

@@ -8,3 +8,4 @@ export { FormField, FormTable, SubmitButton } from './forms';
 export { AdminIcon, type AdminIconSource } from './icon';
 export { ListTable, TableNav, Views, type Column } from './list-table';
 export { Block } from './block';
+export { PASSWORD, PasswordBox, PasswordRow, asTyped } from './own-password';
