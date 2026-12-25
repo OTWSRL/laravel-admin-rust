@@ -181,6 +181,26 @@ test('a file uploaded where a picture is chosen is chosen when it is one, and ot
     expect((await save(page, 'Add Cover', 'Cover added.')).picture).toMatch(/^\d+$/);
 });
 
+test('a library that was closed is asked for nothing more', async ({ page }) => {
+    await signIn(page);
+    const name = `quick-${run}`;
+    await upload(page, `${name}.png`);
+    await page.goto('/admin/covers/new');
+    const picture = field(page, 'Picture');
+    await picture.select.click();
+    await expect(picture.tile(name)).toBeVisible();
+    // Chosen before the search that was typed is sent, which waits a moment for the next letter. A question that
+    // goes out afterwards takes the notice of a save made meanwhile.
+    await picture.dialog.getByLabel('Search media').fill(name);
+    await picture.tile(name).click();
+    await picture.take.click();
+    await expect(picture.dialog).toHaveCount(0);
+    const asked: string[] = [];
+    page.on('request', (request) => void (new URL(request.url()).pathname.endsWith('/pick') && asked.push(request.url())));
+    await page.waitForTimeout(600);
+    expect(asked).toEqual([]);
+});
+
 test('a picture that was deleted leaves its field empty, and a save keeps what was typed and lets go of it', async ({ page, context }) => {
     await signIn(page);
     const [gone, name] = [`gone-${run}`, `Without ${run}`];

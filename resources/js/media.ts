@@ -627,11 +627,15 @@ export function pick(options: PickOptions): Promise<Picked | null> {
         let reading = 0;
         let drewFilters = false;
         let uploading: Mounted | null = null;
+        let typing = 0;
         // What the person set for the chosen file.
         let placed: { alt: string; align: Picked['align']; size: string } = { alt: '', align: 'none', size: 'full' };
 
         const finish = (picked: Picked | null) => {
             uploading?.destroy();
+            // Nothing is asked for a dialog that is gone: a question between a save and the page it leads to would
+            // take that page's notice.
+            window.clearTimeout(typing);
             document.removeEventListener('keydown', keys, true);
             dialog.remove();
             back.remove();
@@ -778,7 +782,6 @@ export function pick(options: PickOptions): Promise<Picked | null> {
                 });
         };
 
-        let typing = 0;
         search.addEventListener('input', () => {
             window.clearTimeout(typing);
             typing = window.setTimeout(() => {
