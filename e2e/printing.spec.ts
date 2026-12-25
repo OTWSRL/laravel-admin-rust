@@ -27,6 +27,8 @@ async function addPrinter(page: Page, name: string) {
     await page.getByLabel('Your password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Add Printer' }).click();
     await expect(page).toHaveURL('/admin/printers');
+    // The newest is on the last page, which is where a page past the end leads.
+    await page.goto('/admin/printers?paged=99');
     await page.getByRole('link', { name: `Edit ${name}` }).click();
     await expect(page.getByLabel('Name')).toHaveValue(name);
 }
@@ -268,5 +270,54 @@ test('a page that would hold the browser is not drawn, and the rest of its card 
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toBeVisible();
     await page.getByRole('button', { name: 'Show it as it looks' }).click();
     await expect(page.getByText("This can't be shown as it looks")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('iframe')).toHaveCount(0);
+});
+
+test('a letter keeps its words, and what a style says of its look and nothing that holds the browser', async ({ page }) => {
+    const { visits, at, close } = await listener();
+    await signIn(page);
+    // As a word processor writes it, and with a picture for finer screens, which Firefox would fetch on its own.
+    const words = await print(
+        page,
+        [
+            `<p>Meet me in <st1:city>Rome</st1:city> on <o:p>Monday</o:p>.</p><hgroup><h1>Winter sale</h1></hgroup>`,
+            `<p>All <output>paid</output></p><script>1</script><img alt="" srcset="${at}/large 2x">`,
+        ].join(''),
+    );
+    await expect(words.getByText('Meet me in Rome on Monday.')).toBeVisible();
+    await expect(words.getByRole('heading', { name: 'Winter sale' })).toBeVisible();
+    await expect(words.getByText('All paid')).toBeVisible();
+    await expect(words.locator('img')).toHaveCount(1);
+
+    const styled = await print(
+        page,
+        [
+            `<style>.big{font-size:30px;color:#010203}.big:hover{color:red}@media all{p{color:red}}`,
+            `div{display:grid;columns:3;filter:blur(9px);margin:1px}p{background:url(${at}/own) #040506}</style>`,
+            `<p class="big">Big</p><p id="own" style="display:grid;color:rgb(7,8,9);width:50%">Bye</p><div id="grid">The end</div>`,
+        ].join(''),
+    );
+    await expect(styled.getByText('Big')).toHaveCSS('font-size', '30px');
+    await expect(styled.getByText('Big')).toHaveCSS('color', 'rgb(1, 2, 3)');
+    await expect(styled.getByText('Big')).toHaveCSS('background-color', 'rgb(4, 5, 6)');
+    await expect(styled.locator('#own')).toHaveCSS('color', 'rgb(7, 8, 9)');
+    await expect(styled.locator('#own')).toHaveCSS('display', 'block');
+    await expect(styled.locator('#grid')).toHaveCSS('display', 'block');
+    await expect(styled.locator('#grid')).toHaveCSS('margin-top', '1px');
+    await expect(styled.locator('#grid')).toHaveCSS('filter', 'none');
+    await page.waitForTimeout(500);
+    expect(visits).toEqual([]);
+    close();
+});
+
+test('a letter whose rules a browser breaks on is not drawn', async ({ page }) => {
+    await signIn(page);
+    // Longer than what can be typed on the card it is printed from.
+    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('RULES', 'b{'.repeat(10_000)) });
+    });
+    await print(page, '<style>RULES</style><b>Hello</b>');
+    await expect(page.getByText("This can't be shown as it looks")).toBeVisible();
     await expect(page.locator('iframe')).toHaveCount(0);
 });

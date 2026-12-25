@@ -485,9 +485,8 @@ function codes(list: string[]): Node[] {
 }
 
 /**
- * What a letter is written with. Everything else is taken out of HTML from elsewhere, with all it holds: a template
- * becomes a part of the page of its own when a browser reads it, which nothing here can look into, a frame brings a
- * page of its own, and in a drawing an animation writes an address back. So is whatever browsers learn next.
+ * What a letter is written with. Of everything else in HTML from elsewhere only what it holds is drawn, which is looked
+ * at in the same way: so a letter from a word processor, with elements of its own, keeps its words.
  */
 const WRITTEN = new Set(
     (
@@ -497,8 +496,37 @@ const WRITTEN = new Set(
     ).split(' '),
 );
 
-/** How many elements are drawn, and how long reading them may take, in milliseconds. */
+/**
+ * What goes with all it holds. A template becomes a part of the page of its own when a browser reads it, which nothing
+ * here can look into, a frame brings a page of its own, in a drawing an animation writes an address back, and the
+ * others hold no words but something to be read by a program.
+ */
+const WHOLE = new Set('iframe math noembed noframes script svg template'.split(' '));
+
+/**
+ * What a style may say: colours, letters, and boxes in lines and tables. Two kilobytes of grids inside grids hold a
+ * browser for minutes, and so do columns, filters and shadows, and whatever browsers learn next.
+ */
+const LOOK = /^(?!.*(image|shadow))(color|background-color|clear|direction|display|float|height|visibility|width|(border|font|letter|line|list|margin|max|min|padding|table|text|vertical|white|word)-.*)$/;
+/** What it may say it with: of all functions only colours. A `<` could end the style it stands in. */
+const COSTLY = /box|flex|grid|<|[^ab]\(/;
+/** Which elements it may be about: by their names, classes and what they are in. */
+const SELECTOR = /^[\w\s.,#*>-]+$/;
+/** How many steps all selectors may have together. Each is held against every element, and all it stands in. */
+const MOST_STEPS = 500;
+
+/**
+ * How many brackets it may open. Rules inside rules, a few thousand deep, end the whole tab in some browsers, as soon
+ * as they are read.
+ */
+const MOST_BRACKETS = 2_000;
+
+/**
+ * How many elements are drawn, how many each of them stands in, all added up, and how long reading them may take, in
+ * milliseconds.
+ */
 const MOST_ELEMENTS = 10_000;
+const MOST_DEPTH = 1_000_000;
 const PATIENCE = 2_000;
 
 /** How much of it is read before that is looked at, in characters. */
@@ -514,6 +542,7 @@ const HEAD =
  * minutes, and nothing stops it once it has them all. So it is read here piece by piece, to be thrown away.
  */
 function isTooMuch(html: string): boolean {
+    if (html.split(/[([{]/).length > MOST_BRACKETS) return true;
     const read = document.implementation.createHTMLDocument();
     const all = read.getElementsByTagName('*');
     const until = performance.now() + PATIENCE;
@@ -527,11 +556,32 @@ function isTooMuch(html: string): boolean {
     return false;
 }
 
+/** What of a style is drawn. */
+function look(style: CSSStyleDeclaration): string {
+    return Array.from(style)
+        .filter((name) => LOOK.test(name) && !COSTLY.test(style.getPropertyValue(name)))
+        .map((name) => `${name}:${style.getPropertyValue(name)}${style.getPropertyPriority(name) && '!important'}`)
+        .join(';');
+}
+
+/** The same for all of a page's rules. The browser reads them, for no page. */
+function looks(rules: string): string {
+    const read = new CSSStyleSheet();
+    read.replaceSync(rules);
+    let left = MOST_STEPS;
+
+    return Array.from(read.cssRules as Iterable<CSSRule> & ArrayLike<CSSRule>)
+        .filter((rule) => rule instanceof CSSStyleRule)
+        .filter(({ selectorText }) => SELECTOR.test(selectorText) && (left -= selectorText.split(/[\s,>]+/).length) >= 0)
+        .map((rule) => `${rule.selectorText}{${look(rule.style)}}`)
+        .join('');
+}
+
 /**
  * The page a frame draws for `html`: only what a letter is written with, and no address on anything. A link says where
  * it leads when it is pointed at, and leads nowhere. With its address on it a browser may look the name up when the
  * page is drawn, or connect when the link is pressed, and either tells whoever wrote it that it was opened; so does a
- * hint to connect beforehand, which no policy covers. What is written down again can be read another way than it was,
+ * hint to connect beforehand, which no policy covers, and Firefox fetches a picture's `srcset` before it reads one. What is written down again can be read another way than it was,
  * so it is read as the frame will read it, until nothing is left to take out. `null` for what never gets there, and
  * for what is too much to draw.
  */
@@ -543,16 +593,32 @@ function toDraw(html: string): string | null {
         let clean = true;
         // The page, its head and the three this put there itself come first.
         const ours = [...all].slice(2, 5);
+        const depths = new Map<Element | null, number>();
+        let deep = 0;
         for (const one of all) {
+            const depth = (depths.get(one.parentElement) ?? 0) + 1;
+            depths.set(one, depth);
+            if ((deep += depth) > MOST_DEPTH) return null;
             if (ours.includes(one)) continue;
-            const to = one.getAttribute('href');
-            if (WRITTEN.has(one.localName) && to === null) continue;
-            clean = false;
-            if (!WRITTEN.has(one.localName)) one.remove();
-            else {
-                one.removeAttribute('href');
-                one.setAttribute('title', to!);
+            const change = (name: string, to: string | null) => {
+                if (one.getAttribute(name) === to) return;
+                clean = false;
+                if (to === null) one.removeAttribute(name);
+                else one.setAttribute(name, to);
+            };
+            if (!WRITTEN.has(one.localName)) {
+                clean = false;
+                one.replaceWith(...(WHOLE.has(one.localName) ? [] : one.childNodes));
+                continue;
             }
+            change('title', one.getAttribute('href') ?? one.getAttribute('title'));
+            change('href', null);
+            change('srcset', null);
+            if (one.hasAttribute('style')) change('style', look((one as HTMLElement).style));
+            if (one.localName !== 'style') continue;
+            const rules = looks(one.textContent ?? '');
+            clean &&= rules === one.textContent;
+            one.textContent = rules;
         }
         if (clean) return HEAD + html;
         for (const one of ours) one.remove();

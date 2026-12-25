@@ -1144,7 +1144,7 @@ Three places are open to any package, beside a menu item, a page and a list of r
 password, a section on Profile and Edit User, and a settings screen. For each the package gives data and answers, and
 the admin draws the page, asks for the password, checks who is asking, and holds the locks. No script, stylesheet or
 HTML of a package's is on any of the three, so the content security policy stays as it is. The file that draws them,
-`panels.js` (14 kB; 6 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
+`panels.js` (17 kB; 7 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
 packages add none has no route, no query and no byte of page data more.
 
 The example site has a user of each that is nobody's idea of what they are for: a watchword
@@ -2774,8 +2774,10 @@ what is looked at and not changed, such as the lines of a log. It is for whoever
 looks", which draws it in a frame of its own with nothing of it running. No script, no form, no window and nothing of the
 page round it is open to it. It fetches nothing: not a picture, a style or a font, so no counter in it learns that it was
 opened, and only pictures that are part of the text (`data:`) are there. A link says where it leads when it is pointed
-at, and leads nowhere. What a letter isn't written with is left out: frames, templates, drawings (`svg`), films and fields
-to fill in. More than 10,000 elements aren't drawn. How long a browser needs for the rest is up to whoever wrote it, which
+at, and leads nowhere. Of what a letter isn't written with the words stay; frames, templates and drawings (`svg`) are left
+out. Its styles set colours, letters, borders, margins, sizes and tables, on elements, classes and what stands in them:
+grids, columns, shadows, filters and rules for a small screen aren't drawn. More than 10,000 elements, or 2,000 brackets of
+one kind and another, are too much, and the page says so. How long a browser needs for the rest is up to whoever wrote it, which
 is why it waits for the button: put the plain text beside it with `Card::lines` when there is one.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
