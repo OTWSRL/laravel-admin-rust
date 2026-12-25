@@ -15,7 +15,7 @@ use std::future::poll_fn;
 use std::pin::pin;
 use std::task::Poll;
 
-use laravel::db::{self, AfterCommitError, AssertSqlSafe, Driver};
+use laravel::db::{self, AfterCommitError, AssertSqlSafe, Driver, Transaction};
 use laravel::task::{sleep, spawn, timeout};
 use laravel::time::ToSpan;
 use tokio::sync::watch;
@@ -129,12 +129,15 @@ async fn end(connection: i64) -> laravel::Result<()> {
 /// take it back. When that fails the change is made all the same: the error is reported, and whoever asked
 /// is told what is so, since a change that is sent again because of it would be made twice. When it takes
 /// long it goes on by itself, as the framework has it, and the change has given its place back.
-async fn one_change_in<T>(seconds: i64, change: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<T> {
+async fn one_change_in<T>(
+    seconds: i64,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<T> {
     let (mut made, mut connection) = (None, None);
     let kept = {
         // Whatever waits for the commit is done in the order it was asked for, so this is the first.
         let (is_kept, mut kept) = watch::channel(false);
-        let mut changes = pin!(db::transaction(async |_| {
+        let mut changes = pin!(db::transaction(async |tx: &mut Transaction<'_>| {
             db::after_commit(move || async move {
                 is_kept.send_replace(true);
 
@@ -143,7 +146,7 @@ async fn one_change_in<T>(seconds: i64, change: impl AsyncFnOnce() -> laravel::R
             .await?;
             connection = this_connection().await?;
             // A package that takes "too late" for a mistake of its own may panic over it.
-            match standing(|| Box::pin(at_most(seconds, change()))).await {
+            match standing(|| Box::pin(at_most(seconds, change(tx)))).await {
                 Ok(done) => made = Some(done),
                 Err(error) => {
                     if let Some(connection) = connection
@@ -207,7 +210,7 @@ async fn one_change_in<T>(seconds: i64, change: impl AsyncFnOnce() -> laravel::R
 
 /// The same, for [`IN_ALL`] seconds.
 pub(crate) async fn one_change<T>(change: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<T> {
-    one_change_in(IN_ALL, change).await
+    one_change_in(IN_ALL, async |_| change().await).await
 }
 
 /// The same behind the lock that every change to users and roles takes, held for [`HELD`] seconds at most.
@@ -248,11 +251,44 @@ pub async fn change_within<T: Send + 'static>(
     seconds: u16,
     change: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
+    in_no_other()?;
+
+    spawn(async move { one_change_in(i64::from(seconds), async |_| change.await).await }).await?
+}
+
+/// Makes a change of a package's as one transaction that has `seconds`, as [`change_within`] does, in the task it is
+/// called in.
+///
+/// It is for a package that has given its changes a task of their own already, to log what was done or to try again
+/// what the database ended, and `change` may borrow from that task. In a handler use [`change_within`]: a
+/// handler ends with its client, in the middle of a statement if need be, and then nobody ends that one.
+///
+/// ```ignore
+/// laravel::task::spawn(async move {
+///     let id = otwdesign_admin::transaction_within(5, async |_| add(&printer).await).await?;
+///     tracing::info!(printer = id, "Printers: one was added");
+/// })
+/// ```
+///
+/// # Errors
+///
+/// As [`change_within`]. The error of the limit is the framework's [`TimedOut`](laravel::task::TimedOut).
+pub async fn transaction_within<T>(
+    seconds: u16,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<T> {
+    in_no_other()?;
+
+    one_change_in(i64::from(seconds), change).await
+}
+
+/// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for its.
+fn in_no_other() -> laravel::Result<()> {
     if db::in_transaction()? {
         return Err(laravel::Error::msg(
             "a change with a time of its own can't be made inside another transaction",
         ));
     }
 
-    spawn(async move { one_change_in(i64::from(seconds), async || change.await).await }).await?
+    Ok(())
 }

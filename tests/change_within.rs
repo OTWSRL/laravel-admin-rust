@@ -10,8 +10,8 @@ use std::time::Duration;
 use common::*;
 use laravel::db::{self, AssertSqlSafe, col, values};
 use laravel::prelude::*;
-use laravel::task::{sleep, spawn, timeout};
-use otwdesign_admin::change_within;
+use laravel::task::{TimedOut, sleep, spawn, timeout};
+use otwdesign_admin::{change_within, transaction_within};
 use tokio::sync::oneshot;
 
 const TABLE: &str = "rows_of_change_within";
@@ -81,6 +81,19 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             })
             .await,
         ));
+        let of_the_task = 2;
+        given_up.push((
+            "at the limit of the change, in the task that makes it",
+            transaction_within(1, async |tx| {
+                tx.query(AssertSqlSafe(format!(
+                    "update {TABLE} set n = n + 1 where id = {of_the_task}"
+                )))
+                .unprepared()
+                .await?;
+                adds_one(1).await
+            })
+            .await,
+        ));
         let free = async |what: &str| {
             assert!(
                 timeout(AT_ONCE, adds_one(2)).await.is_ok(),
@@ -122,7 +135,12 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
         ));
         free("a limit in it that ends in a panic").await?;
         for (what, answer) in given_up {
-            assert!(answer.is_err(), "{what}");
+            let error = answer.expect_err(what);
+            assert_eq!(
+                error.is::<TimedOut>(),
+                what.contains("of the change") || what.contains("hands on"),
+                "{what}: {error}"
+            );
         }
 
         // One that fails in words of its own is undone and nothing more: its connection is the pool's again.
@@ -144,6 +162,8 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
         );
         // And inside another transaction it would wait for what that one holds.
         let inside = db::transaction(async |_| change_within(5, async { Ok(()) }).await).await;
+        assert!(inside.unwrap_err().to_string().contains("inside another transaction"));
+        let inside = db::transaction(async |_| transaction_within(5, async |_| Ok(())).await).await;
         assert!(inside.unwrap_err().to_string().contains("inside another transaction"));
 
         let _ = let_go.send(());

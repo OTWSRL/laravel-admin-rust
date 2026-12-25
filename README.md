@@ -790,6 +790,8 @@ with it: a statement that nobody waits for any more, because the client left or 
 holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
 `Access::manage` and `act.change(..)`, or, where the admin doesn't ask who is asking, at a sign-in, in a command or a
 job, `otwdesign_admin::change_within(5, async move { .. })`, which has five seconds and goes to its end once it has begun.
+A package that has given its changes a task of their own already uses `transaction_within(5, async |tx| { .. })`, which
+ends in the same way and may borrow from that task.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
