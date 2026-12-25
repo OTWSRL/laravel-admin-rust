@@ -928,16 +928,22 @@ pub async fn has_passed_sign_in_step<U: AdminUser>(request: &Request, user: &U) 
     let Some(step) = laravel::resolve::<Admin>().await?.step() else {
         return Ok(true);
     };
-    if !may_enter(user).await {
+    // Somebody who may not enter is one the step never asks, so an error isn't read as that here.
+    if !Access::for_user(user).await?.can(ACCESS_ADMIN).await? {
         return Ok(true);
     }
     let session = request.session()?;
-    if kept(session, user).is_some_and(|passed| passed.how == How::Nothing) {
+    match kept(session, user).map(|passed| passed.how) {
+        // The cookie that remembers this sign-in is still to be made, with an answer of the admin's own.
+        Some(How::Remember) => return Ok(true),
+        Some(How::Nothing) => session.forget(PASSED),
+        _ => {}
+    }
+    let stands = stand(&*step, request, user, true).await?.0;
+    if matches!(stands, Stand::Waits) {
+        // The admin's own cookie isn't sent to this page, so the admin asks again, with it.
         session.forget(PASSED);
     }
 
-    Ok(matches!(
-        stand(&*step, request, user, true).await?.0,
-        Stand::Passed | Stand::AskedNothing
-    ))
+    Ok(matches!(stands, Stand::Passed | Stand::AskedNothing))
 }
