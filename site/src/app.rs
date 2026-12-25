@@ -10,6 +10,7 @@ use crate::files::{self, Covers, Files, Scans};
 use crate::genres::Genres;
 use crate::models::Account;
 use crate::notes::Notes;
+use crate::outbox::{self, Outbox};
 use crate::printing::{self, Drawer, Jobs, Printers};
 use crate::reminders::{self, Reminders};
 use crate::shelves::Shelves;
@@ -24,6 +25,9 @@ pub fn configure() -> ApplicationBuilder {
         .with_migrations(migrations())
         .with_config(|config, _| {
             config.mail.add_mailer("drawer", MailerConfig::custom("drawer"));
+            config
+                .mail
+                .add_mailer(outbox::MAILER, MailerConfig::custom(outbox::MAILER));
         })
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
@@ -93,6 +97,8 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().resource(Jobs).under("printers");
             app.admin().mail_driver("drawer", Drawer);
             app.mail().extend("drawer", async |_, _| Ok(Drawer));
+            app.admin().mail_driver(outbox::MAILER, Outbox);
+            app.mail().extend(outbox::MAILER, async |_, _| Ok(Outbox));
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })
