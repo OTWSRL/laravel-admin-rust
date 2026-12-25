@@ -438,6 +438,35 @@ test('the editor arriving late goes on under the writer\'s hands', async ({ page
     await expect(source).toHaveValue('Hello there <stro');
 });
 
+test('the editor\'s place is kept for it, so that nothing moves when it arrives', async ({ page }) => {
+    let [held, release] = [Promise.resolve(), () => {}];
+    await page.route('**/vendor/admin/editor.js*', async (route) => {
+        await held;
+        await route.continue();
+    });
+    await signIn(page);
+    for (const width of [1280, 390]) {
+        held = new Promise((resolve) => (release = resolve));
+        await page.setViewportSize({ width, height: 844 });
+        // A page is loaded, for one engine, only with the file that is held.
+        await page.goto('/admin/notes/new', { waitUntil: 'domcontentloaded' });
+        await expect(page.locator('textarea#field-body.large-text')).toBeVisible();
+        // Every height of the column with the text in it, frame by frame.
+        const heights = await page.locator('#post-body-content').evaluateHandle((column: HTMLElement) => {
+            const seen = new Set<number>();
+            const look = () => void (seen.add(column.offsetHeight), requestAnimationFrame(look));
+            look();
+
+            return seen;
+        });
+        release();
+        await expect(page.getByRole('application')).toBeVisible();
+        await expect(page.locator('textarea#field-body.large-text')).toHaveCount(0);
+        await page.waitForTimeout(300);
+        expect(await heights.evaluate((seen) => [...seen]), `${width} wide`).toHaveLength(1);
+    }
+});
+
 /** The owner's choices as the form shows them, without the empty one. */
 const ownersOf = (page: Page) => page.locator('#field-owner option:not([value=""])');
 

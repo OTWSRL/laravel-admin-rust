@@ -120,7 +120,7 @@ function RichText({
 
     return (
         <>
-            <div ref={host} />
+            <div ref={host} className="rich-text" />
             {!ready && (
                 <textarea
                     id={`field-${field.key}`}

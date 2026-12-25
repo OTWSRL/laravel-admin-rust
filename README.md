@@ -2166,8 +2166,8 @@ or written by the filter. Print the title beside it escaped, like any text.
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
   it loaded before. Until it has come, and if it never does, the field is a plain box holding the HTML, which
-  saves just the same; someone writing in that box when the editor arrives goes on writing, on the Text tab, with
-  the cursor where it was.
+  saves just the same. It is as tall as the editor, so nothing on the form moves when the editor takes its place;
+  someone writing in the box at that moment goes on writing, on the Text tab, with the cursor where it was.
 - **The Visual tab runs nothing of the text it is shown**, and doesn't keep everything: TinyMCE takes scripts
   and handlers out of what it shows, and shuts frames. So a text with code in it opens on the Text tab, and the
   Visual tab says, before anything is typed there, that changing the text there removes or changes that code.

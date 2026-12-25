@@ -192,6 +192,17 @@ body {
     clear: both;
 }
 
+/* The plain box of a formatted text has the height of the editor that takes its place (31px of tabs, 420px and two
+   borders), and goes at the moment the editor comes, so nothing under it moves. */
+.cms-admin .rich-text + textarea {
+    display: block;
+    height: 453px;
+}
+
+.cms-admin .rich-text:not(:empty) + textarea {
+    display: none;
+}
+
 /* One column on a narrow screen, as WordPress goes at 850px. */
 @media only screen and (max-width: 850px) {
     #poststuff {
