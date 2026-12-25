@@ -360,9 +360,11 @@ async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Reach {
 /// How many managers are written to. A site has a few; one with more than this gives the right to anybody.
 const MOST_MANAGERS: usize = 1_000;
 
-/// The people who manage users now, by any role or grant, a thousand of them at most, those who were there
-/// first (a line in the log says so when there are more): for a mail that all of them should get, since something changed that is about the whole site. Where its mail goes,
-/// say: whoever turned that to themselves, with one manager's session, is seen by the others.
+/// The people who manage users now, by any role or grant, for a mail that all of them should get, since
+/// something changed that is about the whole site. Where its mail goes, say: whoever turned that to themselves,
+/// with one manager's session, is seen by the others.
+///
+/// They are a thousand at most, those who were there first. When there are more, a line in the log says so.
 ///
 /// ```ignore
 /// // Inside the change, so that they are written to by the addresses they had before it.
