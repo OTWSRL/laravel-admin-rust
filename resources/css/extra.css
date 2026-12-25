@@ -177,6 +177,20 @@ body {
     background: #f6f7f7;
 }
 
+/* What became of the last autosave. It is there from the start, empty, so that a screen reader hears it change. */
+.cms-admin .autosave-message {
+    margin: 0 0 8px;
+    color: #646970;
+}
+
+.cms-admin .autosave-message:empty {
+    margin: 0;
+}
+
+.cms-admin .autosave-message.field-error {
+    color: #b32d2e;
+}
+
 #poststuff #publishing-action {
     float: right;
     text-align: right;

@@ -17,6 +17,7 @@ use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
 use crate::card::Press;
+use crate::history::AnyHistory;
 use crate::section::{Answer, Asks, Card};
 use crate::settings::When;
 
@@ -1934,6 +1935,17 @@ pub trait Resource: Send + Sync + 'static {
         let _ = (request, id, values);
         async { Ok(None) }
     }
+
+    /// The earlier versions of the resource's records and what is kept of their forms while somebody
+    /// types, for a resource that keeps either: `Some(self)`, with a [`History`](crate::History) written
+    /// beside this. The edit screen then says how many versions there are and leads to the screen that
+    /// compares two and restores one, and a form that has unsaved changes is kept once a minute.
+    ///
+    /// Only a resource that can be [edited](Self::editable) has one, and none that takes the password
+    /// with each change ([`Asks::EachTime`]): the application doesn't start otherwise.
+    fn history(&self) -> Option<&dyn AnyHistory> {
+        None
+    }
 }
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send + 'a>>;
@@ -1985,6 +1997,7 @@ pub(crate) trait AnyResource: Send + Sync {
         id: &'a str,
         values: &'a Values,
     ) -> Pending<'a, Option<Result<(), Invalid>>>;
+    fn history(&self) -> Option<&dyn AnyHistory>;
 }
 
 impl<R: Resource> AnyResource for R {
@@ -2133,6 +2146,10 @@ impl<R: Resource> AnyResource for R {
 
     fn bulk<'a>(&'a self, request: &'a Request, action: &'a str, ids: &'a [String]) -> Pending<'a, Notice> {
         Box::pin(Resource::bulk(self, request, action, ids))
+    }
+
+    fn history(&self) -> Option<&dyn AnyHistory> {
+        Resource::history(self)
     }
 }
 

@@ -109,6 +109,18 @@ export interface FormField {
 /** For which choices a field shows: see `When` in settings.rs. */
 export type When = { is: [string, string] } | { all: When[] } | { any: When[] };
 
+/** What there is beside a record: its earlier versions, and what is kept of its form while somebody types in it. */
+export interface Kept {
+    /** The keys of the fields whose words are kept. None when they aren't. */
+    keeps: string[];
+    /** How many earlier versions there are, when there are any. */
+    revisions?: number;
+    /** The mark of this person's own autosave, when it is newer than the record. */
+    autosave?: string;
+    /** Set when what there is could not be read. */
+    unread?: boolean;
+}
+
 /** The form that adds a record. */
 export interface NewRecord {
     fields: FormField[];

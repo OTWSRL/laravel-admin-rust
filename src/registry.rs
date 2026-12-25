@@ -1132,6 +1132,11 @@ impl Admin {
                 ));
             }
         }
+        problems.extend(
+            self.resources
+                .iter()
+                .filter_map(|resource| crate::history::problem(&**resource)),
+        );
         for (driver, checks) in &self.mail_checks.0 {
             if checks.len() > 1 {
                 problems.push(format!(

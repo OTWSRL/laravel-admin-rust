@@ -22,6 +22,7 @@ mod config;
 pub mod confirm;
 mod first_admin;
 mod form;
+mod history;
 mod html;
 pub mod http;
 mod install;
@@ -60,6 +61,7 @@ pub use card::Press;
 pub use code::has_passed_sign_in_step;
 pub use config::{AdminConfig, LostPassword};
 pub use form::takes_files;
+pub use history::{AnyHistory, Autosaved, History, KeptBeside, Version, Versions, Which};
 pub use html::{ends_inside_a_tag, filter_html};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use library::Library;
@@ -330,6 +332,14 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         route
                             .post("/{resource}/card", card::press_on_list::<U>)
                             .middleware(http::SMALL_FORM);
+                        // The earlier versions of a record, and a form that is kept before it is saved.
+                        route.get("/{resource}/{id}/revisions", history::screen);
+                        route.get("/{resource}/{id}/revisions/{version}", history::version);
+                        route
+                            .post("/{resource}/{id}/revisions/{version}/restore", history::restore::<U>)
+                            .middleware(http::SMALL_FORM);
+                        route.post("/{resource}/{id}/autosave", history::autosave);
+                        route.post("/{resource}/autosave", history::autosave_new);
                         // A page under the admin that isn't there is answered through the admin's
                         // middleware too, not by the framework's bare `404`.
                         route.fallback(http::unknown);

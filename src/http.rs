@@ -836,7 +836,9 @@ impl<U: AdminUser> Middleware for LongBodies<U> {
                 (user, _) => user.is_some(),
             };
             if !let_in {
-                laravel::abort!(413);
+                // A page that keeps what is typed into it goes on sending after a session has ended, and
+                // has to say so to whoever types there: its script is told what it is told of a short body.
+                laravel::abort!(if request.expects_json() { 401 } else { 413 });
             }
         }
 
