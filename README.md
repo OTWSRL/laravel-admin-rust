@@ -1146,7 +1146,8 @@ It is `true` where there is no step, for somebody the step asks nothing of, and 
 changed it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
 `EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the
 person as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps
-rows about people and must leave none behind.
+rows about people and must leave none behind. `Person::holding::<User>(&roles, after, many)` is the people of some roles,
+a page at a time, for a package whose settings name roles.
 
 ### A section on Profile and Edit User
 

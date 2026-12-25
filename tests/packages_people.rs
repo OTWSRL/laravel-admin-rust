@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{Account, account, bare, enter, inertia, named};
+use common::{Account, account, account_as, bare, enter, inertia, named};
 use laravel::db;
 use laravel::event::Event;
 use laravel::model::update;
@@ -13,6 +13,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{EmailChangedByManager, Person};
 use serde_json::Value;
+use spatie_permission::HasRoles;
 
 /// What the listener heard: whose address, what it was, what it is, by whom, and whether it was told
 /// inside the change.
@@ -141,6 +142,52 @@ async fn a_person_is_there_until_they_are_deleted() -> laravel::Result<()> {
 
     eve.delete().await?;
     assert!(!person.is_there().await?);
+
+    Ok(())
+}
+
+/// The people of a role, by its id as a settings screen keeps it, a page at a time.
+#[laravel::test(app = common::create)]
+async fn the_people_of_some_roles_come_in_pages() -> laravel::Result<()> {
+    let mut people = Vec::new();
+    for (name, role) in [
+        ("Ada", "administrator"),
+        ("Bea", "editor"),
+        ("Cy", "author"),
+        ("Di", "editor"),
+        ("Ed", "subscriber"),
+    ] {
+        people.push(account_as(name, role).await?);
+    }
+    // One of two of the roles is enough, and nobody comes twice.
+    people[3].assign_role("author").await?;
+    let id = async |name: &str| -> laravel::Result<String> {
+        Ok(Person::of(&named(name).await?).await?.roles().await?.remove(0))
+    };
+    let roles = [id("Bea").await?, id("Cy").await?];
+    let names = |page: Vec<Person>| page.iter().map(|person| person.name().to_owned()).collect::<Vec<_>>();
+
+    let first = Person::holding::<Account>(&roles, None, 2).await?;
+    let last = first[1].id().to_owned();
+    assert_eq!(first[0].email(), "bea@example.test");
+    assert_eq!(names(first), ["Bea", "Cy"]);
+    assert_eq!(names(Person::holding::<Account>(&roles, Some(&last), 2).await?), ["Di"]);
+    // What is no role's id is nobody's role.
+    for none in [
+        vec![],
+        vec![String::new(), "editor".to_owned(), format!("0{}", roles[0])],
+    ] {
+        assert!(Person::holding::<Account>(&none, None, 10).await?.is_empty());
+    }
+    // Somebody deleted past the application's model leaves Spatie's row, and is nobody.
+    laravel::db::table("accounts")
+        .filter(laravel::db::col("name").eq("Cy"))
+        .delete()
+        .await?;
+    assert_eq!(
+        names(Person::holding::<Account>(&roles, None, 10).await?),
+        ["Bea", "Di"]
+    );
 
     Ok(())
 }

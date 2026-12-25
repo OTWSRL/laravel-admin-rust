@@ -167,6 +167,47 @@ impl Person {
         })
     }
 
+    /// The people who hold one of `roles`, named by their ids as [`role_choices`](crate::role_choices)
+    /// names them, `many` at a time in the order of their keys: those that come after the person with the
+    /// id `after`. Whom the application keeps out of the Users screen is among them. One statement.
+    ///
+    /// For a package whose settings name roles, and which has to do something for each of their people
+    /// when that is saved. A site may have a hundred thousand, so ask for some hundreds at a time and
+    /// write them in one statement, in front of any lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the database.
+    pub async fn holding<U: AdminUser>(roles: &[String], after: Option<&str>, many: u64) -> laravel::Result<Vec<Self>> {
+        // A role's key as it is spelled, and nothing that only reads like one.
+        let ids: Vec<i64> = roles
+            .iter()
+            .filter_map(|role| role.parse::<i64>().ok().filter(|id| id.to_string() == *role))
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let holding = db::table(Role::MODEL_ROLES)
+            .filter(col("model_type").eq(U::META.morph) & col(Role::ROLE_PIVOT_KEY).is_in(ids))
+            .select([Role::MODEL_MORPH_KEY]);
+        let mut users = crate::access::everyone::<U>()?.filter(U::META.key.is_in(holding));
+        if let Some(after) = after.and_then(<U::Key as IntegerKey>::spelled) {
+            users = users.filter(U::META.key.gt(after));
+        }
+        let users: Vec<U> = users
+            .order_by(U::META.key.asc())
+            .limit(many)
+            .use_write_connection()
+            .get()
+            .await?;
+        let mut people = Vec::with_capacity(users.len());
+        for user in &users {
+            people.push(Self::of(user).await?);
+        }
+
+        Ok(people)
+    }
+
     /// Whether they are in the application's users table still. A package that writes a row about
     /// somebody asks this behind a lock that its own listener for their deletion takes as well: a row
     /// written after that would stay for ever. One statement, asked of the database that is written to.
