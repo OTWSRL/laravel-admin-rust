@@ -7,7 +7,8 @@ beside any frontend or none.
 It is early: a sign-in page, the admin frame with its menu, a dashboard, a Users screen (list, add, edit, delete),
 a Roles screen, a Packages screen, and list, add and edit screens for any records the application or a package
 registers, with the building blocks a library of files is made of: a list shown as a grid, an upload screen, a
-form's attachment field and the editor's "Add Media". Laravel Rust
+form's attachment field and the editor's "Add Media". A package can add a step after the password, a section on
+Profile and Edit User, and a settings screen. Laravel Rust
 is itself in beta (0.5), so expect changes.
 
 Roles and permissions are [Spatie's](https://github.com/spatie/laravel-permission-rust)
@@ -220,9 +221,11 @@ asks more there than a password (a second factor, a confirmed address) or turns 
 ones), must set `ADMIN_LOGIN` to that page, such as `ADMIN_LOGIN=/login`. The admin then has no sign-in page and
 sends guests to the application's. Left unset on such a site, the admin's page is a second way in that asks
 none of it: anyone with the password of an account that may enter the admin, every role the installer makes
-among them, is signed in to the site. The admin's own page asks for a password and nothing else. The application
-says which of the two is on in its log, once, when the first request to the admin arrives after a start: as a
-warning while it is the admin's own page.
+among them, is signed in to the site. The admin's own page asks for a password and nothing else, unless a package
+adds a step after it ("A step after the password", under "Adding to signing in, to Profile and to settings"): then nobody
+who has to pass it is signed in before they have, and a session the application opened is asked for it at the admin's
+door. The application says which of these is on in its log, once, when the first request to the admin arrives after a
+start: as a warning while a password is all the admin's own page asks for.
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`
@@ -248,8 +251,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 395 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 121 kB and 11 kB.
+The admin's script is 396 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 122 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -391,6 +394,10 @@ use otwdesign_admin::{Access, capability};
 let enters = Access::for_user(&user).await?.can(capability::ACCESS_ADMIN).await?;
 ```
 
+It says what the account may do. Whether this session has given the code a package asks for after the password (see "A
+step after the password") is the admin's door's to know, so a page of the application's own that shows what the admin
+holds, a file of its library included, shows it on the password alone.
+
 ### The Profile screen
 
 `{admin}/profile`, under "Edit Profile" in the bar's menu, is where everyone who may enter the admin changes their
@@ -439,6 +446,9 @@ However many capabilities, roles, screens or packages there are, it stays two.
 | Roles, and a role's form | 4 |
 | Users | 10 |
 | A user's form | 9 |
+
+A step after the password that a package adds runs what it runs at a sign-in and at the code page, and nothing on
+these; so do the sections a package adds, on Profile and on a user's form, and nowhere else.
 
 The numbers don't grow with the number of users or roles. `tests/queries.rs` holds each page to its number, so a
 change that adds a query fails there.
@@ -614,11 +624,13 @@ request without a cookie leaves a session row behind until it expires, on the ad
 
 **The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
 to `web` runs for them. Give the admin what every request to it must pass, such as a list of allowed addresses,
-or a second factor that is asked again inside the admin:
+or a second factor of the application's own that is asked again inside the admin:
 
 ```rust
 providers.add(otwdesign_admin::service_provider::<User>().middleware(RequireSecondFactor));
 ```
+
+(A package that asks for a code does it as a step after the password, below, and needs no middleware.)
 
 It runs on every admin route but one, the sign-in page included, once the session has started, and it guards the
 admin's pages and nothing else. The one is signing out (`POST {admin}/logout`), which is answered in front of it:
@@ -721,7 +733,7 @@ is the operator's to put in front of the admin: a rate limit on `POST {admin}/lo
 balancer, which sees every client and every copy of the application, written for that exact path (in nginx,
 `location = /admin/login`): the sign-in form answers at that one spelling and at no other, and the same address
 with a slash after it is answered `404` before a password is looked at, so a rule on the exact path is a rule on
-every way to the form; more than a password, asked in the
+every way to the form; more than a password, asked in a step after it ("A step after the password") or in the
 middleware above; or the application's own sign-in page, with its own limits, named in `ADMIN_LOGIN`. Sign-ins, refusals and
 every change to a user or a role are logged through `tracing`, with ids and never with what was typed. A sign-in
 that is looked at and refused leaves a line with the address it came from and the account's id, or `unknown`. (On
@@ -1011,6 +1023,229 @@ if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/repo
 That call is for a page added with `routes`, behind the admin's door, and for no other: on a route of the
 application's own outside the admin (in its `web` group, say) it asks for the password every time, because what a
 typed password is held against is the account the admin's door let the request in as.
+
+## Adding to signing in, to Profile and to settings
+
+Three places are open to any package, beside a menu item, a page and a list of records of its own: a step after the
+password, a section on Profile and Edit User, and a settings screen. For each the package gives data and answers, and
+the admin draws the page, asks for the password, checks who is asking, and holds the locks. No script, stylesheet or
+HTML of a package's is on any of the three, so the content security policy stays as it is. The file that draws them,
+`panels.js` (12 kB; 5 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
+packages add none has no route, no query and no byte of page data more.
+
+The example site has a user of each that is nobody's idea of what they are for: a watchword
+(`site/src/watchword.rs`), a signature (`site/src/signatures.rs`) and reminders (`site/src/reminders.rs`).
+
+### A step after the password
+
+```rust
+use otwdesign_admin::{Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
+
+struct Watchword;
+
+impl SignInStep for Watchword {
+    fn name(&self) -> &str {
+        "watchword"
+    }
+
+    /// The ways this person can pass. None: they are let in on their password.
+    async fn ways(&self, person: &Person, _: &Visit) -> laravel::Result<Ways> {
+        Ok(match word_of(person.id()).await? {
+            Some(_) => Ways::of([Way::new("word", "Your watchword", "Type your watchword.")]),
+            None => Ways::none(),
+        })
+    }
+
+    /// Whether what they typed is right. A code that works once is used up here.
+    async fn check(&self, person: &Person, _way: &str, code: &str) -> laravel::Result<bool> {
+        word_is(person.id(), code).await
+    }
+}
+
+app.admin().sign_in_step(Watchword);
+```
+
+The step says by which ways a person can pass and judges what they typed. A way that sends a code is marked
+`.sends()`, and the step sends it in `send`, which answers `Sending::Sent` or `Sending::Refused("Wait a minute …")`.
+`Ways::remember_for(30)` puts the box "Don't ask again on this device for 30 days" on the page, and `remember` is
+then told a checksum of a random value that only that browser has; `Visit::browser` brings it back at the next
+sign-in. `Person` has the id, the name, the address and, when asked, the ids of the roles.
+
+The rest is the admin's:
+
+- **At the admin's sign-in page** a right password signs nobody in. The session holds who is signing in, for ten
+  minutes, and the person is sent to `{admin}/login/code`. Until a code is right there is no user in the session, no
+  cookie that remembers the sign-in, and no `LoggedIn` event. The first way is sent at once when it is one that sends.
+  A new password, or the right to enter taken away, ends the wait.
+- **At the admin's door** every address under the admin's path but the sign-in's own asks whether the session has
+  passed: pages, forms, uploads, answers to scripts, and the routes packages add. So a session the application opened
+  itself (its own page named in `ADMIN_LOGIN`, a link in a mail, its cookie that remembers a sign-in) is sent to the
+  code page first, and a script gets a `401`. It is the admin's door and no other: the application's own pages take
+  such a session as they did. Signing out is open to whoever waits.
+- **A pass** is in the session, for the account it was given to, with the password it had, until that sign-in ends. No
+  page runs a statement for it. Someone the step asked nothing of is asked about again a quarter of an hour later, at
+  their next request, so a person who sets a way up, or whose role needs one from now on, isn't left out for the life
+  of a session.
+- **Remember Me** at the admin's sign-in page remembers the pass with the sign-in: beside the framework's cookie
+  stands one of the admin's own (`admin_passed`), made of that cookie, the account's password and its remember token.
+  It counts only beside that very cookie, and ends with it, with a new password and with signing out. A cookie the
+  application's own sign-in made has none beside it, so a session opened by that one is asked.
+- **Wrong codes** are counted by the admin before the step is asked: five in fifteen minutes for an account, over all
+  its sign-ins and all copies of the application, in the cache store, apart from the count of passwords. A right code
+  forgives no wrong one. Then no code is looked at and none is sent until the first of the five is fifteen minutes
+  old. So whoever has somebody's password can keep them from finishing a sign-in, and can't guess the code.
+- **On cookie sessions** (`ADMIN_COOKIE_SESSIONS=true`) a copy of the cookie gives no more time and no more tries: the
+  moment the wait began is in it, and the count is not. What was said of such sessions under "Security" holds for a
+  pass as well: a copy made after it has it too.
+
+**When the step fails.** An error, or no answer in time (five seconds for `ways`, ten for `check`, twenty for `send`),
+lets nobody in: the page says that signing in can't be finished right now, the door answers `503`, and the reason is
+in the log. A code whose judging failed has used a try up. A code that couldn't be sent leaves the other ways open.
+**When it is slow**, the person waits, at a sign-in and at the code page; no other page asks it. **When two packages
+add one**, the application doesn't start, and says which two.
+
+What is the step's own to see to: how often it sends, to an address and to a person, since whoever has a password can
+ask for a code again and again; that a code works once, also when two requests bring it at the same moment to two
+copies of the application; to compare in constant time; and that nobody is locked out when it can't send.
+
+### A section on Profile and Edit User
+
+```rust
+use otwdesign_admin::{About, Act, Answer, Button, Card, Field, RegistersAdmin, Section};
+
+struct Signatures;
+
+impl Section for Signatures {
+    fn id(&self) -> &str {
+        "signature"
+    }
+
+    fn title(&self) -> &str {
+        "Signature"
+    }
+
+    async fn show(&self, about: &About) -> laravel::Result<Option<Card>> {
+        let now = signature_of(about.person().id()).await?;
+
+        Ok(Some(
+            Card::new()
+                .field(Field::text("line", "Signature").max(80).initial(now))
+                .buttons([Button::new("save", "Save signature").primary()]),
+        ))
+    }
+
+    async fn act(&self, act: &Act) -> laravel::Result<Answer> {
+        let (person, line) = (act.about().person().id().to_owned(), act.value("line").to_owned());
+        act.change(async move { keep_signature(&person, &line).await }).await?;
+
+        Ok(Answer::done("Signature saved."))
+    }
+}
+
+app.admin().section(Signatures);
+```
+
+It stands on everyone's own Profile, and on Edit User for whoever manages users: `about.own()` says which. A card has
+texts, notices, rows with a button each, fields (text, address, password, several lines, a tick box, a drop-down), a
+box for a code, buttons, a picture of squares such as a QR code, and a list of codes to write down. Any button brings
+what is in the fields, and may bring a value of its own (`Button::with`) and ask first (`Button::confirm`). A card with
+a field of another kind is a section that fails: a file of the library, say, would come back as an id that nothing had
+held to the library.
+
+`act` answers with `Answer::done("…")`, after which the section is drawn as it is then; with `Answer::show(card)`, for
+the next thing to fill in or for something shown once, which is in that one answer and kept nowhere; or with
+`Answer::refused(Invalid::field("line", "…"))`, which leaves what was typed. An `Invalid` that is returned as an error
+is a refusal too.
+
+- **The password** is asked for before an action when it wasn't typed in the last fifteen minutes, as the Users and
+  Roles screens ask. `Section::asks` says otherwise for an action: `Asks::EachTime`, however lately it was typed, or
+  `Asks::Never`. On Edit User it is the manager's own. Its tries are the sign-in page's.
+- **What is written is written inside `act.change(..)`**: one transaction, which goes to its end once it has begun. The
+  admin holds in it what it holds for a change of its own (on Profile the person's row; on Edit User the lock on every
+  change to users and roles, the manager's row and the person's), and looks again behind that: whoever has lost the
+  right, or whose password was changed in the meantime, gets a `403` and nothing is written. Lock what is the package's own
+  after that, always in one order. Do what is slow, such as sending a mail or hashing, before it or after it. A change
+  that was kept is a line in the log: who made it, whose it is, the section and the action.
+- **The values** are at most twenty texts of a thousand characters. They come from a browser: nothing ties them, or the
+  action, to the card that was drawn.
+
+**When a section fails**, or takes longer than five seconds to say what it shows, a line stands in its place and the
+page is there; an action has twenty seconds, and an error in one is a `500` that says nothing of why, with nothing of its
+change kept. **When it is slow**, the page waits for it: the sections are asked one after the other. **When two
+have one id**, the application doesn't start, and says which two titles.
+
+### A settings screen
+
+```rust
+use otwdesign_admin::{Field, Group, Invalid, Person, RegistersAdmin, SettingsScreen, Values, When, role_choices};
+
+struct Reminders;
+
+impl SettingsScreen for Reminders {
+    fn slug(&self) -> &str {
+        "reminders"
+    }
+
+    fn label(&self) -> &str {
+        "Reminders"
+    }
+
+    fn capability(&self) -> &str {
+        "manage_reminders"
+    }
+
+    async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
+        Ok(vec![
+            Group::new("When")
+                .field(Field::checkbox("reminds", "Remind about old drafts"))
+                .field_when(
+                    Field::text("days", "After how many days").required().initial("3"),
+                    When::is("reminds", "1"),
+                ),
+            Group::new("Who").field(Field::checklist("roles", "Roles", role_choices(request).await?)),
+        ])
+    }
+
+    async fn load(&self) -> laravel::Result<Values> {
+        read_reminders().await
+    }
+
+    async fn save(&self, values: Values, _by: &Person) -> laravel::Result<Result<(), Invalid>> {
+        if values["days"].parse::<u16>().is_err() {
+            return Ok(Err(Invalid::field("days", "A whole number of days.")));
+        }
+        write_reminders(&values).await?;
+
+        Ok(Ok(()))
+    }
+}
+
+app.admin().capability("manage_reminders", "Change when notes remind");
+app.admin().settings(Reminders).under("notes");
+```
+
+It is at `{admin}/settings/reminders`, and its menu item, which `settings` returns, shows for whoever holds the
+capability. A field's default is its `initial` value until something is stored. `field_when` shows a field for some
+choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined with `.and(..)` and
+`.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
+one that is renamed stays chosen. A password is never sent to the page, and has no value in `save` when it was left
+empty. The fields are texts, addresses, passwords, several lines, drop-downs, tick boxes and times: a screen with
+another kind, such as a lookup or a file of the library, doesn't open, and the log says which field it is.
+
+**The admin keeps no settings.** It has no table of its own, and an application has its own place for them, so `load`
+and `save` are the package's: a table, or [`laravel-settings`](https://crates.io/crates/laravel-settings), the port of
+Spatie's settings package, whose `load` and `save` they can call. `save` runs in a transaction of the admin's, undone
+when it refuses or fails, behind the lock that every change to users and roles takes: two saves come one after the
+other, the second finds the settings changed since its form was drawn, and nothing of it is saved. The person's right is
+asked again behind that lock. `save` is told who saves, and a save that was kept is a line in the log: who, and which
+screen.
+
+`confirms_password` (yes unless the screen says no) asks for the password as the Users screen does, and
+`managers_only` keeps the screen for people who manage users: for settings that decide who may sign in.
+
+**When a screen fails**, it is an error page and nothing is saved. **When it is slow**, it alone is, within the
+framework's own limit for a request. **When two have one slug**, the application doesn't start. A resource can't be
+called `settings` where a package has such a screen.
 
 ## Adding a list of records
 
@@ -1481,6 +1716,10 @@ when the form had no such field, and then what is stored stays as it is.
 - **A deleted file** leaves its id in your column: the library doesn't know who holds one. The form shows the field
   empty to whoever may choose another, and their next save sends it empty. Everywhere else, read an id without a
   file as none.
+- **A form of records and nowhere else.** A settings screen and a section on Profile don't take the field, since
+  nothing there would hold its value to the library.
+- **A sign-in that waits for its code** (a package's step after the password, above) gets nothing of a file: the
+  library's list, the form and the save are behind the admin's door, and `Access::of` is `None` before it.
 - **No library, or someone who may not see it:** `Library::of` is `None`, the form has no such field, and a value
   sent for it all the same is dropped, as any value is that names no field of the form. What is stored stays.
 - **A library that answers with an error** fails the page, or the save, before anything is stored, and the log says
@@ -2239,8 +2478,8 @@ Cells are plain text; the page shows them as text, never as HTML. The address us
 - The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
-  formatted text), `media.js` (the building blocks for files) and `fields.js` (the tree of tick boxes and the box of
-  tags), each of the three built on its own so that no other page carries it, and the brand's pictures. All of it is
+  formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
+  tags) and `panels.js` (the code page, sections and settings screens), each of the four built on its own so that no other page carries it, and the brand's pictures. All of it is
   committed, so an application builds the crate without Node; a change to `resources/` or `brand/` is committed
   with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.
@@ -2256,13 +2495,14 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Four files of
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Five files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
-`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts` with
-the focus of someone who clicks a button and `e2e/library.spec.ts` with a file dropped on the library a form's
-field opened, and the whole script runs those four in Firefox and WebKit as well (by hand:
-`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/library.spec.ts e2e/places.spec.ts e2e/pictures.spec.ts`).
-It also builds the crate under another brand, and packs the crate as it would be published and builds it from the
+`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
+with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
+field opened, and `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page. The whole
+script runs those five in Firefox and WebKit as well (by hand:
+`E2E_ENGINES=all npx playwright test adding extensions library places pictures`). It
+also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the

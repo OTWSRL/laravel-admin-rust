@@ -9,8 +9,11 @@ use crate::files::{self, Covers, Files, Scans};
 use crate::genres::Genres;
 use crate::models::Account;
 use crate::notes::Notes;
+use crate::reminders::{self, Reminders};
 use crate::shelves::Shelves;
+use crate::signatures::Signatures;
 use crate::tasks::Tasks;
+use crate::watchword::Watchword;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -69,6 +72,14 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().routes(|route| {
                 route.get("/bookmarks/names", bookmarks::names);
             });
+            // What packages may add beside screens of their own: a step after the password, sections
+            // on Profile and Edit User, and a settings screen.
+            if !std::env::var("SITE_WATCHWORD").is_ok_and(|switch| switch == "off") {
+                app.admin().sign_in_step(Watchword).section(Watchword);
+            }
+            app.admin().section(Signatures);
+            app.admin().capability(reminders::MANAGE, "Change when notes remind");
+            app.admin().settings(Reminders).under("notes");
             // This application is a member of the package's workspace, so the lock file is one up.
             app.admin().packages(otwdesign_admin::packages!("../Cargo.lock"));
         })

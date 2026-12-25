@@ -24,6 +24,7 @@ dependencies = [
  "laravel-rust",
  "otwdesign-laravel-admin",
  "serde",
+ "serde_json",
  "spatie-laravel-permission",
  "tempfile",
 ]

@@ -26,19 +26,22 @@ use crate::access::{Room, password_mark, to_the_end};
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
 use crate::http::{NOTICE, TOO_MANY, settings};
+use crate::registry::Admin;
 use crate::resource::{self, Field, FieldKind, Invalid, Notice, Values, fingerprint};
+use crate::section::{self, About};
+use crate::sign_in::Person;
 use crate::user::{AdminUser, UserChanges};
 use crate::users;
 
 /// What the page that draws the form is told about it, in the shape a resource's form has.
 #[derive(serde::Serialize)]
-struct About {
+struct Named {
     slug: &'static str,
     label: &'static str,
     noun: (&'static str, &'static str),
 }
 
-const ABOUT: About = About {
+const ABOUT: Named = Named {
     slug: "profile",
     label: "Profile",
     noun: ("profile", "profiles"),
@@ -95,20 +98,22 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
     let values = resource::shown(&fields, &shown(&me));
     // What the form shows, for the save to say what it was looking at.
     let seen = fingerprint(&values);
+    let mut props = props! {
+        resource => ABOUT,
+        fields => fields,
+        values => values,
+        id => Some(me.auth_id().to_string()),
+        seen => seen,
+        // Where the form is saved to, since this one isn't a record on a list.
+        action => path,
+    };
+    if !laravel::resolve::<Admin>().await?.sections().is_empty()
+        && let Some(sections) = section::shown(&About::new(Person::of(&me).await?, true), section::at_profile()).await?
+    {
+        props.insert("sections", sections);
+    }
 
-    Ok(inertia::render(
-        "Edit",
-        props! {
-            resource => ABOUT,
-            fields => fields,
-            values => values,
-            id => Some(me.auth_id().to_string()),
-            seen => seen,
-            // Where the form is saved to, since this one isn't a record on a list.
-            action => path,
-        },
-    )
-    .into_response())
+    Ok(inertia::render("Edit", props).into_response())
 }
 
 /// What a save found once it had read the account again.
@@ -267,6 +272,8 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
         // The typed password is kept for an account and its password: it goes on counting for
         // the same person under the password they just set.
         confirm::carried_to(&request, &written)?;
+        // And whoever had passed the step after the password has passed it.
+        crate::code::carried_to(request.session()?, &written);
     }
     request.session()?.flash(NOTICE, Notice::success("Profile updated."));
 

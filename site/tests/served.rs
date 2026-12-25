@@ -43,6 +43,9 @@ fn program(folder: &Path, line: &[&str]) -> Command {
         .args(line)
         .current_dir(folder)
         .env_clear()
+        // Its watchword is a step after the password, and what is told of a site without one is
+        // looked at here.
+        .env("SITE_WATCHWORD", "off")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

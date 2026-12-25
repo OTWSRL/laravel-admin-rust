@@ -1,0 +1,253 @@
+//! A step after the password for the tests, kept in memory, with an application round it that has
+//! a sign-in of its own, and a browser that keeps its cookies.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use laravel::auth::Auth;
+use laravel::foundation::ApplicationBuilder;
+use laravel::prelude::{Json, Params};
+use laravel::testing::prelude::*;
+use laravel::testing::{TestRequest, TestResponse};
+use otwdesign_admin::{Person, RegistersAdmin, Sending, SignInStep, Visit, Way, Ways};
+use serde_json::{Value, json};
+
+use crate::common::*;
+
+pub const RIGHT: &str = "246810";
+pub const CODE: &str = "/admin/login/code";
+
+/// How the step answers.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Mood {
+    #[default]
+    Well,
+    Fails,
+    /// It never answers.
+    Hangs,
+}
+
+#[derive(Default)]
+pub struct State {
+    /// The accounts asked for a code. Everyone else passes.
+    pub asked: BTreeSet<String>,
+    /// What each question is answered with.
+    pub ways: Mood,
+    pub send: Mood,
+    pub check: Mood,
+    pub remember: Mood,
+    /// What a code can't be sent for.
+    pub unsent: Option<String>,
+    pub remember_days: u16,
+    /// What the step was asked, in order.
+    pub log: Vec<String>,
+    /// The browsers it remembers.
+    pub browsers: BTreeMap<String, u16>,
+}
+
+/// A step kept in memory: an app and a mail.
+#[derive(Clone, Default)]
+pub struct Step(Arc<Mutex<State>>);
+
+impl Step {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn asks(self, account: &Account) -> Self {
+        self.state().asked.insert(account.id.to_string());
+        self
+    }
+
+    /// What it was asked since the last look.
+    pub fn heard(&self) -> Vec<String> {
+        std::mem::take(&mut self.state().log)
+    }
+
+    fn note(&self, what: String) {
+        self.state().log.push(what);
+    }
+}
+
+async fn in_a(mood: Mood) -> laravel::Result<()> {
+    match mood {
+        Mood::Well => Ok(()),
+        Mood::Fails => Err(laravel::Error::msg("the step's own store is gone")),
+        Mood::Hangs => std::future::pending().await,
+    }
+}
+
+impl SignInStep for Step {
+    fn name(&self) -> &str {
+        "test step"
+    }
+
+    async fn ways(&self, person: &Person, visit: &Visit) -> laravel::Result<Ways> {
+        self.note(format!(
+            "ways {}",
+            if visit.at_sign_in() {
+                "at sign-in"
+            } else {
+                "at the door"
+            }
+        ));
+        let mood = self.state().ways;
+        in_a(mood).await?;
+        let state = self.state();
+        let known = visit
+            .browser()
+            .is_some_and(|browser| state.browsers.contains_key(browser));
+        if known || !state.asked.contains(person.id()) {
+            return Ok(Ways::none());
+        }
+
+        Ok(Ways::of([
+            Way::new("mail", "Email", "Type the code from the mail.")
+                .sends()
+                .numeric(),
+            Way::new("app", "Authenticator app", "Type the code your app shows.").numeric(),
+        ])
+        .remember_for(state.remember_days))
+    }
+
+    async fn send(&self, _: &Person, way: &str) -> laravel::Result<Sending> {
+        self.note(format!("send {way}"));
+        let (mood, unsent) = {
+            let state = self.state();
+            (state.send, state.unsent.clone())
+        };
+        in_a(mood).await?;
+
+        Ok(unsent.map_or(Sending::Sent, Sending::Refused))
+    }
+
+    async fn check(&self, _: &Person, way: &str, code: &str) -> laravel::Result<bool> {
+        self.note(format!("check {way} {code}"));
+        let mood = self.state().check;
+        in_a(mood).await?;
+
+        Ok(code == RIGHT)
+    }
+
+    async fn remember(&self, _: &Person, browser: &str, days: u16) -> laravel::Result<()> {
+        self.note("remember".to_owned());
+        let mood = self.state().remember;
+        in_a(mood).await?;
+        self.state().browsers.insert(browser.to_owned(), days);
+
+        Ok(())
+    }
+}
+
+/// The application's own sign-in, which knows nothing of the step.
+async fn own_sign_in(
+    auth: Auth<Account>,
+    Params((id, remember)): Params<(i64, bool)>,
+) -> laravel::Result<&'static str> {
+    let account = Account::find(id).await?.expect("an account");
+    auth.login(&account).remember(remember).await?;
+
+    Ok("Signed in.")
+}
+
+/// A package's own page in the admin, which asks for nothing itself: the door is the admin's.
+async fn package_page() -> Json<Value> {
+    Json(json!({ "secret": "of the admin's" }))
+}
+
+/// The usual host with `step`, a sign-in of its own, and a package's page.
+pub fn with_step(step: &Step) -> ApplicationBuilder {
+    let step = step.clone();
+
+    bare()
+        .with_services(move |app| {
+            app.admin().sign_in_step(step.clone());
+            app.admin().routes(|route| {
+                route.get("/of-a-package", package_page);
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/own-sign-in/{id}/{remember}", own_sign_in);
+                route.get("/", async || "The site's own home page.");
+            });
+        })
+}
+
+/// A browser: it keeps the cookies it was sent.
+pub struct Browser<'a> {
+    app: &'a Application,
+    seen: Vec<TestResponse>,
+}
+
+impl<'a> Browser<'a> {
+    pub const fn new(app: &'a Application) -> Self {
+        Self { app, seen: Vec::new() }
+    }
+
+    pub fn cookies(&self, mut request: TestRequest) -> TestRequest {
+        for response in &self.seen {
+            request = request.with_cookies_from(response);
+        }
+
+        request
+    }
+
+    pub async fn send(&mut self, request: TestRequest) -> &TestResponse {
+        let response = self.cookies(request).await;
+        self.seen.push(response);
+
+        self.last()
+    }
+
+    pub fn last(&self) -> &TestResponse {
+        self.seen.last().expect("an answer")
+    }
+
+    pub async fn get(&mut self, path: &str) -> &TestResponse {
+        self.send(self.app.get(path)).await
+    }
+
+    pub async fn post(&mut self, path: &str, form: &[(&str, &str)]) -> &TestResponse {
+        self.send(self.app.post(path).form(form.to_vec())).await
+    }
+
+    pub async fn sign_in(&mut self, account: &Account, remember: bool) -> &TestResponse {
+        let email = account.email.clone();
+        let mut form = vec![("email", email.as_str()), ("password", PASSWORD)];
+        if remember {
+            form.push(("remember", "1"));
+        }
+
+        self.post("/admin/login", &form).await
+    }
+
+    pub async fn type_code(&mut self, code: &str) -> &TestResponse {
+        self.post(CODE, &[("way", "app"), ("code", code)]).await
+    }
+
+    /// What the page says, as the Inertia client gets it.
+    pub async fn page(&mut self, path: &str) -> Value {
+        let version = admin_version(self.app).await;
+        let request = self
+            .app
+            .get(path)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version);
+        let response = self.send(request).await;
+        response.assert_ok();
+
+        response.json()
+    }
+
+    /// The value a cookie was last sent with, as the application reads it.
+    pub fn holds(&self, name: &str) -> Option<String> {
+        self.seen.iter().rev().find_map(|response| response.cookie(name))
+    }
+}
+
+/// What a refused form says, wherever it says it.
+pub fn said(response: &TestResponse) -> String {
+    response.session("errors").map(ToString::to_string).unwrap_or_default()
+}

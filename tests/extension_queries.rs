@@ -1,0 +1,225 @@
+//! What a step after the password, a section and a settings screen cost the admin's other pages:
+//! no statement, and no byte of page data.
+
+mod common;
+#[path = "common/step.rs"]
+mod step;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::*;
+use laravel::db;
+use laravel::prelude::Request;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use otwdesign_admin::{
+    About, Act, Answer, Card, Field, Group, Invalid, Person, RegistersAdmin, Section, SettingsScreen, Values,
+};
+use step::*;
+
+/// A section with one line, kept nowhere.
+struct Line;
+
+impl Section for Line {
+    fn id(&self) -> &str {
+        "line"
+    }
+
+    fn title(&self) -> &str {
+        "Line"
+    }
+
+    async fn show(&self, _: &About) -> laravel::Result<Option<Card>> {
+        Ok(Some(Card::new().text("A line.")))
+    }
+
+    async fn act(&self, _: &Act) -> laravel::Result<Answer> {
+        Ok(Answer::done("Done."))
+    }
+}
+
+/// A settings screen with one field, kept nowhere.
+struct Knob;
+
+impl SettingsScreen for Knob {
+    fn slug(&self) -> &str {
+        "knob"
+    }
+
+    fn label(&self) -> &str {
+        "Knob"
+    }
+
+    fn capability(&self) -> &str {
+        "turn_the_knob"
+    }
+
+    async fn groups(&self, _: &Request) -> laravel::Result<Vec<Group>> {
+        Ok(vec![Group::new("Knob").field(Field::text("turn", "Turn"))])
+    }
+
+    async fn load(&self) -> laravel::Result<Values> {
+        Ok(Values::default())
+    }
+
+    async fn save(&self, _: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        Ok(Ok(()))
+    }
+}
+
+/// Every statement run since the last look, but for what the cache's store clears by itself.
+#[derive(Clone, Default)]
+struct Queries(Arc<Mutex<Vec<String>>>);
+
+impl Queries {
+    fn listen() -> Self {
+        let queries = Self::default();
+        let seen = queries.clone();
+        db::listen(move |query| {
+            seen.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(query.sql.clone());
+        });
+
+        queries
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+const PAGES: [&str; 6] = [
+    "/admin",
+    "/admin/packages",
+    "/admin/roles",
+    "/admin/users",
+    "/admin/users/new",
+    "/admin/accounts",
+];
+
+/// What each page runs, and how long its data is, for someone who is signed in at the admin's
+/// own page and, where a step is there, has passed it.
+async fn each_page(app: &Application, step: Option<&Step>) -> laravel::Result<Vec<(Vec<String>, usize)>> {
+    let ada = account("Ada", true).await?;
+    if let Some(step) = step {
+        step.clone().asks(&ada);
+    }
+    let mut browser = Browser::new(app);
+    browser.sign_in(&ada, false).await;
+    if step.is_some() {
+        browser.type_code(RIGHT).await.assert_redirect_to("/admin");
+    }
+    // The first answer after a sign-in carries what only that one does.
+    browser.page("/admin").await;
+    if let Some(step) = step {
+        step.heard();
+    }
+    let queries = Queries::listen();
+    let mut cost = Vec::new();
+    for path in PAGES {
+        queries.take();
+        let page = browser.page(path).await;
+        cost.push((queries.take(), page.to_string().len()));
+    }
+    if let Some(step) = step {
+        assert!(step.heard().is_empty(), "a page asked the step");
+    }
+
+    Ok(cost)
+}
+
+#[laravel::test]
+async fn what_packages_add_costs_the_other_pages_no_statement() -> laravel::Result<()> {
+    let app = bare().create();
+    let without = app.scope(async || each_page(&app, None).await).await?;
+    let step = Step::default();
+    let app = with_step(&step)
+        .with_services(|app| {
+            app.admin().section(Line);
+            app.admin().capability("turn_the_knob", "Turn the knob");
+            app.admin().settings(Knob);
+        })
+        .create();
+    let with = app.scope(async || each_page(&app, Some(&step)).await).await?;
+
+    for ((path, without), with) in PAGES.iter().zip(&without).zip(&with) {
+        assert_eq!(without.0, with.0, "{path} runs other statements");
+        // The settings screen's item in the menu, and nothing else.
+        let more = with.1 - without.1;
+        assert!(more < 120, "{path} carries {more} bytes more");
+    }
+
+    Ok(())
+}
+
+/// A sign-in with a step costs what the step itself asks, one read of the account at the code
+/// page, and its place in the count of tries.
+#[laravel::test]
+async fn a_sign_in_with_a_step_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let queries = Queries::listen();
+
+        // Nobody asks Ada for a code: what a sign-in ran before there was a step.
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        let without = queries.take();
+
+        step.clone().asks(&ada);
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, false).await.assert_redirect_to(CODE);
+        let held = queries.take();
+        assert!(
+            held.len() <= without.len(),
+            "a sign-in that is held ran:\n  {}",
+            held.join("\n  ")
+        );
+        browser.page(CODE).await;
+        let page = queries.take();
+        browser.type_code(RIGHT).await.assert_redirect_to("/admin");
+        let passed = queries.take();
+        // The account and what it holds, before the page is drawn and before a code is judged.
+        assert_eq!(page.len(), 2, "the code page ran:\n  {}", page.join("\n  "));
+        assert_eq!(passed.len(), 2, "a right code ran:\n  {}", passed.join("\n  "));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A section costs the two pages that show it what the section itself reads, and a settings
+/// screen what its own `load` and `groups` read.
+#[laravel::test]
+async fn a_section_and_a_settings_screen_cost_what_they_read_themselves() -> laravel::Result<()> {
+    let app = bare()
+        .with_services(|app| {
+            app.admin().section(Line);
+            app.admin().capability("turn_the_knob", "Turn the knob");
+            app.admin().settings(Knob);
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let ben = account_as("Ben", "editor").await?;
+        let session: TestResponse = enter(&app, "Ada").await;
+        let queries = Queries::listen();
+        // The numbers of `tests/queries.rs`, unchanged.
+        for (path, budget) in [
+            ("/admin/profile".to_owned(), 2),
+            (format!("/admin/users/{}/edit", ben.id), 9),
+            ("/admin/settings/knob".to_owned(), 2),
+        ] {
+            queries.take();
+            inertia(&app, &session, &path).await;
+            let ran = queries.take();
+            assert_eq!(ran.len(), budget, "{path} ran:\n  {}", ran.join("\n  "));
+        }
+
+        Ok(())
+    })
+    .await
+}

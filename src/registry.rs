@@ -15,6 +15,9 @@ use tokio::sync::Semaphore;
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::packages::Packages;
 use crate::resource::{Action, AnyResource, Resource};
+use crate::section::{AnySection, Section};
+use crate::settings::{AnyScreen, SettingsScreen};
+use crate::sign_in::{self, AnyStep, SignInStep, Steps};
 
 /// The admin's own pages, which a resource can't be named after.
 const RESERVED: [&str; 4] = ["login", "logout", "confirm", "profile"];
@@ -90,6 +93,51 @@ pub struct Admin {
     pictures: Pictures,
     largest: Largest,
     uploading: Uploading,
+    steps: Steps,
+    sections: Added<dyn AnySection>,
+    screens: Added<dyn AnyScreen>,
+}
+
+/// What packages added of one kind, in the order they did. It is shared with the admin's routes
+/// and middleware, which are put together before the packages have run and used after.
+pub(crate) struct Added<T: ?Sized>(Arc<Mutex<Vec<Arc<T>>>>);
+
+impl<T: ?Sized> Added<T> {
+    pub(crate) fn add(&self, one: Arc<T>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(one);
+    }
+
+    pub(crate) fn first(&self) -> Option<Arc<T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).first().cloned()
+    }
+
+    pub(crate) fn all(&self) -> Vec<Arc<T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+}
+
+impl<T: ?Sized> Clone for Added<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> Default for Added<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for Added<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let how_many = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+
+        formatter.debug_tuple("Added").field(&how_many).finish()
+    }
 }
 
 /// The largest file any registered resource takes, in bytes: the limit the upload route names,
@@ -637,6 +685,63 @@ impl Admin {
         self
     }
 
+    /// Adds a step every sign-in to the admin passes after the password: a code from an app, a
+    /// key, a word. The step says who has to pass it and judges what was typed. The admin holds
+    /// the sign-in meanwhile, asks for the code on a page of its own, counts the wrong ones, and
+    /// keeps everyone who hasn't passed out of every page it serves, however they were signed in.
+    /// See [`SignInStep`].
+    ///
+    /// There is one. With two, the application doesn't start and says which two.
+    pub fn sign_in_step(&mut self, step: impl SignInStep) -> &mut Self {
+        self.steps.add(Arc::new(step));
+        self
+    }
+
+    /// The step after the password, when a package added one.
+    pub(crate) fn step(&self) -> Option<Arc<dyn AnyStep>> {
+        self.steps.first()
+    }
+
+    /// The steps added so far and from here on, for the middleware the admin's routes run.
+    pub(crate) fn steps(&self) -> Steps {
+        self.steps.clone()
+    }
+
+    /// Adds a section to everyone's own Profile, and to Edit User for whoever manages users: a
+    /// title, texts, fields and buttons that a package gives and the admin draws. See
+    /// [`Section`].
+    ///
+    /// Sections stand in the order they were added. The application doesn't start when two have
+    /// one id.
+    pub fn section(&mut self, section: impl Section) -> &mut Self {
+        self.sections.add(Arc::new(section));
+        self
+    }
+
+    /// The sections added so far and from here on.
+    pub(crate) fn sections(&self) -> Added<dyn AnySection> {
+        self.sections.clone()
+    }
+
+    /// Adds a settings screen, at `{admin}/settings/{slug}`, with an item in the menu for the
+    /// people who may open it. The item is returned, to set its icon and its place: under
+    /// another item, say, with [`MenuItem::under`]. See [`SettingsScreen`].
+    ///
+    /// The application doesn't start when two screens have one slug.
+    pub fn settings(&mut self, screen: impl SettingsScreen) -> &mut MenuItem {
+        let screen: Arc<dyn AnyScreen> = Arc::new(screen);
+        let (label, path) = (screen.label().to_owned(), format!("settings/{}", screen.slug()));
+        let needed = screen.capability().to_owned();
+        self.screens.add(screen);
+
+        self.menu(label, path).icon("settings").capability(needed)
+    }
+
+    /// The settings screens added so far and from here on.
+    pub(crate) fn screens(&self) -> Added<dyn AnyScreen> {
+        self.screens.clone()
+    }
+
     /// The largest upload any resource takes, as it stands once every resource is registered.
     pub(crate) fn largest_upload(&self) -> Largest {
         self.largest.clone()
@@ -949,7 +1054,27 @@ impl Admin {
     /// What is wrong with what was added, in words for the developer. Each one would otherwise
     /// show as a list that can't be reached, or as a check that nobody passes.
     pub(crate) fn problems(&self) -> Vec<String> {
-        let mut problems = Vec::new();
+        let mut problems: Vec<String> = sign_in::problem(&self.steps).into_iter().collect();
+        let (sections, screens) = (self.sections.all(), self.screens.all());
+        let sections = sections
+            .iter()
+            .map(|section| ("section", section.id(), section.title()));
+        let screens = screens
+            .iter()
+            .map(|screen| ("settings screen", screen.slug(), screen.label()));
+        let mut named: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for (what, name, title) in sections.chain(screens) {
+            if !is_slug(name) {
+                problems.push(format!(
+                    "the admin's {what} `{title}` is named `{name}`, and needs a name of lowercase letters, digits, `-` \
+                     and `_`"
+                ));
+            } else if let Some(earlier) = named.insert((what, name), title) {
+                problems.push(format!(
+                    "two of the admin's {what}s are named `{name}`: `{earlier}` and `{title}`"
+                ));
+            }
+        }
         for (index, known) in self.capabilities.iter().enumerate() {
             let name = &known.name;
             if !capability::is_name(name) {
@@ -1022,7 +1147,7 @@ impl Admin {
                 problems.push(format!(
                     "the admin resource `{slug}` needs a slug of lowercase letters, digits, `-` and `_`"
                 ));
-            } else if RESERVED.contains(&slug) {
+            } else if RESERVED.contains(&slug) || (slug == "settings" && !self.screens.is_empty()) {
                 problems.push(format!(
                     "the admin resource `{slug}` is named after one of the admin's own pages"
                 ));

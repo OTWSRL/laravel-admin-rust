@@ -728,6 +728,103 @@ for user in EMAILS:
     set_role(user, "subscriber" if user == DEV else None)
 sql("delete from cache")
 
+def press(session, path, values=None, password=None):
+    """Presses a button of a package's section, as the page does: its status, and what it said."""
+    body = json.dumps({"values": values or {}, **({"password": json.dumps(password)} if password else {})}).encode()
+    request = urllib.request.Request(BASE + path, data=body, method="POST")
+    for name, value in (("Content-Type", "application/json"), ("Accept", "application/json"),
+                        ("Sec-Fetch-Site", "same-origin"), ("Origin", BASE)):
+        request.add_header(name, value)
+    try:
+        with session.open(request) as answer:
+            return answer.status, answer.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+def has_a_word(session):
+    return '"Remove"' in json.dumps(shown(session, "/admin/profile")["sections"])
+
+
+WORD = "marmalade"
+OWN, THEIRS = "/admin/profile/sections/watchword", f"/admin/users/{CARA}/sections/watchword"
+set_role(ADA, "administrator"), set_role(CARA, "editor")
+ada, cara = login(PEOPLE[ADA][1]), login(PEOPLE[CARA][1])
+assert press(cara, f"{OWN}/set", {"word": WORD})[0] == 200, "Cara could not set her word"
+
+# Twenty-four wrong codes at once at one account, from two sign-ins that wait: five are looked at. Each takes its
+# place in the count before the step is asked, so no two of them read the same count. The right code is refused after
+# them too. What was looked at is in the log, so without the log only the last part is checked.
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    waiting = [login(PEOPLE[CARA][1]) for _ in range(2)]
+    start = os.path.getsize(LOG) if LOG else 0
+
+    def guess(number, code):
+        return call(waiting[number % 2], "POST", "/admin/login/code", {"way": "word", "code": code})
+
+    guesses = [threading.Thread(target=guess, args=(number, f"wrong-{number}")) for number in range(24)]
+    for thread in guesses:
+        thread.start()
+    for thread in guesses:
+        thread.join()
+    looked_at = lines_since(start, "a wrong code was typed") if LOG else 5
+    guess(0, WORD)
+    if looked_at != 5 or call(waiting[0], "GET", "/admin") == 200:
+        wrong += 1
+        print(f"looked at: {looked_at}")
+check("Twenty-four wrong codes at once at one account, from two sign-ins: five are looked at", wrong, rounds)
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    set_role(ADA, "administrator")
+    ada = login(PEOPLE[ADA][1])
+    # Ada takes Cara's word away. While that waits for the lock, she stops being an administrator: it stays.
+    answers = {}
+    waited = sent_while_held(role_changed_behind_the_lock(ADA), lambda: answers.update(
+        remove=press(ada, f"{THEIRS}/remove", password=PASSWORD)[0]))
+    wrong += answers["remove"] != 403 or not waited or not has_a_word(cara)
+check("An administrator loses the role while a change in a section of someone's waits: it is not made", wrong, rounds)
+set_role(ADA, "administrator")
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+for _ in range(rounds):
+    sql(f"update accounts set password = '{HASH}' where id = {ADA}")
+    theirs = login(PEOPLE[ADA][1])
+    # Whoever holds a session of Ada's sets a word on her account. While that waits for her row, she takes the
+    # account back with a new password: the word is not set.
+    answers = {}
+    waited = sent_while_held(
+        held(f"update accounts set password = 'taken-back' where id = {ADA}", lock=ADAS_ROW),
+        lambda: answers.update(set=press(theirs, f"{OWN}/set", {"word": WORD})[0]))
+    sql(f"update accounts set password = '{HASH}' where id = {ADA}")
+    wrong += answers["set"] != 403 or not waited or has_a_word(login(PEOPLE[ADA][1]))
+check("Someone takes their account back while a change in a section of theirs waits: it is not made", wrong, rounds)
+
+wrong, rounds = 0, max(ROUNDS // 8, 3)
+# Cara's word is wanted at each of her sign-ins, so the second administrator here is Gus.
+put_back(GUS), set_role(GUS, "administrator")
+for round_ in range(rounds):
+    # Two administrators save a settings screen, each a form drawn before either: one is kept, and the other told so.
+    savers = [login(PEOPLE[user][1]) for user in (ADA, GUS)]
+    seen = [shown(session, "/admin/settings/reminders")["options"]["seen"] for session in savers]
+
+    def remind(number):
+        call(savers[number], "PUT", "/admin/settings/reminders", {
+            "values[reminds]": "1", "values[every]": "other", "values[days]": str(10 + 2 * round_ + number),
+            "seen": seen[number]})
+
+    waited = sent_while_held(held("select 1"), lambda: remind(0), lambda: remind(1))
+    notices = [json.dumps(shown(session, "/admin/settings/reminders")) for session in savers]
+    late = ["was changed after this form was opened" in notice for notice in notices]
+    kept = ["Settings saved." in notice for notice in notices]
+    wrong += sorted(late) != [False, True] or late == kept or not waited
+check("Two saves of one settings screen at once: one is kept, and the other is told", wrong, rounds)
+set_role(GUS, None)
+
+assert press(ada, f"{THEIRS}/remove", password=PASSWORD)[0] == 200, "Cara's word could not be taken away"
+sql("delete from cache")
+
 put_back(ADA), put_back(CARA), put_back(GUS)
 set_role(ADA, "administrator"), set_role(CARA, "editor"), set_role(GUS, None)
 sys.exit(1 if failures else 0)

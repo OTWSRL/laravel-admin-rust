@@ -50,10 +50,15 @@ fn now() -> i64 {
 
 /// Notes that `user` typed their password just now.
 pub(crate) fn typed_now<U: AdminUser>(session: &Session, user: &U) {
+    typed_at(session, user, now());
+}
+
+/// Notes that `user` typed their password at `at`: before a code that took them a while.
+pub(crate) fn typed_at<U: AdminUser>(session: &Session, user: &U, at: i64) {
     session.put(
         CONFIRMED,
         Kept {
-            at: now(),
+            at,
             user: user.auth_id().to_string(),
             password: password_mark(user),
         },
@@ -122,7 +127,7 @@ pub(crate) async fn needed(
 
 /// Whether this request would be sent to type a password: the confirmation is on, and the
 /// session holds no password typed lately by this request's account.
-fn asks(request: &Request) -> bool {
+pub(crate) fn asks(request: &Request) -> bool {
     settings().confirm_password && typed_lately(request).is_none()
 }
 
