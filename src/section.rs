@@ -38,8 +38,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::poll_fn;
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::task::Poll;
 
 use laravel::auth::Auth;
 use laravel::db;
@@ -639,9 +642,25 @@ fn drawable(section: &dyn AnySection, card: Card) -> Option<Card> {
     None
 }
 
+/// What `ask` answers, with a panic in it as an error like any other: one section's mistake about one
+/// person's data must not keep everyone from that person's page.
+async fn standing<'a, T>(ask: impl FnOnce() -> Pending<'a, T>) -> laravel::Result<T> {
+    let panicked = |_| laravel::Error::msg("it panicked: the panic's own message is in the log");
+    let mut asked = catch_unwind(AssertUnwindSafe(ask)).map_err(panicked)?;
+
+    // What was polled when it panicked is dropped here and never looked at again.
+    poll_fn(
+        |context| match catch_unwind(AssertUnwindSafe(|| asked.as_mut().poll(context))) {
+            Ok(answer) => answer,
+            Err(panic) => Poll::Ready(Err(panicked(panic))),
+        },
+    )
+    .await
+}
+
 /// What `section` shows, or `None` with its reason in the log.
 async fn card_of(section: &dyn AnySection, about: &About) -> Option<Option<Card>> {
-    match laravel::task::timeout(SHOW_TAKES.seconds(), section.show(about)).await {
+    match laravel::task::timeout(SHOW_TAKES.seconds(), standing(|| section.show(about))).await {
         Ok(Ok(None)) => return Some(None),
         Ok(Ok(Some(card))) => return drawable(section, card).map(Some),
         Ok(Err(error)) => {
