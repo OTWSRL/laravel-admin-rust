@@ -836,7 +836,7 @@ for round_ in range(rounds):
     def remind(number):
         call(savers[number], "PUT", "/admin/settings/reminders", {
             "values[reminds]": "1", "values[every]": "other", "values[days]": str(10 + 2 * round_ + number),
-            "seen": seen[number]})
+            "seen": seen[number], "password": json.dumps(PASSWORD)})
 
     waited = sent_while_held(held("select 1"), lambda: remind(0), lambda: remind(1))
     notices = [json.dumps(shown(session, "/admin/settings/reminders")) for session in savers]
