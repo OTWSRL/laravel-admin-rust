@@ -120,8 +120,9 @@ pub trait History: Send + Sync {
 
     /// Keeps `values`, the words of a form nobody has saved, and holds a value for each of
     /// [`texts`](Self::texts) that this person may change. They came through the same judging as a
-    /// save's, but none has to be filled in. A formatted text is read back where it was written, as
-    /// at a save.
+    /// save's, but none has to be filled in; a form that leaves one of them out is refused, because
+    /// what is kept takes the place of what was. A formatted text is read back where it was written,
+    /// as at a save.
     ///
     /// With an `id` they are kept beside that record, for this person, in the place of what was kept
     /// for them before: [`Autosaved::beside`]. Words that are the record's own are not kept, and
@@ -985,12 +986,16 @@ async fn keep(
     fields: &[Field],
     sent: Save,
 ) -> laravel::Result<Result<Answer, Response>> {
+    let sent = sent.values.unwrap_or_default();
+    // What is kept takes the place of what was. A text that isn't there was not emptied by anybody.
+    if fields.iter().any(|field| !sent.contains_key(&field.key)) {
+        return Ok(Err(refused(misshapen())));
+    }
     let unfiltered = unfiltered(request, fields).await?;
-    let Cleaned { values, kept, written } =
-        match clean_noting(fields, sent.values.unwrap_or_default(), id.is_none(), found, unfiltered) {
-            Ok(cleaned) => cleaned,
-            Err(invalid) => return Ok(Err(refused(invalid))),
-        };
+    let Cleaned { values, kept, written } = match clean_noting(fields, sent, id.is_none(), found, unfiltered) {
+        Ok(cleaned) => cleaned,
+        Err(invalid) => return Ok(Err(refused(invalid))),
+    };
     if id.is_none() && values.values().all(|text| blank(text)) {
         return Ok(Err(refused(Invalid::form("There is nothing to keep yet."))));
     }

@@ -31,6 +31,8 @@ enum Does {
     Refuses,
     /// It answers with a version of another record.
     OfAnother,
+    /// It answers with another version of the record than the one that was asked for.
+    OfAnotherDay,
     /// It answers with somebody else's autosave.
     Somebodys,
     /// It answers with a mark no address can hold, or with the wrong kind of answer.
@@ -360,7 +362,7 @@ impl History for Letters {
             Which::Revision(asked) => state
                 .earlier
                 .iter()
-                .find(|(number, ..)| number.to_string() == asked)
+                .find(|(number, ..)| (number.to_string() == asked) != (does == Does::OfAnotherDay))
                 .map(|(number, words, when)| Version::revision(number, of).at(at(*when)).values(more(words))),
         })
     }
@@ -545,7 +547,7 @@ async fn the_admin_reads_nothing_of_its_own_for_a_history() -> laravel::Result<(
         }
         words(&app, &session, "12").await.assert_ok();
         assert_eq!(ran(), 2, "a version");
-        let typed = json!({ "form": NAME, "values": { "title": "x" } });
+        let typed = json!({ "form": NAME, "values": { "title": "x", "text": "", "note": "" } });
         for path in ["/admin/letters/7/autosave", "/admin/letters/autosave"] {
             post(&app, &session, path, typed.clone()).await.assert_ok();
             assert_eq!(ran(), 2, "{path}");
@@ -597,8 +599,10 @@ async fn nobody_reads_or_keeps_what_they_may_not_edit() -> laravel::Result<()> {
         for address in addresses("locked") {
             assert_eq!(ask(Some(&ada), &address).await, 403, "{address:?} for what is refused");
         }
-        for (id, long) in [("none", false), ("x", true)] {
-            let id = if long { "x".repeat(300) } else { id.to_owned() };
+        // An id no record can have is asked of nobody, whatever a resource makes of it.
+        let long = "x".repeat(300);
+        letters.state().letters.insert(long.clone(), values(&MINE));
+        for id in ["none".to_owned(), long] {
             for address in addresses(&id) {
                 assert_eq!(ask(Some(&ada), &address).await, 404, "{address:?} for no letter");
             }
@@ -767,6 +771,7 @@ async fn a_version_is_read_with_its_record_and_by_its_own_person() -> laravel::R
 
         for (does, version) in [
             (Does::OfAnother, "12"),
+            (Does::OfAnotherDay, "12"),
             (Does::OfAnother, "autosave"),
             (Does::Somebodys, "autosave"),
         ] {
@@ -939,7 +944,7 @@ async fn a_restored_text_is_filtered_as_a_typed_one_is() -> laravel::Result<()> 
             restored(&app, &session, "12").await.assert_redirect_to(EDIT);
             assert_eq!(letters.state().letters["7"]["text"], text, "{name}");
             // So is what is kept of a form.
-            let script = json!({ "values": { "text": "<p>Hi</p><script>steal()</script>" } });
+            let script = json!({ "values": { "title": "", "text": "<p>Hi</p><script>steal()</script>", "note": "" } });
             letters.asked();
             post(&app, &session, "/admin/letters/8/autosave", script)
                 .await
@@ -961,8 +966,16 @@ async fn what_is_typed_is_kept_whatever_is_still_missing() -> laravel::Result<()
     app.scope(async || {
         account("Ada", true).await?;
         let session = enter(&app, "Ada").await;
-        let keep =
+        let send =
             async |values: Value| post(&app, &session, "/admin/letters/7/autosave", json!({ "values": values })).await;
+        let keep = async |typed: Value| {
+            let mut values = json!({ "title": "", "text": "", "note": "" });
+            values
+                .as_object_mut()
+                .unwrap()
+                .extend(typed.as_object().unwrap().clone());
+            send(values).await
+        };
         // The title is missing, and the state is no word of the letter's.
         let kept = keep(json!({ "title": "", "text": "<p>Come</p>", "note": "x", "state": "new" })).await;
         kept.assert_ok();
@@ -978,14 +991,29 @@ async fn what_is_typed_is_kept_whatever_is_still_missing() -> laravel::Result<()
             "{}",
             refused.json()
         );
-        let misshapen = post(&app, &session, "/admin/letters/7/autosave", json!({ "values": [1] })).await;
-        assert_eq!(status(&misshapen), 422);
+        // A form that doesn't say what stands in one of its texts takes the place of nothing that was kept: left out
+        // is not empty.
+        for part in [
+            json!([1]),
+            json!(null),
+            json!({}),
+            json!({ "title": "x", "text": "" }),
+            json!({ "Title": "x", "text": "", "note": "" }),
+        ] {
+            let refused = send(part.clone()).await;
+            assert_eq!(status(&refused), 422, "{part}");
+            assert_eq!(
+                refused.json()["message"],
+                "That form can't be read. Reload the page and try again."
+            );
+        }
         assert!(letters.asked().is_empty());
 
         // What the letter's own field doesn't allow this person is not handed on.
         letters.state().disabled = vec!["title"];
         keep(json!({ "title": "Mine" })).await.assert_ok();
-        assert!(!letters.asked()[0].contains("title="));
+        send(json!({ "text": "", "note": "" })).await.assert_ok();
+        assert!(letters.asked().iter().all(|asked| !asked.contains("title=")));
         letters.state().disabled = Vec::new();
 
         for (does, answer) in [
@@ -1031,7 +1059,7 @@ async fn a_new_form_becomes_one_draft_however_often_it_is_sent() -> laravel::Res
         account("Eve", true).await?;
         let (ada, eve) = (enter(&app, "Ada").await, enter(&app, "Eve").await);
         let keep = async |session: &TestResponse, form: Value, title: &str| {
-            let body = json!({ "form": form, "values": { "title": title } });
+            let body = json!({ "form": form, "values": { "title": title, "text": "", "note": "" } });
             post(&app, session, "/admin/letters/autosave", body).await
         };
         for blank in ["", " \u{a0}"] {
@@ -1210,12 +1238,10 @@ async fn a_history_that_forgot_a_call_keeps_nothing_and_says_so() -> laravel::Re
     app.scope(async || {
         account("Ada", true).await?;
         let session = enter(&app, "Ada").await;
+        let typed = json!({ "title": "x", "text": "", "note": "" });
         for (path, body) in [
-            ("/admin/careless/7/autosave", json!({ "values": { "title": "x" } })),
-            (
-                "/admin/careless/autosave",
-                json!({ "form": NAME, "values": { "title": "x" } }),
-            ),
+            ("/admin/careless/7/autosave", json!({ "values": typed })),
+            ("/admin/careless/autosave", json!({ "form": NAME, "values": typed })),
         ] {
             assert_eq!(status(&post(&app, &session, path, body).await), 500, "{path}");
         }
