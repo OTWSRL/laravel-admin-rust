@@ -176,7 +176,13 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
         `<style>@import url(${at}/import.css);h1{color:rgb(1,2,3);background:url(${at}/background)}</style></head>`,
         `<body><h1>A page</h1><img id="own" src="${RED}"><img src="${at}/pixel" srcset="${at}/large 2x">`,
         `<iframe src="${at}/frame"></iframe><object data="${at}/object"></object><video poster="${at}/poster"></video>`,
+        // The page round it may show the site's own pictures. This one may not: it would tell the site who reads what.
+        `<img src="/own-picture">`,
     ].join('');
+    await page.route('**/own-picture', async (route) => {
+        visits.push(route.request().url());
+        await route.fulfill({ status: 204 });
+    });
     const inside = await print(page, loads);
     await expect(inside.getByRole('heading', { name: 'A page' })).toHaveCSS('color', 'rgb(1, 2, 3)');
     // A picture the text brings along is there.
@@ -213,6 +219,8 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
     // And the listener was there all the time.
     await fetch(at);
     expect(visits.length).toBeGreaterThan(0);
+    await page.evaluate(() => fetch('/own-picture'));
+    expect(visits.at(-1)).toMatch(/own-picture$/);
     close();
 });
 
