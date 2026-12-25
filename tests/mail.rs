@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
 use laravel::config::mail::MailerConfig;
+use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::mail::{self, Email, Message, SentMessage, Transport, TransportOption};
 use laravel::time::ToSpan;
@@ -165,6 +166,7 @@ async fn a_failover_reaches_people_when_each_of_its_mailers_does() {
                 ("one-shut", vec!["shut", "pigeon"]),
                 ("shut-and-unknown", vec!["shut", "broken"]),
                 ("shut-and-the-log", vec!["shut", "log"]),
+                ("only-the-log", vec!["log"]),
                 ("one-unknown", vec!["pigeon", "broken"]),
                 ("inside", vec!["horse", "both"]),
             ] {
@@ -178,7 +180,8 @@ async fn a_failover_reaches_people_when_each_of_its_mailers_does() {
             ("ends-in-the-log", Reach::CantTell),
             ("one-shut", Reach::CantTell),
             ("shut-and-unknown", Reach::CantTell),
-            ("shut-and-the-log", Reach::Nobody),
+            ("shut-and-the-log", Reach::CantTell),
+            ("only-the-log", Reach::CantTell),
             ("one-unknown", Reach::CantTell),
             ("inside", Reach::People),
         ] {
@@ -254,6 +257,140 @@ async fn a_driver_in_the_place_of_the_frameworks_says_it_for_itself() {
     }
 }
 
+/// A provider that puts a driver of its own in the place of `log`, and says nothing of it.
+struct OwnLog;
+
+impl laravel::foundation::ServiceProvider for OwnLog {
+    fn register(&self, app: &mut laravel::container::Registrar) {
+        app.mail().extend("LOG", async |_, _| Ok(Pigeon::default()));
+    }
+}
+
+/// "Nobody" may let somebody in without a code. A driver that was put in the place of `log` may well
+/// send, and nothing in the site's configuration shows that it is there.
+#[laravel::test]
+async fn log_is_nobody_only_while_nothing_was_put_in_its_place() -> laravel::Result<()> {
+    let logs = || {
+        laravel::Application::configure().with_config(|config, _| {
+            config.mail.add_mailer("notes", MailerConfig::custom("Log"));
+            config.mail.default = "log".into();
+        })
+    };
+    let admin = || otwdesign_admin::service_provider::<Account>();
+    let before = logs().with_providers(move |providers| {
+        providers.add(OwnLog);
+        providers.add(admin());
+    });
+    let after = logs().with_providers(move |providers| {
+        providers.add(admin());
+        providers.add(OwnLog);
+    });
+    let own = logs().with_providers(move |providers| {
+        providers.add(admin());
+    });
+    for (app, reach, what) in [
+        (own, Reach::Nobody, "the framework's"),
+        (before, Reach::CantTell, "a package's that came before the admin"),
+        (after, Reach::CantTell, "a package's that came after it"),
+    ] {
+        let app = app.create();
+        for mailer in ["log", "notes"] {
+            assert_eq!(
+                app.scope(async || mailer_reaches_people(mailer).await).await,
+                reach,
+                "{mailer}: {what}"
+            );
+        }
+    }
+    let app = bare()
+        .with_config(|config, _| config.mail.default = "log".into())
+        .with_services(|app| {
+            app.mail().extend("log", async |_, _| Ok(Pigeon::default()));
+        })
+        .create();
+    assert_eq!(app.scope(async || reaches_people().await).await, Reach::CantTell);
+
+    Ok(())
+}
+
+/// Keeps what this thread logs under the framework's name for mail.
+#[derive(Clone, Default)]
+struct MailLines(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for MailLines {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target() == "laravel::mail"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                // Every mail has an id of its own.
+                if field.name() != "id" {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+        }
+
+        let mut line = Line(format!("{} ", event.metadata().level()));
+        event.record(&mut line);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(line.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The admin knows whether a mail goes into the log, and it is there as the framework writes it.
+#[laravel::test]
+async fn a_mail_for_the_log_is_logged_as_the_framework_does() -> laravel::Result<()> {
+    let mut said = Vec::new();
+    for with_the_admin in [false, true] {
+        let app = laravel::Application::configure()
+            .with_config(|config, _| config.mail.default = "log".into())
+            .with_providers(move |providers| {
+                if with_the_admin {
+                    providers.add(otwdesign_admin::service_provider::<Account>());
+                }
+            })
+            .create();
+        let lines = MailLines::default();
+        let kept = tracing::subscriber::set_default(lines.clone());
+        app.scope(async || {
+            let mail = Message::new()
+                .subject("Notes")
+                .text("Nothing much.")
+                .html("<p>Nothing</p>");
+            mail::to(("ada@example.test", "Ada"))
+                .cc("bo@example.test")
+                .bcc("cy@example.test")
+                .send(mail.attach(mail::Attachment::from_bytes("x", "x.txt")))
+                .await?;
+            mail::to("ada@example.test").send(Message::new().text("Short.")).await
+        })
+        .await?;
+        drop(kept);
+        said.push(std::mem::take(
+            &mut *lines.0.lock().unwrap_or_else(PoisonError::into_inner),
+        ));
+    }
+    assert_eq!(said[0], said[1]);
+    assert!(said[0][0].contains("Mail logged"), "{said:?}");
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn resend_without_a_key_can_not_tell() {
     for (key, reach) in [("", Reach::CantTell), (" ", Reach::CantTell), ("re_1", Reach::People)] {
@@ -320,6 +457,41 @@ async fn the_managers_are_found_behind_everybody_who_only_edits_users() -> larav
         let managers = otwdesign_admin::mail::managers::<Account>().await?;
         let names: Vec<&str> = managers.iter().map(|one| one.name()).collect();
         assert_eq!(names, ["Ada"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// More than a thousand managers is a site that gives the right to anybody. The first thousand are written to,
+/// and that there are more is no secret of the code's.
+#[laravel::test]
+async fn more_managers_than_are_written_to_are_said_in_the_log() -> laravel::Result<()> {
+    keep_the_log();
+    let app = create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        for round in 0..10 {
+            db::query!(
+                "INSERT INTO accounts (name, email, password, staff)
+                 SELECT name, CONCAT({round}, email), password, staff FROM accounts"
+            )
+            .insert()
+            .await?;
+        }
+        db::query!(
+            "INSERT INTO model_has_roles (role_id, model_type, model_id)
+             SELECT held.role_id, held.model_type, accounts.id FROM accounts
+             CROSS JOIN (SELECT role_id, model_type FROM model_has_roles) held
+             WHERE accounts.id <> {ada.id}"
+        )
+        .insert()
+        .await?;
+
+        let managers = otwdesign_admin::mail::managers::<Account>().await?;
+        assert_eq!(managers.len(), 1_000);
+        assert_eq!(managers[0].email(), "ada@example.test");
+        assert_eq!(logged("more than 1000 people manage users").len(), 1);
 
         Ok(())
     })

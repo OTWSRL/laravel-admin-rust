@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use laravel::container::Registrar;
@@ -111,6 +111,8 @@ pub struct Admin {
     sections: Added<dyn AnySection>,
     screens: Added<dyn AnyScreen>,
     mail_checks: MailChecks,
+    /// The admin's own `log` driver, as long as it is the one that is used.
+    log: Weak<()>,
 }
 
 /// What packages say of the mail drivers they registered, by the driver's name.
@@ -796,6 +798,15 @@ impl Admin {
     /// What was registered for the mail driver `driver`.
     pub(crate) fn mail_check(&self, driver: &str) -> Option<Arc<dyn AnyCheck>> {
         self.mail_checks.0.get(&driver.to_lowercase())?.first().cloned()
+    }
+
+    pub(crate) fn log_stands(&mut self, driver: Weak<()>) {
+        self.log = driver;
+    }
+
+    /// Whether a mail given to the driver `log` is written into the log, and nothing else.
+    pub(crate) fn writes_the_log(&self) -> bool {
+        self.log.upgrade().is_some()
     }
 
     /// Registers a capability: a Spatie permission named `name`, which the Roles screen shows

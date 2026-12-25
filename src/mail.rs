@@ -24,13 +24,15 @@
 //! ```
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use laravel::config::mail::MailerConfig;
-use laravel::mail::TransportOption;
+use laravel::container::Registrar;
+use laravel::mail::{Address, Drivers, Email, SentMessage, Transport, TransportOption};
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::Admin;
+use crate::registry::{Admin, RegistersAdmin};
 use crate::section::standing;
 use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
@@ -38,6 +40,9 @@ use crate::user::AdminUser;
 /// How long a package has to say whether its mailer reaches people, in seconds. Somebody waits
 /// for a page or for a code while it is asked.
 const CHECK_TAKES: i64 = 2;
+
+/// The framework's driver that writes a mail into the log.
+const LOG: &str = "log";
 
 /// How deep one mailer may stand behind another: a failover that names a failover, a package's
 /// mailer in front of the one it took the place of. Nobody's goes so deep; it only has to end.
@@ -128,6 +133,57 @@ impl Private {
     }
 }
 
+/// Writes a mail into the log, as the framework's own `log` driver does, in the same words.
+///
+/// The admin puts it in that one's place for a single reason: it is there as long as nothing else is.
+/// Nothing public says whether an application or a package registered a driver of its own under the name,
+/// and one that did sends mail while its mailer is still called `log` in the configuration. "Nobody" said of
+/// that one would let people in without a code.
+struct IntoTheLog;
+
+impl Transport for IntoTheLog {
+    async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
+        let all = |addresses: &[Address]| addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        tracing::info!(
+            target: "laravel::mail",
+            id = email.id(),
+            from = %email.from(),
+            to = all(email.to()),
+            cc = all(email.cc()),
+            bcc = all(email.bcc()),
+            subject = email.subject(),
+            attachments = email.attachments().len(),
+            text = email.text(),
+            "Mail logged",
+        );
+        if let Some(html) = email.html() {
+            tracing::debug!(target: "laravel::mail", id = email.id(), html, "Mail logged HTML");
+        }
+
+        Ok(SentMessage::default())
+    }
+}
+
+/// Registers the driver `log`, unless a provider that came before the admin already put one in its place.
+/// The admin keeps a weak pointer to what the driver holds: the framework lets go of a driver that another
+/// one replaces, and what it held is gone with it.
+pub(crate) fn write_the_log(app: &mut Registrar) {
+    if names(app.mail()).contains(&format!("{LOG:?}")) {
+        return;
+    }
+    let mark = Arc::new(());
+    app.admin().log_stands(Arc::downgrade(&mark));
+    app.mail().extend(LOG, move |_, _| {
+        let _held = &mark;
+        async { Ok(IntoTheLog) }
+    });
+}
+
+/// The drivers registered so far, as the framework writes them out: it has no other list of them.
+fn names(drivers: &Drivers) -> String {
+    format!("{drivers:?}")
+}
+
 /// Says whether a package's own mailer reaches people. A package that registers a mail driver
 /// with the framework registers this beside it: [`Admin::mail_driver`].
 ///
@@ -192,10 +248,11 @@ impl<C: MailCheck> AnyCheck for C {
 ///
 /// - a mailer whose driver has a [`MailCheck`] is asked of that. So an application that put a driver of
 ///   its own in the place of one of the framework's, `log` say, registers one for that name;
-/// - the `log` mailer, which a new application has, reaches nobody;
-/// - a failover reaches people when every one of its mailers does, and nobody when none does. One
-///   that ends in the log writes there what the others couldn't send: that is [`Reach::CantTell`],
-///   and so is one that goes round in a circle;
+/// - the `log` mailer, which a new application has, reaches nobody. With a driver of somebody's own in its
+///   place and no check for it, it can't be told;
+/// - a failover reaches people when every one of its mailers does. Of any other it can't be told: one that
+///   ends in the log writes there what the others couldn't send, and somebody set it up in any case. So it
+///   is with one that goes round in a circle;
 /// - for a name that stands for no mailer and for `resend` without a key it can't be told either:
 ///   somebody set something up, and it doesn't work;
 /// - any other mailer reaches people, and so does a driver without a check.
@@ -233,19 +290,31 @@ async fn asked(mailer: String) -> Reach {
         tracing::warn!(mailer, "Admin: the site's mail settings name a mailer that isn't there");
         return Reach::CantTell;
     };
-    let check = match laravel::resolve::<Admin>().await {
-        Ok(admin) => admin.mail_check(definition.driver()),
+    let admin = match laravel::resolve::<Admin>().await {
+        Ok(admin) => admin,
         Err(error) => {
             tracing::error!(mailer, %error, "Admin: it can't be told whether the site's mail reaches people");
             return Reach::CantTell;
         }
     };
-    if let Some(check) = check {
+    if let Some(check) = admin.mail_check(definition.driver()) {
         return said_of(&mailer, definition.driver(), &*check).await;
     }
 
+    if definition.driver().eq_ignore_ascii_case(LOG) {
+        return if admin.writes_the_log() {
+            Reach::Nobody
+        } else {
+            tracing::error!(
+                mailer,
+                "Admin: a driver of the application's own stands in the place of `log`, and nobody says whether it \
+                 reaches people: register a check beside it, with `app.admin().mail_driver(\"log\", ..)`"
+            );
+            Reach::CantTell
+        };
+    }
+
     match definition {
-        MailerConfig::Log => Reach::Nobody,
         MailerConfig::Resend(settings) if settings.key.trim().is_empty() => Reach::CantTell,
         MailerConfig::Failover(failover) => {
             let Some((first, others)) = failover.mailers.split_first() else {
@@ -255,7 +324,8 @@ async fn asked(mailer: String) -> Reach {
             for other in others {
                 reach = reach.and(reach_of(other.clone()).await);
             }
-            reach
+            // Somebody set this up, and an own driver may stand in the place of the framework's here too.
+            if reach.is_people() { reach } else { Reach::CantTell }
         }
         _ => Reach::People,
     }
@@ -287,11 +357,11 @@ async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Reach {
     }
 }
 
-/// How many managers are written to. A site has a few.
-const MOST_MANAGERS: usize = 200;
+/// How many managers are written to. A site has a few; one with more than this gives the right to anybody.
+const MOST_MANAGERS: usize = 1_000;
 
-/// The people who manage users now, by any role or grant, two hundred of them at most: for a mail that
-/// all of them should get, since something changed that is about the whole site. Where its mail goes,
+/// The people who manage users now, by any role or grant, a thousand of them at most, those who were there
+/// first (a line in the log says so when there are more): for a mail that all of them should get, since something changed that is about the whole site. Where its mail goes,
 /// say: whoever turned that to themselves, with one manager's session, is seen by the others.
 ///
 /// ```ignore
@@ -307,7 +377,14 @@ const MOST_MANAGERS: usize = 200;
 ///
 /// Fails with the database.
 pub async fn managers<U: AdminUser>() -> laravel::Result<Vec<Person>> {
-    let users = crate::users::managers::<U>(MOST_MANAGERS).await?;
+    let mut users = crate::users::managers::<U>(MOST_MANAGERS + 1).await?;
+    if users.len() > MOST_MANAGERS {
+        users.truncate(MOST_MANAGERS);
+        tracing::error!(
+            "Admin: more than {MOST_MANAGERS} people manage users on this site. Only the first {MOST_MANAGERS} are \
+             written to when something changes that all of them should hear of"
+        );
+    }
     let mut people = Vec::with_capacity(users.len());
     for user in &users {
         people.push(Person::of(user).await?);

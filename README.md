@@ -2681,9 +2681,10 @@ match mail::reaches_people().await {
 - a mailer whose driver a package registered is asked of that package, which registers a `MailCheck` beside it:
   `app.admin().mail_driver("post", Post)`. So does an application that puts a driver of its own in the place of one of
   the framework's: `mail_driver("log", Ours)`. Any other driver without one is taken to send;
-- the `log` mailer reaches nobody;
-- a failover reaches people when every one of its mailers does, and nobody when none does. Of one that ends in the log,
-  which writes there what the others couldn't send, it can't be told, nor of one that goes round in a circle;
+- the `log` mailer reaches nobody. With a driver of somebody's own in its place and no `MailCheck` for it, it can't be
+  told, and a line in the log names what to register;
+- a failover reaches people when every one of its mailers does. Of any other it can't be told, nor of one that goes
+  round in a circle;
 - of a name that stands for no mailer, and of `resend` without a key, it can't be told either: somebody set something
   up, and it doesn't work.
 
