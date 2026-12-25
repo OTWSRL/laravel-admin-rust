@@ -270,7 +270,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         let values = values.clone();
         let created = to_the_end(Room::Managers(access.clone()), async move {
             let values = &values;
-            let created = one_after_another(async |_| {
+            let created = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let roles = now.roles().await?;
                 if let Some(problem) = name_problem(&name, &roles.iter().collect::<Vec<_>>()) {
@@ -325,7 +325,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         // The role, the other roles and the person asking are read behind the lock.
         let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
-            let saved = one_after_another(async |_| {
+            let saved = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let roles = now.roles().await?;
                 let Some(known) = roles.iter().find(|known| known.role.id.to_string() == id) else {
@@ -423,7 +423,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         let ids = ids.to_vec();
         // Whether a role is still in use is asked behind the lock that giving a role takes too.
         let (gone, kept) = to_the_end(Room::Managers(access.clone()), async move {
-            let (actor, gone, kept) = one_after_another(async |_| {
+            let (actor, gone, kept) = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let registrar = registrar().await?;
                 let (mut gone, mut kept) = (Vec::new(), BTreeSet::new());

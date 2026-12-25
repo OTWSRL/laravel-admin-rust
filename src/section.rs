@@ -41,6 +41,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -52,7 +53,7 @@ use laravel::time::ToSpan;
 use serde::Serialize;
 
 use crate::access::{Access, Room, actor_now, manager_now, to_the_end};
-use crate::behind::{FOR_A_PACKAGE, Held, one_after_another, one_change};
+use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another, one_change};
 use crate::capability::EDIT_USERS;
 use crate::confirm::{self, Typed};
 use crate::form::contained;
@@ -469,10 +470,10 @@ impl Act {
 
         let room = holds.room();
         to_the_end(room.clone(), async move {
-            let made = async |held: Held| {
+            let made = async || {
                 holds.hold().await?;
 
-                held.at_most(FOR_A_PACKAGE, change).await
+                at_most(FOR_A_PACKAGE, change).await
             };
             let changed = match room {
                 Room::Managers(_) => one_after_another(made).await?,
@@ -707,7 +708,10 @@ fn drawable(section: &dyn AnySection, card: Card) -> Option<Card> {
 
 /// What `ask` answers, with a panic in it as an error like any other: one section's mistake about one
 /// person's data must not keep everyone from that person's page.
-pub(crate) async fn standing<'a, T>(ask: impl FnOnce() -> Pending<'a, T>) -> laravel::Result<T> {
+pub(crate) async fn standing<T, F>(ask: impl FnOnce() -> Pin<Box<F>>) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>> + ?Sized,
+{
     let panicked = |_| laravel::Error::msg("it panicked: the panic's own message is in the log");
     let mut asked = catch_unwind(AssertUnwindSafe(ask)).map_err(panicked)?;
 

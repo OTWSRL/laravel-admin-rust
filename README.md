@@ -785,7 +785,11 @@ nothing. Someone who sends saves without end is one in that line, on however man
 other people's saves by one of theirs at a time. The line is written
 after the change is kept, by the process that made it: a process killed between the two leaves a change without
 its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
-leaves, as any handler is: what must follow a write goes into the same transaction.
+leaves, as any handler is: what must follow a write goes into the same transaction. The database server doesn't stop
+with it: a statement that nobody waits for any more, because the client left or a time ran out, goes on there and
+holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
+`Access::manage` and `act.change(..)`, or, where the admin doesn't ask who is asking, at a sign-in, in a command or a
+job, `otwdesign_admin::change_within(5, async move { .. })`, which has five seconds and goes to its end once it has begun.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An

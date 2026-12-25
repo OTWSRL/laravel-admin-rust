@@ -15,6 +15,7 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
+use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another};
 use crate::capability::{
     ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES, PROMOTE_USERS,
     UNFILTERED_HTML,
@@ -25,10 +26,6 @@ use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
-
-/// How long a package's change has behind the admin's lock, in seconds: less than the five that
-/// everybody's own change waits for its turn, so that one slow change doesn't cost another its turn.
-const CHANGE_TAKES: i64 = 3;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
 pub(crate) async fn registrar() -> laravel::Result<Inject<PermissionRegistrar>> {
@@ -530,14 +527,13 @@ impl Access {
         let (capability, what) = (capability.to_owned(), what.into());
 
         to_the_end(Room::Managers(self.clone()), async move {
-            let changed = db::transaction(async |_| {
-                lock_management().await?;
+            let changed = one_after_another(async || {
                 let now = (access.0.manager)(access.clone()).await?;
                 if !now.can(&capability).await? {
                     laravel::abort!(403);
                 }
 
-                laravel::task::timeout(CHANGE_TAKES.seconds(), change).await?
+                at_most(FOR_A_PACKAGE, change).await
             })
             .await?;
             tracing::info!(

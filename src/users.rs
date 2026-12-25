@@ -515,7 +515,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         // Everything that decides is read here, behind the lock, and nowhere before it.
         let outcome = to_the_end(Room::Managers(access.clone()), async move {
-            let outcome = one_after_another(async |_| {
+            let outcome = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let me = actor.auth_id().to_string();
                 let mut own = false;
@@ -624,7 +624,7 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let created = to_the_end(Room::Managers(access.clone()), async move {
             let role = role.as_deref();
-            let created = one_after_another(async |_| {
+            let created = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 // The roles there are now, not the ones the form was drawn with.
                 if let Some(role) = role
@@ -676,7 +676,7 @@ impl<U: AdminUser> Resource for Users<U> {
         // so nothing they were a moment ago decides what is written.
         let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
-            let saved = one_after_another(async |_| {
+            let saved = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let me = actor.auth_id().to_string();
                 let Some(person) = find_and_hold::<U>(id).await? else {

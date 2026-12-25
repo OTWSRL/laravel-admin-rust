@@ -160,7 +160,7 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
         // Behind the lock every change to users and roles takes: of two runs at the same
         // moment one makes the administrator and the other finds them, and a manager's
         // change at that moment comes before this or after it.
-        let made = one_after_another(async |_| {
+        let made = one_after_another(async || {
             match administrators::<U>().await? {
                 None => return Err(laravel::Error::msg(NOT_INSTALLED)),
                 Some(0) => {}

@@ -57,7 +57,7 @@ use laravel::time::ToSpan;
 use serde::Serialize;
 
 use crate::access::{Access, Room, actor_now, authorize, manager_now, to_the_end};
-use crate::behind::{FOR_A_PACKAGE, Held, one_after_another};
+use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another};
 use crate::confirm;
 use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
 use crate::http::{NOTICE, settings};
@@ -569,7 +569,7 @@ pub async fn update<U: AdminUser>(
         laravel::task::timeout(CHECK_TAKES.seconds(), screen.check(&checked, &by)).await???;
 
         to_the_end(Room::Own(access.user_id().to_owned()), async move {
-            one_after_another(async |held| save::<U>(held, &*screen, &access, &groups, values, &seen).await).await?;
+            one_after_another(async || save::<U>(&*screen, &access, &groups, values, &seen).await).await?;
             tracing::info!(
                 actor = access.user_id(),
                 screen = screen.slug(),
@@ -609,7 +609,6 @@ async fn judge(
 /// Saves behind the locks. A refusal is an error here, so that whatever the screen had written
 /// before it is undone.
 async fn save<U: AdminUser>(
-    held: Held,
     screen: &dyn AnyScreen,
     access: &Access,
     groups: &[Group],
@@ -632,7 +631,7 @@ async fn save<U: AdminUser>(
         Ok::<_, laravel::Error>(screen.save(values, &by).await??)
     };
 
-    held.at_most(FOR_A_PACKAGE, stored).await.inspect_err(|error| {
+    at_most(FOR_A_PACKAGE, stored).await.inspect_err(|error| {
         if error.is::<TimedOut>() {
             tracing::error!(
                 screen = screen.slug(),
