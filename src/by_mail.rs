@@ -28,6 +28,7 @@ use laravel::event::Event;
 use laravel::model::Deleted;
 
 use crate::access::{everyone, password_mark};
+use crate::behind::one_change;
 use crate::registry::Admin;
 use crate::reset_link::Keys;
 use crate::sign_in::Person;
@@ -101,7 +102,7 @@ pub(crate) fn signed_in<U: AdminUser>(person: &Person, user: &U) {
         if !is_so(&id).await? {
             return Ok(());
         }
-        db::transaction(async |_| {
+        one_change(async || {
             // The account is held first, as wherever both are written. Another password by now is
             // not the one that was signed in with: a link that was used this moment stays noted.
             let Some(key) = crate::users::key::<U>(&id) else {

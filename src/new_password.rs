@@ -10,13 +10,13 @@
 
 use laravel::auth::Auth;
 use laravel::auth::events::PasswordReset;
-use laravel::db;
 use laravel::prelude::*;
 use laravel::view::{Html, data, view};
 use laravel_http::auth::Provider;
 use serde_json::json;
 
 use crate::access::{Room, everyone, to_the_end};
+use crate::behind::one_change;
 use crate::by_mail;
 use crate::http::{AT_SIGN_IN, client, emit, look, may_enter, settings};
 use crate::lost_password::{self, may_have_one, provider, tell};
@@ -104,7 +104,7 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
     let person = id.clone();
     let set = to_the_end(Room::Own(id), async move {
         let keys = Keys::of_the_application()?;
-        let set = db::transaction(async |_| {
+        let set = one_change(async || {
             // The account as it is now, and held. Of two that bring one link at one moment, at any
             // copies of the application, the second reads the password the first one set, and its
             // link is dead by that. So is one whose address or roles were changed meanwhile. The

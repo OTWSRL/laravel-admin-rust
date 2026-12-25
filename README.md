@@ -540,7 +540,7 @@ However many capabilities, roles, screens or packages there are, it stays two.
 
 The page for a lost password and the one behind the link run none, and neither does the answer to somebody who asks for a
 link: six run beside it, once the answer is on its way, for somebody who gets one. Opening a link runs three and setting
-the password nine.
+the password nine, and ten on a database server, which is asked first which connection the change has.
 
 A step after the password that a package adds runs what it runs at a sign-in and at the code page, and nothing on
 these; beside the answer of a sign-in that is through, the admin looks once whether the password came by mail; so do the sections a package adds, on Profile and on a user's form, and nowhere else.

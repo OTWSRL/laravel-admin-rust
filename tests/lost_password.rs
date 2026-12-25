@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use common::*;
 use laravel::auth::UserProvider;
 use laravel::db;
+use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::model::update;
+use laravel::model::{Updated, update};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -304,8 +305,9 @@ async fn each_page_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
         set(&app, &secret, ANOTHER).await.assert_ok();
         post.letter().await;
         // The same, and in a transaction that nothing breaks off: the account held, what it may, the
-        // password, and the account as it is then.
-        assert_eq!(ran().await, (3, 6), "setting");
+        // password, and the account as it is then. A database server is asked first which connection the change has.
+        let of_a_server = usize::from(db::default_connection()?.driver() != db::Driver::Sqlite);
+        assert_eq!(ran().await, (3, 6 + of_a_server), "setting");
 
         Ok(())
     })
@@ -1300,6 +1302,60 @@ async fn beside_the_applications_own_sign_in_the_page_says_it_is_done() -> larav
         app.get(NEW).await.assert_see("href=\"/login\"");
         let done = set(&app, &secret, ANOTHER).await;
         done.assert_exact_json(json!({ "to": null })).assert_guest();
+
+        Ok(())
+    })
+    .await
+}
+
+// ── What the application does beside it ──────────────────────────────────────────────────────
+
+/// What the application does as an account is changed, inside the change. For one of them it never ends.
+async fn asks_a_service(event: Event<Updated<Account>>) -> laravel::Result<()> {
+    if event.model.name == "Never" {
+        std::future::pending::<()>().await;
+    }
+
+    Ok(())
+}
+
+/// What it does once the change is kept. For one of them it fails.
+async fn tells_a_service(event: Event<Updated<Account>>) -> laravel::Result<()> {
+    if event.model.name == "Fails" {
+        return Err(laravel::Error::msg("the service doesn't answer"));
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn what_the_application_does_beside_it_neither_hides_nor_holds_it() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = with_post(bare(), &post)
+        .with_events(|events, _| {
+            events.listen_at_dispatch(asks_a_service);
+            events.listen(tells_a_service);
+        })
+        .create();
+    app.scope(async || {
+        // It failed when the password was set already: the person is told what is so, on the page and by the mail.
+        account("Fails", true).await?;
+        let secret = link_for(&app, &post, "fails@example.test").await.secret();
+        let answer = set(&app, &secret, ANOTHER).await;
+        answer.assert_ok();
+        assert_eq!(answer.json()["to"], "/admin/login");
+        assert!(post.letter().await.subject.contains("Your password was changed"));
+        assert!(signs_in(&app, "fails@example.test", ANOTHER).await);
+
+        // One that never ends: the change is given up, and neither the person's row nor the place stays taken.
+        account("Never", true).await?;
+        let secret = link_for(&app, &post, "never@example.test").await.secret();
+        for _ in 0..2 {
+            let answer = laravel::task::timeout(20.seconds(), set(&app, &secret, ANOTHER)).await?;
+            assert_eq!(answer.status().as_u16(), 504);
+        }
+        assert!(signs_in(&app, "never@example.test", PASSWORD).await);
+        post.none().await;
 
         Ok(())
     })
