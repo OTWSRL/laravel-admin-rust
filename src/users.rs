@@ -191,10 +191,14 @@ pub(crate) async fn a_manager_remains<U: AdminUser>(now: &Access, leaving: &[Str
     }
 }
 
+/// How many of those who may edit users are read at a time to find the managers among them.
+const READ_AT_ONCE: usize = 500;
+
 /// Those who manage users and roles, the oldest first, `most` at the most: who hold everything the
 /// Administrator role holds, through roles, directly or both. Whom the application keeps out of the Users
-/// screen manages nobody. A fixed number of statements.
-pub(crate) async fn managers<U: AdminUser>(most: u64) -> laravel::Result<Vec<U>> {
+/// screen manages nobody. Five or six statements, and three more for each five hundred people who may edit
+/// users: a site may let its whole support do that, and the managers are looked for behind them too.
+pub(crate) async fn managers<U: AdminUser>(most: usize) -> laravel::Result<Vec<U>> {
     let known = crate::roles::load().await?;
     let of = |name: &str| {
         known
@@ -215,20 +219,31 @@ pub(crate) async fn managers<U: AdminUser>(most: u64) -> laravel::Result<Vec<U>>
         .query_permission(&scope, &[EDIT_USERS.into()], false, U::admin_users())
         .await?
         .order_by(U::META.key.asc())
-        .limit(most)
+        .limit(READ_AT_ONCE as u64)
         .use_write_connection();
 
-    Ok(people(holding)
-        .await?
-        .into_iter()
-        .filter(|person| {
+    let mut found = Vec::new();
+    let mut some = holding.clone();
+    loop {
+        let people = people(some).await?;
+        let last = people
+            .last()
+            .filter(|_| people.len() == READ_AT_ONCE)
+            .map(|person| U::META.key.get(&person.user).clone());
+        found.extend(people.into_iter().filter(|person| {
             let through_roles = person.roles.iter().filter_map(|role| of(role)).flatten();
             let held: BTreeSet<&String> = through_roles.chain(&person.direct).collect();
 
             needed.iter().all(|capability| held.contains(capability))
-        })
-        .map(|person| person.user)
-        .collect())
+        }));
+        match last.filter(|_| found.len() < most) {
+            Some(last) => some = holding.clone().filter(U::META.key.gt(last)),
+            None => break,
+        }
+    }
+    found.truncate(most);
+
+    Ok(found.into_iter().map(|person| person.user).collect())
 }
 
 /// What is said when a change would leave nobody who can manage users and roles.

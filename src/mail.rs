@@ -288,7 +288,7 @@ async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Reach {
 }
 
 /// How many managers are written to. A site has a few.
-const MOST_MANAGERS: u64 = 200;
+const MOST_MANAGERS: usize = 200;
 
 /// The people who manage users now, by any role or grant, two hundred of them at most: for a mail that
 /// all of them should get, since something changed that is about the whole site. Where its mail goes,
@@ -300,7 +300,8 @@ const MOST_MANAGERS: u64 = 200;
 /// laravel::db::after_commit(async move || tell(people).await).await?;
 /// ```
 ///
-/// It is five or six statements, and reads from the database that is written to.
+/// It is five or six statements, and three more for each five hundred people who may edit users. It reads
+/// from the database that is written to.
 ///
 /// # Errors
 ///

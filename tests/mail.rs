@@ -304,6 +304,28 @@ async fn the_managers_are_who_holds_everything_the_administrators_do_in_any_way(
     .await
 }
 
+/// A site may let many people edit users who manage nothing. They stand before the managers when they were
+/// there first, and the managers are found all the same.
+#[laravel::test]
+async fn the_managers_are_found_behind_everybody_who_only_edits_users() -> laravel::Result<()> {
+    let app = create();
+    app.scope(async || {
+        role_with("support", &["access_admin", "edit_users"]).await?;
+        for nth in 0..520 {
+            account_as(&format!("Support{nth}"), "support").await?;
+        }
+        account("Ada", true).await?;
+        account_as("Zoe", "support").await?;
+
+        let managers = otwdesign_admin::mail::managers::<Account>().await?;
+        let names: Vec<&str> = managers.iter().map(|one| one.name()).collect();
+        assert_eq!(names, ["Ada"]);
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn two_checks_for_one_driver_are_an_application_that_does_not_start() {
     let app = host("pigeon", &[("pigeon", Some(Says::Yes))])
