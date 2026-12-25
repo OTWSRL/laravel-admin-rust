@@ -1004,6 +1004,78 @@ async fn a_slow_mail_service_holds_nobody_up() -> laravel::Result<()> {
     .await
 }
 
+/// Every value in every table, as text.
+async fn stored() -> laravel::Result<String> {
+    let database = db::default_connection()?;
+    let (quote, text) = match database.driver() {
+        db::Driver::MySql | db::Driver::MariaDb => ('`', "char"),
+        _ => ('"', "text"),
+    };
+    let mut all = String::new();
+    for table in database.schema().tables().await? {
+        for column in database.schema().columns(&table.name).await? {
+            let sql = format!(
+                "select cast({quote}{}{quote} as {text}) from {quote}{}{quote}",
+                column.name, table.name
+            );
+            let values: Vec<Option<String>> = database.query(db::AssertSqlSafe(sql)).select_as().await?;
+            for value in values.into_iter().flatten() {
+                all.push_str(&format!("{}.{}: {value}\n", table.name, column.name));
+            }
+        }
+    }
+
+    Ok(all)
+}
+
+/// Whoever reads the database, or a copy of it, has no link and no password: not after a mail that
+/// failed, in words that quote it, and not after all of it.
+#[laravel::test]
+async fn nothing_that_opens_an_account_is_stored() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = with_post(bare(), &post)
+        .with_envs([
+            ("QUEUE_CONNECTION", "database"),
+            ("CACHE_STORE", "database"),
+            ("SESSION_DRIVER", "database"),
+        ])
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        post.state().mood = Mood::Fails;
+        ask(&app, "ada@example.test").await;
+        for _ in 0..200 {
+            if post.state().asked == 1 {
+                break;
+            }
+            laravel::task::sleep(10.milliseconds()).await;
+        }
+        post.state().mood = Mood::Well;
+        laravel::task::sleep(100.milliseconds()).await;
+        // No worker runs here: the link goes out without one.
+        let secret = link_for(&app, &post, "ada@example.test").await.secret();
+        set(&app, &secret, ANOTHER).await.assert_ok();
+        // What tells them that it was done waits for one, and holds no secret.
+        for _ in 0..200 {
+            if db::table("jobs").count().await? > 0 {
+                break;
+            }
+            laravel::task::sleep(10.milliseconds()).await;
+        }
+        let all = stored().await?;
+        for there in ["accounts.email: ada@example.test", "jobs.payload", "sessions.payload"] {
+            assert!(all.contains(there), "{there}");
+        }
+        for secret in ["new-password#", &secret, &secret[secret.len() - 64..], ANOTHER] {
+            let found: Vec<&str> = all.lines().filter(|line| line.contains(secret)).collect();
+            assert!(found.is_empty(), "{found:#?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn a_mail_that_fails_does_not_count() -> laravel::Result<()> {
     let post = Post::default();

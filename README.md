@@ -322,8 +322,12 @@ framework's `PasswordReset<User>` event is dispatched. Somebody else who is sign
 | 5 links at once that managers have sent to one person, then one every 12 minutes | the cache | Nobody fills a mailbox by accident | The manager, who is told, and can set a password instead |
 | 1,000 asks that wait to be looked at, in one copy of the application | its memory | A flood can't use up the memory | Everybody, for as long as the flood is that large: "Try again in a minute" |
 
-There is no limit on all visitors together, which any one of them could use up. A mail that fails is in the log with the
-person's id, without the link or the address, and doesn't count.
+There is no limit on all visitors together, which any one of them could use up.
+
+**How the mails go.** The one with the link goes at once, beside the answer to the request, and needs no queue worker: a
+queue would keep one that failed. One that the mail service refuses is in the log with the person's id, without the
+link or the address, and doesn't count, so the person can ask again. The one that says it is done holds no secret and
+goes through the application's queue.
 
 **A manager has a link sent** with "Send password reset": under a row of the Users screen, for the ticked rows, and
 beside the button that saves a user. It asks for what setting the person's password asks for, `edit_users` and managing
@@ -343,7 +347,8 @@ unless the setting is `true`: they are then at `{admin}/login/lost-password`, fo
 
 **The mails** are the views `admin::mail.password-link` and `admin::mail.password-changed`, inside the framework's mail
 layout. They carry the admin's name (`ADMIN_NAME`), and an application changes them as any view of a package's, with a
-file of its own at `resources/views/vendor/admin/mail/password-link.html`. The link is marked `mail::Private`.
+file of its own at `resources/views/vendor/admin/mail/password-link.html`. The one with the link is marked
+`mail::Private`.
 
 **What is different from the framework's `Passwords` and from WordPress.** The framework's link works for an hour, has its
 token in the path, where a server's log has it, and is kept in the cache, so emptying the cache or a cache of each

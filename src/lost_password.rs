@@ -51,8 +51,8 @@ const FORGOTTEN: i64 = 7 * 24 * 60 * 60;
 const LOOKS: usize = 2;
 /// How many asks may wait for that. Each is an address and nothing else.
 const WAITING: usize = 1_000;
-/// How many links are handed to the mail at once. On the `sync` queue that is as long as the mail
-/// service takes: a slow one holds up links, and nothing else.
+/// How many of these mails are handed over at once, each for as long as the mail service takes: a slow
+/// one holds up links, and nothing else.
 const SENDS: usize = 16;
 /// How long the mail has to take one, in seconds.
 const SEND_TAKES: i64 = 60;
@@ -324,8 +324,9 @@ pub(crate) async fn hand_over<U: AdminUser>(
     let id = user.auth_id().to_string();
     let link = Keys::of_the_application()?.link(user, end());
     let to = user.admin_email();
-    let sent = send(&to, letter(&to, &link, &from)).await;
-    match sent {
+    // At once and not through the application's queue. Somebody waits for it, and a queue keeps what
+    // failed, with the words the mail service refused it in: those may quote the link.
+    match taken(mail::to(&to).send(letter(&to, &link, &from))).await {
         Ok(()) => tracing::info!(user = %id, "Admin: a link to set a new password was mailed"),
         Err(Unsent::Failed(error)) => {
             tracing::error!(
@@ -360,7 +361,8 @@ pub(crate) fn tell<U: AdminUser>(lanes: Lanes, user: &U) {
             );
             return Ok(());
         }
-        if let Err(unsent) = send(&to, notice(&to)).await {
+        // Through the queue: nothing in it is a secret, and a worker tries again.
+        if let Err(unsent) = taken(mail::to(&to).queue(notice(&to))).await {
             let error = match &unsent {
                 Unsent::Failed(error) => without(error, &[&to]),
                 Unsent::Unknown => "no answer in time".to_owned(),
@@ -385,8 +387,9 @@ enum Unsent {
     Unknown,
 }
 
-async fn send(to: &str, message: Message) -> Result<(), Unsent> {
-    match laravel::task::timeout(SEND_TAKES.seconds(), mail::to(to).queue(message)).await {
+/// Whether the mail took what is being sent.
+async fn taken<T>(sending: impl IntoFuture<Output = laravel::Result<T>>) -> Result<(), Unsent> {
+    match laravel::task::timeout(SEND_TAKES.seconds(), sending.into_future()).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(error)) => Err(Unsent::Failed(format!("{error:#}"))),
         Err(_) => Err(Unsent::Unknown),
