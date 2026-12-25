@@ -1133,7 +1133,7 @@ app.admin().resource(Posts).icon("posts").order(20);
 
 Four building blocks for a resource whose records are files. The media library is a package made of them; any
 other package can take uploads the same way. What a browser runs for them is one file of its own, `media.js`
-(18 kB; 6 kB compressed), which a page fetches only when it shows one of the four. No other page carries it.
+(19 kB; 7 kB compressed), which a page fetches only when it shows one of the four. No other page carries it.
 
 **A row that stands for a file** says so, and the list can then be shown as a grid of tiles, as WordPress's media
 library is:
@@ -1422,12 +1422,12 @@ same, so `bulk` is what refuses, with the notice that says so.
 **An attachment field** is a file of the admin's library, by its record's id:
 
 ```rust
-Field::attachment("cover", "Cover").shows(file)     // `file`: the Attachment the value names now
+Field::attachment("cover", "Cover").pictures()             // a picture and no other file
+Field::attachment("sheet", "Data sheet").shows(file)       // `file`: the Attachment the value names now
 Field::attachment("file", "File").disabled().shows(file)   // a preview and nothing else
 ```
 
-Its value is the id or empty. The admin checks that it could be an id; whether it names a record, and one this
-person may use, is the resource's to judge.
+Its value is the id or empty. "A file of the library, in a form of your own" below says how a package keeps one.
 
 **The library and "Add Media".** One resource is the admin's library, named where the menu is filled:
 
@@ -1441,6 +1441,85 @@ add to it, and puts the chosen file into the text: a picture with its text, in t
 `<img class="alignleft size-medium wp-image-12" …>`, and any other file as a link. The dialog reads the library
 from `GET {admin}/{slug}/pick`, which is the list under another address: the same capability, the same search and
 filters, the same rows, as JSON. Someone who may not see the library has no button, and that address refuses them.
+
+**A file of the library, in a form of your own.** Any package's form can keep a file of the library: a cover, a
+logo, a data sheet. It stores the id of the library's record in a column of its own, nullable and with no foreign
+key, and never needs to know which package the library came from or what its tables are. In `fields`, with the id
+the record holds now:
+
+```rust
+use otwdesign_admin::{Access, Field, Library};
+
+if let Some(access) = Access::of(request)
+    && let Some(library) = Library::of(&access).await?          // `None`: offer nothing
+{
+    let mut cover = Field::attachment("cover", "Cover").pictures();
+    if let Some(id) = held
+        && let Some(file) = library.attachment(request, &id.to_string()).await?
+    {
+        cover = cover.shows(file);
+    }
+    fields.push(cover);
+}
+```
+
+`find` hands the id on as text, empty for none, and `create` and `update` read it from `values.get("cover")`: absent
+when the form had no such field, and then what is stored stays as it is.
+
+- **`Library::of(&access)`** is the library when the application has one and this person may see its list, which is
+  what lets them choose from it. It runs no query of its own.
+- **`library.attachment(request, id)`** is the file behind an id, an `Attachment`, or `None` when there is none. It
+  costs what the library's answer costs, so ask only on a form, and only for an id the record holds. A list or a
+  page of the site that shows many files reads them in one go with what the library's own package offers.
+- **The admin holds a new value to the library.** Before `create` and `update` it asks for the file behind the
+  value, as the person who saves: an id that names no file, one from someone who may not see the library, and in a
+  field of `pictures()` any file that is no picture are refused beside the field ("Choose a picture for Cover from
+  the library."), and nothing is stored. The value `find` gave is not asked about, so an author can save a record
+  whose picture an editor chose.
+- **A save that waits for a lock** decides on what was true when the request arrived. One that must not asks
+  `Library::of` again behind the lock, of the person read again there (`access.now()`, above).
+- **A deleted file** leaves its id in your column: the library doesn't know who holds one. The form shows the field
+  empty to whoever may choose another, and their next save sends it empty. Everywhere else, read an id without a
+  file as none.
+- **No library, or someone who may not see it:** `Library::of` is `None`, the form has no such field, and a value
+  sent for it all the same is dropped, as any value is that names no field of the form. What is stored stays.
+- **A library that answers with an error** fails the page, or the save, before anything is stored, and the log says
+  why. Pass the error on with `?`. Taken for `None` it would show the field empty, and the next save would take the
+  file off the record.
+
+**Being the library.** A resource whose records are files can be one, with three things more than the list it has:
+
+```rust
+fn grid(&self) -> bool { true }                      // its rows carry an `Attachment`: what is chosen from
+
+// The file behind an id, for any form that keeps one.
+async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Attachment>> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Ok(None);
+    };
+    Ok(File::find(id).await?.map(|file| file.attachment()))
+}
+
+// Which of its own filters lists pictures alone, and that choice's value: for a field of `pictures()`.
+fn pictures(&self) -> Option<(&str, &str)> { Some(("kind", "image")) }
+```
+
+- **`attachment`** is asked only for people who may see the list. Answer each of them the same: `None` says that the
+  file is gone, and a form that hears it is saved without the file. A file that is there and has no address at the
+  moment is an `Attachment` with an empty one, which a form shows by its name; a database that can't be read is an
+  error.
+  Mark a picture with `Attachment::picture`: that is how a field of `pictures()` knows one. A library that leaves
+  the method out answers with an error that names it, the first time a form asks.
+- **An id is never used again.** Forms may hold the id of a file that was deleted, and would show the new one in its
+  place. A key made with the framework's `table.id()` counts on, on SQLite, PostgreSQL, MySQL 8 and MariaDB;
+  a number your own code makes from what is there at the moment does not.
+- **`pictures`** may be left out: the chooser then asks for every file and shows the pictures among them, so a page
+  of it can be short.
+- **Then name it** where the menu is filled, `app.admin().library("files")`. The application has one library, and
+  the forms of every package choose from it.
+
+`site/src/files.rs` is both in one small file: `Files` is a library kept in memory, and `Covers` a form that keeps
+a file and a picture of whichever library there is.
 
 **Pictures from another site.** The admin's content security policy lets pictures load from the application itself
 and from nowhere else. A site that is known when the application starts, such as the bucket or the content
@@ -2177,12 +2256,13 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, and a check of two administrators acting at the
-same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Three files of
+same moment, each on SQLite, PostgreSQL, MySQL and MariaDB. The browser tests run in Chromium. Four files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
-`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document and `e2e/adding.spec.ts`
-with the focus of someone who clicks a button, and the whole script runs those three in Firefox and WebKit as well
-(by hand: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/places.spec.ts e2e/pictures.spec.ts`). It
-also builds the crate under another brand, and packs the crate as it would be published and builds it from the
+`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts` with
+the focus of someone who clicks a button and `e2e/library.spec.ts` with a file dropped on the library a form's
+field opened, and the whole script runs those four in Firefox and WebKit as well (by hand:
+`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/library.spec.ts e2e/places.spec.ts e2e/pictures.spec.ts`).
+It also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the

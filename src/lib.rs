@@ -21,6 +21,7 @@ mod form;
 mod html;
 pub mod http;
 mod install;
+mod library;
 mod list;
 mod packages;
 pub mod profile;
@@ -47,6 +48,7 @@ pub use config::AdminConfig;
 pub use form::takes_files;
 pub use html::{ends_inside_a_tag, filter_html};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
+pub use library::Library;
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin, Unfit, UploadPlace};
 pub use resource::{

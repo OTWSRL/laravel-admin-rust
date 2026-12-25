@@ -96,7 +96,7 @@ export interface FormField {
     group: string | null;
     /** Set on the field that is the status of what the screen saves: which of its values mean what. */
     status: { draft: string; pending: string; published: string } | null;
-    /** The file an attachment field shows. */
+    /** The file an attachment field shows. What else it is told is for the file that draws it (media.ts). */
     attachment?: Attachment;
 }
 

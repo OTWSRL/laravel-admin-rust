@@ -179,6 +179,13 @@ impl Resource for Files {
         Ok(Ok(Self::row(kept.len() - 1, &name, &bytes)))
     }
 
+    async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Attachment>> {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = id.parse::<usize>().ok().and_then(|index| kept.get(index));
+
+        Ok(found.map(|(name, _)| Attachment::new(format!("/kept/{id}"), name, "text/plain")))
+    }
+
     async fn bulk(&self, _: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
         if action != "delete" {
             laravel::abort!(403);
@@ -918,13 +925,15 @@ async fn without_a_library_named_no_form_is_offered_one(app: Application) -> lar
 #[laravel::test(app = create)]
 async fn an_attachment_field_hands_on_an_id_and_a_disabled_one_nothing(app: Application) -> laravel::Result<()> {
     people().await?;
-    let wes = enter(&app, "Wes").await;
-    let fields = inertia(&app, &wes, "/admin/papers/new").await["props"]["fields"].clone();
+    let kays = enter(&app, "Kay").await;
+    upload(&app, &kays, "handed-a.txt", b"x").await.assert_status(201);
+    let pia = enter(&app, "Pia").await;
+    let fields = inertia(&app, &pia, "/admin/papers/new").await["props"]["fields"].clone();
     assert_eq!(fields[1]["type"], "attachment");
     assert_eq!(fields[1]["attachment"], Value::Null);
 
     let saved = |cover: &'static str| {
-        app.post("/admin/papers").with_cookies_from(&wes).form([
+        app.post("/admin/papers").with_cookies_from(&pia).form([
             ("values[title]", "A paper"),
             ("values[cover]", cover),
             ("values[kept]", "9"),
@@ -933,24 +942,25 @@ async fn an_attachment_field_hands_on_an_id_and_a_disabled_one_nothing(app: Appl
     // The id as it was sent, and for the disabled field nothing, whatever was sent.
     let echoed = app
         .post("/admin/papers")
-        .with_cookies_from(&wes)
+        .with_cookies_from(&pia)
         .form([
             ("values[title]", "Echo"),
-            ("values[cover]", " 12 "),
+            ("values[cover]", " 0 "),
             ("values[kept]", "9"),
         ])
         .await;
     let errors = inertia(&app, &echoed, "/admin/papers/new").await["props"]["errors"].clone();
-    assert_eq!(errors["_form"], "cover=12 kept=");
-    let added = saved("12").await;
+    assert_eq!(errors["_form"], "cover=0 kept=");
+    let added = saved("0").await;
     added.assert_redirect();
     let notice = inertia(&app, &added, "/admin/papers").await;
     assert_eq!(notice["props"]["admin"]["notice"]["message"], "Item added.");
     // Empty is no file.
     saved("").await.assert_redirect_to("/admin/papers");
-    // What can't be an id is refused before the resource is asked.
+    // What names no file of the library is refused, and so is what can't be an id.
     let long = "9".repeat(192);
     for (wrong, said) in [
+        ("12", "Choose a file for Cover from the library."),
         ("..", "Choose a file for Cover from the library."),
         (".", "Choose a file for Cover from the library."),
         ("a\u{1}b", "Choose a file for Cover from the library."),
@@ -958,7 +968,7 @@ async fn an_attachment_field_hands_on_an_id_and_a_disabled_one_nothing(app: Appl
     ] {
         let refused = app
             .post("/admin/papers")
-            .with_cookies_from(&wes)
+            .with_cookies_from(&pia)
             .form([("values[title]", "A paper"), ("values[cover]", wrong)])
             .await;
         refused.assert_redirect_to("/admin/papers/new");

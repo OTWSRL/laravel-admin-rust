@@ -38,7 +38,11 @@ pub fn configure() -> ApplicationBuilder {
             // A library of files kept in memory, which the editor of a note chooses from.
             app.admin().resource(Files).icon("media").order(81);
             app.admin().library("files");
-            // Records that each hold one file of the library, chosen in an attachment field.
+            // Records that each hold a file and a picture of the library, chosen in attachment
+            // fields. An editor makes them, and may not see the library.
+            app.admin()
+                .capability("make_covers", "Make covers")
+                .roles([otwdesign_admin::capability::EDITOR]);
             app.admin().resource(Covers).icon("media").order(81);
             // A box for larger files, which keeps nothing: for the tests of uploads without a place.
             // Its two screens stand under it in the menu.

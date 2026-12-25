@@ -263,7 +263,8 @@ pub struct Size {
 /// lets no other in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Attachment {
-    /// Where the file itself is.
+    /// Where the file itself is. Empty for a file that is there and has no address at the
+    /// moment, in a store that can't be reached: a form shows it by its name.
     pub url: String,
     /// The file's name, such as `photo.jpg`.
     pub name: String,
@@ -530,8 +531,8 @@ pub enum FieldKind {
     /// A file of the library named with [`Admin::library`](crate::Admin::library), as
     /// WordPress's featured image is one: its value is that record's id, or empty. The form
     /// shows the file [`Field::shows`] names, and, unless the field is disabled, a button that
-    /// opens the library to choose another. The admin checks that the value could be an id;
-    /// whether it names a record, and one this person may use, is the resource's to judge.
+    /// opens the library to choose another. A value that isn't the record's own is held to the
+    /// library when it is saved: see [`Field::attachment`].
     Attachment,
 }
 
@@ -625,6 +626,10 @@ pub struct Field {
     /// The file an attachment field shows: see [`shows`](Self::shows).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<Attachment>,
+    /// Whether an attachment field takes a picture and no other file: see
+    /// [`pictures`](Self::pictures).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pictures: bool,
     /// Where a choice is added from this field: see [`adds`](Self::adds). It reaches the page of
     /// whoever may add one, and of nobody else.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -646,6 +651,7 @@ impl Field {
             group: None,
             status: None,
             attachment: None,
+            pictures: false,
             adds: None,
         }
     }
@@ -836,15 +842,33 @@ impl Field {
 
     /// A file of the admin's library, by its record's id: a picture or any other file. Disabled,
     /// it is a preview and nothing else, as on the screen that edits the file's own record.
+    ///
+    /// Give it to someone the library is there for, which [`Library::of`](crate::Library::of)
+    /// says. Before [`create`](Resource::create) and [`update`](Resource::update) the admin asks
+    /// the library for the file behind the value, as this person: one that names no file is
+    /// refused beside the field, and nothing is stored. A value sent back as
+    /// [`find`](Resource::find) gave it is not asked about, so a record keeps a file that whoever
+    /// saves it could not choose.
     pub fn attachment(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::Attachment, MAX_ID)
     }
 
-    /// Says which file an attachment field shows: the one its value names now. The resource
-    /// gives it with the field, since only the resource knows the record behind an id.
+    /// Says which file an attachment field shows: the one its value names now, which
+    /// [`Library::attachment`](crate::Library::attachment) answers.
+    ///
+    /// A value with no file to show is one whose file is gone. To someone who may choose from
+    /// the library the field is then empty, and their save sends it empty.
     #[must_use]
     pub fn shows(mut self, file: Attachment) -> Self {
         self.attachment = Some(file);
+        self
+    }
+
+    /// Has an attachment field take a picture and no other file. The library opens on its
+    /// pictures alone, and any other file is refused when it is saved.
+    #[must_use]
+    pub const fn pictures(mut self) -> Self {
+        self.pictures = true;
         self
     }
 
@@ -1503,6 +1527,48 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// The file the record `id` stands for, for the person this request is from: how the
+    /// resource named with [`Admin::library`](crate::Admin::library) answers whoever keeps a
+    /// record's id and has to show its file, or to know that it names one. A form asks through
+    /// [`Library::attachment`](crate::Library::attachment), and the admin asks before it lets an
+    /// [attachment field](Field::attachment)'s new value be stored.
+    ///
+    /// `None` says that there is no such file: there never was, or it was deleted. A form that
+    /// holds the id then shows its field empty, and is saved without it. So a file that is there
+    /// is answered to everyone who may see the library's list, whom the admin has asked for that
+    /// right already. One whose address can't be made is answered with an empty address. What
+    /// can't be read at all, such as a database, is an error and never `None`: the page or the
+    /// save that asked then fails, and what is stored stays as it is.
+    ///
+    /// An id is never given to another file once its own is deleted, since other records may
+    /// still hold it. It comes from a form or from another package's table, so nothing is known
+    /// about it but its length.
+    ///
+    /// Only the library is asked, and one that leaves this out answers with an error that says
+    /// so.
+    fn attachment(
+        &self,
+        request: &Request,
+        id: &str,
+    ) -> impl Future<Output = laravel::Result<Option<Attachment>>> + Send {
+        let _ = (request, id);
+        let message = format!(
+            "the admin resource `{}` is asked for the file behind an id and doesn't say which it is: implement \
+             `Resource::attachment` for it",
+            self.slug()
+        );
+        async move { Err(laravel::Error::msg(message)) }
+    }
+
+    /// Which of this library's own [filters](Self::filters) lists its pictures alone, by its key
+    /// and that choice's value: `Some(("kind", "image"))`. The library that opens for a field of
+    /// [pictures](Field::pictures) is then asked for its [`list`](Self::list) with that filter
+    /// chosen, also while it holds no picture and doesn't offer the choice. A library that leaves
+    /// this out is asked for every file, and the chooser shows the pictures among them.
+    fn pictures(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// What the resource's upload screen takes, when records are added by uploading files.
     /// `{admin}/{slug}/new` is then a screen to drop files on, in place of a form, and each
     /// file is handed to [`upload`](Self::upload). The capability asked is the one for
@@ -1721,6 +1787,8 @@ pub(crate) trait AnyResource: Send + Sync {
     fn confirms_password(&self) -> bool;
     fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>>;
     fn grid(&self) -> bool;
+    fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>>;
+    fn pictures(&self) -> Option<(&str, &str)>;
     fn uploads(&self) -> Option<Uploads>;
     fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
     fn checks_what_it_stored(&self) -> bool;
@@ -1812,6 +1880,14 @@ impl<R: Resource> AnyResource for R {
 
     fn grid(&self) -> bool {
         Resource::grid(self)
+    }
+
+    fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>> {
+        Box::pin(Resource::attachment(self, request, id))
+    }
+
+    fn pictures(&self) -> Option<(&str, &str)> {
+        Resource::pictures(self)
     }
 
     fn uploads(&self) -> Option<Uploads> {
