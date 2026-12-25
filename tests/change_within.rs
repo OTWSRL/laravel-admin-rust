@@ -238,6 +238,21 @@ async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Resul
         .await
 }
 
+/// A test of an application's is one transaction, and each change in it is a part of that. One that ends, made or not,
+/// leaves no limit of its own on what goes on around it.
+#[laravel::test(app = create)]
+async fn a_change_inside_a_test_leaves_that_no_limit(_app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let refused = change_within(1, async { Err::<(), _>(laravel::Error::msg("refused")) }).await;
+    assert_eq!(refused.unwrap_err().to_string(), "refused");
+    change_within(1, async { Ok(()) }).await?;
+    // The server's own limit is a second later than the change's.
+    sleep(3.seconds()).await;
+    assert_eq!(db::table("accounts").count().await?, 1);
+
+    Ok(())
+}
+
 /// What blocks its thread can't be given up: no limit is looked at while it does, and on a small server that
 /// thread is the only one. What it holds at the database is free all the same, for another copy of the
 /// application, and the change isn't made when the thread is back.

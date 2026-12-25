@@ -180,6 +180,9 @@ impl Ends {
     /// still: a statement that was given up, by a limit in here or with the process, ends then.
     /// PostgreSQL knows it from 15 on and refuses it on Windows; `transaction_timeout`, which also ends a commit
     /// that takes too long, came with 17.
+    ///
+    /// None of it is set in a transaction that has written something already. That is a test's own, around everything the
+    /// test does: a limit would end it with all it has made, some time after the change.
     fn for_postgres(&self) -> String {
         let least = |name: &str, seconds: i64, if_it: &str| {
             format!(
@@ -190,7 +193,7 @@ impl Ends {
         };
 
         format!(
-            "select {}, {}, {}, {}",
+            "select {}, {}, {}, {} where txid_current_if_assigned() is null",
             least("idle_in_transaction_session_timeout", self.idle, ""),
             least("statement_timeout", self.all, ""),
             least("transaction_timeout", self.all, ""),
@@ -265,19 +268,13 @@ impl Server {
     /// Has the server forget it, before the connection is given back to the pool. It fails when the framework
     /// doesn't use this connection any more, and then the pool doesn't get it back either.
     ///
-    /// On PostgreSQL the end of the transaction does it. `goes_on` says that there is one around the change that goes
-    /// on after it, as there is in a test that refreshes the database.
-    async fn forgets(&self, database: &Connection, goes_on: bool) -> laravel::Result<()> {
+    /// On PostgreSQL the end of the transaction does it.
+    async fn forgets(&self, database: &Connection) -> laravel::Result<()> {
         let sql = match (self, database.driver()) {
             (Self::MySql(_), Driver::MariaDb) => {
                 format!("{FORGET}, session max_statement_time = @admin_had_statement")
             }
             (Self::MySql(_), _) => FORGET.to_owned(),
-            (Self::Postgres, _) if goes_on => {
-                "select set_config(name, reset_val, true) from pg_settings where name in ('transaction_timeout', \
-                 'statement_timeout', 'idle_in_transaction_session_timeout', 'client_connection_check_interval')"
-                    .to_owned()
-            }
             _ => return Ok(()),
         };
         let forgets = database.query(AssertSqlSafe(sql)).use_write_connection().unprepared();
@@ -417,13 +414,13 @@ async fn one_change_in<T>(
     let seconds = i64::from(allowed.seconds_left(seconds)?);
     let end = Instant::now() + whole(seconds);
     let mut tx = until(end, database.begin()).await?;
-    let (mut server, mut is_given_up, is_inside) = (Server::None, false, tx.level() > 1);
+    let (mut server, mut is_given_up) = (Server::None, false);
     let came_to = tx
         .scope(async |tx| {
             server = until(end, Server::told(database, &Ends::of(seconds))).await?;
             // A package that takes "too late" for a mistake of its own may panic over it.
             let made = standing(|| Box::pin(until(end, change(tx)))).await;
-            let forgot = server.forgets(database, is_inside).await;
+            let forgot = server.forgets(database).await;
             is_given_up = forgot
                 .as_ref()
                 .is_err_and(|error| says_given_up(error) || error.is::<laravel::task::TimedOut>());
