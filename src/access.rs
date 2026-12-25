@@ -565,10 +565,10 @@ fn names_a_session(id: &str) -> bool {
 /// line. So a change runs as a task of its own, its record with it, and the handler waits for
 /// the task. A client that leaves takes the wait away and nothing else.
 ///
-/// A change holds a database connection for as long as it runs, and it runs for as long as the
-/// database makes it wait for a lock. So only a few are let run at once: three changes to
-/// users and roles, two saves of people's own profiles. However long a lock is held, by the
-/// admin or by something outside it, the changes waiting for it never hold more than these few
+/// A change holds a database connection for as long as it runs, which is some seconds at most
+/// ([`behind`](crate::behind)), and other changes wait behind it. So only a few are let run at once:
+/// three changes to users and roles, two saves of people's own profiles. However long a lock is held,
+/// by the admin or by something outside it, the changes waiting for it never hold more than these few
 /// of the application's connections, and the rest of the application goes on being served.
 ///
 /// Who may take one of those places is asked before it is taken, each kind in its own way: see
@@ -784,10 +784,6 @@ pub(crate) fn password_mark<U: AdminUser>(user: &U) -> u64 {
 /// that what each one reads about who may do what is still true when it writes.
 pub(crate) async fn lock_management() -> laravel::Result<()> {
     let guard = registrar().await?.config().default_guard.clone();
-    // A change waits here, and for the rows it holds, as long as the database makes it wait.
-    // A limit of the admin's own on that wait was tried and taken out: giving up on a
-    // statement doesn't take it out of the database's queue, where it went on holding this
-    // lock for a change that had already been answered.
     Role::query()
         .filter(Role::name.eq(ADMINISTRATOR) & Role::guard_name.eq(guard))
         .lock_for_update()

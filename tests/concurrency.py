@@ -618,6 +618,33 @@ check("Twelve changes arrive while the lock is held: three wait and are made, ni
 sql(f"update accounts set name = '{PEOPLE[GUS][0]}' where id = {GUS}")
 set_role(GUS, None)
 
+wrong, rounds = 0, 2
+for round_ in range(rounds):
+    put_back(GUS)
+    set_role(ADA, "administrator"), set_role(CARA, "administrator"), set_role(GUS, None)
+    sql("delete from roles where name like 'beside-%'")
+    ada, cara = login(PEOPLE[ADA][1]), login(PEOPLE[CARA][1])
+    # Something outside the admin holds Gus's row and doesn't let go of it. Ada's change of him takes the lock
+    # every such change takes, and waits for the row behind it. Giving up on that wait alone would leave the
+    # statement at the server, with the lock: so its connection is ended there. Cara's change, which waits
+    # for the lock, is made while Gus's row is held still, nothing waits any more, and Ada's isn't made later.
+    row, answers = held("select 1", lock=GUSS_ROW), {}
+    first = threading.Thread(target=save, args=(ada, GUS, "Gus held up", PEOPLE[GUS][1], "editor", answers, "first"))
+    first.start()
+    stood = once_waiting()
+    answers["second"] = call(cara, "POST", "/admin/roles", {"values[name]": f"beside-{round_}"})
+    first.join()
+    left = waiting_for_a_lock()
+    row.let_go()
+    time.sleep(1)
+    made = one(f"select count(*) from roles where name = 'beside-{round_}'") == "1"
+    wrong += not stood or not made or left != 0
+    wrong += answers["first"] != 504 or answers["second"] not in (302, 303)
+    wrong += one(f"select name from accounts where id = {GUS}") == "Gus held up"
+check("A change behind the lock waits for a row that is not let go: it is given up at the server too, and the "
+      "next change is made meanwhile", wrong, rounds)
+sql("delete from roles where name like 'beside-%'")
+
 ROLE = one("select id from roles where name = 'author' and guard_name = 'web'")
 PACKAGES = one("select id from permissions where name = 'list_packages' and guard_name = 'web'")
 wrong, rounds = 0, max(ROUNDS // 8, 3)

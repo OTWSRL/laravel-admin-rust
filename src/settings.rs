@@ -50,18 +50,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use laravel::auth::Auth;
-use laravel::db;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
+use laravel::task::TimedOut;
 use laravel::time::ToSpan;
 use serde::Serialize;
 
-use crate::access::{Access, Room, actor_now, authorize, lock_management, manager_now, to_the_end};
+use crate::access::{Access, Room, actor_now, authorize, manager_now, to_the_end};
+use crate::behind::{FOR_A_PACKAGE, Held, one_after_another};
 use crate::confirm;
 use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
 use crate::http::{NOTICE, settings};
 use crate::registry::Admin;
-use crate::resource::{Field, FieldKind, Invalid, Notice, Values, fingerprint, is_key, shown};
+use crate::resource::{Field, FieldKind, Invalid, Notice, Values, checksum, fingerprint, is_key, shown};
 use crate::section::{Asks as Password, password};
 use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
@@ -69,10 +70,6 @@ use crate::user::AdminUser;
 /// How long a screen has to check its values with nothing held, in seconds: it may have to ask a
 /// service.
 const CHECK_TAKES: i64 = 20;
-/// How long it has to read what is stored and to store the values, in seconds. Every change to
-/// users and roles waits meanwhile, and two of these at once take the places for everybody's own
-/// changes, whose turn comes within five seconds or not at all.
-const SAVE_TAKES: i64 = 3;
 
 /// What is wrong with the person's own password, in the form's errors. No field of a screen can have
 /// this name.
@@ -453,7 +450,7 @@ fn settled(groups: &mut [Group]) {
     }
 }
 
-/// What the page shows of `values`, and so what its fingerprint is of.
+/// What the page shows of `values`.
 fn shows(groups: &[Group], values: &Values) -> Values {
     let fields: Vec<Field> = groups
         .iter()
@@ -461,6 +458,32 @@ fn shows(groups: &[Group], values: &Values) -> Values {
         .collect();
 
     shown(&fields, values)
+}
+
+/// What a form carries of the settings it was drawn from: the same text for the same settings. A password
+/// that is stored has its part in it, though the page never shows one, so that of two people who change
+/// one the second is told. Whoever reads the page can't try passwords against that part: it is made
+/// with the application's key.
+fn mark(groups: &[Group], stored: &Values) -> laravel::Result<String> {
+    let shown = fingerprint(&shows(groups, stored));
+    let passwords: BTreeMap<&str, &str> = groups
+        .iter()
+        .flat_map(|group| &group.fields)
+        .filter(|shows| matches!(shows.field.kind, FieldKind::Password))
+        .filter_map(|shows| Some((&*shows.field.key, stored.get(&shows.field.key)?.as_str())))
+        .filter(|(_, password)| !password.is_empty())
+        .collect();
+    if passwords.is_empty() {
+        return Ok(shown);
+    }
+    let Some(key) = laravel::config().app.key.clone().filter(|key| !key.is_empty()) else {
+        return Err(laravel::Error::msg(
+            "a settings screen with a password needs the application's key: set APP_KEY, as `key:generate` does",
+        ));
+    };
+    let made_of = serde_json::to_string(&(checksum(&key), passwords))?;
+
+    Ok(format!("{shown}.{}", checksum(&checksum(&made_of))))
 }
 
 /// What the page is told, for the file that draws it.
@@ -479,7 +502,7 @@ struct Asks {
 #[laravel::input]
 pub struct Sent {
     values: Option<BTreeMap<String, Option<String>>>,
-    /// The fingerprint of the settings the form showed.
+    /// The mark of the settings the form was drawn from.
     seen: Option<String>,
     /// The person's own password, as a JSON string, when the screen takes it with each save.
     password: Option<String>,
@@ -495,7 +518,7 @@ pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Re
         return Ok(confirm.into_response());
     }
     let groups = groups_of(&*screen, &request).await?;
-    let values = shows(&groups, &with_defaults(&groups, screen.load().await?));
+    let stored = with_defaults(&groups, screen.load().await?);
     let title = screen.label().to_owned();
 
     Ok(inertia::render(
@@ -506,9 +529,9 @@ pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Re
             title => title,
             options => Asks {
                 action,
-                seen: fingerprint(&values),
+                seen: mark(&groups, &stored)?,
+                values: shows(&groups, &stored),
                 groups,
-                values,
                 password: screen.asks() == Password::EachTime,
             },
         },
@@ -549,7 +572,7 @@ pub async fn update<U: AdminUser>(
         laravel::task::timeout(CHECK_TAKES.seconds(), screen.check(&checked, &by)).await???;
 
         to_the_end(Room::Own(access.user_id().to_owned()), async move {
-            db::transaction(async |_| save::<U>(&*screen, &access, &groups, values, &seen).await).await?;
+            one_after_another(async |held| save::<U>(held, &*screen, &access, &groups, values, &seen).await).await?;
             tracing::info!(
                 actor = access.user_id(),
                 screen = screen.slug(),
@@ -579,7 +602,7 @@ async fn judge(
     seen: &str,
 ) -> laravel::Result<Values> {
     let stored = with_defaults(groups, screen.load().await?);
-    if seen != fingerprint(&shows(groups, &stored)) {
+    if seen != mark(groups, &stored)? {
         return Err(Invalid::stale().into());
     }
 
@@ -589,13 +612,13 @@ async fn judge(
 /// Saves behind the locks. A refusal is an error here, so that whatever the screen had written
 /// before it is undone.
 async fn save<U: AdminUser>(
+    held: Held,
     screen: &dyn AnyScreen,
     access: &Access,
     groups: &[Group],
     sent: BTreeMap<String, Option<String>>,
     seen: &str,
 ) -> laravel::Result<()> {
-    lock_management().await?;
     let (actor, now) = if screen.managers_only() {
         manager_now::<U>(access).await?
     } else {
@@ -612,13 +635,15 @@ async fn save<U: AdminUser>(
         Ok::<_, laravel::Error>(screen.save(values, &by).await??)
     };
 
-    laravel::task::timeout(SAVE_TAKES.seconds(), stored).await.inspect_err(|_| {
-        tracing::error!(
-            screen = screen.slug(),
-            "Admin: a settings screen took longer than {SAVE_TAKES} seconds to store its values, so nothing was saved: \
-             what is slow belongs in its `check`, in front of the lock"
-        );
-    })?
+    held.at_most(FOR_A_PACKAGE, stored).await.inspect_err(|error| {
+        if error.is::<TimedOut>() {
+            tracing::error!(
+                screen = screen.slug(),
+                "Admin: a settings screen took longer than {FOR_A_PACKAGE} seconds to store its values, so nothing was \
+                 saved: what is slow belongs in its `check`, in front of the lock"
+            );
+        }
+    })
 }
 
 #[cfg(test)]

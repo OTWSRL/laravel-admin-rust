@@ -27,6 +27,8 @@ struct State {
     demote: Option<i64>,
     /// Whose password to change before the change begins.
     reset: Option<i64>,
+    /// Whether a change never comes to its end.
+    sticks: bool,
     pressed: Vec<String>,
 }
 
@@ -132,9 +134,13 @@ impl Section for Staff {
             act.about().person().name().to_owned(),
             act.value("reason") == "refuse late",
         );
+        let sticks = self.state().sticks;
         act.change(async move {
             let mut account = named(&name).await?;
             update!(account { staff: joins }).await?;
+            if sticks {
+                std::future::pending::<()>().await;
+            }
             if late {
                 return Err(Invalid::field("reason", "Not today.").into());
             }
@@ -319,6 +325,45 @@ async fn a_refusal_names_its_field_and_undoes_what_was_written() -> laravel::Res
         // A section that breaks is an error of the application's, which says nothing of why.
         let answer = press(&app, &session, &format!("{OWN}/break"), json!({})).await;
         assert_eq!(answer.status().as_u16(), 500);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What a package waits for inside a change, everybody waits for: on Edit User whoever changes a user
+/// or a role, on every copy.
+#[laravel::test]
+async fn a_change_that_never_ends_is_given_up_and_undone() -> laravel::Result<()> {
+    let section = Staff::default();
+    let app = with_section(&section).create();
+    app.scope(async || {
+        let ben = account_as("Ben", "editor").await?;
+        account("Ada", true).await?;
+        for name in ["Ada", "Ben"] {
+            let mut account = named(name).await?;
+            update!(account { staff: true }).await?;
+        }
+        let session = enter(&app, "Ada").await;
+        let leave = json!({ "values": {}, "password": serde_json::to_string(PASSWORD)? });
+        let theirs = format!("/admin/users/{}/sections/staff/leave", ben.id);
+        // More than there are places on a copy: each has to be given back.
+        for (url, name) in [(&*theirs, "Ben"), (&format!("{OWN}/leave"), "Ada")].repeat(2) {
+            section.state().sticks = true;
+            let from = std::time::Instant::now();
+            let answer = press(&app, &session, url, leave.clone()).await;
+            assert_eq!(answer.status().as_u16(), 504, "{url}");
+            assert!(from.elapsed().as_secs() < 8, "{url}: {:?}", from.elapsed());
+            assert!(named(name).await?.staff, "what it had written is undone");
+        }
+        section.state().sticks = false;
+        for (url, name) in [(&*theirs, "Ben"), (&format!("{OWN}/leave"), "Ada")] {
+            press(&app, &session, url, leave.clone()).await.assert_ok();
+            assert!(
+                !named(name).await?.staff,
+                "{url}: whoever comes next finds nothing held"
+            );
+        }
 
         Ok(())
     })

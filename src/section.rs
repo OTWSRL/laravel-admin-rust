@@ -45,14 +45,14 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use laravel::auth::Auth;
-use laravel::db;
 use laravel::hash::Password;
 use laravel::http::Json;
 use laravel::prelude::*;
 use laravel::time::ToSpan;
 use serde::Serialize;
 
-use crate::access::{Access, Room, actor_now, lock_management, manager_now, to_the_end};
+use crate::access::{Access, Room, actor_now, manager_now, to_the_end};
+use crate::behind::{FOR_A_PACKAGE, Held, one_after_another, one_change};
 use crate::capability::EDIT_USERS;
 use crate::confirm::{self, Typed};
 use crate::form::contained;
@@ -394,6 +394,10 @@ impl Act {
     /// Makes a change, as one transaction that goes to its end once it has begun, whether or not
     /// the browser is still there.
     ///
+    /// **It has three seconds.** After that it is given up, whatever it waits for, a statement at the
+    /// database included: nothing of it is kept, and what it held is free. Others wait behind it,
+    /// everybody who changes a user or a role among them.
+    ///
     /// `change` runs once the admin holds what it holds for a change of its own, and has looked
     /// again behind that: on Profile the person's own row, on Edit User the lock on every change
     /// to users and roles, then the manager's row and the person's. Somebody who no longer may,
@@ -404,8 +408,8 @@ impl Act {
     /// The log gets a line for each change that was kept, with who made it, whose it is, the section
     /// and the action.
     ///
-    /// Do what is slow before or after it, not in it: a mail that waits for its server would
-    /// make every other change wait behind these rows.
+    /// So do what is slow before or after it, and not in it: a mail that waits for its server, a service
+    /// that is asked.
     ///
     /// # Errors
     ///
@@ -421,12 +425,17 @@ impl Act {
         let (section, action) = (self.section.clone(), self.action.clone());
         let user = self.about.person().id().to_owned();
 
-        to_the_end(holds.room(), async move {
-            let changed = db::transaction(async |_| {
+        let room = holds.room();
+        to_the_end(room.clone(), async move {
+            let made = async |held: Held| {
                 holds.hold().await?;
-                change.await
-            })
-            .await?;
+
+                held.at_most(FOR_A_PACKAGE, change).await
+            };
+            let changed = match room {
+                Room::Managers(_) => one_after_another(made).await?,
+                Room::Own(_) => one_change(made).await?,
+            };
             tracing::info!(
                 actor = holds.actor(),
                 user,
@@ -491,7 +500,6 @@ impl<U: AdminUser> Holds for Managed<U> {
 
     fn hold(&self) -> Pending<'_, ()> {
         Box::pin(async {
-            lock_management().await?;
             manager_now::<U>(&self.access).await?;
             let Some(key) = crate::users::key::<U>(&self.person) else {
                 laravel::abort!(404);

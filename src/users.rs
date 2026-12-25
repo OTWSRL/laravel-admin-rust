@@ -3,12 +3,13 @@
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
-use laravel::db::{self, Builder};
+use laravel::db::Builder;
 use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
+use crate::access::{Access, Room, manager_now, registrar, to_the_end};
+use crate::behind::one_after_another;
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::registry::Admin;
 use crate::resource::{
@@ -514,8 +515,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         // Everything that decides is read here, behind the lock, and nowhere before it.
         let outcome = to_the_end(Room::Managers(access.clone()), async move {
-            let outcome = db::transaction(async |_| {
-                lock_management().await?;
+            let outcome = one_after_another(async |_| {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let me = actor.auth_id().to_string();
                 let mut own = false;
@@ -624,8 +624,7 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let created = to_the_end(Room::Managers(access.clone()), async move {
             let role = role.as_deref();
-            let created = db::transaction(async |_| {
-                lock_management().await?;
+            let created = one_after_another(async |_| {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 // The roles there are now, not the ones the form was drawn with.
                 if let Some(role) = role
@@ -677,8 +676,7 @@ impl<U: AdminUser> Resource for Users<U> {
         // so nothing they were a moment ago decides what is written.
         let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
-            let saved = db::transaction(async |_| {
-                lock_management().await?;
+            let saved = one_after_another(async |_| {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let me = actor.auth_id().to_string();
                 let Some(person) = find_and_hold::<U>(id).await? else {
