@@ -13,7 +13,8 @@ use laravel::db::{self, AssertSqlSafe, Driver};
 use laravel::model::Model;
 use spatie_permission::{Role, RoleModel};
 
-use crate::access::{Access, lock_management, registrar};
+use crate::access::{Access, registrar};
+use crate::behind::one_after_another;
 use crate::capability::ADMINISTRATOR;
 use crate::form::clean;
 use crate::install::marked;
@@ -156,11 +157,10 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
             return Ok(1);
         };
 
-        let made = db::transaction(async |_| {
-            // Behind the lock every change to users and roles takes: of two runs at the same
-            // moment one makes the administrator and the other finds them, and a manager's
-            // change at that moment comes before this or after it.
-            lock_management().await?;
+        // Behind the lock every change to users and roles takes: of two runs at the same
+        // moment one makes the administrator and the other finds them, and a manager's
+        // change at that moment comes before this or after it.
+        let made = one_after_another(async || {
             match administrators::<U>().await? {
                 None => return Err(laravel::Error::msg(NOT_INSTALLED)),
                 Some(0) => {}

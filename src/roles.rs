@@ -8,7 +8,8 @@ use laravel::model::update;
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, PermissionModel, Role, RoleModel};
 
-use crate::access::{Access, Room, lock_management, manager_now, registrar, to_the_end};
+use crate::access::{Access, Room, manager_now, registrar, to_the_end};
+use crate::behind::one_after_another;
 use crate::capability::{ADMINISTRATOR, BUILT_IN_ROLES, MANAGE_ROLES, is_built_in, role_label};
 use crate::registry::Admin;
 use crate::resource::{
@@ -269,8 +270,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         let values = values.clone();
         let created = to_the_end(Room::Managers(access.clone()), async move {
             let values = &values;
-            let created = db::transaction(async |_| {
-                lock_management().await?;
+            let created = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let roles = now.roles().await?;
                 if let Some(problem) = name_problem(&name, &roles.iter().collect::<Vec<_>>()) {
@@ -325,8 +325,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         // The role, the other roles and the person asking are read behind the lock.
         let saved = to_the_end(Room::Managers(access.clone()), async move {
             let (values, id) = (&values, id.as_str());
-            let saved = db::transaction(async |_| {
-                lock_management().await?;
+            let saved = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let roles = now.roles().await?;
                 let Some(known) = roles.iter().find(|known| known.role.id.to_string() == id) else {
@@ -424,8 +423,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         let ids = ids.to_vec();
         // Whether a role is still in use is asked behind the lock that giving a role takes too.
         let (gone, kept) = to_the_end(Room::Managers(access.clone()), async move {
-            let (actor, gone, kept) = db::transaction(async |_| {
-                lock_management().await?;
+            let (actor, gone, kept) = one_after_another(async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let registrar = registrar().await?;
                 let (mut gone, mut kept) = (Vec::new(), BTreeSet::new());

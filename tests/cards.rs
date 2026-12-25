@@ -29,6 +29,8 @@ enum Does {
     Fails,
     Hangs,
     Panics,
+    /// What was to be done once it is kept.
+    FailsAfterwards,
 }
 
 impl Does {
@@ -38,6 +40,9 @@ impl Does {
             Self::Fails => Err(laravel::Error::msg("the shed is on fire")),
             Self::Hangs => std::future::pending().await,
             Self::Panics => panic!("a rake fell over"),
+            Self::FailsAfterwards => {
+                db::after_commit(|| async { Err(laravel::Error::msg("nobody is at the shed to be told")) }).await
+            }
         }
     }
 }
@@ -800,6 +805,32 @@ async fn a_change_that_fails_hangs_or_panics_leaves_nothing_and_holds_nothing() 
         tools.state().change = Does::Answers;
         change().await.assert_redirect_to("/admin/tools");
         assert_eq!(tools.done(), ["delete 7"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What was to come after a change that is kept can't take it back, and nobody is told that it wasn't made.
+#[laravel::test]
+async fn a_change_that_is_kept_was_made_whatever_fails_after_it() -> laravel::Result<()> {
+    keep_the_log();
+    let tools = tools(State {
+        change: Does::FailsAfterwards,
+        ..State::default()
+    });
+    let app = with(&tools).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        app.post("/admin/tools/bulk")
+            .form(bulk(None, &["the-short-rake"]))
+            .with_cookies_from(&session)
+            .await
+            .assert_redirect_to("/admin/tools");
+        assert_eq!(tools.done(), ["delete the-short-rake"]);
+        assert_eq!(logged("the-short-rake").len(), 1);
+        assert!(!named("Ada").await?.staff, "what it wrote is kept");
 
         Ok(())
     })

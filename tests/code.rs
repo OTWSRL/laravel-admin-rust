@@ -1576,3 +1576,73 @@ async fn an_application_can_ask_whether_a_session_has_passed() -> laravel::Resul
     })
     .await
 }
+
+async fn rename(sql: &'static str) -> laravel::Result<()> {
+    laravel::db::default_connection()?.query(sql).statement().await?;
+
+    Ok(())
+}
+
+/// "May not enter the admin" is a yes here, since such a person is never asked for a code. So an error is
+/// not read as that.
+#[laravel::test]
+async fn what_somebody_may_do_can_t_be_read_and_the_application_is_not_told_yes() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        let mut browser = Browser::new(&app);
+        browser.get(&format!("/own-sign-in/{}/false", ada.id)).await;
+        browser.get("/own-address").await.assert_see("A code first.");
+        laravel::cache::flush().await?;
+        rename("alter table model_has_roles rename to kept_elsewhere").await?;
+        let answer = browser.get("/own-address").await;
+        assert_eq!(answer.status().as_u16(), 500);
+        // The table is there again before the next test on the same server looks for it.
+        rename("alter table kept_elsewhere rename to model_has_roles").await?;
+
+        Ok(())
+    })
+    .await
+}
+
+/// The admin's own cookie is sent to the admin alone, so a page of the application's own can't go by it, and
+/// nothing it finds is the admin's last word.
+#[laravel::test]
+async fn a_page_that_asks_leaves_the_remembered_sign_in_to_the_admin() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step).create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.clone().asks(&ada);
+        // The first page after the sign-in is the application's. The cookie is the admin's to make still.
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, true).await;
+        browser.type_code(RIGHT).await;
+        browser.get("/own-address").await.assert_see("Changed.");
+        browser.get("/admin").await.assert_ok();
+        let remembered = browser.holds("remember_web").expect("the framework's cookie");
+        let passed = browser.holds("admin_passed").expect("the admin's beside it");
+
+        // Their session has ended. The first page is the application's again, without the admin's cookie.
+        let first = app.get("/own-address").cookie("remember_web", &remembered).await;
+        first.assert_see("A code first.");
+        let the_admin = |path: &str| {
+            app.get(path)
+                .with_cookies_from(&first)
+                .cookie("remember_web", &remembered)
+        };
+        the_admin("/admin/packages").await.assert_redirect_to(CODE);
+        // It has said so once, and looks at the cookie all the same when that comes.
+        app.get("/own-address")
+            .with_cookies_from(&first)
+            .await
+            .assert_see("A code first.");
+        the_admin("/admin").cookie("admin_passed", &passed).await.assert_ok();
+        the_admin("/admin").await.assert_ok();
+
+        Ok(())
+    })
+    .await
+}

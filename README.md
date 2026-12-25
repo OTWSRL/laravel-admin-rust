@@ -861,9 +861,17 @@ client that hangs up while its save is on its way stops neither, and an applicat
 (`SIGTERM`, a deployment's way) finishes such a change first, whether its client is still there or not. It waits as
 long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
 waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
-and a change waits for a lock someone else holds as long as the database makes it wait: while something outside
-the admin holds a user's row for long (an application's slow transaction, a migration), such changes wait behind
-it. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
+and a change waits for a lock someone else holds, for twelve seconds in all: while something outside the admin holds a
+user's row (an application's slow transaction, a migration), such changes wait behind it. A change that has the lock
+has eight seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
+is changed or deleted. One that takes longer is given up with a `504`, its connection is ended at the database server
+so that nothing it held is held any longer, and nothing of it is made then or later; the log says so. (A database user
+may end its own connections, on PostgreSQL, MySQL and MariaDB, with no right of its own. To know which one, each such
+change asks the server once: one statement more, on the three servers. Where a proxy in front of the server refuses
+it, the log says that, and the others wait until the statement is through.) What the application does after the change is kept,
+in `db::after_commit` or a listener that waits for the commit, can't take it back: when that fails, the change is
+made, whoever made it is told so and the error is reported, and when it takes more than five seconds it goes on by
+itself. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
 roles and two saves of people's own profiles at once, and the rest of the application keeps its connections. A
 change to users or roles takes one of its three places only for someone who manages users and roles, which is
 asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
@@ -871,14 +879,14 @@ Anyone who may enter the admin saves their own profile, so those two places are 
 go one after another, and the one whose turn it is waits for a place in the order it arrived, holding no
 connection. A save that has waited five seconds for its turn and a place is answered `503` and has changed
 nothing. Someone who sends saves without end is one in that line, on however many connections, and so delays
-other people's saves by one of theirs at a time. A change that outwaits the time the
-framework gives a request is answered `503` too, and what becomes of it is the database's to say: PostgreSQL
-goes on waiting and the change is made once the lock is free; MySQL and MariaDB give up after their own limit
-(`innodb_lock_wait_timeout`, fifty seconds unless set) and the change is not made. After a `503` that came late,
-look before sending the change again. The line is written
+other people's saves by one of theirs at a time. The line is written
 after the change is kept, by the process that made it: a process killed between the two leaves a change without
 its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
-leaves, as any handler is: what must follow a write goes into the same transaction.
+leaves, as any handler is: what must follow a write goes into the same transaction. The database server doesn't stop
+with it: a statement that nobody waits for any more, because the client left or a time ran out, goes on there and
+holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
+`Access::manage` and `act.change(..)`, or, where the admin doesn't ask who is asking, at a sign-in, in a command or a
+job, `otwdesign_admin::change_within(5, async move { .. })`, which has five seconds and goes to its end once it has begun.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
@@ -1237,7 +1245,9 @@ if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
 ```
 
 It is `true` where there is no step, for somebody the step asks nothing of, and for somebody who may not enter the admin;
-`false` when the step can't answer.
+`false` when the step can't answer, and an error when what the person may do can't be read. A remembered browser whose session has
+ended is told `false` too when such a page is the first it opens, since the admin's cookie is sent to the admin alone: the
+code page then lets it in without a code.
 
 **When the password came by mail**, a code sent to the same mailbox proves nothing more: whoever reads somebody's mail has
 their password by "Lost your password?", and would have the code as well. The admin therefore tells the step where the
@@ -1274,7 +1284,9 @@ a page at a time, for a package whose settings name roles.
 ### A section on Profile and Edit User
 
 ```rust
-use otwdesign_admin::{About, Act, Answer, Button, Card, Field, RegistersAdmin, Section};
+use otwdesign_admin::{About, Act, Answer, Button, Card, Field, Invalid, RegistersAdmin, Section};
+
+const LONGEST: usize = 80;
 
 struct Signatures;
 
@@ -1292,13 +1304,21 @@ impl Section for Signatures {
 
         Ok(Some(
             Card::new()
-                .field(Field::text("line", "Signature").max(80).initial(now))
+                .field(Field::text("line", "Signature").max(LONGEST).initial(now))
                 .buttons([Button::new("save", "Save signature").primary()]),
         ))
     }
 
     async fn act(&self, act: &Act) -> laravel::Result<Answer> {
-        let (person, line) = (act.about().person().id().to_owned(), act.value("line").to_owned());
+        // Both come from a browser, and may be anything: the card that was drawn holds nobody to it.
+        if act.action() != "save" {
+            laravel::abort!(404);
+        }
+        let line = act.value("line").trim().to_owned();
+        if line.chars().count() > LONGEST {
+            return Ok(Answer::refused(Invalid::field("line", "That is longer than 80 characters.")));
+        }
+        let person = act.about().person().id().to_owned();
         act.change(async move { keep_signature(&person, &line).await }).await?;
 
         Ok(Answer::done("Signature saved."))
@@ -1327,10 +1347,12 @@ is a refusal too.
   admin holds in it what it holds for a change of its own (on Profile the person's row; on Edit User the lock on every
   change to users and roles, the manager's row and the person's), and looks again behind that: whoever has lost the
   right, or whose password was changed in the meantime, gets a `403` and nothing is written. Lock what is the package's own
-  after that, always in one order. Do what is slow, such as sending a mail or hashing, before it or after it. A change
-  that was kept is a line in the log: who made it, whose it is, the section and the action.
+  after that, always in one order. **It has three seconds**, since others wait behind it: then it is given up, a
+  statement that runs at the database server included, and nothing of it is kept. So do what is slow, such as sending a
+  mail, asking a service or hashing, before it or after it. A change that was kept is a line in the log: who made it,
+  whose it is, the section and the action.
 - **The values** are at most twenty texts of a thousand characters. They come from a browser: nothing ties them, or the
-  action, to the card that was drawn.
+  action, to the card that was drawn, so what `act` stores is held to its own rules there, as in the example.
 
 **When a section fails**, or takes longer than five seconds to say what it shows, a line stands in its place and the
 page is there; an action has twenty seconds, and an error in one is a `500` that says nothing of why, with nothing of its
@@ -1400,14 +1422,14 @@ another kind, such as a lookup or a file of the library, doesn't open, and the l
 and `save` are the package's: a table, or [`laravel-settings`](https://crates.io/crates/laravel-settings), the port of
 Spatie's settings package, whose `load` and `save` they can call. `save` runs in a transaction of the admin's, undone
 when it refuses or fails, behind the lock that every change to users and roles takes: two saves come one after the
-other, the second finds the settings changed since its form was drawn, and nothing of it is saved. The person's right is
-asked again behind that lock. `save` is told who saves, and a save that was kept is a line in the log: who, and which
+other, the second finds the settings changed since its form was drawn, and nothing of it is saved. That goes for a password
+that is stored too, where `load` gives it, though the page never shows one. The person's right is asked again behind that lock. `save` is told who saves, and a save that was kept is a line in the log: who, and which
 screen.
 
 **What takes a while goes into `check`.** It is handed the values before anything is held, has twenty seconds, and says what
 is wrong with them as `save` does: whether a service takes a key, say. `load` and `save` have three seconds together behind
-the lock, since everybody's change to a user or a role waits there. When they take longer the save is given up, nothing of it
-is kept, and the log names the screen.
+the lock, since everybody's change to a user or a role waits there. When they take longer the save is given up, a statement
+that runs at the database server included, nothing of it is kept, and the log names the screen.
 
 `asks` says when the person types their password for the screen. `Asks::Lately`, unless the screen says otherwise, is as the
 Users screen does it: before the screen opens and before a save, when it wasn't typed in the last fifteen minutes. With

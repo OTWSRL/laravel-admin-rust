@@ -663,3 +663,35 @@ async fn a_save_that_came_in_between_the_check_and_the_lock_is_not_written_over(
     })
     .await
 }
+
+/// A password is never on the page, so nobody sees there that somebody else has changed it.
+#[laravel::test]
+async fn a_password_that_somebody_else_has_changed_is_not_written_over() -> laravel::Result<()> {
+    let screen = Letters::default();
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let with = |token: &'static str| [("by", "http"), ("address", "https://a.test"), ("token", token)];
+        let drawn = seen(&inertia(&app, &session, PAGE).await);
+        save(&app, &session, &drawn, &with("\"the first\"")).await;
+        let drawn = seen(&inertia(&app, &session, PAGE).await);
+        save(&app, &session, &drawn, &with("\"one manager's\"")).await;
+        assert_eq!(screen.state().kept["token"], "one manager's");
+        let answer = save(&app, &session, &drawn, &with("\"another's\"")).await;
+        assert_eq!(screen.state().kept["token"], "one manager's", "{}", said(&answer));
+        // What the page carries of it is of no use to whoever reads the page: it can't be made from a guess.
+        let page = inertia(&app, &session, PAGE).await;
+        assert!(!page.to_string().contains("manager's"));
+        let mark = seen(&page);
+        let state = screen.state().kept.clone();
+        let guess = otwdesign_admin::fingerprint(&state);
+        assert!(!mark.contains(&guess), "{mark}");
+        drop(state);
+        save(&app, &session, &mark, &with("\"another's\"")).await;
+        assert_eq!(screen.state().kept["token"], "another's");
+
+        Ok(())
+    })
+    .await
+}
