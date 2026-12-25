@@ -259,6 +259,32 @@ test('a save that is pressed while a new form is being kept saves that draft and
     await expect(page.locator('tbody tr')).toHaveCount(before + 1);
 });
 
+test('nothing is kept while the form itself is being saved, however long that takes', async ({ page }) => {
+    const address = await sign(page, 'Pantry');
+    const sent = autosaves(page);
+    await page.getByLabel('Words').fill('Shut the door.');
+    let let_go = () => {};
+    const waits = new Promise<void>((done) => (let_go = done));
+    await page.route(`**${address}`, async (route) => {
+        if (route.request().method() === 'PUT') await waits;
+        await route.continue();
+    });
+    // Drawn, and its minute begun.
+    await page.clock.runFor(100);
+    await page.getByRole('button', { name: 'Update' }).click();
+    await expect(page.getByRole('button', { name: 'Update' })).toBeDisabled();
+    await minute(page);
+    await minute(page);
+    let_go();
+    await expect(page.locator('.notice-success')).toHaveText('Sign updated.');
+    expect(sent).toEqual([]);
+    // It goes on afterwards.
+    await page.getByLabel('Words').fill('Shut it quietly.');
+    await minute(page);
+    await expect(message(page)).toHaveText(SAVED);
+    expect(sent.map((one) => one.values.words)).toEqual(['Shut it quietly.']);
+});
+
 test('what could not be kept is said in a line, nothing typed is lost, and it is tried again', async ({ page, context }) => {
     const address = await sign(page, 'Garage');
     const words = page.getByLabel('Words');

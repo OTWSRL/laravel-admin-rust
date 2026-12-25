@@ -14,7 +14,7 @@ use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ZonedDateTime};
 use otwdesign_admin::{
     Access, Action, AnyHistory, Asks, Autosaved, Column, Field, History, Invalid, KeptBeside, ListQuery, Listing,
-    RegistersAdmin, Resource, Values, Version, Versions, Which, seen,
+    RegistersAdmin, Resource, Uploads, Values, Version, Versions, Which, seen,
 };
 use serde_json::{Value, json};
 
@@ -68,6 +68,9 @@ struct State {
     texts: Vec<&'static str>,
     keeps: bool,
     editable: bool,
+    creatable: bool,
+    /// New letters are files somebody uploads.
+    uploads: bool,
     asks: Asks,
     /// The keys of the fields this person's form doesn't have, and of those it only shows.
     without: Vec<&'static str>,
@@ -115,6 +118,8 @@ impl Default for State {
             texts: vec!["title", "text", "note"],
             keeps: true,
             editable: true,
+            creatable: true,
+            uploads: false,
             asks: Asks::Never,
             without: Vec::new(),
             disabled: Vec::new(),
@@ -189,7 +194,11 @@ impl Resource for Letters {
     }
 
     fn creatable(&self) -> bool {
-        true
+        self.state().creatable
+    }
+
+    fn uploads(&self) -> Option<Uploads> {
+        self.state().uploads.then(|| Uploads::new(1024))
     }
 
     fn editable(&self) -> bool {
@@ -621,6 +630,15 @@ async fn nobody_reads_or_keeps_what_they_may_not_edit() -> laravel::Result<()> {
             .json(draft)
             .await;
         assert_eq!(status(&guest), 401);
+        // Nor does somebody who may edit and not add.
+        role_with("proofreader", &["access_admin", "see_letters", "change_letters"]).await?;
+        account_as("Cy", "proofreader").await?;
+        let cy = enter(&app, "Cy").await;
+        let draft = json!({ "form": NAME, "values": { "title": "x", "text": "", "note": "" } });
+        assert_eq!(
+            status(&post(&app, &cy, "/admin/letters/autosave", draft.clone()).await),
+            403
+        );
         // A page left open overnight keeps on sending what was typed, however long that is.
         let long = json!({ "values": { "note": "x".repeat(200_000) } });
         let guest = app
@@ -1245,6 +1263,15 @@ async fn a_history_that_forgot_a_call_keeps_nothing_and_says_so() -> laravel::Re
         ] {
             assert_eq!(status(&post(&app, &session, path, body).await), 500, "{path}");
         }
+        // It doesn't say either that it reads back what its database made of a formatted text.
+        let formatted = json!({ "values": { "title": "x", "text": "<p>x</p>", "note": "" } });
+        let refused = post(&app, &session, "/admin/careless/7/autosave", formatted).await;
+        assert_eq!(status(&refused), 422);
+        let said = refused.json()["errors"]["text"][0].as_str().unwrap().to_owned();
+        assert!(
+            said.contains("can't be saved as formatted text on this screen yet"),
+            "{said}"
+        );
         // The save itself is made, and the log says what is missing.
         logged("");
         let saved = app
@@ -1257,6 +1284,76 @@ async fn a_history_that_forgot_a_call_keeps_nothing_and_says_so() -> laravel::Re
         // A record without another version has a screen all the same.
         let page = inertia(&app, &session, "/admin/careless/7/revisions").await;
         assert_eq!(page["props"]["options"]["versions"].as_array().unwrap().len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Where no form adds a letter, or none is kept, none becomes one.
+#[laravel::test]
+async fn a_form_there_is_none_of_makes_no_record() -> laravel::Result<()> {
+    for change in [
+        (|state| state.creatable = false) as fn(&mut State),
+        |state| state.uploads = true,
+        |state| state.keeps = false,
+    ] {
+        let letters = letters(change);
+        let app = with(&letters).create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let session = enter(&app, "Ada").await;
+            let typed = json!({ "form": NAME, "values": { "title": "x", "text": "", "note": "" } });
+            assert_eq!(
+                status(&post(&app, &session, "/admin/letters/autosave", typed).await),
+                404
+            );
+            assert_eq!(letters.asked(), Vec::<String>::new());
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Where a screen asks for a password typed lately, no door of its history stands open beside it: a session that was
+/// left open reads nothing, restores nothing and keeps nothing.
+#[laravel::test]
+async fn a_password_typed_lately_is_asked_at_every_door() -> laravel::Result<()> {
+    let letters = letters(|state| state.asks = Asks::Lately);
+    let app = with(&letters).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let typed = json!({ "form": NAME, "values": { "title": "x", "text": "", "note": "" } });
+        // Signing in was typing it.
+        words(&app, &session, "12").await.assert_ok();
+        letters.asked();
+
+        app.travel(16.minutes());
+        let screen = app.get(COMPARE).with_cookies_from(&session).await;
+        screen.assert_redirect_to("/admin/confirm");
+        let restore = app
+            .post(format!("{COMPARE}/12/restore"))
+            .json(json!({ "seen": "x", "mark": "x" }))
+            .with_cookies_from(&session)
+            .await;
+        restore.assert_redirect_to("/admin/confirm");
+        let told = [
+            words(&app, &session, "12").await,
+            words(&app, &session, "current").await,
+            words(&app, &session, "autosave").await,
+            post(&app, &session, "/admin/letters/7/autosave", typed.clone()).await,
+            post(&app, &session, "/admin/letters/autosave", typed).await,
+        ];
+        for answer in told {
+            assert_eq!(status(&answer), 403);
+            let said = answer.json()["message"].as_str().unwrap().to_owned();
+            assert!(said.contains("password"), "{said}");
+        }
+        assert_eq!(letters.asked(), Vec::<String>::new());
 
         Ok(())
     })
