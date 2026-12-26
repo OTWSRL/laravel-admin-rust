@@ -28,6 +28,10 @@ const CONFIRMED: &str = "admin.confirmed_at";
 /// The session key of the page to go back to once the password is typed.
 const BACK: &str = "admin.confirm.back";
 
+/// What a page is told that shows more for a typed password: for how many seconds that still counts. See
+/// `resources/js/typed.ts`.
+const TYPED: &str = "typed";
+
 /// How long a typed password counts, in seconds.
 pub(crate) const LASTS: i64 = 15 * 60;
 
@@ -173,6 +177,33 @@ pub fn required(request: &Request, back: &str) -> laravel::Result<Option<Redirec
     request.session()?.put(BACK, back);
 
     Ok(Some(Redirect::to(settings().url("confirm"))))
+}
+
+/// Whether the person typed their password a short while ago, for a page of the admin that is there for everybody
+/// and shows more to whoever did: a log that keeps its texts back, say. It asks for nothing and changes nothing. A
+/// button that asks for it is a [press](crate::Resource::press) with [`Asks::Lately`], answered with
+/// [`Answer::afresh`](crate::Answer::afresh).
+///
+/// A page that was told `true` is not left standing. When the password counts no more, the browser loads it again
+/// and forgets the pages it keeps for its Back button, so that neither shows what the server would hold back.
+///
+/// With `ADMIN_CONFIRM_PASSWORD=false` it is `true` for everybody, and nothing is loaded again.
+///
+/// ```ignore
+/// let shows_all = otwdesign_admin::confirm::is_typed(request);
+/// ```
+#[must_use]
+pub fn is_typed(request: &Request) -> bool {
+    if !settings().confirm_password {
+        return true;
+    }
+    let Some(kept) = typed_lately(request) else {
+        return false;
+    };
+    // Said on a page alone. An answer to a script has nowhere to say it.
+    let _ = inertia::share(TYPED, (kept.at + LASTS - now()).max(0));
+
+    true
 }
 
 /// `GET {admin}/confirm`: the page that asks for the password.

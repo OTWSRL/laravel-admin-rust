@@ -255,8 +255,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 396 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 122 kB and 11 kB.
+The admin's script is 399 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 123 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -1136,7 +1136,9 @@ if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/repo
 
 That call is for a page added with `routes`, behind the admin's door, and for no other: on a route of the
 application's own outside the admin (in its `web` group, say) it asks for the password every time, because what a
-typed password is held against is the account the admin's door let the request in as.
+typed password is held against is the account the admin's door let the request in as. It also writes down where to go
+back to. To know only whether the password was typed lately, on a page that is there either way, ask
+[`confirm::is_typed`](#a-card-with-buttons-and-a-record-that-is-looked-at), which writes nothing down.
 
 ## Adding to signing in, to Profile and to settings
 
@@ -2765,6 +2767,25 @@ sends the person to the list, which says so: for a button that takes the record 
 
 What the admin saw of the person was true when the request came, and a request can be long on its way. So make a change
 inside `Access::manage`, and ask `Access::now` once more right before something leaves the site.
+
+**A page can show more to whoever typed their password lately** and less to everybody else, without sending anybody away.
+`confirm::is_typed` says which of the two it is, and a button whose `press_asks` is `Asks::Lately` asks for the password:
+
+```rust
+let mut card = Card::new().row("Printer", &job.printer, None);
+if otwdesign_admin::confirm::is_typed(request) {
+    card = card.lines("The page as it was sent", &job.page);
+} else {
+    card = card.buttons([Button::new("show", "Show the page")]);
+}
+
+// And in `press`: the page is loaded again, and asks once more.
+(Some(_), "show") => Ok(Answer::afresh()),
+```
+
+A page that was told `true` isn't left standing. A quarter of an hour after the password the browser loads it again and
+forgets the pages it keeps for its Back button, so that whoever finds the browser open reads neither. That is said by the
+page itself: a page that never asks has no byte more for it.
 
 `viewable` gives a record a page of its own, at `{admin}/print-jobs/7/card`, that shows its card and has no form: for
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is

@@ -20,7 +20,7 @@ use crate::form::{bounded, capitalised, contained, record_path};
 use crate::http::{NOTICE, settings};
 use crate::list::resource;
 use crate::resource::{Action, AnyResource, is_key};
-use crate::section::{ACT_TAKES, Card, SHOW_TAKES, Told, password, refused, standing, told, undrawn, values};
+use crate::section::{ACT_TAKES, Card, Leaves, SHOW_TAKES, Told, password, refused, standing, told, undrawn, values};
 use crate::user::AdminUser;
 
 /// What a button of a [`Resource::card`](crate::Resource::card) was pressed with.
@@ -282,11 +282,16 @@ async fn press<U: AdminUser>(
     if let Some(invalid) = &answer.invalid {
         return Ok(refused(invalid));
     }
-    if answer.leaves {
+    let leave = match answer.leaves {
+        Leaves::Nowhere => None,
+        Leaves::ToTheList => Some(settings().url(resource.slug())),
+        // The card may be on the record's form or on its page. No address is that of the page itself.
+        Leaves::ToItself => Some(String::new()),
+    };
+    if leave.is_some() {
         if let Some(notice) = answer.notice {
             request.session()?.flash(NOTICE, notice);
         }
-        let leave = Some(settings().url(resource.slug()));
 
         return Ok(told(
             200,

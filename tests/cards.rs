@@ -283,6 +283,7 @@ impl Resource for Tools {
         Ok(match press.value("note") {
             "no" => Answer::refused(Invalid::field("note", "Not that.")),
             "leave" => Answer::to_list("Gone."),
+            "afresh" => Answer::afresh(),
             _ => Answer::done("Oiled."),
         })
     }
@@ -972,6 +973,10 @@ async fn a_button_of_a_card_is_pressed_and_answered() -> laravel::Result<()> {
         assert_eq!(left.json(), json!({ "leave": "/admin/tools" }));
         let list = inertia(&app, &left, "/admin/tools").await;
         assert_eq!(list["props"]["admin"]["notice"]["message"], "Gone.");
+
+        // No address is that of the page itself, and what it shows it says for itself.
+        let afresh = oil("/admin/tools/7/card", "afresh").await;
+        assert_eq!(afresh.json(), json!({ "leave": "" }));
 
         // What isn't an action, or a text a box could hold, gets no further.
         tools.done();

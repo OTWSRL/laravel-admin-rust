@@ -362,3 +362,37 @@ test('no letter holds the browser', async ({ page }) => {
         await expect(page.getByText("This can't be shown as a page")).toBeVisible({ timeout: 10_000 });
     }
 });
+
+test('what a typed password opened is not left standing, on the page or behind Back', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await print(page, '<p>For your eyes only</p>');
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    const asked: string[] = [];
+    page.on('request', (request) => asked.push(new URL(request.url()).pathname));
+    const job = new URL(page.url()).pathname;
+    const dashboard = async () => {
+        await page.getByRole('link', { name: 'Dashboard' }).first().click();
+        await expect(page).toHaveURL('/admin');
+        asked.length = 0;
+    };
+
+    // While the password counts, a step back is drawn from what the browser kept.
+    await dashboard();
+    await page.goBack();
+    await expect(sent).toBeVisible();
+    expect(asked).toEqual([]);
+
+    // Then it kept nothing, and the server is asked whether it may still be shown.
+    await dashboard();
+    await page.clock.fastForward('15:01');
+    await page.goBack();
+    await expect(sent).toBeVisible();
+    expect(asked).toContain(job);
+
+    // And the page that was left open is loaded again by itself. The clock was wound on here and not at the server.
+    asked.length = 0;
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => asked).toContain(job);
+    await expect(sent).toBeVisible();
+});

@@ -970,3 +970,85 @@ async fn a_typed_password_goes_on_counting_for_who_set_themselves_a_new_one(app:
 
     Ok(())
 }
+
+/// A page that is there for everybody and shows more to whoever typed their password.
+struct Drawer;
+
+impl Resource for Drawer {
+    fn slug(&self) -> &str {
+        "drawer"
+    }
+
+    fn label(&self) -> &str {
+        "Drawer"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("letter", "letters")
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        otwdesign_admin::capability::ACCESS_ADMIN
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("text", "Text")]
+    }
+
+    async fn list(&self, request: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        let text = if otwdesign_admin::confirm::is_typed(request) {
+            "Dear Ada"
+        } else {
+            "…"
+        };
+
+        Ok(Listing {
+            rows: vec![otwdesign_admin::Row::new(1).cell("text", text)],
+            total: 1,
+        })
+    }
+}
+
+fn with_a_drawer() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().resource(Drawer);
+        })
+        .create()
+}
+
+/// It is asked without a word: nobody is sent to type it, and a page that waits for it elsewhere keeps its place. The
+/// page says how long what it shows may stand.
+#[laravel::test(app = with_a_drawer)]
+async fn a_page_can_show_more_to_whoever_typed_their_password(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let look = async || {
+        let page = inertia(&app, &session, "/admin/drawer").await;
+
+        (page["props"]["rows"].to_string(), page["props"]["typed"].as_i64())
+    };
+    let (rows, left) = look().await;
+    assert!(
+        rows.contains("Dear Ada") && (890..=900).contains(&left.unwrap()),
+        "{rows} {left:?}"
+    );
+    let other = inertia(&app, &session, "/admin").await;
+    assert!(other["props"].get("typed").is_none(), "{other}");
+    app.travel(10.minutes());
+    assert!((290..=300).contains(&look().await.1.unwrap()));
+
+    // Edit User waits for the password in one tab, and the drawer is looked at in another.
+    app.travel(10.minutes());
+    app.get("/admin/users/new")
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to(CONFIRM);
+    let (rows, left) = look().await;
+    assert!(!rows.contains("Dear Ada") && left.is_none(), "{rows} {left:?}");
+    confirm(&app, &session, PASSWORD)
+        .await
+        .assert_redirect_to("/admin/users/new");
+
+    Ok(())
+}

@@ -4,6 +4,7 @@ import { createInertiaApp } from '@inertiajs/react';
 import type { ComponentType, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AdminLayout } from './layout';
+import { forgetWhatNeedsAPassword } from './typed';
 
 type Page = ComponentType & { layout?: (page: ReactNode) => ReactNode };
 
@@ -33,6 +34,8 @@ if (!window.isSecureContext) {
         true,
     );
 }
+
+forgetWhatNeedsAPassword();
 
 void createInertiaApp({
     resolve: (name) => {

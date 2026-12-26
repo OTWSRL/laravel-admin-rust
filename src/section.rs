@@ -569,8 +569,18 @@ pub struct Answer {
     pub(crate) card: Option<Card>,
     pub(crate) invalid: Option<Invalid>,
     passed: bool,
+    pub(crate) leaves: Leaves,
+}
+
+/// Where the page goes after an action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Leaves {
+    #[default]
+    Nowhere,
     /// See [`Answer::to_list`].
-    pub(crate) leaves: bool,
+    ToTheList,
+    /// See [`Answer::afresh`].
+    ToItself,
 }
 
 impl Answer {
@@ -588,8 +598,19 @@ impl Answer {
     /// [`done`](Self::done).
     pub fn to_list(message: impl Into<String>) -> Self {
         Self {
-            leaves: true,
+            leaves: Leaves::ToTheList,
             ..Self::done(message)
+        }
+    }
+
+    /// The page is loaded afresh, and says for itself what it shows now: for a button that a
+    /// [resource's card](crate::Resource::card) has for whoever types their password to see more of it
+    /// ([`confirm::is_typed`](crate::confirm::is_typed)). On a section it draws the section again, as it is now.
+    #[must_use]
+    pub fn afresh() -> Self {
+        Self {
+            leaves: Leaves::ToItself,
+            ..Self::default()
         }
     }
 
