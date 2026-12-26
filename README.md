@@ -862,40 +862,42 @@ client that hangs up while its save is on its way stops neither, and an applicat
 (`SIGTERM`, a deployment's way) finishes such a change first, whether its client is still there or not. It waits as
 long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
 waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
-and a change waits for a lock someone else holds, for twelve seconds in all: while something outside the admin holds a
-user's row (an application's slow transaction, a migration), such changes wait behind it. A change that has the lock
+behind one lock, and such a change has fifteen seconds in all, the wait for that lock and for whatever something outside
+the admin holds (an application's slow transaction, a migration) included. A change that has the lock
 has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
 is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log
 says so. A request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
 
-The database server holds a limit too, for where this process can't see to it: it was killed, a call blocks its thread, or the
-network is silent. The server is told as the change begins, and holds to it until it has kept the change or undone it. It lets go
-of the lock when nothing was asked of it for six seconds, so the lock is free eleven seconds after a change got it at the latest,
-which is sooner than others give up waiting for it. (A person's save of their own profile, and a new password by a link, take
-their own row and not that lock: they have the twelve seconds in all, and the server one more.) What the servers don't do:
+The database server holds a limit too, since what a change is at goes on there when it is given up, or when this process can't see
+to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
+until it has kept the change or undone it. A change that has the lock may do nothing for six seconds, and one statement of
+it may take six. So the lock is free twelve seconds after a change got it at the latest, whatever became of that, and
+whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). The server alone ends anything: this
+process never ends a session from outside, since it knows one by its number, and that may be somebody else's by then. (A
+person's save of their own profile, and a new password by a link, take their own row and not that lock. They have twelve seconds in
+all, and a statement of theirs thirteen: that row can be held for twenty-five.) What the servers do beside that, and don't:
 
-- MySQL and MariaDB hold each statement to a limit and not the whole change. When the process is killed while a statement
-  waits for a row or a table, that wait goes on until thirteen seconds after it began, and with a silent network the lock is
-  held for six more. Whoever waited for the change since then may be refused.
-- MySQL has no limit for a statement that computes for long. This process ends such a one from another connection. When
-  the process is gone, it goes on until it is through.
-- PostgreSQL 13 and older, and any version that isn't on Linux, don't look whether anybody is there while a statement runs. This
-  process ends one that it has given up from another connection, as on the others. When the process is killed, the statement
-  goes on until thirteen seconds after the change began.
+- PostgreSQL from 14 on, where it runs on Linux, looks once a second whether anybody is there still while a statement runs. The
+  lock is free two or three seconds after a change was given up there, and one after its process was killed. Any other lets
+  such a statement go on to its limit.
+- **On MySQL a single statement that writes and computes for long holds the lock until it is through.** That server has a limit for
+  what only reads, and none for this one. It takes such a statement in what the application or a package does as somebody is
+  changed or deleted: `update … set total = slow_function(..)`, say, or one that goes through millions of rows. Whoever waits
+  for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
+  nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
+  Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
-  leaves a warning in the server's own log, `there is no transaction in progress`, and nothing else is different. (The oldest
-  version this was run on is 11.)
+  leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
 - PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no version has one for
   a commit that waits for a synchronous standby. Such a change is made, holds its rows until the standby answers, as every
   other write there does, and is answered as one nobody knows of.
 - ProxySQL lets all of this through but the limit for a transaction that does nothing, and has one of its own, of four
-  hours: set its `mysql-max_transaction_idle_time` to `7000`. A proxy that refuses the connection from which a statement is
-  ended leaves it to the server's own limit, and the log says so.
+  hours: set its `mysql-max_transaction_idle_time` to `7000`.
 - In a test of an application's (the environment `testing`) a change is a part of the test's own transaction, so the server
   is told nothing.
 
-To tell the server is two statements more in each such change on PostgreSQL, and four on MySQL and MariaDB. They need no right
-that the application's own user hasn't, and neither does ending a session of its own.
+To tell the server is two statements more in each such change on PostgreSQL, and four on MySQL and MariaDB, and one more behind
+the lock on users and roles. They need no right that the application's own user hasn't.
 
 **Don't put a transaction round every request.** The admin's changes, its list of users and everything a package looks at in turn
 go on in a task of their own, so that they end when their client leaves, and the framework refuses them there: each is a `500`
@@ -961,7 +963,9 @@ holds every row its transaction locked. So a change that locks rows others need 
 
 - `Access::manage` and `act.change(..)`, where the admin asks who is asking.
 - `otwdesign_admin::change_within(5, async move { .. })` at a sign-in, in a command or a job: it has five seconds and goes
-  to its end once it has begun.
+  to its end once it has begun. A statement that is given up in its last moment has six more at a server that doesn't look
+  whether anybody is there (see above), so what the change locked is free after eleven at the latest. Who else needs those
+  rows should wait for longer than that, or be told no.
 - `transaction_within(5, async |tx| { .. })` in a task that a package has given its changes already: it ends in the same way
   and may borrow from that task. Where that task stops waiting for it, it is undone at once.
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
@@ -977,7 +981,7 @@ that nobody knows whether a change is kept: don't make it again by yourself.
 
 Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
 application may answer nobody. A database server lets go of what the change holds all the same, once nothing was asked of it for
-a second longer than the change may take, and for six seconds where the change has the lock on users and roles. On every database a change that comes back too late
+a second longer than the change may take, and for six seconds in a change to users and roles. On every database a change that comes back too late
 isn't made. SQLite has no server: there such a call holds the only writer until it returns.
 
 **What reads much is looked at in turn.** A search that no index answers, over a table that grows, takes the database's time and a

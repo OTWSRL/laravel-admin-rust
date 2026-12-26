@@ -17,9 +17,13 @@ use tokio::sync::oneshot;
 
 const TABLE: &str = "rows_of_change_within";
 /// How often a statement is given up, in the test of that.
-const ROUNDS: i64 = 40;
+const ROUNDS: i64 = 6;
 /// How long a row that nobody holds takes to be written, however busy the machine is.
-const AT_ONCE: Duration = Duration::from_secs(4);
+const AT_ONCE: Duration = Duration::from_secs(2);
+/// What a change below has, in seconds, and by when its row is free where it is given up at a statement: that has a
+/// second more at the server, which nothing here ends, and MySQL looks at who waits once in a second.
+const HAS: u16 = 2;
+const IN_TIME: Duration = Duration::from_millis(5_500);
 
 /// The tests write to one table.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -103,8 +107,9 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
                 .await,
             ));
             let free = async |what: &str| {
+                let soon = if what == "a refusal" { AT_ONCE } else { IN_TIME };
                 assert!(
-                    timeout(AT_ONCE, adds_one(2)).await.is_ok(),
+                    timeout(soon, adds_one(2)).await.is_ok(),
                     "the row is held still: {what}"
                 );
                 assert_eq!(n(2).await?, 1, "nothing of the change was kept: {what}");
@@ -115,7 +120,7 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             free("the limit").await?;
             given_up.push((
                 "at a limit of its own, which it hands on",
-                change_within(20, async move {
+                change_within(HAS, async move {
                     adds_one(2).await?;
                     timeout(limit, adds_one(1)).await?
                 })
@@ -124,7 +129,7 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             free("a limit in it").await?;
             given_up.push((
                 "at a limit of its own, which it keeps to itself",
-                change_within(20, async move {
+                change_within(HAS, async move {
                     adds_one(2).await?;
                     let _ = timeout(limit, adds_one(1)).await;
 
@@ -135,7 +140,7 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             free("a limit in it that nobody hears of").await?;
             given_up.push((
                 "at a limit of its own, over which it panics",
-                change_within(20, async move {
+                change_within(HAS, async move {
                     adds_one(2).await?;
                     timeout(limit, adds_one(1)).await.expect("the row in time")
                 })
@@ -149,7 +154,7 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             }
 
             // One that fails in words of its own is undone and nothing more: its connection is the pool's again.
-            let refused = change_within(20, async {
+            let refused = change_within(HAS, async {
                 adds_one(2).await?;
 
                 Err::<(), _>(laravel::Error::msg("no"))
@@ -408,14 +413,14 @@ fn a_statement_given_up_is_ended_each_time() -> laravel::Result<()> {
                 });
                 had.await.expect("the first row is held");
                 for round in 0..ROUNDS {
-                    let given_up = change_within(20, async {
+                    let given_up = change_within(HAS, async {
                         looks_at_nobody().await?;
                         adds_one(2).await?;
                         timeout(Duration::from_millis(20), adds_one(1)).await?
                     });
                     assert!(given_up.await.is_err());
                     assert!(
-                        timeout(AT_ONCE, adds_one(2)).await.is_ok(),
+                        timeout(IN_TIME, adds_one(2)).await.is_ok(),
                         "held still in round {round}"
                     );
                 }
@@ -430,6 +435,69 @@ fn a_statement_given_up_is_ended_each_time() -> laravel::Result<()> {
             })
             .await
     })
+}
+
+/// Something MySQL is at for about `seconds`, without an end before it. A `sleep` of its own looks every few seconds whether
+/// anybody is there still, which nothing else it computes does.
+async fn computes_for(seconds: u32) -> laravel::Result<String> {
+    let rounds = |many: u64| format!("benchmark({many}, sha2(uuid(), 512))");
+    let some: u64 = 500_000;
+    let begun = std::time::Instant::now();
+    db::default_connection()?
+        .query(AssertSqlSafe(format!("select {}", rounds(some))))
+        .unprepared()
+        .await?;
+    let many = u128::from(some) * Duration::from_secs(seconds.into()).as_micros() / begun.elapsed().as_micros();
+
+    Ok(rounds(u64::try_from(many)?))
+}
+
+/// A statement that computes for long is ended at the server's limit, whether it reads or writes. MySQL has none for one
+/// that writes: that goes on until it is through, and what its change holds is free then and not before.
+#[laravel::test]
+async fn a_statement_that_computes_is_ended_where_the_server_can() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ONE_AT_A_TIME.lock().await;
+    copy()
+        .scope(async || {
+            rows().await?;
+            let server = database().0;
+            let takes_long = match server.as_str() {
+                "postgres" => "length(pg_sleep(9)::text)".to_owned(),
+                "mysql" => computes_for(12).await?,
+                _ => "sleep(9)".to_owned(),
+            };
+            for (writes, words) in [
+                (false, format!("select {takes_long} from {TABLE} where id = 1")),
+                (true, format!("update {TABLE} set n = {takes_long} where id = 1")),
+            ] {
+                let begun = std::time::Instant::now();
+                let given_up = change_within(HAS, async move {
+                    looks_at_nobody().await?;
+                    adds_one(2).await?;
+
+                    db::default_connection()?
+                        .query(AssertSqlSafe(words))
+                        .use_write_connection()
+                        .unprepared()
+                        .await
+                        .map(drop)
+                });
+                assert!(given_up.await.is_err());
+                let is_free = timeout(IN_TIME, row(2).lock_for_update().value::<i64>("n"))
+                    .await
+                    .is_ok();
+                assert_eq!(is_free, server != "mysql" || !writes, "one that writes: {writes}");
+                timeout(Duration::from_secs(25), row(2).lock_for_update().value::<i64>("n")).await??;
+                eprintln!("{server}: one that writes: {writes}, free after {:?}", begun.elapsed());
+                assert_eq!((n(1).await?, n(2).await?), (0, 0));
+            }
+
+            drops().await
+        })
+        .await
 }
 
 /// What the server holds this connection to, in words.
@@ -476,7 +544,7 @@ fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<
                 });
                 had.await.expect("the first row is held");
                 for in_a_statement in [true, false, true, false] {
-                    let change = transaction_within(20, async |_| {
+                    let change = transaction_within(HAS, async |_| {
                         adds_one(2).await?;
                         if in_a_statement {
                             adds_one(1).await
@@ -487,8 +555,9 @@ fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<
                         }
                     });
                     assert!(timeout(Duration::from_millis(100), change).await.is_err());
+                    let soon = if in_a_statement { IN_TIME } else { AT_ONCE };
                     assert!(
-                        timeout(AT_ONCE, adds_one(2)).await.is_ok(),
+                        timeout(soon, adds_one(2)).await.is_ok(),
                         "held still, let go of in a statement: {in_a_statement}"
                     );
                     assert_eq!(held_to().await?, before, "let go of in a statement: {in_a_statement}");
@@ -496,7 +565,7 @@ fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<
                 // A handler whose client has left is dropped whole, with all of the application that is around it.
                 let theirs = copy();
                 let request = theirs.scope(async || {
-                    transaction_within(20, async |_| {
+                    transaction_within(HAS, async |_| {
                         adds_one(2).await?;
                         adds_one(1).await
                     })
@@ -505,7 +574,7 @@ fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<
                 let answered = tokio::time::timeout(Duration::from_millis(500), request).await;
                 assert!(answered.is_err());
                 assert!(
-                    timeout(AT_ONCE, adds_one(2)).await.is_ok(),
+                    timeout(IN_TIME, adds_one(2)).await.is_ok(),
                     "held still by one that was dropped whole"
                 );
                 assert_eq!(theirs.scope(held_to).await?, before);

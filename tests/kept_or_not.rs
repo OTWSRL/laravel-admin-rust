@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use laravel::db::{self, AssertSqlSafe, col, values};
+use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
+use laravel::model::Updated;
 use laravel::prelude::*;
 use laravel::task::spawn;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{NotKnown, change_within, made_within, transaction_within};
 
@@ -185,6 +188,9 @@ async fn on_a_line(
             .with_providers(|providers| {
                 providers.add(otwdesign_admin::service_provider::<Account>());
             })
+            .with_events(|events, _| {
+                events.listen_at_dispatch(waits_for_another);
+            })
             .with_routing(|routing, _| {
                 routing.web(|route| {
                     route.get("/healthy", async || {
@@ -305,6 +311,105 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
             "Ben Four",
             "the first was made, and the second was not"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+/// What the application does as somebody is changed, inside the change: it asks a service that takes its time, and then
+/// for a row that something else has. It is on its way for nearly as long as a change may be, and begins the longest
+/// wait there is in its last moment.
+async fn waits_for_another(event: Event<Updated<Account>>) -> laravel::Result<()> {
+    if event.model.name == "Slow" {
+        laravel::task::sleep(4_500.milliseconds()).await;
+        looks_at_nobody().await?;
+        db::table("accounts")
+            .filter(col("name").eq("Cara"))
+            .update(values! { name: "Never" })
+            .await?;
+    }
+
+    Ok(())
+}
+
+/// PostgreSQL ends a statement by itself where nobody is at the other end any more, but not before version 14 and not
+/// on every system. With this it is one of those, whichever it is.
+async fn looks_at_nobody() -> laravel::Result<()> {
+    if database().0 == "postgres" {
+        let _: Option<String> = db::default_connection()?
+            .query(
+                "select set_config('client_connection_check_interval', '0', true) \
+                 where current_setting('server_version_num')::int >= 140000",
+            )
+            .scalar()
+            .await?;
+    }
+
+    Ok(())
+}
+
+/// Changes to users and roles go one after another behind a lock. One that has it and is given up in the middle of a
+/// statement holds it until the server ends that, since nothing here ends anything at the server: and whoever waits,
+/// waits for longer than that.
+#[laravel::test]
+async fn whoever_waits_for_the_lock_outlasts_whoever_has_it() -> laravel::Result<()> {
+    on_a_line("admin_who_waits", 10, async |_, app, beside| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        account("Ada", true).await?;
+        account("Eve", true).await?;
+        let (ben, dan) = (account_as("Ben", "editor").await?, account_as("Dan", "editor").await?);
+        let cara = account_as("Cara", "editor").await?.id;
+        let adas = enter(app, "Ada").await;
+        let eves = beside.scope(async || enter(beside, "Eve").await).await;
+        let saves = async |app: &Application, session: &TestResponse, who: &Account, name: &str| {
+            app.put(format!("/admin/users/{}/edit", who.id))
+                .with_cookies_from(session)
+                .form([
+                    ("values[name]", name),
+                    ("values[email]", who.email.as_str()),
+                    ("values[password]", ""),
+                    ("values[role]", "editor"),
+                ])
+                .await
+        };
+        let (lets_go, waits) = tokio::sync::oneshot::channel::<()>();
+        let (has_it, had) = tokio::sync::oneshot::channel::<()>();
+        let outside = spawn(db::transaction(async move |_| {
+            theirs(cara).lock_for_update().value::<i64>("id").await?;
+            let _ = has_it.send(());
+            let _ = waits.await;
+
+            Ok(())
+        }));
+        had.await.expect("the row is held");
+
+        let begun = Instant::now();
+        let given_up = async { (saves(app, &adas, &ben, "Slow").await, begun.elapsed()) };
+        let waits_for_it = async {
+            laravel::task::sleep(500.milliseconds()).await;
+            let saved = beside.scope(async || saves(beside, &eves, &dan, "Dan Two").await).await;
+
+            (saved, begun.elapsed())
+        };
+        let ((slow, told), (saved, waited)) = tokio::join!(given_up, waits_for_it);
+        eprintln!(
+            "{}: given up after {told:?}, the next one made after {waited:?}",
+            database().0
+        );
+        assert_eq!(slow.status().as_u16(), 504);
+        assert!(told < Duration::from_secs(9), "{told:?}");
+        saved.assert_redirect();
+        assert!(waited < Duration::from_secs(13), "{waited:?}");
+        assert_eq!(
+            (named(ben.id).await?, named(dan.id).await?),
+            ("Ben".to_owned(), "Dan Two".to_owned())
+        );
+
+        let _ = lets_go.send(());
+        outside.await??;
+        laravel::task::sleep(1.seconds()).await;
+        assert_eq!(named(cara).await?, "Cara", "what was given up isn't made later");
 
         Ok(())
     })
