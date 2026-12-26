@@ -11,7 +11,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
-use otwdesign_admin::mail::{MailCheck, Private};
+use otwdesign_admin::mail::{MailCheck, Private, SwitchedOff};
 use serde_json::{Value, json};
 
 pub const LOST: &str = "/admin/login/lost-password";
@@ -27,6 +27,8 @@ pub enum Mood {
     Well,
     /// It refuses, with an error that quotes the letter.
     Fails,
+    /// It delivers the letter, and an error is what comes back.
+    TakesAndFails,
     /// It never answers.
     Hangs,
 }
@@ -38,6 +40,8 @@ pub enum Reaches {
     People,
     Nobody,
     CantTell,
+    /// Somebody switched it off.
+    SwitchedOff,
 }
 
 #[derive(Default)]
@@ -129,11 +133,14 @@ impl Transport for Post {
             private: Private::marks(email),
         };
         match mood {
-            Mood::Well => {}
+            Mood::Well | Mood::TakesAndFails => {}
             Mood::Fails => return Err(laravel::Error::msg(format!("refused: {} {}", letter.to, letter.text))),
             Mood::Hangs => std::future::pending().await,
         }
         self.state().letters.push(letter);
+        if mood == Mood::TakesAndFails {
+            return Err(laravel::Error::msg("the connection was lost before the answer"));
+        }
 
         Ok(SentMessage::default())
     }
@@ -145,6 +152,7 @@ impl MailCheck for Post {
             Reaches::People => Ok(true),
             Reaches::Nobody => Ok(false),
             Reaches::CantTell => Err(laravel::Error::msg("the mail service's own store is gone")),
+            Reaches::SwitchedOff => Err(laravel::Error::from(SwitchedOff).context("the post office is shut")),
         }
     }
 }

@@ -282,8 +282,8 @@ browser it was set in or in any other: the page signs nobody in, and it opens no
 It needs three things of the application, and nothing is switched on for it:
 
 - **The table**: `cargo run -- migrate`.
-- **Mail that reaches people** ("The application's mail"). While it reaches nobody, the page says so to everybody and
-  no link is made, since a link in a log would let in whoever reads the log.
+- **Mail that reaches people** ("The application's mail"). While it reaches nobody, or somebody switched it off, the page
+  says so to everybody and no link is made, since a link in a log would let in whoever reads the log.
 - **`APP_URL`**, the address people reach the site at. The link leads there, and never to the address a request came
   to, which whoever sends the request can choose. In production, while `APP_URL` leads to `localhost` or can't be
   used, the log says so once.
@@ -317,7 +317,7 @@ framework's `PasswordReset<User>` event is dispatched. Somebody else who is sign
 
 | Limit | Kept in | What it is for | Who meets it |
 | --- | --- | --- | --- |
-| After a link to one person the next one waits 1 minute, then 5, 30, 2 hours, 12 hours, and 20 hours from then on | the admin's table | A stranger who knows an address can't fill the mailbox: six mails in the first day, then about one a day | Somebody who asks again meanwhile. The page tells them to use the link they have: no wait is as long as a link works. A new password or address starts the count again, and so does a week without a link |
+| After a link to one person the next one waits 1 minute, then 5, 30, 2 hours, 12 hours, and 20 hours from then on | the admin's table | A stranger who knows an address can't fill the mailbox: six mails in the first day, then about one a day | Somebody who asks again meanwhile. The page tells them to use the link they have: no wait is as long as a link works. While the mail is broken they have none, so after a mail that failed no wait is longer than two hours, and the page names an administrator of the site as the other way. A new password or address starts the count again, and so does a week without a link |
 | 20 asks at once for one visitor, then one every 3 minutes | the cache | One visitor can't ask for everybody | An office behind one address in which twenty people forgot their passwords at once. The page says to wait a few minutes. An IPv6 line is one visitor, as at sign-in. A visitor with a private address is a proxy nobody named (`trust_proxies`), and isn't counted; the log says so once |
 | 5 links at once that managers have sent to one person, then one every 12 minutes | the cache | Nobody fills a mailbox by accident | The manager, who is told, and can set a password instead |
 | 1,000 asks that wait to be looked at, in one copy of the application | its memory | A flood can't use up the memory | Everybody, for as long as the flood is that large: "Try again in a minute" |
@@ -327,8 +327,11 @@ that takes longer, because the database doesn't answer, is given up with an erro
 
 **How the mails go.** The one with the link goes at once, beside the answer to the request, and needs no queue worker: a
 queue would keep one that failed. One that the mail service refuses is in the log with the person's id, without the
-link or the address, and doesn't count, so the person can ask again. The one that says it is done holds no secret and
-goes through the application's queue.
+link or the address. It counts like one that went, since an error doesn't say that nothing arrived: a mail service can
+deliver a mail and lose its answer. Only the wait after it stays short, two hours at most, so whoever has no link gets
+one soon after the mail was mended. A mail service that fails each time it has delivered thus brings somebody twelve
+mails a day at most, instead of one. Meanwhile a manager can have a link sent, whom that count doesn't hold, or set a
+password. The mail that says it is done holds no secret and goes through the application's queue.
 
 **A manager has a link sent** with "Send password reset": under a row of the Users screen, for the ticked rows, and
 beside the button that saves a user. It asks for what setting the person's password asks for, `edit_users` and managing
@@ -2846,6 +2849,25 @@ switched off, or whose key can't be read, stands still for the moment: its `Mail
 is one that panics or doesn't say within two seconds, with the reason in the log. No mail is sent to find out, so
 `People` says nothing of a wrong key, an address that doesn't exist, or a `ses` mailer in an application built without
 the framework's `ses` feature.
+
+**May a page promise a mail?** Not while somebody has switched the site's mail off. A page that says "an email is on its
+way", and a button that sends one, ask that before they say it:
+
+```rust
+if !otwdesign_admin::mail::leaves_site().await.may_arrive() {
+    return Ok(Answer::refused(Invalid::form("This site can't send email at the moment.")));
+}
+```
+
+It asks what `reaches_people` asks and costs the same, so ask one of the two, and `mailer_leaves_site("name")` is there
+for one mailer. Its answers are `MayArrive`, also when it can't be told; `SwitchedOff`, where no mail leaves the site now
+because somebody had it so; and `NeverSetUp`, which is `Nobody`. "Lost your password?" and "Send password reset" ask it.
+A `MailCheck` says the second by the error it fails with: `Err(SwitchedOff.into())`, from a mailer that takes what it is
+given and sends none of it. Without a package that says so, no mailer is switched off.
+
+**Never let somebody in for an answer of this one.** "Switched off" is said of a site whose people get their codes by
+mail, and one manager's session is enough to switch it. A step after the password asks `reaches_people`, which says of
+such a site that it can't be told.
 
 **May this mail be kept?** A package that keeps what is sent must not keep a code or a link that opens an account. The
 mark says so on the mail itself, and goes with it through the queue:

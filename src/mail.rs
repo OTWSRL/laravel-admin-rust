@@ -7,6 +7,8 @@
 //! - **Does this site's mail reach people?** A new application writes its mail into the log. A
 //!   code sent there reaches nobody it is for, and whoever reads logs. [`reaches_people`] says
 //!   whether that is so, whatever package sends the mail.
+//! - **May a page promise a mail?** Not while somebody has switched the site's mail off.
+//!   [`leaves_site`] says whether one may still arrive.
 //! - **May this mail be kept?** A package that keeps what is sent, a log of mails say, must not
 //!   keep a code or a link that opens an account. [`Private`] says so on the mail itself.
 //! - **Which mail can't wait?** A mailer that has more mails than its server takes at once has to choose.
@@ -25,6 +27,7 @@
 //! };
 //! ```
 
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -237,7 +240,7 @@ pub trait MailCheck: Send + Sync + 'static {
     /// reach anybody. One that somebody switched off, or whose key can't be read, stands still for
     /// the moment, and people may be let in without a code for a no: fail for it, and for what
     /// can't be found out. An error, like an answer that takes longer than two seconds, is
-    /// [`Reach::CantTell`].
+    /// [`Reach::CantTell`]. Of one that somebody switched off, the error is [`SwitchedOff`].
     ///
     /// Nothing is held while it is asked. Ask nothing of a service on the network: this is asked
     /// while somebody signs in.
@@ -247,13 +250,88 @@ pub trait MailCheck: Send + Sync + 'static {
     fn reaches_people(&self) -> impl Future<Output = laravel::Result<bool>> + Send;
 }
 
+/// What a [`MailCheck`] fails with when no mail leaves the site by its mailer now, because somebody had it so:
+/// they switched it off, or took away what sent it. The mailer takes what it is given and sends none of it.
+///
+/// It is a failure and no "no", so [`reaches_people`] is [`Reach::CantTell`], and whoever needs a code to sign in
+/// is still asked for one. It tells [`leaves_site`] more, for a page that would promise a mail.
+///
+/// Say it only when it is certain. A mailer that refuses the mail instead fails with another error: a failover
+/// gives the mail to the next one then.
+///
+/// ```ignore
+/// if settings.is_switched_off {
+///     return Err(laravel::Error::from(SwitchedOff).context("\"Do not send any email\" is on"));
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchedOff;
+
+impl fmt::Display for SwitchedOff {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the site's mail is switched off, so no email goes out at the moment")
+    }
+}
+
+impl std::error::Error for SwitchedOff {}
+
+/// Whether a mail may leave the site now: see [`leaves_site`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Leaving {
+    /// It may arrive. So it is when it can't be told, and when a mailer is broken: its mails fail, and the log says
+    /// why.
+    MayArrive,
+    /// No mail leaves this site now, because somebody had it so: [`SwitchedOff`].
+    SwitchedOff,
+    /// Nothing was ever set up to send it: [`Reach::Nobody`].
+    NeverSetUp,
+}
+
+impl Leaving {
+    /// Whether a page may say that a mail is on its way.
+    #[must_use]
+    pub const fn may_arrive(self) -> bool {
+        matches!(self, Self::MayArrive)
+    }
+}
+
+/// Whether a page may promise a mail now, by the mailer the application sends with. For the page that says "an
+/// email is on its way" and for a button that sends one: where none can arrive, say so, and send nothing. It asks
+/// what [`reaches_people`] asks, and costs the same, so ask one of the two.
+///
+/// **Never let somebody in for an answer of this one**, not by their password alone, and not past a code. It says
+/// "switched off" of a site whose people get their codes by mail, and whoever has one manager's session can switch
+/// that. What a sign-in may ask is [`reaches_people`], which says of such a site that it can't be told.
+///
+/// ```ignore
+/// if !mail::leaves_site().await.may_arrive() {
+///     return Ok(Answer::refused(Invalid::form("This site can't send email at the moment.")));
+/// }
+/// ```
+pub async fn leaves_site() -> Leaving {
+    let mailer = laravel::config().mail.default.clone();
+
+    mailer_leaves_site(&mailer).await
+}
+
+/// The same for the mailer named `mailer`, for a package that sends through one of its own choosing.
+pub async fn mailer_leaves_site(mailer: &str) -> Leaving {
+    match reach_of(mailer.to_owned()).await {
+        Err(SwitchedOff) => Leaving::SwitchedOff,
+        Ok(Reach::Nobody) => Leaving::NeverSetUp,
+        Ok(Reach::People | Reach::CantTell) => Leaving::MayArrive,
+    }
+}
+
 /// A [`MailCheck`]'s answer about a mailer that stands behind the one being asked about.
 ///
 /// # Errors
 ///
-/// Fails when it can't be told, which the mailer in front then can't tell either.
+/// Fails when it can't be told, which the mailer in front then can't tell either, and with [`SwitchedOff`] when
+/// that one is.
 pub async fn check_of(mailer: &str) -> laravel::Result<bool> {
-    match mailer_reaches_people(mailer).await {
+    match reach_of(mailer.to_owned()).await? {
         Reach::People => Ok(true),
         Reach::Nobody => Ok(false),
         Reach::CantTell => Err(laravel::Error::msg(
@@ -301,32 +379,33 @@ pub async fn reaches_people() -> Reach {
 /// The same for the mailer named `mailer`, for a package that sends through one of its own
 /// choosing.
 pub async fn mailer_reaches_people(mailer: &str) -> Reach {
-    reach_of(mailer.to_owned()).await
+    // One that is switched off is no "nobody": people had their codes by it.
+    reach_of(mailer.to_owned()).await.unwrap_or(Reach::CantTell)
 }
 
 /// On the heap, since a mailer may ask about the one behind it.
-fn reach_of(mailer: String) -> Pin<Box<dyn Future<Output = Reach> + Send>> {
+fn reach_of(mailer: String) -> Pin<Box<dyn Future<Output = Result<Reach, SwitchedOff>> + Send>> {
     Box::pin(async move {
         let in_front = IN_FRONT.try_with(|depth| *depth).unwrap_or(0);
         if in_front >= DEEPEST {
-            return Reach::CantTell;
+            return Ok(Reach::CantTell);
         }
 
         IN_FRONT.scope(in_front + 1, asked(mailer)).await
     })
 }
 
-async fn asked(mailer: String) -> Reach {
+async fn asked(mailer: String) -> Result<Reach, SwitchedOff> {
     let config = laravel::config();
     let Some(definition) = config.mail.mailers.get(&mailer) else {
         tracing::warn!(mailer, "Admin: the site's mail settings name a mailer that isn't there");
-        return Reach::CantTell;
+        return Ok(Reach::CantTell);
     };
     let admin = match laravel::resolve::<Admin>().await {
         Ok(admin) => admin,
         Err(error) => {
             tracing::error!(mailer, %error, "Admin: it can't be told whether the site's mail reaches people");
-            return Reach::CantTell;
+            return Ok(Reach::CantTell);
         }
     };
     if let Some(check) = admin.mail_check(definition.driver()) {
@@ -334,7 +413,7 @@ async fn asked(mailer: String) -> Reach {
     }
 
     if definition.driver().eq_ignore_ascii_case(LOG) {
-        return if admin.writes_the_log() {
+        return Ok(if admin.writes_the_log() {
             Reach::Nobody
         } else {
             tracing::error!(
@@ -343,31 +422,41 @@ async fn asked(mailer: String) -> Reach {
                  reaches people: register a check beside it, with `app.admin().mail_driver(\"log\", ..)`"
             );
             Reach::CantTell
-        };
+        });
     }
 
-    match definition {
+    Ok(match definition {
         MailerConfig::Resend(settings) if settings.key.trim().is_empty() => Reach::CantTell,
         MailerConfig::Failover(failover) => {
             let Some((first, others)) = failover.mailers.split_first() else {
-                return Reach::CantTell;
+                return Ok(Reach::CantTell);
             };
-            let mut reach = reach_of(first.clone()).await;
+            // One that is switched off takes every mail, so none comes to those behind it.
+            let mut reach = reach_of(first.clone()).await?;
             for other in others {
-                reach = reach.and(reach_of(other.clone()).await);
+                reach = reach.and(mailer_reaches_people(other).await);
             }
             // Somebody set this up, and an own driver may stand in the place of the framework's here too.
             if reach.is_people() { reach } else { Reach::CantTell }
         }
         _ => Reach::People,
-    }
+    })
 }
 
 /// What the package that registered `check` for `driver` says of it.
-async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Reach {
-    match laravel::task::timeout(CHECK_TAKES.seconds(), standing(|| check.reaches_people())).await {
+async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Result<Reach, SwitchedOff> {
+    let said = match laravel::task::timeout(CHECK_TAKES.seconds(), standing(|| check.reaches_people())).await {
         Ok(Ok(true)) => Reach::People,
         Ok(Ok(false)) => Reach::Nobody,
+        Ok(Err(error)) if error.is::<SwitchedOff>() => {
+            tracing::warn!(
+                mailer,
+                driver,
+                why = format!("{error:#}"),
+                "Admin: the site's mail is switched off, so nobody can be sent one now"
+            );
+            return Err(SwitchedOff);
+        }
         Ok(Err(error)) => {
             tracing::error!(
                 mailer,
@@ -386,7 +475,9 @@ async fn said_of(mailer: &str, driver: &str, check: &dyn AnyCheck) -> Reach {
             );
             Reach::CantTell
         }
-    }
+    };
+
+    Ok(said)
 }
 
 /// How many managers are written to. A site has a few; one with more than this gives the right to anybody.

@@ -6,6 +6,7 @@ mod common;
 mod post;
 
 use common::*;
+use laravel::time::ToSpan;
 use post::*;
 
 const ANOTHER: &str = "a password nobody may read";
@@ -24,7 +25,7 @@ async fn the_log_names_whom_and_holds_no_secret() -> laravel::Result<()> {
         logged("");
         ask(&app, "ada@example.test").await;
         post.none().await;
-        let lines = logged("couldn't be sent");
+        let lines = logged("it may have gone all the same");
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(&format!("user={}", ada.id)), "{}", lines[0]);
         // The address and the link's secret are taken out of what the service said.
@@ -35,6 +36,7 @@ async fn the_log_names_whom_and_holds_no_secret() -> laravel::Result<()> {
         );
         assert!(!lines[0].contains("ada@"), "{}", lines[0]);
         post.state().mood = Mood::Well;
+        app.travel(1.minutes());
 
         // It can't be told whether mail reaches people: that is an error, and the mail goes.
         post.state().reaches = Reaches::CantTell;
