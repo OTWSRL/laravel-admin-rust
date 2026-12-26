@@ -306,13 +306,25 @@ def shown(session, path):
     return json.loads(data.group(1))["props"]
 
 
+LOG = os.environ.get("ADMIN_E2E_LOG")
 failures = []
+checked = os.path.getsize(LOG) if LOG else 0
 
 
 def check(scenario, wrong, rounds):
+    """Says how the rounds of `scenario` ended, and for one that ended wrong what the application logged as a warning
+    or an error meanwhile."""
+    global checked
     print(f"{scenario}: {rounds} rounds, {wrong} ended wrong")
     if wrong:
         failures.append(scenario)
+    if LOG:
+        with open(LOG, "rb") as log:
+            log.seek(checked)
+            lines = log.read().decode(errors="replace").splitlines()
+        checked = os.path.getsize(LOG)
+        for line in [line for line in lines if " WARN " in line or " ERROR " in line][-12:] if wrong else []:
+            print(f"    {line[:300]}")
 
 
 set_role(CARA, "administrator")
@@ -470,9 +482,6 @@ check("A user changes their own account while a manager's save of an older form 
       "nothing of the older form is saved", wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where id = {CARA}")
 
-LOG = os.environ.get("ADMIN_E2E_LOG")
-
-
 def lines_since(start, what):
     """How many lines saying `what` the application has logged since its log was `start` bytes long."""
     with open(LOG, "rb") as log:
@@ -554,6 +563,7 @@ for _ in range(rounds):
     answers = {}
     row = held("select 1", lock=GUSS_ROW)
     change = threading.Thread(target=save, args=(theirs, GUS, *PEOPLE[GUS], "administrator", answers, "change"))
+    sent = time.monotonic()
     change.start()
     # The change stands at Gus's row, by the server's account, before the reset is sent; and the reset
     # waited if the server then counts a second session waiting, for the row of Ada's the change holds.
@@ -567,8 +577,11 @@ for _ in range(rounds):
     made = roles_of(GUS) == ["administrator"]
     # Made before the reset, with the reset kept waiting for it, is in order. Made after a reset that went
     # straight through is not.
-    wrong += (made and not reset_waited) or answers["change"] not in (302, 303, 403)
-    wrong += one(f"select password from accounts where id = {ADA}") != "taken-back"
+    taken_back = one(f"select password from accounts where id = {ADA}") == "taken-back"
+    if (made and not reset_waited) or answers["change"] not in (302, 303, 403) or not taken_back:
+        wrong += 1
+        print(f"    made {made}, answered {answers['change']}, the reset waited {reset_waited}, taken back {taken_back}, "
+              f"after {time.monotonic() - sent:.1f} s")
 check("A manager takes their account back while a change from a session of theirs waits: the change is made "
       "first or not at all", wrong, rounds)
 sql(f"update accounts set password = '{HASH}' where id = {ADA}")
