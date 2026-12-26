@@ -73,13 +73,23 @@ test('a form has the fields of the choice made, and takes the password with each
     await expect(page.getByLabel('Connected by')).toBeDisabled();
     await expect(address).toHaveValue('10.0.0.9');
     await expect(page.getByText("this site's mail reaches nobody")).toBeVisible();
-    // Deleting it from its own form takes the password too, and says so there.
-    page.on('dialog', (dialog) => void dialog.accept());
+    // Deleting it from its own form takes the password too, and says so there. The page shows the PIN, so it asks
+    // whether that is meant by itself.
+    const sure = page.getByRole('dialog', { name: 'Delete' });
     await page.getByRole('button', { name: 'Delete' }).click();
+    await sure.getByRole('button', { name: 'Cancel' }).click();
+    await expect(sure).toHaveCount(0);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.keyboard.press('Escape');
+    await expect(sure).toHaveCount(0);
+    await expect(alert).toHaveCount(0);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await sure.getByRole('button', { name: 'OK' }).click();
     await expect(alert).toHaveText('Type your password to go on.');
     await expect(page).toHaveURL(/\/admin\/printers\/\d+\/edit$/);
     await password.fill(PASSWORD);
     await page.getByRole('button', { name: 'Delete' }).click();
+    await sure.getByRole('button', { name: 'OK' }).click();
     await expect(page.getByRole('status')).toHaveText(/Printers deleted: 1/);
 });
 
@@ -314,11 +324,11 @@ test('a letter keeps its words, and nothing of its looks', async ({ page }) => {
     await expect(styled.getByText('Bye')).toHaveCSS('color', 'rgb(0, 0, 0)');
     await expect(styled.getByText('Bye')).toHaveCSS('display', 'block');
     await expect(styled.getByRole('listitem')).toBeVisible();
-    // What each element says of itself: one cell how many columns it is wide, and nothing else at all.
+    // What each element says of itself: one cell how many columns it is wide and how many rows high, and nothing else at all.
     const said = await styled.locator('body').evaluate((body) =>
         [...body.querySelectorAll('*')].flatMap((one) => [...one.attributes].map(({ name, value }) => `${one.localName} ${name}=${value}`)),
     );
-    expect(said).toEqual(['th colspan=2']);
+    expect(said).toEqual(['th colspan=2', 'th rowspan=9']);
     await page.waitForTimeout(500);
     expect(visits).toEqual([]);
     close();
@@ -380,14 +390,12 @@ test('what a typed password opened is not left standing, on the page or behind B
         asked.length = 0;
     };
 
-    // While the password counts, a step back is drawn from what the browser kept.
+    // A step back asks the server whether it may still be shown, while the password counts and after. The clock goes
+    // on without a timer, as it does while the machine sleeps.
     await dashboard();
     await page.goBack();
     await expect(sent).toBeVisible();
-    expect(asked).toEqual([]);
-
-    // Then it kept nothing, and the server is asked whether it may still be shown.
-    // The clock goes on without a timer, as it does while the machine sleeps.
+    expect(asked).toContain(job);
     await dashboard();
     await page.clock.setSystemTime(Date.now() + 16 * 60 * 1_000);
     await page.goBack();
@@ -399,4 +407,197 @@ test('what a typed password opened is not left standing, on the page or behind B
     await page.clock.fastForward('15:01');
     await expect.poll(() => asked).toContain(job);
     await expect(sent).toBeVisible();
+});
+
+/** Has the site give no page for an address, so that the browser stays where it is, and counts how often it is asked. */
+async function silent(page: Page, address: string) {
+    const count = { asked: 0 };
+    await page.route(address, async (route) => {
+        count.asked++;
+        await route.fulfill({ status: 204 });
+    });
+
+    return count;
+}
+
+/** A page that shows what is only for whoever typed their password lately, on a clock of the test's. */
+async function opened(page: Page) {
+    await page.clock.install();
+    await signIn(page);
+    await print(page, '<p>For your eyes only</p>');
+
+    return page.getByRole('group', { name: 'The page as it was sent' });
+}
+
+test('what a typed password opened goes when its time is over, whether or not the server answers', async ({ page }) => {
+    const sent = await opened(page);
+    const count = await silent(page, '**/admin/print-jobs/*/card');
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => count.asked).toBe(1);
+    // Nothing is left to look for, and Playwright waits for a page that doesn't come before it looks.
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('whoever sets the clock back has no more time for it', async ({ page }) => {
+    const sent = await opened(page);
+    const count = await silent(page, '**/admin/print-jobs/*/card');
+    await page.clock.setSystemTime(Date.now() - 60 * 60 * 1_000);
+    await page.clock.fastForward('14:00');
+    await expect(sent).toBeVisible();
+    await page.clock.fastForward('01:01');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('signing out in one tab ends what a typed password opened in the others', async ({ page, context }) => {
+    const sent = await opened(page);
+    // One tab stands on the page, and one has it behind Back.
+    const left = await context.newPage();
+    await left.goto(page.url());
+    await expect(left.getByRole('group', { name: 'The page as it was sent' })).toBeVisible();
+    await left.getByRole('link', { name: 'Dashboard' }).first().click();
+    await expect(left).toHaveURL('/admin');
+    const other = await context.newPage();
+    await other.goto('/admin');
+    await other.getByRole('button', { name: /Howdy/ }).click();
+    await other.getByRole('button', { name: 'Log Out' }).click();
+    await expect(other).toHaveURL('/admin/login');
+    await expect(page).toHaveURL('/admin/login');
+    await expect(sent).toHaveCount(0);
+    await left.goBack();
+    await expect(left).toHaveURL('/admin/login');
+    await expect(left.getByText('your eyes')).toHaveCount(0);
+});
+
+/** Adds a printer with a PIN, which its page shows to whoever typed their password lately. */
+async function addWithPin(page: Page, name: string) {
+    await page.goto('/admin/printers/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Connected by').selectOption('network');
+    await page.getByLabel('Address').fill('10.0.0.9');
+    await page.getByLabel('PIN').fill('4711');
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Add Printer' }).click();
+    await expect(page).toHaveURL('/admin/printers');
+    await page.goto('/admin/printers?paged=99');
+    await page.getByRole('link', { name: `Edit ${name}` }).click();
+    await expect(page.getByRole('region', { name: 'Printer' }).getByText('4711')).toBeVisible();
+}
+
+test('a question that stands open when the time is over goes with the page', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Safe'));
+    const count = await silent(page, '**/admin/printers/*/edit');
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByRole('dialog', { name: 'Delete' })).toBeVisible();
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('the words in a form stay when what a card under it showed is over', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Vault'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const address = page.getByLabel('Address');
+
+    // The server takes its time: the PIN is gone at once, and what was typed stands.
+    await address.fill('10.0.0.77');
+    const held: (() => Promise<void>)[] = [];
+    await page.route('**/admin/printers/*/edit', (route) => void held.push(() => route.continue()));
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => held.length).toBe(1);
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(address).toHaveValue('10.0.0.77');
+    // Then the card is there again, as the server has it now, and the words still are.
+    await held.pop()!();
+    await expect(card.getByRole('heading', { name: 'The PIN' })).toBeVisible();
+    await expect(address).toHaveValue('10.0.0.77');
+
+    // A form that showed more than the server shows now isn't left standing, whatever was typed into it.
+    await page.unroute('**/admin/printers/*/edit');
+    let documents = 0;
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        if (route.request().isNavigationRequest()) {
+            documents++;
+            return route.continue();
+        }
+        const answer = await route.fetch();
+        const said = await answer.json();
+        said.props.values.name = 'Held back';
+        await route.fulfill({ response: answer, json: said });
+    });
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => documents).toBe(1);
+    await expect(address).toHaveValue('10.0.0.9');
+});
+
+test('a letter drawn as a page has the numbers, the cells and the links of its HTML', async ({ page }) => {
+    await signIn(page);
+    const frame = await print(
+        page,
+        '<base href="https://evil.example/"><ol start="4" type="a"><li>Four</li><li value="9">Nine</li></ol>' +
+            '<table><tr><td rowspan="12">Saturday</td><td>Room 1</td></tr><tr><td>120</td></tr></table>' +
+            '12<form>34</form>56<select><option>One</option><option>Two</option></select>' +
+            '<p><a href="/login">Sign in</a> <a href="https://a.example/x"><img src="x"></a> <a href="/b"><img src="x" alt="A door"></a> <a name="top"></a></p>',
+    );
+    await expect(frame.locator('ol')).toHaveAttribute('start', '4');
+    await expect(frame.locator('ol')).toHaveAttribute('type', 'a');
+    await expect(frame.locator('li').nth(1)).toHaveAttribute('value', '9');
+    await expect(frame.locator('td').first()).toHaveAttribute('rowspan', '12');
+    expect(await frame.locator('body').innerText()).toMatch(/12\s*\n34\s*\n56\s*\nOne\s*\nTwo/);
+    await expect(frame.getByText('Sign in')).toHaveAttribute('title', 'https://evil.example/login');
+    await expect(frame.getByText('(a link without words)')).toHaveCount(1);
+    await expect(frame.getByText('(a link without words)')).toHaveAttribute('title', 'https://a.example/x');
+    await expect(frame.getByText('A door')).toHaveAttribute('title', 'https://evil.example/b');
+});
+
+test('a text of one long word is drawn in seconds, and an ordinary one as it is', async ({ page }) => {
+    test.setTimeout(180_000);
+    await signIn(page);
+    let letter = '';
+    // Longer than what can be typed on the card it is printed from.
+    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
+    });
+    await print(page, 'LETTER');
+    const again = async (one: string) => {
+        letter = one;
+        const begun = Date.now();
+        await page.reload();
+        await page.getByRole('button', { name: 'Show it as a page' }).click();
+
+        return begun;
+    };
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+
+    // Neither a table without spaces nor a text without them in Chinese is broken anywhere.
+    const cells = `<table><tr>${'<td>Saturday</td>'.repeat(30)}</tr></table><p>${'今天的会议改到下午三点。'.repeat(20)}</p>`;
+    await again(cells);
+    await expect(page.frameLocator('iframe').locator('td')).toHaveCount(30);
+    await expect(page.frameLocator('iframe').locator('br')).toHaveCount(0);
+    await expect(sent).toHaveText(cells);
+
+    for (const [nth, one] of [
+        'a\ufe0f'.repeat(48_000),
+        '\u0628\u064e'.repeat(48_000),
+        `<b>${'W</b><b>'.repeat(9_000)}</b>`,
+        `<i>${'\u202ea\u202c'.repeat(30_000)}</i>`,
+        '漢\ufe0f'.repeat(30_000),
+    ].entries()) {
+        const begun = await again(one);
+        await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
+        await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
+        expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(15_000);
+    }
+
+    // Each of so many different letters is looked for in all fonts.
+    let different = '';
+    for (let code = 0x4e00; code < 0x4e00 + 7_000; code++) different += String.fromCharCode(code);
+    await again(different);
+    await expect(page.getByText("This can't be shown as a page")).toBeVisible();
+    await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
 });

@@ -2,6 +2,8 @@ import { Head, router, usePage } from '@inertiajs/react';
 import { Block, Button, ListTable, Notice, PASSWORD, PasswordBox, TableNav, Views, asTyped, type Column } from '../kit';
 import { useState, type FormEvent } from 'react';
 import { AdminNotice } from '../layout';
+import { sure } from '../sure';
+import { useBare } from '../typed';
 import type { ListResource, ListRow, ListShown, NewRecord, SharedProps } from '../types';
 import { EditForm } from './Edit';
 
@@ -72,6 +74,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     /** What was asked for and waits for the person's password, and what they typed so far. */
     const [waiting, setWaiting] = useState<Waiting | null>(null);
     const [password, setPassword] = useState('');
+    const isBare = useBare();
     const base = `${root}/${resource.slug}`;
     const here: Address = {
         view: shown.view,
@@ -134,14 +137,14 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
         router.get(url({ s: typed, paged: 1 }));
     };
 
-    const runBulk = (event: FormEvent<HTMLFormElement>) => {
+    const runBulk = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
         const form = event.currentTarget;
         const data = new FormData(form);
         const action = String(data.get('action') ?? '');
         const ids = data.getAll('ids').map(String);
         const known = resource.bulk_actions.find((candidate) => candidate.key === action);
-        if (known?.confirm && ids.length > 0 && !window.confirm(known.confirm)) return;
+        if (known?.confirm && ids.length > 0 && !(await sure(known.confirm))) return;
         if (resource.password && known && ids.length > 0) return setWaiting({ action: known, ids });
 
         send(action, ids, () => form.reset());
@@ -155,8 +158,8 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
         );
 
     /** Runs one of the actions offered for a row alone on that row. */
-    const runOn = (row: ListRow, action: ListResource['bulk_actions'][number]) => {
-        if (action.confirm && !window.confirm(action.confirm)) return;
+    const runOn = async (row: ListRow, action: ListResource['bulk_actions'][number]) => {
+        if (action.confirm && !(await sure(action.confirm))) return;
         if (resource.password) setWaiting({ action, ids: [row.id] });
         else send(action.key, [row.id]);
     };
@@ -214,8 +217,8 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     const nav = { total: shown.total, noun: resource.noun, page: shown.page, pages: shown.pages };
     const pageUrl = (paged: number) => url({ paged });
     const hasBulk = resource.bulk_actions.length > 0;
-    const table = (
-        <form onSubmit={runBulk}>
+    const table = !isBare && (
+        <form onSubmit={(event) => void runBulk(event)}>
             <TableNav {...nav} pageUrl={pageUrl}>
                 {hasBulk && (
                     <>
@@ -293,7 +296,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                             key={action.key}
                             type="button"
                             className={action.plain ? 'button-link' : 'button-link button-link-delete'}
-                            onClick={() => runOn(row, action)}
+                            onClick={() => void runOn(row, action)}
                         >
                             {action.label}
                         </button>
@@ -383,7 +386,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
             ) : (
                 table
             )}
-            {card && <Block key={JSON.stringify(card)} src={card.src} draw="sections" options={card} />}
+            {card && !isBare && <Block key={JSON.stringify(card)} src={card.src} draw="sections" options={card} />}
         </div>
     );
 }

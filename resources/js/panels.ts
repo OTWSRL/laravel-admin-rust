@@ -8,6 +8,7 @@
 // Nothing here is what keeps a site safe. Who may see what, whether a password or a code is right, and what a value
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
 
+import { sure } from './sure';
 import { token } from './token';
 import type { FormField, When } from './types';
 import { holds } from './when';
@@ -63,6 +64,48 @@ function element<K extends keyof HTMLElementTagNameMap>(
 
     return made;
 }
+
+/** How many letters a word has at most before its line ends, and how many different ones a text has. */
+const LONGEST = 100;
+const MOST_LETTERS = 6_000;
+
+/** After these a browser may end a line by itself: they have no space between their words. */
+const ENDS_LINES = /[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+/**
+ * Ends the line inside words that are longer than any, in all the texts it is given: one word may stand in many
+ * elements. To find where a line can end in a word of some thousand letters holds a browser for minutes. An element that
+ * only allows an end there, or a letter that does, frees one browser and holds another.
+ */
+function shortener() {
+    let long = 0;
+
+    return {
+        /** What follows begins a line. */
+        begin: () => void (long = 0),
+        pieces(text: string): (Node | string)[] {
+            const pieces: (Node | string)[] = [];
+            let piece = '';
+            for (const letter of text) {
+                if (ENDS_LINES.test(letter)) long = 0;
+                else if (++long > LONGEST) {
+                    pieces.push(piece, document.createElement('br'));
+                    piece = '';
+                    long = 1;
+                }
+                piece += letter;
+            }
+
+            return [...pieces, piece];
+        },
+    };
+}
+
+/** A text that somebody else may have written, for a place on the page. */
+const written = (text: string) => shortener().pieces(text);
+
+/** Each letter of its own is looked for in one font after the other: Chinese has some four thousand in use. */
+const hasTooManyLetters = (text: string) => text.length > MOST_LETTERS && new Set(text).size > MOST_LETTERS;
 
 /** What is `Object`'s own under a key a package or a visitor chose is not the record's. */
 const own = (record: Record<string, string>, key: string) => (Object.hasOwn(record, key) ? record[key]! : '');
@@ -498,6 +541,31 @@ const WRITTEN = new Set(
     ).split(' '),
 );
 
+/** What browsers put on lines of its own, and what is no part of a letter: for these stands a `div`. */
+const ON_LINES = new Set('details dialog dir fieldset form hgroup legend menu optgroup option search summary'.split(' '));
+
+/** What stands in a line, so that a word goes on from one into the next. */
+const IN_LINE = new Set('a abbr b cite code del dfn em i ins kbd mark q s samp small span strike strong sub sup tt u var wbr'.split(' '));
+
+/** What says how a list counts and which cells belong together, and what it may say. */
+const COUNTS = [
+    ['colspan', /^[2-9]$/],
+    ['rowspan', /^[2-9]$|^[1-9]\d$/],
+    ['start', /^-?\d{1,5}$/],
+    ['value', /^-?\d{1,5}$/],
+    ['type', /^[1aAiI]$/],
+    ['reversed', /^/],
+] as const;
+
+/** How many rows all cells together may reach over that reach over more than one. */
+const MOST_ROWS = 2_000;
+
+/** Signs that turn the direction of what follows. A letter's own words say theirs. */
+const TURNS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** How much of an address is said, in characters. Its host stands at its beginning. */
+const MOST_OF_AN_ADDRESS = 2_000;
+
 /** What goes with all it holds: no words of a letter, but something to be read by a program, and pages of their own. */
 const WHOLE = new Set('iframe math noembed noframes script style svg template title'.split(' '));
 
@@ -526,7 +594,9 @@ const PIECE = 100;
 const HEAD =
     `<!doctype html><html dir="auto"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">` +
     '<style>*{font-size:14px}h1{font-size:24px}h2{font-size:20px}h3{font-size:17px}small,sub,sup{font-size:12px}body{font-family:sans-serif;line-height:1.5;overflow-wrap:anywhere}' +
-    'td,th{padding:2px 8px 2px 0;text-align:start;vertical-align:top}a{color:#2271b1;text-decoration:underline}</style>';
+    // Each part in the direction of its own first word.
+    'p,div,li,td,th,h1,h2,h3,h4,h5,h6,dt,dd,blockquote{unicode-bidi:plaintext;text-align:start}' +
+    'td,th{padding:2px 8px 2px 0;vertical-align:top}a{color:#2271b1;text-decoration:underline}</style>';
 
 /**
  * Reads `html` as the frame would, for no page. A few kilobytes can be read as a million elements, which holds a
@@ -548,6 +618,18 @@ function read(html: string): Document | null {
     return page;
 }
 
+/** Where a link leads that says `href`, as a browser reads it: from what the letter calls its base, if it does. */
+function leadsTo(href: string, base: string | undefined): string {
+    let address = href;
+    try {
+        address = new URL(href, base).href;
+    } catch {
+        // It leads nowhere from here, and says so itself.
+    }
+
+    return address.length > MOST_OF_AN_ADDRESS ? `${address.slice(0, MOST_OF_AN_ADDRESS)}…` : address;
+}
+
 /**
  * The page a frame draws for `html`: its words, as headings, lists and tables, and nothing of how whoever wrote it
  * wants them to look. A box in a box, a border, a drawing or a height is enough to hold a browser for minutes, in some
@@ -564,36 +646,57 @@ function toDraw(html: string): string | null {
     const given = read(html);
     if (!given) return null;
     const { body } = document.implementation.createHTMLDocument();
-    const places = new Map<Node, readonly [into: Element, deep: number]>([[given, [body, 0]]]);
+    const base = given.querySelector('base[href]')?.getAttribute('href') ?? undefined;
+    const { begin, pieces } = shortener();
+    let line: Element = body;
+    let reached = 0;
+    /** Where what an element holds is drawn, how deep that is, and what the line belongs to that it stands in. */
+    const places = new Map<Node, readonly [into: Element, deep: number, line: Element]>([[given, [body, 0, body]]]);
     const walk = document.createTreeWalker(given, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (one) =>
         WHOLE.has((one as Element).localName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
     );
     while (walk.nextNode()) {
         const one = walk.currentNode as Element | Text;
         const place = places.get(one.parentNode!)!;
-        const [into, deep] = place;
-        if (one instanceof Text) {
-            into.append(one.data);
-        } else if (one.localName === 'img') {
-            into.append(one.getAttribute('alt') ?? '');
-        } else if (!WRITTEN.has(one.localName) || deep === MOST_DEEP) {
+        const [into, deep, its] = place;
+        const name = one instanceof Text ? '' : one.localName;
+        if (one instanceof Text || name === 'img') {
+            // Another cell or paragraph than the last words: a line begins.
+            if (its !== line) begin();
+            line = its;
+            const text = one instanceof Text ? one.data : (one.getAttribute('alt') ?? '');
+            into.append(...pieces(text.replace(TURNS, '')));
+        } else if (!(WRITTEN.has(name) || ON_LINES.has(name)) || deep === MOST_DEEP) {
             places.set(one, place);
         } else {
-            const made = body.ownerDocument.createElement(one.localName);
-            const across = one.getAttribute('colspan') ?? '';
-            if (one.localName === 'a') made.title = one.getAttribute('href') ?? '';
-            if (/^[2-9]$/.test(across)) made.setAttribute('colspan', across);
+            const made = body.ownerDocument.createElement(ON_LINES.has(name) ? 'div' : name);
+            for (const [count, says] of COUNTS) {
+                const value = one.getAttribute(count);
+                if (value !== null && says.test(value)) made.setAttribute(count, value);
+            }
+            reached += Number(made.getAttribute('rowspan') ?? 0);
+            if (reached > MOST_ROWS) return null;
+            const href = name === 'a' ? one.getAttribute('href') : null;
+            if (href) made.title = leadsTo(href, base);
             into.append(made);
-            places.set(one, [made, deep + 1]);
+            if (name === 'br' || name === 'hr') begin();
+            places.set(one, [made, deep + 1, IN_LINE.has(name) ? its : made]);
         }
     }
+    for (const link of body.querySelectorAll('a[title]')) if (!/\S/.test(link.textContent)) link.append('(a link without words)');
+    if (hasTooManyLetters(body.textContent)) return null;
     const page = body.innerHTML;
 
     return read(page) && HEAD + page;
 }
 
+const TOO_MUCH = "This can't be shown: there is too much in it.";
+
 /** A text with lines of its own, as it is. */
-const lines = (label: string, text: string) => element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, text);
+const lines = (label: string, text: string) =>
+    hasTooManyLetters(text)
+        ? element('p', { tabindex: '-1' }, TOO_MUCH)
+        : element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, ...written(text));
 
 /**
  * HTML from elsewhere, in a frame that runs nothing, sends nothing and fetches nothing. The sandbox keeps it from
@@ -638,7 +741,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         if (!card) form.append(element('p', {}, "This part of the page can't be shown right now. Reload the page in a minute."));
 
         const pressed = async ({ action, confirm, with: more }: Button, password?: string) => {
-            if (busy || (confirm && password === undefined && !window.confirm(confirm))) return;
+            if (busy || (confirm && password === undefined && !(await sure(confirm)))) return;
             busy = true;
             for (const button of root.querySelectorAll('button')) button.classList.add('disabled');
             const typed = (secret: boolean) =>
@@ -696,7 +799,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         };
         for (const part of card?.parts ?? []) {
             if (part.part === 'row') {
-                const said = element('div', { class: 'panel-row' }, element('span', {}, part.text), ...(part.button ? [pressable(part.button)] : []));
+                const said = element('div', { class: 'panel-row' }, element('span', {}, ...written(part.text)), ...(part.button ? [pressable(part.button)] : []));
                 rows.push(line(part.label, said));
             } else if (part.part === 'field' || part.part === 'code') {
                 const key = part.part === 'field' ? part.field.key : part.key;
@@ -716,7 +819,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                 rows.push(made.row);
             } else {
                 flush();
-                if (part.part === 'text') form.append(element('p', {}, part.text));
+                if (part.part === 'text') form.append(element('p', {}, ...written(part.text)));
                 else if (part.part === 'notice') form.append(notice(part.notice));
                 else if (part.part === 'squares') form.append(squares(part));
                 else if (part.part === 'codes') form.append(...codes(part.codes));
@@ -784,7 +887,7 @@ export function settings(host: HTMLElement, first: Settings): Mounted<Settings> 
         fields = new Map();
         top = element('div');
         const save = element('button', { type: 'submit', class: 'button button-primary' }, 'Save Changes');
-        const form = element('form', { novalidate: '' });
+        const form = element('form', { novalidate: '', 'data-words': '' });
         for (const { title, text, fields: inside } of groups) {
             const rows = inside.map(({ field }) => {
                 const made = drawn(field, `field-${field.key}`, own(values, field.key));

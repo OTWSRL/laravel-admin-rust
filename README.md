@@ -2786,9 +2786,14 @@ if otwdesign_admin::confirm::is_typed(request) {
 (Some(_), "show") => Ok(Answer::afresh()),
 ```
 
-A page that was told `true` isn't left standing. A quarter of an hour after the password the browser loads it again and
-forgets the pages it keeps for its Back button, so that whoever finds the browser open reads neither. That is said by the
+A page that was told `true` isn't left standing. A quarter of an hour after the password it is emptied and loaded again,
+also when the server takes its time over it, and in the same moment in every tab when somebody signs out of the admin in one of
+them. A step back in that tab always asks the server. So whoever finds the browser open reads neither. That is said by the
 page itself: a page that never asks has no byte more for it.
+
+Where somebody has typed into the page's form and not saved it, only the form stays: the cards and the list are taken away
+and drawn again as the server has them then. What the form's own fields showed stands until the server has answered, so don't
+show more in a field.
 
 `viewable` gives a record a page of its own, at `{admin}/print-jobs/7/card`, that shows its card and has no form: for
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
@@ -2801,12 +2806,16 @@ two buttons on the card:
   bold and italic, code and quotes, and where a link leads when it is pointed at. That is all of it. There are no colours,
   fonts, sizes, widths, borders or pictures: where a picture was stands its description. So it says what the HTML says and
   isn't what somebody saw who got it. Styles, scripts, frames, templates and drawings (`svg`) are left out with all they
-  hold, and of every other element the words stay. A cell of a table may be up to nine columns wide.
+  hold, and of every other element the words stay. A cell of a table may be up to nine columns wide and 99 rows high, and a
+  list counts as it says. The signs that turn the direction of a line are left out: each paragraph and cell has the direction
+  of its own first word.
 - **"Show its HTML"** shows the text of it as it is, with nothing left out.
 
 Nothing in it runs, is sent or is fetched, no link leads anywhere, and nobody learns that it was opened. More than 10,000
 elements are too much to draw, and so are more than 2,000 brackets of its styles or its text that hold more than a few
-plain words; the page says so then. When there is a plain text of it too, put that on the card first, with
+plain words, 2,000 rows for the cells that are higher than one, and 6,000 different letters; the page says so then. In a
+word of more than 100 letters the line ends after each hundred, there and in every text on a card, and whoever copies such a word
+copies the line ends with it: a browser can take minutes to break it by itself. When there is a plain text of it too, put that on the card first, with
 `Card::lines`.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the

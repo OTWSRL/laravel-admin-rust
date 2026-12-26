@@ -4,7 +4,7 @@
 //! - A printer's fields depend on how it is connected ([`Field::when`]).
 //! - Only someone who manages users changes a printer, with their password each time
 //!   ([`Resource::managers_only`], [`Resource::asks`], [`Access::manage`]).
-//! - Under a printer's form a card prints a test page or mails its PIN ([`Resource::card`]).
+//! - Under a printer's form a card prints a test page, and shows or mails its PIN ([`Resource::card`]).
 //! - What was printed is looked at and not changed ([`Resource::viewable`]), by whoever typed their
 //!   password lately ([`confirm::is_typed`]), and a card under the list forgets all of it.
 
@@ -103,6 +103,11 @@ impl Resource for Printers {
                 .confirm("Delete the selected printers?")
                 .on_row(),
         ]
+    }
+
+    /// An office has them all on one page.
+    fn per_page(&self) -> u64 {
+        200
     }
 
     fn creatable(&self) -> bool {
@@ -243,6 +248,12 @@ impl Resource for Printers {
             return Ok(Some(card));
         }
         let card = card.heading("The PIN");
+        // It is on the page for whoever typed their password lately, and goes from it when that is over.
+        let card = if confirm::is_typed(request) {
+            card.row("PIN", &printer["pin"], None)
+        } else {
+            card
+        };
 
         Ok(Some(if reaches_people().await.is_people() {
             card.buttons([Button::new("pin", "Mail me the PIN")])
