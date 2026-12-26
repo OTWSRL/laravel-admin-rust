@@ -30,6 +30,8 @@ async function sign(page: Page, name: string, hangs: boolean) {
 async function edit(page: Page, name: string) {
     await page.getByRole('link', { name: `Edit ${room(name)}`, exact: true }).click();
     await expect(page.getByRole('textbox', { name: 'Room' })).toHaveValue(room(name));
+    // The page is shorter for a moment while the notes' editor starts, and what is pressed then moves away.
+    await expect(page.getByRole('button', { name: /^\d+ words?$/ })).toBeVisible();
 }
 
 const button = (page: Page) => page.getByRole('button', { name: /^Preview/ });
