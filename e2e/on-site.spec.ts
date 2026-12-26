@@ -175,6 +175,50 @@ test('what could not be kept is not previewed, and what was kept before is not s
     await expect(told(page)).toHaveText('');
 });
 
+/** A minute passes on the page, whose clock is in the test's hands: the form is kept. */
+async function minute(page: Page) {
+    await page.clock.runFor(100);
+    await page.clock.runFor(61_000);
+}
+
+test('a preview that is asked for while the form is being kept has the words of now', async ({ page }) => {
+    await page.clock.install();
+    await sign(page, 'Stairs', false);
+    await edit(page, 'Stairs');
+    let release = () => {};
+    const held = new Promise<void>((go) => (release = go));
+    let asked = 0;
+    await page.route('**/autosave', async (route) => {
+        asked += 1;
+        if (asked === 1) await held;
+        await route.continue();
+    });
+    await page.getByLabel('Words').fill('Hold the rail.');
+    await minute(page);
+    await expect.poll(() => asked).toBe(1);
+    await page.getByLabel('Words').fill('Hold the rail tightly.');
+    setTimeout(release, 500);
+    const tab = await preview(page);
+    await expect(tab.getByText('Hold the rail tightly.')).toBeVisible();
+    expect(asked).toBe(2);
+});
+
+test('a form that is opened again is previewed as it stands, and not with the words that were kept beside it', async ({ page }) => {
+    await page.clock.install();
+    await sign(page, 'Landing', false);
+    await edit(page, 'Landing');
+    await page.getByLabel('Words').fill('Never saved.');
+    await minute(page);
+    await expect(page.locator('.autosave-message')).toHaveText(/^Draft saved at/);
+    await page.goto(page.url());
+    await expect(page.getByText('There is an autosave')).toBeVisible();
+    await expect(page.getByLabel('Words')).toHaveValue('Knock first.');
+
+    const tab = await preview(page);
+    await expect(tab).toHaveURL(/\/preview$/);
+    await expect(tab.getByText('Knock first.')).toBeVisible();
+});
+
 test('a browser that opens no tab is told of, and the form is as it was', async ({ page }) => {
     await sign(page, 'Porch', false);
     await edit(page, 'Porch');
