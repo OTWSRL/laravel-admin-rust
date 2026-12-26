@@ -96,6 +96,10 @@ impl Line {
         let mut held = vec![0; 1 << 16];
         while let Ok(read) = from.read(&mut held) {
             if read == 0 {
+                // A network that is silent doesn't tell that the other end is gone, either.
+                while self.is_dark.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 break;
             }
             let does = if is_the_client {
@@ -342,10 +346,99 @@ async fn what_a_change_held_is_free_when_the_network_is_silent_at_its_end() -> l
                     Ok::<_, laravel::Error>(())
                 })
                 .await?;
-            let answer = change.await?.expect_err("it was not made");
+            let answer = laravel::task::timeout(10.seconds(), change).await;
+            let answer = answer.map_err(|_| laravel::Error::msg(format!("{words}: whoever asked waits still")))?;
+            let answer = answer?.expect_err("it was not made");
             assert_eq!(answer.is::<NotKnown>(), words == "COMMIT", "{words}: {answer:#}");
             line.at("nothing", PASSES);
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// SQLite waits to keep a change until nobody reads the file any more, where that has a journal of the old kind.
+/// Whoever asked is told that nobody knows, and it is made once the reader is through.
+#[test]
+fn a_change_that_sqlite_is_not_through_with_is_told_as_one_that_may_have_been_made() -> laravel::Result<()> {
+    if on_a_server() {
+        return Ok(());
+    }
+    let file = std::env::temp_dir().join(format!("admin-kept-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let copy = || {
+        let url = format!(
+            "sqlite://{}?mode=rwc&journal_mode=delete&busy_timeout=30000",
+            file.display()
+        );
+
+        served("sqlite", &url).with_env("DB_MAX_CONNECTIONS", "1").create()
+    };
+    let told = tokio::runtime::Runtime::new()?.block_on(async {
+        let (writes, reads) = (copy(), copy());
+        writes
+            .scope(async || {
+                run("create table notes (id integer primary key, n integer not null)".to_owned()).await?;
+
+                run("insert into notes values (1, 0)".to_owned()).await
+            })
+            .await?;
+        let n = async || db::table("notes").value::<i64>("n").await;
+        let (is_read, waits) = tokio::sync::oneshot::channel();
+        let (let_go, until) = tokio::sync::oneshot::channel::<()>();
+        let reader = async {
+            reads
+                .scope(async || {
+                    // The framework's own transaction would keep the other from beginning.
+                    run("begin deferred".to_owned()).await?;
+                    n().await?;
+                    let _ = is_read.send(());
+                    let _ = until.await;
+
+                    run("commit".to_owned()).await
+                })
+                .await
+        };
+        let writer = writes.scope(async || {
+            let _ = waits.await;
+            let begun = Instant::now();
+            let change = change_within(2, async { db::table("notes").update(values! { n: 1 }).await.map(drop) });
+            let answer = change.await.expect_err("nobody can say that it was made");
+            assert!(answer.is::<NotKnown>(), "{answer:#}");
+            assert!(begun.elapsed() < Duration::from_secs(9), "{:?}", begun.elapsed());
+            let _ = let_go.send(());
+            while n().await? != Some(1) {
+                assert!(begun.elapsed() < Duration::from_secs(15), "it is made in the end");
+                laravel::task::sleep(50.milliseconds()).await;
+            }
+
+            Ok::<_, laravel::Error>(())
+        });
+        let (read, wrote) = tokio::join!(reader, writer);
+        read?;
+
+        wrote
+    });
+    let _ = std::fs::remove_file(&file);
+
+    told
+}
+
+/// One change at a time has a place here. The network of one goes silent and its caller leaves: the next is let in
+/// once that one's connection is given back or ended, so there are never more connections at it than places.
+#[laravel::test]
+async fn a_change_that_is_being_undone_has_its_place_still() -> laravel::Result<()> {
+    on_a_line("admin_place_of_one", 3, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let id = account("Ada", true).await?.id;
+        line.at("Silent", SWALLOWS);
+        let left = laravel::task::timeout(500.milliseconds(), change_within(5, is_called(id, "Silent"))).await;
+        assert!(left.is_err());
+        let begun = Instant::now();
+        change_within(5, is_called(id, "Next")).await?;
+        assert!(begun.elapsed() > Duration::from_millis(1_500), "{:?}", begun.elapsed());
+        assert_eq!(named(id).await?, "Next");
 
         Ok(())
     })
