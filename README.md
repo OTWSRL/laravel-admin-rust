@@ -2856,8 +2856,8 @@ Three answers, because "it can't be told" is not a no. `Nobody` is said for cert
 up: a package may let somebody in without a code for it, since a new site couldn't begin otherwise. A mailer that was
 switched off, or whose key can't be read, stands still for the moment: its `MailCheck` fails, and that is `CantTell`. So
 is one that panics or doesn't say within two seconds, with the reason in the log. No mail is sent to find out, so
-`People` says nothing of a wrong key, an address that doesn't exist, or a `ses` mailer in an application built without
-the framework's `ses` feature.
+`People` says nothing of a wrong key or an address that doesn't exist. **Nor of a missing feature:** where the mailer is
+`ses` and the application was built without the framework's `ses` feature, the answer is `People`, and each mail fails.
 
 **May a page promise a mail?** Not while somebody has switched the site's mail off. A page that says "an email is on its
 way", and a button that sends one, ask that before they say it:
