@@ -141,3 +141,26 @@ async fn someone_who_does_not_manage_is_refused_before_a_change_is_begun(app: Ap
 
     Ok(())
 }
+
+/// Where the pool is too small for what the admin counts on, the log says so, once and as something needs it.
+#[laravel::test]
+async fn a_small_pool_is_said_once() -> laravel::Result<()> {
+    keep_the_log();
+    for (pool, said) in [("4", 1), ("5", 0)] {
+        let app = bare().with_env("DB_MAX_CONNECTIONS", pool).create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let ada = enter(&app, "Ada").await;
+            for _ in 0..2 {
+                inertia(&app, &ada, "/admin/users").await;
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        let lines = warned("few database connections");
+        assert_eq!(lines.len(), said, "a pool of {pool}: {lines:?}");
+    }
+
+    Ok(())
+}

@@ -872,7 +872,8 @@ The database server holds a limit too, since what a change is at goes on there w
 to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
 until it has kept the change or undone it. A change that has the lock may do nothing for six seconds, and one statement of
 it may take six. So the lock is free twelve seconds after a change got it at the latest, whatever became of that, and
-whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). The server alone ends anything: this
+whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). Two such changes one after the
+other are longer than anybody waits: whoever comes third is told that nothing was changed. The server alone ends anything: this
 process never ends a session from outside, since it knows one by its number, and that may be somebody else's by then. (A
 person's save of their own profile, and a new password by a link, take their own row and not that lock. They have twelve seconds in
 all, and a statement of theirs thirteen: that row can be held for twenty-five.) What the servers do beside that, and don't:
