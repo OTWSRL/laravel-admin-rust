@@ -1,6 +1,7 @@
 import { Head, router, usePage } from '@inertiajs/react';
 import { Block } from '../kit';
 import { AdminLayout, AdminNotice } from '../layout';
+import { useBare } from '../typed';
 import type { SharedProps } from '../types';
 
 interface Props {
@@ -20,7 +21,9 @@ export default function Panel({ src, draw, title, alone, options }: Props) {
     const { name, logo, root } = admin;
     const send = (method: 'post' | 'put', url: string, data: Record<string, string>, onFinish: () => void) =>
         router[method](url, data, { preserveScroll: true, onFinish });
-    const panel = <Block src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
+    // Cards are drawn again with what was typed into them. Anything else here is a form, and stays.
+    const isTakenAway = useBare() && draw === 'sections';
+    const panel = !isTakenAway && <Block src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
     const head = <Head title={`${title} · ${name}`} />;
     if (alone)
         return (

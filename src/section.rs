@@ -832,20 +832,26 @@ pub(crate) struct Told {
     /// The page to go to in place of this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) leave: Option<String>,
+    /// For how many seconds the password counts that the card shows more for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) typed: Option<i64>,
 }
 
 pub(crate) fn told(status: u16, told: Told) -> Response {
     Json(told).into_response().with_status(status)
 }
 
-pub(crate) fn refused(invalid: &Invalid) -> Response {
-    told(
-        422,
-        Told {
+impl Told {
+    pub(crate) fn wrong(invalid: &Invalid) -> Self {
+        Self {
             errors: Some(invalid.0.clone()),
-            ..Told::default()
-        },
-    )
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn refused(invalid: &Invalid) -> Response {
+    told(422, Told::wrong(invalid))
 }
 
 /// What the browser sent for the fields, each a plain text of a bounded length.

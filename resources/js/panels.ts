@@ -8,7 +8,7 @@
 // Nothing here is what keeps a site safe. Who may see what, whether a password or a code is right, and what a value
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
 
-import { sure } from './sure';
+import { DRAWS_AGAIN, TYPED, sure } from './sure';
 import { token } from './token';
 import type { FormField, When } from './types';
 import { holds } from './when';
@@ -45,7 +45,9 @@ const STYLE = `
 .form-table tr[hidden]{display:none!important}
 `;
 
+/** To be called before a page is drawn. */
 function style() {
+    letters.clear();
     if (document.getElementById('admin-panels-style')) return;
     const sheet = document.createElement('style');
     sheet.id = 'admin-panels-style';
@@ -108,11 +110,23 @@ function shortener() {
     };
 }
 
-/** A text that somebody else may have written, for a place on the page. */
-const written = (text: string) => shortener().pieces(text);
+/** The different letters of the card that is drawn. */
+const letters = new Set<string>();
 
 /** Each letter of its own is looked for in one font after the other: Chinese has some four thousand in use. */
-const hasTooManyLetters = (text: string) => text.length > MOST_LETTERS && new Set(text).size > MOST_LETTERS;
+function hasTooManyLetters(text: string): boolean {
+    const more = new Set(text);
+    for (const letter of letters) more.delete(letter);
+    if (letters.size + more.size > MOST_LETTERS) return true;
+    for (const letter of more) letters.add(letter);
+
+    return false;
+}
+
+const TOO_MUCH = "This can't be shown: there is too much in it.";
+
+/** A text that somebody else may have written, for a place on the page. */
+const written = (text: string) => (hasTooManyLetters(text) ? [TOO_MUCH] : shortener().pieces(text));
 
 /** What is `Object`'s own under a key a package or a visitor chose is not the record's. */
 const own = (record: Record<string, string>, key: string) => (Object.hasOwn(record, key) ? record[key]! : '');
@@ -121,7 +135,7 @@ function notice({ kind, message }: Notice): HTMLElement {
     return element(
         'div',
         { class: `notice notice-${kind} inline`, role: kind === 'error' ? 'alert' : 'status' },
-        element('p', {}, message),
+        element('p', {}, ...written(message)),
     );
 }
 
@@ -462,6 +476,8 @@ interface Told {
     password?: string;
     /** The page to go to in place of this one, loaded afresh. */
     leave?: string;
+    /** For how many seconds the password counts that the card shows more for. */
+    typed?: number;
 }
 
 const SIGNED_OUT = 'You are signed out. Reload the page and sign in again.';
@@ -543,7 +559,7 @@ function codes(list: string[]): Node[] {
  */
 const WRITTEN = new Set(
     (
-        'a abbr address article aside b blockquote br caption center cite code dd del dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header ' +
+        'a abbr address area article aside b blockquote br caption center cite code dd del dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header ' +
         'hr i ins kbd li main mark nav ol p pre q s samp section small span strike strong sub sup table tbody td tfoot th thead tr tt u ul var wbr'
     ).split(' '),
 );
@@ -570,8 +586,9 @@ const MOST_ROWS = 2_000;
 /** Signs that turn the direction of what follows. A letter's own words say theirs. */
 const TURNS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
-/** How much of an address is said, in characters. Its host stands at its beginning. */
+/** How much of an address is said, in characters, and how long the name of a host can be. */
 const MOST_OF_AN_ADDRESS = 2_000;
+const LONGEST_HOST = 253;
 
 /** What goes with all it holds: no words of a letter, but something to be read by a program, and pages of their own. */
 const WHOLE = new Set('iframe math noembed noframes script style svg template title'.split(' '));
@@ -610,31 +627,56 @@ const HEAD =
 /**
  * Reads `html` as the frame would, for no page. A few kilobytes can be read as a million elements, which holds a
  * browser for minutes, and nothing stops it once it has them all. So it is read piece by piece, and `null` is what was
- * too much.
+ * too much. What it calls its base is taken out of it at once: a browser joins each link to it that comes after, and
+ * may take its time with a long one.
  */
-function read(html: string): Document | null {
+function read(html: string): { page: Document; base: string } | null {
     const page = document.implementation.createHTMLDocument();
     const all = page.getElementsByTagName('*');
+    const bases = page.getElementsByTagName('base');
+    let base: string | null = null;
     const until = performance.now() + PATIENCE;
     page.open();
     page.write(HEAD);
     for (let at = 0; at < html.length; at += PIECE) {
         page.write(html.slice(at, at + PIECE));
+        for (const one of [...bases]) {
+            base ??= one.getAttribute('href');
+            one.remove();
+        }
         if (all.length > MOST_ELEMENTS || performance.now() > until) return null;
     }
     page.close();
 
-    return page;
+    return { page, base: base ?? '' };
 }
 
-/** Where a link leads that says `href`, as a browser reads it: from what the letter calls its base, if it does. */
-function leadsTo(href: string, base: string | undefined): string {
-    let address = href;
+/** An address as a browser reads it, if it is one. */
+function asAddress(address: string, base?: string): URL | undefined {
     try {
-        address = new URL(href, base).href;
+        return new URL(address, base);
     } catch {
-        // It leads nowhere from here, and says so itself.
+        return undefined;
     }
+}
+
+/** `said`, what a letter calls its base, if a browser would go by it. Each link is read with it, so a long one is its host alone. */
+function baseOf(said: string): string | undefined {
+    const base = asAddress(said);
+    const short = base && base.href.length > MOST_OF_AN_ADDRESS ? asAddress('/', base.href) : base;
+
+    return short && short.href.length <= MOST_OF_AN_ADDRESS ? short.href : undefined;
+}
+
+/**
+ * Where a link leads that says `href`, as a browser reads it. The host comes first: what may stand in front of it is
+ * for signing in there, and looks like a host itself.
+ */
+function leadsTo(href: string, base: string | undefined): string {
+    const url = asAddress(href, base);
+    if (url && url.hostname.length > LONGEST_HOST) return '(nowhere: no host has so long a name)';
+    if (url) url.username = url.password = '';
+    const address = url?.href ?? href.trim().replace(TURNS, '');
 
     return address.length > MOST_OF_AN_ADDRESS ? `${address.slice(0, MOST_OF_AN_ADDRESS)}…` : address;
 }
@@ -652,10 +694,11 @@ function leadsTo(href: string, base: string | undefined): string {
  */
 function toDraw(html: string): string | null {
     if (html.replace(PAIR, '').split(BRACKET).length > MOST_BRACKETS) return null;
-    const given = read(html);
-    if (!given) return null;
+    const letter = read(html);
+    if (!letter) return null;
+    const given = letter.page;
     const { body } = document.implementation.createHTMLDocument();
-    const base = given.querySelector('base[href]')?.getAttribute('href') ?? undefined;
+    const base = baseOf(letter.base);
     const { begin, pieces } = shortener();
     let line: Element = body;
     let reached = 0;
@@ -678,15 +721,17 @@ function toDraw(html: string): string | null {
         } else if (!(WRITTEN.has(name) || ON_LINES.has(name)) || deep === MOST_DEEP || (among >= MOST_IN_LINE && name !== 'a' && IN_LINE.has(name))) {
             places.set(one, place);
         } else {
-            const made = body.ownerDocument.createElement(ON_LINES.has(name) ? 'div' : name);
+            const made = body.ownerDocument.createElement(ON_LINES.has(name) ? 'div' : name === 'area' ? 'a' : name);
             for (const [count, says] of COUNTS) {
                 const value = one.getAttribute(count);
                 if (value !== null && says.test(value)) made.setAttribute(count, value);
             }
             reached += Number(made.getAttribute('rowspan') ?? 0);
             if (reached > MOST_ROWS) return null;
-            const href = name === 'a' ? one.getAttribute('href') : null;
+            const leads = name === 'form' ? 'action' : name === 'a' || name === 'area' ? 'href' : '';
+            const href = leads && one.getAttribute(leads);
             if (href) made.title = leadsTo(href, base);
+            if (name === 'area') made.append(...pieces((one.getAttribute('alt') ?? '').replace(TURNS, '')));
             into.append(made);
             if (name === 'br' || name === 'hr') begin();
             places.set(one, IN_LINE.has(name) ? [made, deep + 1, among + 1, its] : [made, deep + 1, among, made]);
@@ -698,8 +743,6 @@ function toDraw(html: string): string | null {
 
     return read(page) && HEAD + page;
 }
-
-const TOO_MUCH = "This can't be shown: there is too much in it.";
 
 /** A text with lines of its own, as it is. */
 const lines = (label: string, text: string) =>
@@ -735,17 +778,27 @@ function frame({ label, html }: { label: string; html: string }): HTMLElement {
     return element('div', {}, element('p', { class: 'panel-buttons' }, page, button('Show its HTML', () => lines(`${label} as HTML`, html))), place);
 }
 
-function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]): HTMLElement {
+/**
+ * What somebody typed into the fields of cards that are taken away and drawn again for them, by the page's address and
+ * the fields' ids. A password isn't among it.
+ */
+const unsent = new Map<string, string>();
+
+function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]) {
     const body = element('div');
     const heading = title ? element('h2', { tabindex: '-1' }, title) : element('div', { tabindex: '-1' });
     const root = element('section', { class: 'panel-section', 'aria-label': title ?? label ?? '' }, heading, body);
     let busy = false;
+    let fields = new Map<string, Drawn>();
+    let given: Record<string, string> = {};
 
     const draw = (card: Card | null, said?: Notice) => {
-        const fields = new Map<string, Drawn>();
+        letters.clear();
+        fields = new Map();
+        given = {};
         const top = element('div');
         const asks = element('div');
-        const form = element('form', { novalidate: '' });
+        const form = element('form', { novalidate: '', 'data-words': '' });
         if (said) top.append(notice(said));
         if (!card) form.append(element('p', {}, "This part of the page can't be shown right now. Reload the page in a minute."));
 
@@ -770,6 +823,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                 if (rest !== '') top.append(notice({ kind: 'error', message: rest }));
                 return;
             }
+            if (told.typed !== undefined) document.dispatchEvent(new CustomEvent(TYPED, { detail: told.typed }));
             draw(told.card ?? null, told.notice);
             heading.focus();
         };
@@ -813,7 +867,9 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
             } else if (part.part === 'field' || part.part === 'code') {
                 const key = part.part === 'field' ? part.field.key : part.key;
                 let made: Drawn;
-                if (part.part === 'field') made = drawn(part.field, `${id}-${key}`, part.value);
+                given[key] = part.part === 'field' ? part.value : '';
+                const value = unsent.get(`${location.pathname} ${id}-${key}`) ?? given[key];
+                if (part.part === 'field') made = drawn(part.field, `${id}-${key}`, value);
                 else {
                     const box = element('input', {
                         id: `${id}-${key}`,
@@ -822,6 +878,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                         autocomplete: 'one-time-code',
                         maxlength: '64',
                     });
+                    box.value = value;
                     made = row(part.label, false, null, box.id, { root: box, value: () => box.value });
                 }
                 fields.set(key, made);
@@ -851,16 +908,29 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
     };
     draw(first);
 
-    return root;
+    return {
+        root,
+        /** Keeps what was typed for the next drawing. */
+        keep() {
+            for (const [key, field] of fields) if (!field.secret && field.value() !== given[key]) unsent.set(`${location.pathname} ${id}-${key}`, field.value());
+        },
+    };
 }
 
 /** What packages show of a person, each under its heading. */
 export function sections(host: HTMLElement, options: Sections): Mounted<Sections> {
     style();
     const back = options.back ? [element('p', {}, element('a', { href: options.back.href }, `← ${options.back.label}`))] : [];
-    host.replaceChildren(...back, ...options.sections.map((one) => section(options, one)));
+    const drawn = options.sections.map((one) => section(options, one));
+    unsent.clear();
+    host.replaceChildren(...back, ...drawn.map(({ root }) => root));
 
-    return { destroy: () => host.replaceChildren() };
+    return {
+        destroy() {
+            if (document.documentElement.hasAttribute(DRAWS_AGAIN)) for (const one of drawn) one.keep();
+            host.replaceChildren();
+        },
+    };
 }
 
 // ── A settings screen ──────────────────────────────────────────────────────────────────────────────────────────────

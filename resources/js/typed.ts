@@ -1,20 +1,30 @@
 import { router } from '@inertiajs/react';
 import { useSyncExternalStore } from 'react';
-import { SHOWS_MORE } from './sure';
-import type { SharedProps } from './types';
+import { DRAWS_AGAIN, SHOWS_MORE, TYPED } from './sure';
 
 /**
  * A page that shows more to whoever typed their password lately says for how many seconds that counts (`confirm.rs`,
- * `is_typed`). After that the server holds it back, and the browser may not have it either: neither on the page that
- * was left open nor behind Back, where the page would be drawn from the browser's own history without asking. It ends
- * in every tab when somebody signs out in one of them.
+ * `is_typed`), and so does a card that is drawn again by a press. After that the server holds it back, and the browser
+ * may not have it either: neither on the page that was left open nor behind Back, where the page would be drawn from
+ * the browser's own history without asking. It ends in every tab when somebody signs out in one of them.
  *
  * When it ends, this tab has a time here, until then.
  */
 const UNTIL = 'admin-typed-until';
 
-/** When somebody signed out in this browser. The other tabs hear when it is written. */
+/** When somebody signed out in this browser, and what the tabs tell one another of it. */
 const OUT = 'admin-signed-out';
+/**
+ * Whether it was after the page was asked for. A clock that was set back says nothing, and none can have a page loaded
+ * for ever: each sign-out counts once in a tab.
+ */
+function isOutSince() {
+    const out = Math.max(heard, Number(attempt(() => localStorage.getItem(OUT))));
+    if (asked >= out || out > Date.now() || attempt(() => sessionStorage.getItem(OUT)) === String(out)) return false;
+    attempt(() => sessionStorage.setItem(OUT, String(out)));
+
+    return true;
+}
 
 /** How often it is looked at, in milliseconds. */
 const EVERY = 5_000;
@@ -28,37 +38,42 @@ function attempt<T>(what: () => T): T | null {
     }
 }
 const kept = () => attempt(() => sessionStorage.getItem(UNTIL));
+const tabs = attempt(() => new BroadcastChannel(OUT));
+let heard = 0;
 
 let ticking = 0;
 /** The same by the time this page has stood: whoever sets the machine's clock back doesn't move it. It may stand still
  * while the machine sleeps, and the clock doesn't. */
 let ends = Infinity;
 
-type Data = SharedProps & Record<string, unknown>;
-let shows: Data | undefined;
+interface Shown {
+    component: string;
+    props: object;
+    version: string | null;
+}
+/** The page, and when it was asked for. The browser's own word for the latter falls behind the clock by every sleep. */
+let page: Shown | undefined;
+let asked = Date.now() - performance.now();
 
-/** Whether somebody typed something into a form of the page that isn't saved. */
+/** Whether somebody typed something into a form of the page that isn't saved: one of its own, or one that a file drew. */
 let hasWords = false;
+let hasOthers = false;
 export const keepsWords = (has: boolean) => void (hasWords = has);
 
 /** Whether what the page shows more is taken away while its form stands. */
-let isBare = false;
+const isBare = () => document.documentElement.hasAttribute(DRAWS_AGAIN);
 const drawn = new Set<() => void>();
 function bare(is: boolean) {
-    if (is === isBare) return;
-    isBare = is;
+    document.documentElement.toggleAttribute(DRAWS_AGAIN, is);
     for (const draw of drawn) draw();
 }
 
 /** Whether a page leaves away everything but its form: its time is over, and the server hasn't said what stands there now. */
 export const useBare = () =>
-    useSyncExternalStore(
-        (draw) => {
-            drawn.add(draw);
-            return () => drawn.delete(draw);
-        },
-        () => isBare,
-    );
+    useSyncExternalStore((draw) => {
+        drawn.add(draw);
+        return () => drawn.delete(draw);
+    }, isBare);
 
 /** Leaves nothing on the page, and asks for it again. The server may take its time, or say nothing at all. */
 function wipe() {
@@ -66,54 +81,86 @@ function wipe() {
     window.location.reload();
 }
 
-/** What the page's forms show. */
-const forms = ({ values, fields, adding, options }: Data) => JSON.stringify([values, fields, adding, options]);
+/** Whether a screen drawn by a file is another form now than it was. Cards are none. */
+function isAnotherForm(before: Shown, now: Shown) {
+    const was = before.props as { draw?: string; options?: object };
 
-/** Has everything but the forms drawn again, for somebody whose words would be gone with the page. */
-function drawAgain(before: string) {
+    return was.draw !== 'sections' && JSON.stringify(was.options) !== JSON.stringify((now.props as typeof was).options);
+}
+
+/** What a page has beside its form, and all that a screen drawn by a file is made of. */
+const AGAIN = ['rows', 'shown', 'card', 'sections', 'options', 'typed'];
+
+/**
+ * Has everything but the form drawn again, for somebody whose words would be gone with the page. It is no visit of
+ * Inertia's: that would put whatever is answered in the page's place, an error as well.
+ */
+async function drawAgain(before: Shown): Promise<void> {
     bare(true);
-    router.reload({
-        onSuccess: ({ props }) => {
-            // A form that showed more as well can't stay either.
-            if (forms(props as unknown as Data) !== before) wipe();
-        },
-    });
+    asked = Date.now();
+    const headers = {
+        'X-Inertia': 'true',
+        'X-Inertia-Version': before.version ?? '',
+        'X-Inertia-Partial-Component': before.component,
+        'X-Inertia-Partial-Data': AGAIN.join(),
+    };
+    const now = await fetch(window.location.href, { headers })
+        .then((answer) => answer.json() as Promise<Shown>)
+        .catch(() => undefined);
+    // The page was left meanwhile, or nobody knows what stands there now: its form stays, and no more than that.
+    if (page !== before || !now) return;
+    if (isOutSince()) return drawAgain(before);
+    // Nobody is signed in any more. Or a settings screen isn't what it was: all of it is one form.
+    if (now.component === 'Login' || isAnotherForm(before, now)) return wipe();
+    if (now.component !== before.component) return;
+    const again = Object.fromEntries(Object.entries(now.props).filter(([name]) => AGAIN.includes(name)));
+    router.replace({ props: ({ typed: _, ...rest }) => ({ ...rest, ...again }), preserveScroll: true, preserveState: true, onSuccess: () => bare(false) });
 }
 
 /** Ends it. A step back asks the server from then on. */
-function end(isSomebodyGone: boolean) {
+function end() {
     clearInterval(ticking);
     ticking = 0;
     if (ends === Infinity) return;
     ends = Infinity;
     attempt(() => sessionStorage.removeItem(UNTIL));
     router.clearHistory();
-    if (!shows) return;
-    if (hasWords && !isSomebodyGone) drawAgain(forms(shows));
+    if (!document.documentElement.hasAttribute(SHOWS_MORE)) return;
+    if (page && (hasWords || hasOthers)) void drawAgain(page);
     else wipe();
 }
 
 function look() {
-    if (Date.now() >= Number(kept() ?? Infinity) || performance.now() >= ends) end(false);
+    if (Date.now() >= Number(kept() ?? Infinity) || performance.now() >= ends) end();
 }
 
-/** To be called when somebody has signed out. */
-export const signedOut = () => attempt(() => localStorage.setItem(OUT, String(Date.now())));
+/** To be called when somebody has signed out, or tried to. */
+export function signedOut() {
+    attempt(() => localStorage.setItem(OUT, String(Date.now())));
+    tabs?.postMessage(OUT);
+}
 
-function shown({ detail: { page } }: { detail: { page: { component: string; props: object } } }) {
-    const props = page.props as Data;
-    const { typed } = props;
-    // Nobody is signed in where this page is shown, however that came.
-    if (page.component === 'Login') signedOut();
-    shows = typed === undefined ? undefined : props;
-    document.documentElement.toggleAttribute(SHOWS_MORE, typed !== undefined);
-    if (typed === undefined) return;
-    // The server says it with each page, so an earlier end stays.
-    const left = typed * 1_000;
+/** The page shows more, for so many seconds. */
+function counts(seconds: number) {
+    document.documentElement.setAttribute(SHOWS_MORE, '');
+    // Said again, an earlier end stays.
+    const left = seconds * 1_000;
     const until = Date.now() + left;
     ends = Math.min(ends, performance.now() + left);
     if (!(Number(kept() ?? until) < until)) attempt(() => sessionStorage.setItem(UNTIL, String(until)));
     ticking ||= window.setInterval(look, EVERY);
+}
+
+function shown({ detail }: { detail: { page: Shown } }) {
+    page = detail.page;
+    // Nobody is signed in where this page is shown, however that came.
+    if (page.component === 'Login') signedOut();
+    document.documentElement.removeAttribute(SHOWS_MORE);
+    const { typed } = page.props as { typed?: number };
+    if (typed === undefined) return;
+    // It may have been on its way when somebody signed out.
+    if (isOutSince()) return wipe();
+    counts(typed);
 }
 
 /** Is called before the pages are drawn, and before anything else listens to a step back. */
@@ -136,20 +183,25 @@ export function forgetWhatNeedsAPassword() {
         },
         true,
     );
-    document.addEventListener('visibilitychange', look);
-    // A page that some browsers kept whole while another site was looked at. It heard nothing meanwhile.
+    // The browser may keep a document whole and put it back as it was, and it heard nothing meanwhile.
     window.addEventListener('pageshow', ({ persisted }) => {
-        if (persisted && ends !== Infinity) wipe();
+        if (persisted) wipe();
     });
-    window.addEventListener('storage', ({ key }) => {
-        if (key === OUT) end(true);
+    document.addEventListener('visibilitychange', look);
+    tabs?.addEventListener('message', () => {
+        heard = Date.now();
+        end();
     });
+    document.addEventListener(TYPED, (event) => counts((event as CustomEvent<number>).detail));
     document.addEventListener('input', ({ target }) => {
-        if ((target as Element).closest('form[data-words]')) hasWords = true;
+        if ((target as Element).closest('form[data-words]')) hasOthers = true;
     });
+    router.on('start', () => void (asked = Date.now()));
     // The first is said of the first page and of those out of the history, the second of all the server sends.
-    router.on('navigate', () => keepsWords(false));
-    router.on('navigate', shown);
+    router.on('navigate', (event) => {
+        hasWords = hasOthers = false;
+        shown(event);
+    });
     router.on('beforeUpdate', shown);
     // What the server says of the page now is drawn.
     router.on('success', () => bare(false));

@@ -543,22 +543,178 @@ test('the words in a form stay when what a card under it showed is over', async 
     await expect(card.getByRole('heading', { name: 'The PIN' })).toBeVisible();
     await expect(address).toHaveValue('10.0.0.77');
 
-    // A form that showed more than the server shows now isn't left standing, whatever was typed into it.
-    await page.unroute('**/admin/printers/*/edit');
-    let documents = 0;
+});
+
+test('words typed into a form or a card stay, whatever the server answers when the time is over', async ({ page, context }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Loft'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const address = page.getByLabel('Address');
+    const text = card.getByLabel('What it says');
+    await address.fill('10.0.0.77');
+    await text.fill('Half a page');
+
+    // An error page of the admin's own is no reason to lose them, and shows no PIN either.
+    let answers = 0;
     await page.route('**/admin/printers/*/edit', async (route) => {
-        if (route.request().isNavigationRequest()) {
-            documents++;
-            return route.continue();
-        }
         const answer = await route.fetch();
         const said = await answer.json();
-        said.props.values.name = 'Held back';
-        await route.fulfill({ response: answer, json: said });
+        await route.fulfill({ response: answer, json: { ...said, component: 'Error', props: { ...said.props, error: { status: 429, message: '' } } } });
+        answers++;
     });
     await page.clock.fastForward('15:01');
-    await expect.poll(() => documents).toBe(1);
-    await expect(address).toHaveValue('10.0.0.9');
+    await expect.poll(() => answers).toBe(1);
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(address).toHaveValue('10.0.0.77');
+    await page.unroute('**/admin/printers/*/edit');
+
+    // Nor is somebody else who saved the same record.
+    await page.reload();
+    await expect(card.getByText('4711')).toBeVisible();
+    await address.fill('10.0.0.78');
+    await text.fill('Another half');
+    const other = await context.newPage();
+    await other.goto(page.url());
+    await other.getByLabel('Address').fill('10.0.0.5');
+    await other.getByLabel('Your password').fill(PASSWORD);
+    await other.getByRole('button', { name: 'Update' }).click();
+    await expect(other.getByText('Printer updated.')).toBeVisible();
+    await other.close();
+    // The password was typed again meanwhile, so the server shows the PIN again: the page asks for no more than its card.
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        const said = (await answer.text()).replaceAll('4711', 'gone').replace(/"typed":\d+,?/, '');
+        await route.fulfill({ response: answer, body: said });
+    });
+    await page.clock.fastForward('15:01');
+    await expect(card.getByText('gone')).toBeVisible();
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(address).toHaveValue('10.0.0.78');
+    await expect(text).toHaveValue('Another half');
+});
+
+test('words typed into a card on a page of its own stay, too, in a browser without channels', async ({ page }) => {
+    await page.addInitScript(() => {
+        window.BroadcastChannel = class {
+            constructor() {
+                throw new DOMException('Not here.', 'SecurityError');
+            }
+        } as never;
+    });
+    const sent = await opened(page);
+    // The example's card has a field on its form alone.
+    const field = { part: 'field', value: '', field: { key: 'note', label: 'Note', type: 'text', required: false, disabled: false, help: null, options: [] } };
+    await page.route('**/admin/print-jobs/*/card', async (route) => {
+        const answer = await route.fetch();
+        if (route.request().isNavigationRequest()) {
+            return route.fulfill({ response: answer, body: (await answer.text()).replace('"parts":[', `"parts":[${JSON.stringify(field)},`) });
+        }
+        const said = await answer.json();
+        said.props.options.sections[0].card.parts = [field, { part: 'text', text: 'No more than this' }];
+        delete said.props.typed;
+        await route.fulfill({ response: answer, json: said });
+    });
+    await page.reload();
+    await expect(sent).toBeVisible();
+    await page.getByRole('textbox', { name: 'Note' }).fill('Half a note');
+    await page.clock.fastForward('15:01');
+    await expect(page.getByText('No more than this')).toBeVisible();
+    await expect(sent).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'Note' })).toHaveValue('Half a note');
+});
+
+test('what a card shows more after a press ends in time, too', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Attic'));
+    // The page is there from before the password was typed: it has no PIN, and heard of no time.
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('4711', '****').replace(/"typed":\d+,?/, '') });
+    });
+    await page.reload();
+    const card = page.getByRole('region', { name: 'Printer' });
+    await expect(card.getByText('****')).toBeVisible();
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByText('4711')).toBeVisible();
+    const count = await silent(page, '**/admin/printers/*/edit');
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('Enter held too long, or pressed twice, deletes nothing', async ({ page }) => {
+    await signIn(page);
+    await addWithPin(page, named('Cellar'));
+    let deletions = 0;
+    page.on('request', (request) => void (request.url().endsWith('/bulk') && deletions++));
+    const asked = page.getByRole('dialog', { name: 'Delete' });
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Delete' }).focus();
+    await page.keyboard.down('Enter');
+    for (let more = 0; more < 5; more++) await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    // Held on, it asks again and answers No again. It never says OK.
+    if (await asked.isVisible()) await page.keyboard.press('Escape');
+    await expect(asked).toHaveCount(0);
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Enter');
+    await expect(asked).toHaveCount(0);
+    expect(deletions).toBe(0);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await asked.getByRole('button', { name: 'OK' }).click();
+    await expect(page).toHaveURL(/\/admin\/printers$/);
+    expect(deletions).toBe(1);
+});
+
+test('a sign-out is heard without storage and by a page on its way, and one that failed costs no words', async ({ page, context }) => {
+    await context.addInitScript(() => {
+        const { setItem } = Storage.prototype;
+        Storage.prototype.setItem = function (key: string, value: string) {
+            if (key.startsWith('admin-')) throw new DOMException('There is no room.', 'QuotaExceededError');
+            setItem.call(this, key, value);
+        };
+    });
+    await signIn(page);
+    await addWithPin(page, named('Yard'));
+    const address = page.getByLabel('Address');
+    const card = page.getByRole('region', { name: 'Printer' });
+    await address.fill('10.0.0.77');
+    const other = await context.newPage();
+    await other.goto('/admin');
+    const leave = async () => {
+        await other.getByRole('button', { name: /Howdy/ }).click();
+        await other.getByRole('button', { name: 'Log Out' }).click();
+    };
+
+    await other.route('**/admin/logout', (route) => route.abort());
+    const asked = page.waitForRequest(/\/edit$/);
+    await leave();
+    await asked;
+    await expect(card.getByText('4711')).toBeVisible();
+    await expect(address).toHaveValue('10.0.0.77');
+    await other.unroute('**/admin/logout');
+
+    // This one is asked for before the sign-out and answered after it.
+    await page.goto('/admin/printers');
+    let arrives: () => void = () => {};
+    const out = new Promise<void>((resolve) => (arrives = resolve));
+    let asks = 0;
+    await page.route('**/edit', async (route) => {
+        const answer = await route.fetch();
+        if (++asks === 1) await out;
+        await route.fulfill({ response: answer });
+    });
+    await page.goto('/admin/printers?paged=99', { waitUntil: 'load' });
+    await page.getByRole('link', { name: /^Edit Yard/ }).last().click({ noWaitAfter: true });
+    await expect.poll(() => asks).toBe(1);
+    await other.goto('/admin');
+    await leave();
+    await expect(other).toHaveURL('/admin/login');
+    arrives();
+    await expect(page).toHaveURL('/admin/login');
+    await expect(page.getByText('4711')).toHaveCount(0);
 });
 
 test('a letter drawn as a page has the numbers, the cells and the links of its HTML', async ({ page }) => {
@@ -579,6 +735,30 @@ test('a letter drawn as a page has the numbers, the cells and the links of its H
     await expect(frame.getByText('(a link without words)')).toHaveCount(1);
     await expect(frame.getByText('(a link without words)')).toHaveAttribute('title', 'https://a.example/x');
     await expect(frame.getByText('A door')).toHaveAttribute('title', 'https://evil.example/b');
+});
+
+test('a drawn link says the host it leads to, whatever stands in front of it', async ({ page }) => {
+    await signIn(page);
+    const long = 'a'.repeat(2_100);
+    const letter =
+        `<base href=x><p><a href='https://bank.example${' '.repeat(2_100)}@evil.example/'>One</a> <a href=https://bank.example@evil.example/in>Two</a> ` +
+        `<a href=https://${long}:b@evil.example/>Three</a> <a href=https://${long}.example/>Four</a> <a href='${' '.repeat(2_100)}https://evil.example/'>Five</a> ` +
+        `<a href='${' '.repeat(2_100)}/moc.knab\u202e'>Six</a></p><map name=m><area href=https://evil.example/map alt=Seven></map><form action=https://evil.example/form>Eight</form>`;
+    // Longer than what can be typed on the card it is printed from.
+    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
+    });
+    const frame = await print(page, 'LETTER');
+    const leads = (words: string) => expect(frame.getByText(words, { exact: true }));
+    await leads('One').toHaveAttribute('title', 'https://evil.example/');
+    await leads('Two').toHaveAttribute('title', 'https://evil.example/in');
+    await leads('Three').toHaveAttribute('title', 'https://evil.example/');
+    await leads('Four').toHaveAttribute('title', /^\(nowhere/);
+    await leads('Five').toHaveAttribute('title', 'https://evil.example/');
+    await leads('Six').toHaveAttribute('title', '/moc.knab');
+    await leads('Seven').toHaveAttribute('title', 'https://evil.example/map');
+    await leads('Eight').toHaveAttribute('title', 'https://evil.example/form');
 });
 
 test('a text of one long word is drawn in seconds, and an ordinary one as it is', async ({ page }) => {
@@ -617,6 +797,9 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
         // Spaces that end no line, and signs of Chinese and Japanese that no line begins with.
         'a\ufe0f\ufeff'.repeat(25_000),
         '々\ufe0f'.repeat(30_000),
+        // A base that each link is read with.
+        `<base href=https://${'b'.repeat(60_000)}.example/>${'<a href=/a>a</a> '.repeat(7_000)}`,
+        `<base href=https://b.example/${'b'.repeat(60_000)}/>${'<a href=a>a</a> '.repeat(7_000)}`,
     ].entries()) {
         const begun = await again(one);
         await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
@@ -635,5 +818,17 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
     for (let code = 0x4e00; code < 0x4e00 + 7_000; code++) different += String.fromCharCode(code);
     await again(different);
     await expect(page.getByText("This can't be shown as a page")).toBeVisible();
+    await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
+
+    // All that a card says is counted together: a sender's name is on it before anybody presses anything.
+    const half = different.slice(0, 3_500);
+    await page.unroute(/\/admin\/print-jobs\/\d+\/card$/);
+    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
+        const answer = await route.fetch();
+        const body = (await answer.text()).replace(/Odd \d+/g, half).replaceAll('LETTER', different.slice(3_500));
+        await route.fulfill({ response: answer, body });
+    });
+    await page.reload();
+    await expect(page.getByText(half.slice(0, 50)).first()).toBeVisible();
     await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
 });
