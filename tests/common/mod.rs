@@ -366,6 +366,13 @@ pub fn create() -> Application {
     bare().create()
 }
 
+/// Lets `time` go by for all that waits for the clock, and for nobody who looks at one on the wall.
+pub async fn goes_by(time: std::time::Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
 struct HostInertia;
 
 impl inertia::Middleware for HostInertia {

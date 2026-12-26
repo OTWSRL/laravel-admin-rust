@@ -7,10 +7,12 @@ mod fussy_store;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use common::*;
-use fussy_store::store_that_refuses;
+use fussy_store::{store_that_is_silent, store_that_refuses};
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::middleware::Timeout;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -68,6 +70,12 @@ struct State {
     /// By letter and person: mark, words, when.
     autosaves: BTreeMap<(String, String), (String, Values, i64)>,
     does: Does,
+    /// The same of what it does when a form that was kept has been saved.
+    forgets: Does,
+    /// How many seconds go by when it is asked for the fields, before anything is changed.
+    slow: u64,
+    /// How many go by while it makes a change.
+    busy: u64,
     texts: Vec<&'static str>,
     keeps: bool,
     editable: bool,
@@ -80,6 +88,8 @@ struct State {
     disabled: Vec<&'static str>,
     /// Everything this was asked, in order.
     asked: Vec<String>,
+    /// How many seconds the last change was given.
+    left: Option<u16>,
 }
 
 const MINE: [(&str, &str); 4] = [
@@ -118,6 +128,9 @@ impl Default for State {
             ],
             autosaves: BTreeMap::new(),
             does: Does::Answers,
+            forgets: Does::Answers,
+            slow: 0,
+            busy: 0,
             texts: vec!["title", "text", "note"],
             keeps: true,
             editable: true,
@@ -127,6 +140,7 @@ impl Default for State {
             without: Vec::new(),
             disabled: Vec::new(),
             asked: Vec::new(),
+            left: None,
         }
     }
 }
@@ -149,6 +163,25 @@ impl Letters {
         state.asked.push(what.into());
 
         state.does
+    }
+
+    /// Makes a change in as many of eight seconds as `request` has left, and notes how many that are.
+    async fn changes(&self, request: &Request) -> laravel::Result<()> {
+        let left = Access::of(request).expect("an admin route").seconds_left(8)?;
+        let busy = {
+            let mut state = self.state();
+            state.left = Some(left);
+            state.busy
+        };
+        if busy > 0 {
+            // The framework looks at the clock once a request waits for something.
+            let moment = Duration::from_millis(20);
+            tokio::time::sleep(moment).await;
+            goes_by(Duration::from_secs(busy)).await;
+            tokio::time::sleep(moment).await;
+        }
+
+        Ok(())
     }
 }
 
@@ -217,6 +250,10 @@ impl Resource for Letters {
     }
 
     async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let slow = self.state().slow;
+        if slow > 0 {
+            goes_by(Duration::from_secs(slow)).await;
+        }
         let state = self.state();
 
         Ok([
@@ -264,6 +301,7 @@ impl Resource for Letters {
     ) -> laravel::Result<Option<Result<(), Invalid>>> {
         let does = self.note(format!("update {id} {} {}", line(values), seen(request).is_some()));
         does.run().await?;
+        self.changes(request).await?;
         if let Some(refusal) = does.refusal() {
             return Ok(Some(Err(refusal)));
         }
@@ -387,6 +425,7 @@ impl History for Letters {
     ) -> laravel::Result<Option<Result<Autosaved, Invalid>>> {
         let does = self.note(format!("autosave {id:?} {}", line(values)));
         does.run().await?;
+        self.changes(request).await?;
         if let Some(refusal) = does.refusal() {
             return Ok(Some(Err(refusal)));
         }
@@ -409,7 +448,10 @@ impl History for Letters {
     }
 
     async fn forget_autosave(&self, _: &Request, id: &str, mark: &str) -> laravel::Result<()> {
-        self.note(format!("forget {id} {mark}")).run().await
+        self.note(format!("forget {id} {mark}"));
+        let forgets = self.state().forgets;
+
+        forgets.run().await
     }
 }
 
@@ -1166,6 +1208,119 @@ async fn a_save_lets_go_of_what_it_was_told_was_kept() -> laravel::Result<()> {
     .await
 }
 
+/// The doors that make a change, each with what a page of this session sends there.
+async fn doors(app: &Application, session: &TestResponse) -> Vec<(&'static str, Value)> {
+    let page = inertia(app, session, COMPARE).await;
+    let mark = words(app, session, "12").await.json()["mark"].clone();
+    let typed = json!({ "title": "Dear", "text": "", "note": "" });
+
+    vec![
+        (EDIT, json!({ "values": values(&MINE) })),
+        (
+            "/admin/letters/7/revisions/12/restore",
+            json!({ "seen": page["props"]["options"]["seen"], "mark": mark }),
+        ),
+        ("/admin/letters/7/autosave", json!({ "values": typed })),
+        ("/admin/letters/autosave", json!({ "form": NAME, "values": typed })),
+    ]
+}
+
+async fn sent(app: &Application, session: &TestResponse, path: &str, body: Value) -> u16 {
+    if path == EDIT {
+        return status(&app.put(path).json(body).with_cookies_from(session).await);
+    }
+
+    status(&post(app, session, path, body).await)
+}
+
+/// A request is answered for good at its limit. A change that a letter's form asks for has what is left until then, by
+/// whichever door it comes, and none is begun that could be made after its answer.
+#[laravel::test]
+async fn every_door_says_how_long_a_change_may_take() -> laravel::Result<()> {
+    let letters = letters(|_| {});
+    let app = with(&letters).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        for (path, body) in doors(&app, &session).await {
+            for (slow, left) in [(0, 8..9), (24, 3..5), (28, 0..0)] {
+                {
+                    let mut state = letters.state();
+                    (state.slow, state.left) = (slow, None);
+                }
+                let answer = sent(&app, &session, path, body.clone()).await;
+                let has = letters.state().left;
+                if left.is_empty() {
+                    assert_eq!((answer, has), (504, None), "{path}");
+                } else {
+                    assert!([200, 302, 303].contains(&answer), "{path}: {answer}");
+                    assert!(left.contains(&has.expect(path)), "{path}: {has:?} after {slow} s");
+                }
+                letters.state().slow = 0;
+                letters.state().letters.insert("7".to_owned(), values(&MINE));
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The limit is the admin's own there, whatever the application gives its pages: a change that knows of thirty seconds
+/// is no better for an answer after fifty.
+#[laravel::test]
+async fn every_door_that_makes_a_change_has_the_admins_own_limit() -> laravel::Result<()> {
+    let letters = letters(|_| {});
+    let app = with(&letters)
+        .with_middleware(|middleware, _| {
+            // In front of every route: the admin's are outside the `web` group.
+            middleware.append(Timeout::none());
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        for (path, body) in doors(&app, &session).await {
+            letters.state().busy = 31;
+            let answer = sent(&app, &session, path, body).await;
+            letters.state().busy = 0;
+            assert_eq!(answer, 503, "{path}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A record that is saved is told as saved, also where nothing comes of letting go of what was kept until then.
+#[laravel::test]
+async fn a_save_is_answered_whatever_becomes_of_what_was_kept() -> laravel::Result<()> {
+    let _alone = LOG.lock().await;
+    keep_the_log();
+    let letters = letters(|_| {});
+    let app = with(&letters).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        for forgets in [Does::Fails, Does::Panics, Does::Hangs] {
+            letters.state().forgets = forgets;
+            warned("");
+            let began = Instant::now();
+            let body = json!({ "values": values(&MINE), "autosave": "m1" });
+            let saved = app.put(EDIT).json(body).with_cookies_from(&session).await;
+            assert!(notice(&saved).contains("Letter updated."), "{}", notice(&saved));
+            assert!(began.elapsed() < Duration::from_secs(9), "{:?}", began.elapsed());
+            assert_eq!(
+                warned("the autosave that was kept until then couldn't be let go of").len(),
+                1
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// A resource that says it keeps forms and forgot the two calls that do.
 struct Careless(Letters);
 
@@ -1301,21 +1456,30 @@ async fn a_draft_that_cannot_be_noted_is_a_draft_all_the_same() -> laravel::Resu
     keep_the_log();
     let letters = letters(|_| {});
     let notes = |what: &str, key: &str| what == "put" && key.contains("admin-autosave:");
-    let app = store_that_refuses(with(&letters), notes).create();
-    app.scope(async || {
-        account("Ada", true).await?;
-        let session = enter(&app, "Ada").await;
-        let typed = json!({ "form": NAME, "values": { "title": "Dear", "text": "", "note": "" } });
-        warned("");
-        let made = post(&app, &session, "/admin/letters/autosave", typed).await;
-        made.assert_ok();
-        let id = made.json()["id"].as_str().expect("the page goes on with it").to_owned();
-        assert_eq!(letters.state().letters[&id]["title"], "Dear");
-        assert_eq!(warned("the draft a form became couldn't be noted").len(), 1);
+    for app in [
+        store_that_refuses(with(&letters), notes),
+        store_that_is_silent(with(&letters), notes),
+    ] {
+        let app = app.create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let session = enter(&app, "Ada").await;
+            let typed = json!({ "form": NAME, "values": { "title": "Dear", "text": "", "note": "" } });
+            warned("");
+            let began = Instant::now();
+            let made = post(&app, &session, "/admin/letters/autosave", typed).await;
+            made.assert_ok();
+            assert!(began.elapsed() < Duration::from_secs(9), "{:?}", began.elapsed());
+            let id = made.json()["id"].as_str().expect("the page goes on with it").to_owned();
+            assert_eq!(letters.state().letters[&id]["title"], "Dear");
+            assert_eq!(warned("the draft a form became couldn't be noted").len(), 1);
 
-        Ok(())
-    })
-    .await
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
 }
 
 /// Where no form adds a letter, or none is kept, none becomes one.

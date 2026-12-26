@@ -1011,7 +1011,8 @@ They are about the application's default connection. What a change does on anoth
 it, and not undone. None of the last three is made inside another change or another transaction: it is refused with an error
 that says so. Make it before that one or after it.
 
-How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
+How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left. A
+resource's `autosave` asks it too, and so does the `update` that a restored version goes through.
 A change that isn't through in its time is a `504` that says that nothing was changed. The error `NotKnown`, a `504` too, says
 that nobody knows whether a change is kept: don't make it again by yourself.
 
@@ -3047,7 +3048,10 @@ What the admin sees to, for every resource:
 - **What goes wrong.** `kept` has five seconds; where it fails or takes longer, the form stands without it and says so.
   When an autosave can't be made, a line beside the button says why (signed out, not allowed any more, gone, refused, or
   no answer), what was typed stays in the form, and it is tried again a minute later. A resource that says it keeps
-  forms and has no `autosave` of its own answers with an error, which the page says too.
+  forms and has no `autosave` of its own answers with an error, which the page says too. Restoring a version and keeping a
+  form have the admin's own thirty seconds, whatever the application gives its pages. Once a save or a draft is made,
+  what follows it (`forget_autosave`, and the note of which draft a form became) has three seconds at most: where nothing
+  comes of it the person is told that it is made, and the log says what wasn't done.
 
 The words of the versions are in no page. The compare screen asks for them as they are looked at, as text, and draws
 them as text: HTML in them is shown and never run. The comparing is done by the browser, in `revisions.js` (11 kB; 5 kB

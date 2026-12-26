@@ -1476,7 +1476,7 @@ pub async fn update<U: AdminUser>(
         Put::Refused(invalid) => return Ok(refuse(form, &invalid)),
     }
     // What was kept of this form until now is the record's.
-    history::ended(&*resource, &request, &id, autosaved.as_deref()).await;
+    history::ended(&*resource, &access, &request, (&id, autosaved.as_deref())).await;
     let updated = format!("{noun} updated.");
     request.session()?.flash(NOTICE, done(&*resource, &id, updated));
 
