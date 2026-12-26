@@ -64,6 +64,8 @@ struct State {
     of: Of,
     behind: bool,
     asked: Vec<String>,
+    /// The note the last preview was drawn with.
+    drawn: Values,
     /// What the page said of caches to what it is drawn behind.
     told: Option<HeaderValue>,
 }
@@ -94,6 +96,7 @@ impl Default for State {
             of: Of::Whoever,
             behind: false,
             asked: Vec::new(),
+            drawn: Values::new(),
             told: None,
         }
     }
@@ -385,6 +388,7 @@ impl OnSite for Wall {
         let how = {
             let mut state = self.state();
             state.asked.push(format!("preview {id}"));
+            state.drawn = note.clone();
             state.page
         };
         match how {
@@ -456,6 +460,17 @@ async fn a_record_is_linked_to_where_a_visitor_finds_it() -> laravel::Result<()>
             "no address leads there"
         );
         assert_eq!(form("new").await, json!({ "previews": true }));
+        // One that is offered as a preview, and that this person may not open.
+        wall.state()
+            .notes
+            .get_mut("locked")
+            .unwrap()
+            .insert("slug".to_owned(), String::new());
+        let list = inertia(&app, &session, "/admin/wall").await;
+        assert_eq!(
+            list["props"]["rows"][4],
+            json!({ "id": "locked", "cells": { "title": "Theirs" }, "locked": true })
+        );
 
         // What is said after a save names the record, and the page that says it has its address.
         let typed = [("values[title]", "Fair"), ("values[text]", "")];
@@ -784,6 +799,7 @@ async fn a_preview_has_ones_own_unsaved_words_and_nobody_elses() -> laravel::Res
         wall.typed("1", &ada, "m3", "Mine", true);
         let text = get(&app, &adas, &format!("{PREVIEW}/m3")).await.text();
         assert_eq!(text, "<h1>Mine</h1><p>Mine, typed.</p>");
+        assert_eq!(wall.state().drawn["slug"], "open-day");
 
         // A resource that keeps no form shows the record.
         wall.state().keeps = false;
