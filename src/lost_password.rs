@@ -68,7 +68,7 @@ const SENDS: usize = 16;
 const SEND_TAKES: i64 = 60;
 
 /// A flood of another page's mails holds up neither the links nor the word that one was used.
-const LINE: Line = Line::of("admin.new-password");
+pub(crate) const LINE: &str = "admin.new-password";
 
 const SENT: &str = "If an account with that address can sign in here, an email with a link to set a new password is on its \
                     way. Give it a few minutes, and look in your spam folder too. If you asked before, use the link you \
@@ -485,7 +485,7 @@ fn letter(to: &str, link: &str, from: &Asker) -> Message {
             data! { about => About { site, email: to.to_owned() }, asked, url, hours => HOURS },
         ))
         .with(Private)
-        .with(LINE)
+        .with(Line::of(LINE))
 }
 
 /// The mail that says it was done.
@@ -506,7 +506,7 @@ fn notice(to: &str) -> Message {
             "admin::mail.password-changed",
             data! { about => About { site, email: to.to_owned() }, lost },
         ))
-        .with(LINE)
+        .with(Line::of(LINE))
 }
 
 /// Says to a manager that no link can be sent, where the site's mail reaches nobody.

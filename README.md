@@ -2889,7 +2889,8 @@ Whatever keeps mails asks `Private::marks(&email)`, and then keeps neither the c
 nothing about how the mail is sent. The `log` mailer writes what such a mail says into the application's log only on a
 site that has nothing else to send mail with, for whoever develops it. Where the log stands behind another mailer in a
 `failover`, or is what is left when that one was taken away, a line says who the mail was for and no more: nobody finds the
-link to somebody's new password there. The mark is the transport option `mail.private`, so a package that doesn't use the
+link to somebody's new password there. The mail fails then, so the next mailer has its turn, and the queue tries again.
+The mark is the transport option `mail.private`, so a package that doesn't use the
 admin gives the same mark with a type of its own of that name.
 
 **Which mail can't wait?** A mail server takes a few mails at a time. `mail::Awaited` marks a mail that somebody waits for
@@ -2899,10 +2900,20 @@ stranger can have sent: a page that sends a link to whoever types an address cou
 It is the transport option `mail.awaited`.
 
 `mail::Line::of("shop.orders")` names the line a mail stands in. A mailer that has more mails than its server takes lets the
-lines take turns, so a page that somebody floods holds up its own mails and nobody else's. Give one to each page that sends
-mail for whoever asks, and to each mail that mustn't wait behind those. A page that anybody may ask as often as they like
-still holds up its own: limit how often one visitor may, as the framework's `throttle` does. It is the transport option
-`mail.line`, and its value is the name. The links to a new password stand in a line of their own.
+lines take turns, so a page that somebody floods holds up its own mails and nobody else's. Say the name when the application
+starts, in a provider's `register` or in `with_services`, and put it on the mail:
+
+```rust
+app.admin().mail_line("shop.orders");
+
+mail::to(customer).queue(Message::new().subject("Your order").text(text).with(mail::Line::of("shop.orders"))).await?;
+```
+
+Give one to each page that sends mail for whoever asks, and to each mail that mustn't wait behind those. **All mails without
+one stand in one line, and so do those with a name that wasn't said at the start** (the log warns of the first): a flood of
+any of them leaves nothing for the others. A page that anybody may ask as often as they like still holds up its own: limit
+how often one visitor may, as the framework's `throttle` does. It is the transport option `mail.line`, and its value is the
+name; a mailer asks `Line::known_of(&email)`. The links to a new password stand in a line of their own.
 
 **Who has to hear of it?** Whoever changes something about the whole site is the last to tell the others, when it is
 somebody with one manager's session. `mail::managers::<User>()` gives everybody who manages users, for a mail to each of

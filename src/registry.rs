@@ -111,6 +111,8 @@ pub struct Admin {
     sections: Added<dyn AnySection>,
     screens: Added<dyn AnyScreen>,
     mail_checks: MailChecks,
+    /// The names of the lines that mails stand in.
+    mail_lines: BTreeSet<&'static str>,
     /// The admin's own `log` driver, as long as it is the one that is used.
     log: Weak<()>,
 }
@@ -796,6 +798,23 @@ impl Admin {
         let driver = driver.into().to_lowercase();
         self.mail_checks.0.entry(driver).or_default().push(Arc::new(check));
         self
+    }
+
+    /// Names a line that mails stand in where a mailer has more of them than its server takes at once: see
+    /// [`mail::Line`](crate::mail::Line). Name each one that your package or application gives its mails. A mail in a
+    /// line that wasn't named here counts as one without a line, whoever wrote the name on it.
+    ///
+    /// ```ignore
+    /// app.admin().mail_line("shop.orders");
+    /// ```
+    pub fn mail_line(&mut self, name: &'static str) -> &mut Self {
+        self.mail_lines.insert(name);
+        self
+    }
+
+    /// The `name` of a line as the program has it, if it was named.
+    pub(crate) fn line_called(&self, name: &str) -> Option<&'static str> {
+        self.mail_lines.get(name).copied()
     }
 
     /// What was registered for the mail driver `driver`.

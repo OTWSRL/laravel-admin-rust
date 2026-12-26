@@ -61,7 +61,7 @@ pub struct Letter {
     pub html: String,
     pub private: bool,
     /// The line it stands in where a mailer has too many.
-    pub line: Option<String>,
+    pub line: Option<&'static str>,
 }
 
 impl Letter {
@@ -133,7 +133,7 @@ impl Transport for Post {
             text: email.text().unwrap_or_default().to_owned(),
             html: email.html().unwrap_or_default().to_owned(),
             private: Private::marks(email),
-            line: Line::named_by(email),
+            line: Line::known_of(email).await,
         };
         match mood {
             Mood::Well | Mood::TakesAndFails => {}

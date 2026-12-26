@@ -150,6 +150,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
 
         mail::write_the_log(app);
         let admin = app.admin();
+        admin.mail_line(lost_password::LINE);
         admin.capability(capability::ACCESS_ADMIN, "Enter the admin").roles([
             capability::EDITOR,
             capability::AUTHOR,

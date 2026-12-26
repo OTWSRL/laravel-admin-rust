@@ -31,7 +31,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use laravel::config::mail::MailerConfig;
 use laravel::container::Registrar;
@@ -175,9 +175,13 @@ impl Awaited {
 /// A page that sends mail for whoever asks, such as one with a form to write to the shop, or one that sends a link to
 /// the address somebody types, can be asked a thousand times a minute. A mailer that knows this mark lets the lines
 /// take turns, so a page that is flooded holds up its own mails and nobody else's. Give each such page a line of its
-/// own, and one to each mail that mustn't wait behind them:
+/// own, and one to each mail that mustn't wait behind them. All mails without a line stand in one, so a flood of any
+/// of these leaves nothing for the others.
 ///
 /// ```ignore
+/// // In a provider's `register`, or in the application's `with_services`: a name that wasn't said there doesn't count.
+/// app.admin().mail_line("shop.orders");
+///
 /// let mail = Message::new().subject("Your order").text(text).with(Line::of("shop.orders"));
 /// ```
 ///
@@ -200,12 +204,28 @@ impl Line {
         Self(Cow::Borrowed(name))
     }
 
-    /// The name of the line `email` stands in, if it says one that can be read.
-    #[must_use]
-    pub fn named_by(email: &laravel::mail::Email) -> Option<String> {
-        let line = email.option::<Self>().ok()??;
+    /// The name of the line `email` stands in, as the program has it: one of those that were said with
+    /// [`Admin::mail_line`]. `None` when the mail says none or another. Its text came with the mail, and a visitor may
+    /// have written it.
+    pub async fn known_of(email: &Email) -> Option<&'static str> {
+        static SAID: Once = Once::new();
 
-        Some(line.0.into_owned())
+        let line = email.option::<Self>().ok()??;
+        let known = match laravel::resolve::<Admin>().await {
+            Ok(admin) => admin.line_called(&line.0),
+            Err(_) => None,
+        };
+        if known.is_none() {
+            SAID.call_once(|| {
+                tracing::warn!(
+                    mail = email.id(),
+                    "Admin: a mail stands in a line that nobody named when the application started, so it counts as one \
+                     without a line. Name each of them with `app.admin().mail_line(..)`"
+                );
+            });
+        }
+
+        known
     }
 }
 
@@ -219,7 +239,8 @@ impl Line {
 /// One thing it does otherwise. What a [private](Private) mail says is written only on a site that has the log for its
 /// mail and nothing else, as a new one does: its developer reads the codes and links there. Where a mailer was set up,
 /// the log stands behind it in a failover, or is what is left when it was taken away. A link to a new password would
-/// lie there for whoever reads the log.
+/// lie there for whoever reads the log. So such a mail fails there: nobody has it, and whoever comes after the log in a
+/// failover, or the queue, tries again.
 struct IntoTheLog;
 
 impl Transport for IntoTheLog {
@@ -235,7 +256,9 @@ impl Transport for IntoTheLog {
                  site was set up to send mail",
             );
 
-            return Ok(SentMessage::default());
+            return Err(laravel::Error::msg(
+                "a private mail came to the log mailer, which brings it to nobody",
+            ));
         }
         tracing::info!(
             target: "laravel::mail",

@@ -541,7 +541,8 @@ async fn a_mail_for_the_log_is_logged_as_the_framework_does() -> laravel::Result
 }
 
 /// A link to a new password is for one person. On a new site its developer reads it in the log, and where something else
-/// was to send it nobody does.
+/// was to send it nobody does. There the log hasn't brought it to anybody, and says so: another mailer has its turn, or
+/// the queue tries again.
 #[laravel::test]
 async fn what_a_private_mail_says_is_in_the_log_of_a_site_that_has_nothing_else_alone() -> laravel::Result<()> {
     struct Shut;
@@ -552,12 +553,15 @@ async fn what_a_private_mail_says_is_in_the_log_of_a_site_that_has_nothing_else_
         }
     }
 
-    for (default, is_written) in [
-        ("log", true),
-        ("notes", true),
-        ("shut-and-the-log", false),
-        ("shut", false),
+    for (default, is_written, is_sent) in [
+        ("log", true, true),
+        ("notes", true, true),
+        ("shut-and-the-log", false, false),
+        ("shut", false, false),
+        ("the-log-and-pigeon", false, true),
     ] {
+        let pigeon = Pigeon::default();
+        let theirs = pigeon.clone();
         let app = bare()
             .with_config(move |config, _| {
                 use laravel::config::mail::MailerConfig;
@@ -566,10 +570,16 @@ async fn what_a_private_mail_says_is_in_the_log_of_a_site_that_has_nothing_else_
                 mail.add_mailer("notes", MailerConfig::custom("log"));
                 mail.add_mailer("shut", MailerConfig::custom("shut"));
                 mail.add_mailer("shut-and-the-log", MailerConfig::failover(["shut", "log"]));
+                mail.add_mailer("pigeon", MailerConfig::custom("pigeon"));
+                mail.add_mailer("the-log-and-pigeon", MailerConfig::failover(["log", "pigeon"]));
                 mail.default = default.into();
             })
-            .with_services(|app| {
+            .with_services(move |app| {
                 app.mail().extend("shut", async |_, _| Ok(Shut));
+                app.mail().extend("pigeon", move |_, _| {
+                    let pigeon = theirs.clone();
+                    async { Ok(pigeon) }
+                });
             })
             .create();
         let lines = MailLines::default();
@@ -586,8 +596,13 @@ async fn what_a_private_mail_says_is_in_the_log_of_a_site_that_has_nothing_else_
                     .text("Open k3j9")
                     .html("<a href=\"k3j9\">Open</a>")
             };
-            through(link().with(Private)).await?;
-            through(link().with(Awaited)).await?;
+            for mark in [link().with(Private), link().with(Awaited)] {
+                assert_eq!(through(mark).await.is_ok(), is_sent, "{default}");
+            }
+            assert_eq!(
+                pigeon.given().len(),
+                if default == "the-log-and-pigeon" { 2 } else { 0 }
+            );
             let said = std::mem::take(&mut *lines.0.lock().unwrap_or_else(PoisonError::into_inner));
             assert_eq!(said.join(" ").contains("k3j9"), is_written, "{default}: {said:?}");
             assert_eq!(
@@ -815,11 +830,17 @@ async fn a_mail_that_somebody_waits_for_is_known_by_its_own_mark() -> laravel::R
     .await
 }
 
+/// A name counts when it stands in the program. Whatever else a mail has there, a visitor may have written.
 #[laravel::test]
-async fn a_mail_says_which_line_it_stands_in() -> laravel::Result<()> {
+async fn a_mail_stands_in_a_line_that_was_named_at_the_start() -> laravel::Result<()> {
     let (app, pigeon) = host("pigeon", &[("pigeon", None)]);
     let app = app
         .with_config(|config, _| config.mail.queue_connection = Some("sync".into()))
+        .with_services(|app| {
+            // Two packages may name the same.
+            app.admin().mail_line("shop.orders").mail_line("shop.links");
+            app.admin().mail_line("shop.orders").mail_line("shop.news");
+        })
         .create();
     app.scope(async || {
         let message = || Message::new().subject("Your order").text("Three pigeons");
@@ -831,16 +852,26 @@ async fn a_mail_says_which_line_it_stands_in() -> laravel::Result<()> {
         to().send(message().with(elsewhere::Row("shop.news".to_owned())))
             .await?;
         to().send(message().with(elsewhere::Row(5))).await?;
-        let lines: Vec<_> = pigeon.given().iter().map(Line::named_by).collect();
-        let named = |name: &str| Some(name.to_owned());
+        to().send(message().with(elsewhere::Row("shop.news.made-up".to_owned())))
+            .await?;
+        to().send(message().with(Line::of("shop.returns"))).await?;
+        // This package's own.
+        to().send(message().with(Line::of("admin.new-password"))).await?;
+        let mut lines = Vec::new();
+        for one in pigeon.given() {
+            lines.push(Line::known_of(&one).await);
+        }
         assert_eq!(
             lines,
             [
                 None,
-                named("shop.orders"),
-                named("shop.links"),
-                named("shop.news"),
-                None
+                Some("shop.orders"),
+                Some("shop.links"),
+                Some("shop.news"),
+                None,
+                None,
+                None,
+                Some("admin.new-password")
             ]
         );
 
