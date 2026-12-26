@@ -764,12 +764,16 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
         '\u05e9[a\u05e9(1] a '.repeat(4_900),
         '\u2067a( \u2069'.repeat(9_900),
         '\u05e9( a'.repeat(30_000),
+        '\u05e9 a'.repeat(60_000),
+        '\u05e9a'.repeat(90_000),
+        // Signs of Chinese beside each space.
+        '\u3002 \u3001 \u6f22 ('.repeat(30_000),
     ].entries()) {
         const begun = Date.now();
         await again(one);
         await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
         await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
-        expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(15_000);
+        expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(5_000);
     }
 
     // Among other letters a character of Chinese ends no word by itself.
