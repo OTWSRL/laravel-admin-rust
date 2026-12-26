@@ -31,6 +31,8 @@ const SWALLOWS: u8 = 2;
 const DARK: u8 = 3;
 /// It gets there, and what the server says on any connection is a little late.
 const LATE: u8 = 4;
+/// It gets there with a letter changed, which the server has no sense for.
+const SPOILS: u8 = 5;
 
 /// Stands in front of the database server.
 struct Line {
@@ -123,6 +125,11 @@ impl Line {
                 LOSES => drop(from.shutdown(Shutdown::Both)),
                 DARK => self.is_dark.store(true, Ordering::SeqCst),
                 LATE => self.is_late.store(true, Ordering::SeqCst),
+                SPOILS => {
+                    let words = self.at.lock().unwrap().as_bytes();
+                    let at = held[..read].windows(words.len()).position(|said| said == words);
+                    held[at.expect("it says them")] = b'X';
+                }
                 _ => {}
             }
             if !is_the_client && self.is_late.load(Ordering::SeqCst) {
@@ -416,6 +423,19 @@ async fn whoever_waits_for_the_lock_outlasts_whoever_has_it() -> laravel::Result
     .await
 }
 
+/// Ada gives Ben, an editor, another name on the Users screen.
+async fn is_renamed(app: &Application, session: &TestResponse, ben: &Account) -> TestResponse {
+    app.put(format!("/admin/users/{}/edit", ben.id))
+        .with_cookies_from(session)
+        .form([
+            ("values[name]", "Ben Two"),
+            ("values[email]", ben.email.as_str()),
+            ("values[password]", ""),
+            ("values[role]", "editor"),
+        ])
+        .await
+}
+
 /// Whoever has the lock tells the server so, and the five seconds that they have run from the lock and not from the
 /// server's answer to that.
 #[laravel::test]
@@ -434,22 +454,64 @@ async fn the_time_behind_the_lock_runs_while_the_server_is_told_of_it() -> larav
         };
         line.at(words, SWALLOWS);
         let begun = Instant::now();
-        let saved = app
-            .put(format!("/admin/users/{}/edit", ben.id))
-            .with_cookies_from(&session)
-            .form([
-                ("values[name]", "Ben Two"),
-                ("values[email]", ben.email.as_str()),
-                ("values[password]", ""),
-                ("values[role]", "editor"),
-            ])
-            .await;
+        let saved = is_renamed(app, &session, &ben).await;
         let told = begun.elapsed();
         assert_eq!(line.does.load(Ordering::SeqCst), PASSES, "the server was told of it");
         assert_eq!(saved.status().as_u16(), 504);
         assert!(told < Duration::from_secs(9), "{told:?}");
         line.at("nothing", PASSES);
         assert_eq!(named(ben.id).await?, "Ben");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server that refuses to be told how long the change behind the lock lasts holds nothing to it: the change is not
+/// made.
+#[laravel::test]
+async fn no_change_is_made_behind_the_lock_that_the_server_was_not_told_of() -> laravel::Result<()> {
+    on_a_line("admin_not_told_of_the_lock", 10, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        account("Ada", true).await?;
+        let ben = account_as("Ben", "editor").await?;
+        let session = enter(app, "Ada").await;
+        let is_postgres = database().0 == "postgres";
+        // The others begin the word for the change itself in the same way.
+        line.after.store((!is_postgres).into(), Ordering::SeqCst);
+        line.at(if is_postgres { "select case when" } else { "set session" }, SPOILS);
+        is_renamed(app, &session, &ben).await.assert_status(500);
+        assert_eq!(line.does.load(Ordering::SeqCst), PASSES, "the server was told of it");
+        assert_eq!(named(ben.id).await?, "Ben");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A session of MySQL's or MariaDB's is told what it had before, once a change is kept. When the network falls silent
+/// at that, whoever made the change is told that it is made, in the time that a change has.
+#[laravel::test]
+async fn whoever_made_a_change_does_not_wait_for_what_comes_after_it() -> laravel::Result<()> {
+    on_a_line("admin_silent_after_it", 10, async |line, app, _| {
+        if database().0 == "postgres" {
+            return Ok(());
+        }
+        app.command("migrate --force").await.assert_exit_code(0);
+        let id = account("Ada", true).await?.id;
+        logged_elsewhere();
+        line.after.store(1, Ordering::SeqCst);
+        line.at("set session", SWALLOWS);
+        let begun = Instant::now();
+        let change = change_within(1, async move { is_called(id, "Ada Two").await });
+        let answer = laravel::task::timeout(20.seconds(), change).await;
+        let waited = begun.elapsed();
+        assert_eq!(line.does.load(Ordering::SeqCst), PASSES, "it was told");
+        assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
+        assert!(waited < Duration::from_secs(4), "{waited:?}");
+        assert_eq!(logged_elsewhere(), 1, "the log says that nothing was begun after it");
+        line.at("nothing", PASSES);
+        assert_eq!(named(id).await?, "Ada Two");
 
         Ok(())
     })
