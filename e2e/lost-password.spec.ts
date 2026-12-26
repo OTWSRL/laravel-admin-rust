@@ -118,6 +118,8 @@ test('a person who lost their password has a link mailed, sets a new one, and si
 
     // Back in the history stands no page with the link.
     await page.goBack();
+    // Firefox comes back here before the page is another one.
+    await expect(page).toHaveURL('/admin/login/lost-password');
     await expect(page.locator('body')).not.toContainText(secret);
     expect(await page.evaluate(() => location.href + JSON.stringify(history.state))).not.toContain(secret);
 
