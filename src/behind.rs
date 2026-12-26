@@ -16,6 +16,7 @@ use laravel::config::app::Environment;
 use laravel::config::database::{Endpoint, Host};
 use laravel::db::{self, AfterCommitError, AssertSqlSafe, Connection, Driver, Transaction, TransactionOutcome};
 use laravel::task::spawn;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::access::Allowed;
@@ -428,32 +429,50 @@ fn is_a_no(driver: Driver, error: &laravel::Error) -> bool {
     })
 }
 
-/// There while the database is asked to keep a change. Let go of before that is through, by an application whose time to
-/// stop is over, it leaves a line: nobody is there any more to write the change's own.
-struct Unheard<'allowed>(Option<&'allowed Allowed>);
+/// Until it is kept or undone a change has its transaction.
+const BEGUN: &str = "the change has its transaction";
 
-impl Unheard<'_> {
-    /// Nobody can say whether the change is kept, for all that was waited for.
-    fn is_not_said(&mut self, error: &laravel::Error) -> bool {
-        self.0 = None;
-        tracing::error!(
-            %error,
-            "Admin: the database did not say whether a change is kept. The change's own line says which one, with \
-             `kept`: look whether it was made"
-        );
+/// A change that is on its way. Whoever makes it may let go of it where it stands: a package's own limit does, a handler whose
+/// client leaves, an application whose time to stop is over. Then it is undone as every other is.
+struct UnderWay {
+    allowed: Allowed,
+    tx: Option<Transaction<'static>>,
+    server: Server,
+    database: Connection,
+    /// Set while the database is asked to keep it.
+    is_asked: bool,
+}
 
-        false
+impl UnderWay {
+    /// Undoes what isn't kept of it, in a task of its own, which goes to its end whoever waits and has the change's place
+    /// until then.
+    fn undone(&mut self) -> Option<JoinHandle<()>> {
+        let tx = self.tx.take()?;
+        // An application that is taken down has no tasks any more, and its connections go with it.
+        laravel::context::Context::current()?;
+        tokio::runtime::Handle::try_current().ok()?;
+        let (place, database) = (self.allowed.clone(), self.database.clone());
+        let server = std::mem::replace(&mut self.server, Server::None);
+
+        Some(spawn(async move {
+            let _place = place;
+            server.undoes(tx, &database).await;
+        }))
     }
 }
 
-impl Drop for Unheard<'_> {
+impl Drop for UnderWay {
     fn drop(&mut self) {
-        if let Some(allowed) = self.0 {
+        if self.is_asked {
+            // Nobody is there any more to write the change's own line.
             tracing::error!(
-                actor = allowed.whose(),
+                actor = self.allowed.whose(),
                 "Admin: a change was let go of while the database kept it, by an application that stops or a client \
                  that left, so its own line is missing: look whether it was made"
             );
+        }
+        if !matches!(self.server, Server::None) {
+            drop(self.undone());
         }
     }
 }
@@ -476,10 +495,15 @@ async fn one_change_in<T>(
     // The framework doesn't say that a test's transaction is around everything a test does, but for the environment it
     // runs those tests in.
     let is_whole = !database.in_transaction() && laravel::config().app.env != Environment::Testing;
-    let mut server = Server::None;
-    let told = &mut server;
-    let mut tx = until(end, seconds, database.begin()).await?;
-    let came_to = tx.scope(async |tx| {
+    let mut under_way = UnderWay {
+        allowed: allowed.clone(),
+        tx: Some(until(end, seconds, database.begin()).await?),
+        server: Server::None,
+        database: database.clone(),
+        is_asked: false,
+    };
+    let told = &mut under_way.server;
+    let came_to = under_way.tx.as_mut().expect(BEGUN).scope(async |tx| {
         let made = async {
             if is_whole {
                 told.told(&database, &Ends::of(seconds, held)).await?;
@@ -493,107 +517,106 @@ async fn one_change_in<T>(
         standing(|| Box::pin(until(end, seconds, made))).await
     });
 
-    match came_to.await {
-        Ok(value) => Ok(Made {
-            known: is_kept(allowed, tx, &server, &database).await?,
-            value,
-        }),
-        Err(error) => {
-            server.undoes(tx, &database).await;
-
-            Err(error)
-        }
+    let made = match came_to.await {
+        Ok(value) => is_kept(&mut under_way).await.map(|known| Made { value, known }),
+        Err(error) => Err(error),
+    };
+    if made.is_err()
+        && let Some(undone) = under_way.undone()
+    {
+        let _ = undone.await;
     }
+
+    made
 }
 
 /// Has the database keep a change, and says whether it told so. A change that it didn't keep is an error.
-async fn is_kept(
-    allowed: &Allowed,
-    mut tx: Transaction<'static>,
-    server: &Server,
-    database: &Connection,
-) -> laravel::Result<bool> {
-    let by = allowed.answer_by(whole(AFTERWARDS));
-    let mut unheard = Unheard(Some(allowed));
-    let asks_itself = !matches!(server, Server::None);
+async fn is_kept(under_way: &mut UnderWay) -> laravel::Result<bool> {
+    under_way.is_asked = true;
+    let known = asks_to_keep(under_way).await;
+    under_way.is_asked = false;
+    let Err(NotSaid(error)) = known? else {
+        return Ok(true);
+    };
+    tracing::error!(
+        %error,
+        "Admin: the database did not say whether a change is kept. The change's own line says which one, with `kept`: look \
+         whether it was made"
+    );
+
+    Ok(false)
+}
+
+/// Why nobody can say whether a change is kept.
+struct NotSaid(laravel::Error);
+
+async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), NotSaid>> {
+    let by = under_way.allowed.answer_by(whole(AFTERWARDS));
+    let asks_itself = !matches!(under_way.server, Server::None);
     if asks_itself {
+        let (tx, server, database) = (
+            under_way.tx.as_mut().expect(BEGUN),
+            &under_way.server,
+            &under_way.database,
+        );
         let asked = tx.scope(async |_| says(database, KEEPS.to_owned()).await);
-        let error = match timeout_at(by, asked).await {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) if is_a_no(database.driver(), &error) => {
-                unheard.0 = None;
-                server.undoes(tx, database).await;
-
-                return Err(error);
-            }
-            Ok(Err(error)) => Some(error),
-            Err(_) => Some(no_answer()),
-        };
-        if let Some(error) = error {
-            // The server may be at it still.
-            server.ends(database).await;
-
-            return Ok(unheard.is_not_said(&error));
+        // Where no answer comes the server may be at it still: whatever it is at is ended as the change is let go of.
+        match timeout_at(by, asked).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if is_a_no(database.driver(), &error) => return Err(error),
+            Ok(Err(error)) => return Ok(Err(NotSaid(error))),
+            Err(_) => return Ok(Err(no_answer())),
         }
         if let Err(error) = tx.scope(async |_| server.forgets(database).await).await {
-            unheard.0 = None;
-            server.ends(database).await;
             laravel::report(error.context(
                 "the connection broke just after a change was kept, so what the application does after it was not begun",
             ));
 
-            return Ok(true);
+            return Ok(Ok(()));
         }
     }
 
+    let tx = under_way.tx.take().expect(BEGUN);
     let outcome = tx.observe();
     let is_kept = || asks_itself || outcome.outcome() == Some(TransactionOutcome::Committed);
     // What the application does afterwards goes to its end whoever waits: the framework does it in a task of its own,
     // which nothing here can end. The change's place is held until then, so however slow it is, it never holds
     // more connections than there are places.
-    let place = allowed.clone();
+    let place = under_way.allowed.clone();
     let committed = spawn(async move {
         let _place = place;
 
         tx.commit().await
     });
     let error = match timeout_at(by, committed).await {
+        Ok(Ok(Ok(()))) => return Ok(Ok(())),
         Err(_) if is_kept() => {
-            unheard.0 = None;
-            allowed.goes_on();
+            under_way.allowed.goes_on();
             tracing::warn!(
                 "Admin: a change is made, and what the application does after it goes on. It can't be ended, and until its \
                  end one change fewer is let in: what takes long belongs in a job"
             );
 
-            return Ok(true);
+            return Ok(Ok(()));
         }
-        Err(_) => no_answer(),
+        Err(_) => return Ok(Err(no_answer())),
         Ok(Err(stopped)) => laravel::Error::msg(format!("a change stopped as it was kept: {stopped}")),
         Ok(Ok(Err(error))) => error,
-        Ok(Ok(Ok(()))) => {
-            unheard.0 = None;
-
-            return Ok(true);
-        }
     };
     if is_kept() || error.is::<AfterCommitError>() {
-        unheard.0 = None;
         laravel::report(error);
 
-        return Ok(true);
+        return Ok(Ok(()));
     }
     if outcome.outcome() == Some(TransactionOutcome::RolledBack) {
-        unheard.0 = None;
-
         return Err(error);
     }
 
-    Ok(unheard.is_not_said(&error))
+    Ok(Err(NotSaid(error)))
 }
 
-fn no_answer() -> laravel::Error {
-    laravel::Error::msg("no answer came in time")
+fn no_answer() -> NotSaid {
+    NotSaid(laravel::Error::msg("no answer came in time"))
 }
 
 /// The same, for [`IN_ALL`] seconds.
@@ -660,7 +683,8 @@ pub async fn change_within<T: Send + 'static>(
 ///
 /// It is for a package that has given its changes a task of their own already, to log what was done or to try again
 /// what the database ended, and `change` may borrow from that task. In a handler use [`change_within`]: a
-/// handler ends with its client, in the middle of a statement if need be, and then nobody says what became of it.
+/// handler ends with its client, in the middle of a statement if need be. This change is undone then, and where the database was
+/// keeping it already nobody says what became of it.
 /// A change that leaves a line in the log is made with [`made_within`].
 ///
 /// # Errors

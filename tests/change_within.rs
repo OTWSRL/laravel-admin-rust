@@ -414,3 +414,74 @@ fn a_statement_given_up_is_ended_each_time() -> laravel::Result<()> {
             .await
     })
 }
+
+/// What the server holds this connection to, in words.
+async fn held_to() -> laravel::Result<String> {
+    let asked = if database().0 == "postgres" {
+        "select concat_ws(' ', current_setting('idle_in_transaction_session_timeout'), current_setting('statement_timeout'))"
+    } else {
+        "select concat_ws(' ', @@innodb_lock_wait_timeout, @@lock_wait_timeout, @@wait_timeout)"
+    };
+
+    Ok(db::default_connection()?
+        .query(asked)
+        .use_write_connection()
+        .select_one_as::<(String,)>()
+        .await?
+        .expect("a row")
+        .0)
+}
+
+/// A caller that waits no longer, as a handler does whose client has left, lets go of the change where it is: in a statement
+/// that waits, or between two. It is undone, and its connection goes back as it was, or not at all.
+#[test]
+fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ONE_AT_A_TIME.blocking_lock();
+    runs(3)?.block_on(async {
+        copy()
+            .scope(async || {
+                rows().await?;
+                let before = held_to().await?;
+                let (has_it, had) = oneshot::channel();
+                let (let_go, waits) = oneshot::channel::<()>();
+                let holder = spawn(async move {
+                    db::transaction(async |_| {
+                        row(1).lock_for_update().value::<i64>("n").await?;
+                        let _ = has_it.send(());
+                        let _ = waits.await;
+
+                        Ok::<_, laravel::Error>(())
+                    })
+                    .await
+                });
+                had.await.expect("the first row is held");
+                for in_a_statement in [true, false, true, false] {
+                    let change = transaction_within(20, async |_| {
+                        adds_one(2).await?;
+                        if in_a_statement {
+                            adds_one(1).await
+                        } else {
+                            sleep(10.seconds()).await;
+
+                            Ok(())
+                        }
+                    });
+                    assert!(timeout(Duration::from_millis(100), change).await.is_err());
+                    assert!(
+                        timeout(AT_ONCE, adds_one(2)).await.is_ok(),
+                        "held still, let go of in a statement: {in_a_statement}"
+                    );
+                    assert_eq!(held_to().await?, before, "let go of in a statement: {in_a_statement}");
+                }
+                let _ = let_go.send(());
+                holder.await??;
+                assert_eq!((n(1).await?, n(2).await?), (0, 4));
+
+                drops().await
+            })
+            .await
+    })
+}

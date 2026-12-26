@@ -920,7 +920,7 @@ holds every row its transaction locked. So a change that locks rows others need 
 - `otwdesign_admin::change_within(5, async move { .. })` at a sign-in, in a command or a job: it has five seconds and goes
   to its end once it has begun.
 - `transaction_within(5, async |tx| { .. })` in a task that a package has given its changes already: it ends in the same way
-  and may borrow from that task.
+  and may borrow from that task. Where that task stops waiting for it, it is undone at once.
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
   writes it, also when the database didn't say whether the change is kept.
 
