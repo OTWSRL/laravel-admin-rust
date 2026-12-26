@@ -15,7 +15,7 @@ use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
 use crate::card;
 use crate::form::{beside_list, edit_address, refuse, stands_beside, unproved};
-use crate::http::{NOTICE, leave, plain_path, settings};
+use crate::http::{NOTICE, PAGE_TIME, leave, plain_path, settings};
 use crate::registry::Admin;
 use crate::resource::{
     Action, AnyResource, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View, is_key,
@@ -598,7 +598,8 @@ pub async fn bulk<U: AdminUser>(
 ) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
     // The bulk controls sit on the list, so they are for people who may see it.
-    authorize(&request, resource.capability(Action::List)).await?;
+    let access = authorize(&request, resource.capability(Action::List)).await?;
+    access.answers_within(PAGE_TIME);
     // A body that isn't the controls' form is answered here, on the list, as a selection that
     // can't be used: whatever it holds, nothing of it was read as an action or a row. Left to
     // the framework, it would be answered with a way back to wherever the request said it came

@@ -1380,25 +1380,52 @@ pub fn searched(request: &Request, key: &str) -> Option<String> {
     typed.then(|| text.to_owned())
 }
 
-/// What an edit form shows of a record: a value for each of the `fields` this person was given,
-/// from what [`find`](Resource::find) gave, and nothing for a password. It is what the page is
-/// sent, and so what a form's [`fingerprint`] is made of.
+/// What a form's [`fingerprint`] is made of: a value for each of the `fields` this person was given, from what
+/// [`find`](Resource::find) gave. It is what the page is sent, but for a password: the page gets nothing of
+/// one, and what stands for it here is a mark of the one that is stored, so that of two people who set
+/// one the second is told.
 ///
 /// The fingerprint goes to the browser, where anyone who has it can try values against it. So it
-/// is made only of what that person was shown anyway: never of a password, and never of a field
-/// the resource kept from them.
+/// is made of nothing else: of no field the resource kept from them, and of a password only by that mark, which
+/// nobody makes without the application's key, and which is too short to say which password it was.
 #[must_use]
 pub fn shown(fields: &[Field], found: &Values) -> Values {
     fields
         .iter()
         .map(|field| {
             let value = match field.kind {
-                FieldKind::Password => String::new(),
+                FieldKind::Password => mark(found.get(&field.key).map(String::as_str).unwrap_or_default()),
                 _ => found.get(&field.key).cloned().unwrap_or_default(),
             };
             (field.key.clone(), value)
         })
         .collect()
+}
+
+/// What stands for a stored password where a form's fingerprint is made: four digits that are the same for the same
+/// one. Whoever may set passwords here could tell by a longer mark when they have set the one that was there before,
+/// and find it by trying. By these they can't: many passwords have the same.
+fn mark(password: &str) -> String {
+    if password.is_empty() {
+        return String::new();
+    }
+    // No page of the admin's is served without a key: the framework has none to seal the session's cookie with.
+    let key = laravel::config().app.key.clone().unwrap_or_default();
+    let mut mark = checksum(&(checksum(&key) + password));
+    mark.truncate(4);
+
+    mark
+}
+
+/// `values` as the page is sent them: with nothing for a password.
+pub(crate) fn for_the_page(fields: &[Field], mut values: Values) -> Values {
+    for field in fields.iter().filter(|field| field.kind == FieldKind::Password) {
+        if let Some(password) = values.get_mut(&field.key) {
+            password.clear();
+        }
+    }
+
+    values
 }
 
 /// A short text that is the same for the same values and differs when any of them does. An edit
@@ -1747,7 +1774,7 @@ pub trait Resource: Send + Sync + 'static {
     ///   first, and then back. It is what [`confirms_password`](Self::confirms_password) says.
     /// - [`Asks::EachTime`]: the form has a box for it, a bulk action asks for it, and no change is
     ///   made without it, however lately it was typed and whatever the application switched off.
-    ///   Opening a form asks for nothing. It is for what a stolen session must never change, not
+    ///   Opening a form asks as `Lately` does, for what stands on it. It is for what a stolen session must never change, not
     ///   even in the minutes after its owner typed their password: where the site's mail goes, say.
     ///   A resource that takes [uploads](Self::uploads) can't say it, and the application doesn't
     ///   start.

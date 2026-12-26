@@ -94,7 +94,25 @@ pub(crate) fn carried_to<U: AdminUser>(request: &Request, written: &U) -> larave
     Ok(())
 }
 
-/// Where to send the person instead, when `resource` asks for a password typed lately and this
+/// Where to send the person instead of a form of `resource`'s, when it asks for a password at all and this session
+/// has none typed lately. `back` is the form itself.
+///
+/// What stands on a form is worth the question that a change is worth. Where the password is typed with each
+/// change ([`Asks::EachTime`]), opening the form takes one that was typed lately, and the change takes it again.
+pub(crate) async fn to_open(
+    resource: &dyn AnyResource,
+    request: &Request,
+    back: &str,
+) -> laravel::Result<Option<Redirect>> {
+    for_managers(resource, request).await?;
+    if resource.asks() == Asks::Never {
+        return Ok(None);
+    }
+
+    required(request, back)
+}
+
+/// Where to send the person instead of making their change, when `resource` asks for a password typed lately and this
 /// session has none. `back` is the admin page to return to afterwards.
 ///
 /// Someone the screen would refuse whatever they typed is refused here, before they are asked:

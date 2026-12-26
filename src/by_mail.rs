@@ -27,7 +27,7 @@ use laravel::db::{self, Builder, col, values};
 use laravel::event::Event;
 use laravel::model::Deleted;
 
-use crate::access::{everyone, password_mark};
+use crate::access::{Allowed, everyone, password_mark};
 use crate::behind::one_change;
 use crate::registry::Admin;
 use crate::reset_link::Keys;
@@ -102,7 +102,7 @@ pub(crate) fn signed_in<U: AdminUser>(person: &Person, user: &U) {
         if !is_so(&id).await? {
             return Ok(());
         }
-        one_change(async || {
+        one_change(&Allowed::default(), async || {
             // The account is held first, as wherever both are written. Another password by now is
             // not the one that was signed in with: a link that was used this moment stays noted.
             let Some(key) = crate::users::key::<U>(&id) else {
@@ -117,7 +117,8 @@ pub(crate) fn signed_in<U: AdminUser>(person: &Person, user: &U) {
 
             Ok(())
         })
-        .await
+        .await?
+        .known_to_be()
     });
     if let Err(error) = noted {
         tracing::warn!(user = %person.id(), %error, "Admin sign-in: it couldn't be noted that a password that came by mail was used, so the next sign-in is asked as if it wasn't");

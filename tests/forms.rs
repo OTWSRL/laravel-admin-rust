@@ -1131,9 +1131,30 @@ fn with_cards() -> (Application, Cards) {
 
 const CARD: &str = "/admin/cards/c1/edit";
 
+/// Whoever has a form's fingerprint could try passwords against a mark they can make themselves.
+#[laravel::test]
+async fn the_mark_of_a_password_is_made_with_the_applications_key() -> laravel::Result<()> {
+    let mut marks = Vec::new();
+    for letter in ["A", "E", "A"] {
+        let key = format!("base64:{}=", letter.repeat(43));
+        let app = bare().with_env("APP_KEY", key).create();
+        let mark = app.scope(async || {
+            let found = Values::from([("pin".to_owned(), "4821".to_owned())]);
+
+            shown(&[Field::password("pin", "PIN")], &found).remove("pin")
+        });
+        marks.push(mark.await.expect("a mark"));
+    }
+    assert_ne!(marks[0], marks[1]);
+    assert_eq!(marks[0], marks[2]);
+
+    Ok(())
+}
+
 /// What a form says it showed goes to the browser, where whoever has it can try values against
-/// it for as long as they like. So it is made of what the page holds anyway and of nothing
-/// else: not a password's value, and not a field this person isn't given.
+/// it for as long as they like. So it is made of what the page holds anyway: not of a field this person isn't
+/// given, and of a password only as a mark that nobody can make without the application's key, and that is
+/// too short to say which password it was.
 #[laravel::test]
 async fn what_a_form_says_it_showed_is_made_only_of_what_it_showed() -> laravel::Result<()> {
     let (app, cards) = with_cards();
@@ -1152,22 +1173,31 @@ async fn what_a_form_says_it_showed_is_made_only_of_what_it_showed() -> laravel:
             serde_json::json!(values),
             serde_json::json!({ "name": "Gold", "pin": "" })
         );
-        assert_eq!(without_limit, fingerprint(&values), "made of the page's own values");
-        // So it says nothing of the two it wasn't shown: with others in their place it is the same.
-        cards.set("pin", "0000");
+        // Nobody makes it from what the page holds and the right PIN.
+        for pin in ["", "4821"] {
+            let guessed: Values = [("name", "Gold"), ("pin", pin)]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .into();
+            assert_ne!(without_limit, fingerprint(&guessed));
+        }
+        let field = [Field::password("pin", "PIN")];
+        let marks: Vec<String> = ["4821", "0000", ""]
+            .map(|pin| shown(&field, &[("pin".to_owned(), pin.to_owned())].into())["pin"].clone())
+            .into();
+        assert_eq!(marks.iter().map(String::len).collect::<Vec<_>>(), [4, 4, 0]);
+        assert_ne!(marks[0], marks[1]);
+        // It says nothing of the field it wasn't shown.
         cards.set("limit", "1");
         assert_eq!(page().await.1, without_limit);
 
-        // Shown the limit too, it is made of the limit too, and still not of the PIN.
+        // Shown the limit too, it is made of the limit too.
         cards.shows_limit.store(true, Ordering::SeqCst);
         let (values, with_limit) = page().await;
         assert_eq!(
             serde_json::json!(values),
             serde_json::json!({ "name": "Gold", "pin": "", "limit": "1" })
         );
-        assert_eq!(with_limit, fingerprint(&values));
-        cards.set("pin", "9999");
-        assert_eq!(page().await.1, with_limit);
+        assert_ne!(with_limit, without_limit);
         cards.set("limit", "2");
         assert_ne!(
             page().await.1,
@@ -1175,8 +1205,8 @@ async fn what_a_form_says_it_showed_is_made_only_of_what_it_showed() -> laravel:
             "a change to what the form shows is still seen"
         );
 
-        // The check itself is unharmed: a form drawn before the limit changed saves nothing, and
-        // one whose PIN alone was changed behind it, which it never showed, still saves.
+        // A form drawn before the limit changed saves nothing, and neither does one drawn before somebody else set
+        // another PIN, whether or not it sets one too.
         let stale = [
             ("values[name]", "Platinum"),
             ("values[pin]", ""),
@@ -1189,20 +1219,23 @@ async fn what_a_form_says_it_showed_is_made_only_of_what_it_showed() -> laravel:
             .await
             .assert_redirect_to(CARD);
         assert_eq!(cards.holds("name"), "Gold");
-        let fresh = page().await.1;
+        let old = page().await.1;
         cards.set("pin", "1234");
-        let taken = [
-            ("values[name]", "Platinum"),
-            ("values[pin]", ""),
-            ("values[limit]", "2"),
-            ("seen", &fresh),
-        ];
-        app.put(CARD)
-            .with_cookies_from(&session)
-            .form(taken)
-            .await
-            .assert_redirect_to(CARD);
-        assert_eq!(cards.holds("name"), "Platinum");
+        let fresh = page().await.1;
+        for (pin, drawn, name) in [("", &old, "Gold"), ("7777", &old, "Gold"), ("", &fresh, "Platinum")] {
+            let form = [
+                ("values[name]", "Platinum"),
+                ("values[pin]", pin),
+                ("values[limit]", "2"),
+                ("seen", drawn),
+            ];
+            app.put(CARD)
+                .with_cookies_from(&session)
+                .form(form)
+                .await
+                .assert_redirect_to(CARD);
+            assert_eq!((&*cards.holds("name"), &*cards.holds("pin")), (name, "1234"));
+        }
         assert_eq!(
             cards.holds("pin"),
             "1234",

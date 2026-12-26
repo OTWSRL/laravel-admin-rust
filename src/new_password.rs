@@ -15,10 +15,10 @@ use laravel::view::{Html, data, view};
 use laravel_http::auth::Provider;
 use serde_json::json;
 
-use crate::access::{Room, everyone, to_the_end};
+use crate::access::{Room, answers_until, everyone, to_the_end};
 use crate::behind::one_change;
 use crate::by_mail;
-use crate::http::{AT_SIGN_IN, client, emit, look, may_enter, settings};
+use crate::http::{AT_SIGN_IN, PAGE_TIME, client, emit, look, may_enter, settings};
 use crate::lost_password::{self, may_have_one, provider, tell};
 use crate::registry::Admin;
 use crate::reset_link::{HOURS, Keys, Link};
@@ -74,6 +74,7 @@ pub(crate) async fn look_at<U: AdminUser>(request: Request) -> laravel::Result<R
 
 /// `POST {admin}/login/new-password`: sets the password, and signs nobody in.
 pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Result<Response> {
+    let answer_by = answers_until(PAGE_TIME);
     let sent = request.parse::<Sent>()?;
     let users = provider::<U>().await?;
     let Some((user, link)) = opened(&*users, sent.link.as_deref()).await? else {
@@ -102,9 +103,10 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
         return Ok(Json(json!({ "dead": true })).into_response());
     };
     let person = id.clone();
-    let set = to_the_end(Room::Own(id), async move {
+    let by_link = Room::ByLink { user: id, answer_by };
+    let set = to_the_end(by_link, |allowed| async move {
         let keys = Keys::of_the_application()?;
-        let set = one_change(async || {
+        let set = one_change(&allowed, async || {
             // The account as it is now, and held. Of two that bring one link at one moment, at any
             // copies of the application, the second reads the password the first one set, and its
             // link is dead by that. So is one whose address or roles were changed meanwhile. The
@@ -133,13 +135,18 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
 
             Ok(Some(written))
         })
-        .await?;
+        .await?
+        .said(|set, kept| {
+            if let Some(written) = set {
+                tracing::info!(
+                    client = from,
+                    user = %written.auth_id().to_string(),
+                    kept,
+                    "Admin: a user set a new password by a link that was mailed to them"
+                );
+            }
+        })?;
         if let Some(written) = &set {
-            tracing::info!(
-                client = from,
-                user = %written.auth_id().to_string(),
-                "Admin: a user set a new password by a link that was mailed to them"
-            );
             let lanes = laravel::resolve::<Admin>().await?.rooms().lanes.clone();
             tell(lanes, written);
             // As the framework's own reset says it, for whoever listens. A listener is somebody

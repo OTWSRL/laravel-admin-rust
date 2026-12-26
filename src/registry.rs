@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use laravel::container::Registrar;
+use laravel::db;
 use laravel::http::header::HeaderValue;
 use laravel::routing::Router;
 use serde::Serialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::mail::{AnyCheck, MailCheck};
@@ -591,10 +592,112 @@ pub(crate) struct Rooms {
     /// People's saves of their own profile. Each holds only its own row, and is done in
     /// milliseconds unless something else holds that row.
     pub(crate) own: Arc<Semaphore>,
-    /// Whose turn it is among one person's saves of their own profile.
+    /// Saves of settings, which wait for the managers' lock too.
+    pub(crate) settings: Arc<Semaphore>,
+    /// What the application does after a change that is made, once it has taken so long that nobody waits for
+    /// it any more.
+    pub(crate) afterwards: Arc<Semaphore>,
+    /// Whose turn it is among one person's saves of their own profile, or of settings.
     pub(crate) turns: crate::access::Turns,
     /// Links to set a new password: the ones asked for, and the mails on their way.
     pub(crate) lanes: crate::lost_password::Lanes,
+    /// Looks through whole tables, such as a search of a list ([`look_in_turn`](crate::look_in_turn)).
+    pub(crate) looks: Arc<Semaphore>,
+    /// Whose turn it is among one person's looks.
+    pub(crate) looking: crate::access::Turns,
+    /// How many of all these hold a connection at once.
+    connections: Arc<OnceLock<Connections>>,
+}
+
+/// How many of the application's connections what takes long may hold at once.
+#[derive(Debug)]
+struct Connections {
+    all: Arc<Semaphore>,
+    /// Those of them that looks may hold. One is never theirs: a look has half a minute, and whoever sends one after
+    /// another would keep everybody from being changed or removed meanwhile.
+    looks: Arc<Semaphore>,
+    /// Whether the looks are among all. In a pool of three the one is for changes, and one look goes on beside it.
+    looks_are_among_all: bool,
+}
+
+/// Leave to hold one of them.
+pub(crate) type MayHold = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
+/// The smallest pool in which one look, which has half a minute, keeps neither a page nor a change nor the next look
+/// waiting.
+const ENOUGH: u32 = 5;
+
+impl Connections {
+    /// All but two of `pool`, which every page and the sign-in have, and one in any case, without which nothing could
+    /// be changed. So of three it is all but one, of two one, and the only one of a pool of one.
+    fn of(pool: u32) -> Self {
+        let all = usize::try_from(pool.saturating_sub(2))
+            .unwrap_or(Semaphore::MAX_PERMITS)
+            .clamp(1, Semaphore::MAX_PERMITS);
+
+        Self {
+            all: Arc::new(Semaphore::new(all)),
+            looks: Arc::new(Semaphore::new((all - 1).max(1))),
+            looks_are_among_all: pool != 3,
+        }
+    }
+
+    /// The same, with a line in the log where that is few.
+    fn of_the_application(pool: u32) -> Self {
+        if pool < ENOUGH {
+            tracing::warn!(
+                pool,
+                "Admin: this copy of the application has few database connections (`DB_MAX_CONNECTIONS`). With fewer than \
+                 {ENOUGH} a slow search or a change that waits keeps other searches, changes and the list of users \
+                 waiting, and with fewer than three every page"
+            );
+        }
+
+        Self::of(pool)
+    }
+}
+
+impl Rooms {
+    /// Those of an application with a pool of `connections`.
+    #[cfg(test)]
+    pub(crate) fn beside(connections: u32) -> Self {
+        let rooms = Self::default();
+        rooms.connections.get_or_init(|| Connections::of(connections));
+
+        rooms
+    }
+
+    fn connections(&self) -> laravel::Result<&Connections> {
+        if let Some(connections) = self.connections.get() {
+            return Ok(connections);
+        }
+        let pool = db::default_connection()?.configuration().max_connections;
+
+        Ok(self.connections.get_or_init(|| Connections::of_the_application(pool)))
+    }
+
+    /// Waits for one of the connections there are for everything that may hold one for long: what is counted above,
+    /// and the looks for whose address one is ([`Lanes`](crate::lost_password::Lanes)). Each kind has a count of its
+    /// own, so that none takes all, and together they may be more than the application has. So this many hold one at
+    /// once.
+    pub(crate) async fn a_connection(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+
+        Ok((Arc::clone(&connections.all).acquire_owned().await?, None))
+    }
+
+    /// The same for a look.
+    pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+        let look = Arc::clone(&connections.looks).acquire_owned().await?;
+        let one_of_all = if connections.looks_are_among_all {
+            Some(Arc::clone(&connections.all).acquire_owned().await?)
+        } else {
+            None
+        };
+
+        Ok((look, one_of_all))
+    }
 }
 
 impl Default for Rooms {
@@ -602,8 +705,13 @@ impl Default for Rooms {
         Self {
             managers: Arc::new(Semaphore::new(3)),
             own: Arc::new(Semaphore::new(2)),
+            settings: Arc::new(Semaphore::new(1)),
+            afterwards: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::default(),
             lanes: crate::lost_password::Lanes::default(),
+            looks: Arc::new(Semaphore::new(3)),
+            looking: crate::access::Turns::default(),
+            connections: Arc::default(),
         }
     }
 }
@@ -644,16 +752,18 @@ impl Admin {
         &self.uploading
     }
 
-    /// How many changes to users, roles and people's own profiles are on their way now. A
+    /// How many changes to users, roles, settings and people's own profiles are on their way now. A
     /// change goes on after its client has left, so a test that cuts a request waits for this
     /// to be nothing before it looks at what was changed and logged.
     #[doc(hidden)]
     #[must_use]
     pub fn changes_on_their_way(&self) -> usize {
         let rooms = Rooms::default();
-        let free = self.rooms.managers.available_permits() + self.rooms.own.available_permits();
+        let free = |rooms: &Rooms| {
+            rooms.managers.available_permits() + rooms.own.available_permits() + rooms.settings.available_permits()
+        };
 
-        (rooms.managers.available_permits() + rooms.own.available_permits()).saturating_sub(free)
+        free(&rooms).saturating_sub(free(&self.rooms))
     }
 
     /// Adds an item to the menu. `path` is inside the admin, such as `users`.

@@ -18,6 +18,9 @@ export default function Error({ error }: Props) {
         <div className="cms-die">
             <Head title={`${error.status} · ${name}`} />
             <h1>{title}</h1>
+            {error.status >= 500 && (
+                <p>If you were saving or deleting something, look whether that was done before you send it again.</p>
+            )}
             {error.status === 403 && !user ? (
                 <p>
                     Ask an administrator for access, or{' '}

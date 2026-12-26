@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
 use crate::mail::{Private, Reach, reaches_people};
-use crate::registry::Admin;
+use crate::registry::{Admin, Rooms};
 use crate::reset_link::{HOURS, Keys, end};
 use crate::resource::Notice;
 use crate::user::AdminUser;
@@ -163,20 +163,16 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
             );
         });
     }
-    let lanes = laravel::resolve::<Admin>().await?.rooms().lanes.clone();
+    let rooms = laravel::resolve::<Admin>().await?.rooms().clone();
+    let lanes = rooms.lanes.clone();
     let Ok(place) = Arc::clone(&lanes.waiting).try_acquire_owned() else {
         return Ok(Err(TOO_MANY));
     };
     let users = provider::<U>().await?;
     let started = laravel::task::background(async move {
         let turn = Arc::clone(&lanes.looks).acquire_owned().await;
-        let taken = laravel::task::timeout(LOOK_TAKES.seconds(), take::<U>(&*users, &typed)).await;
+        let taken = found_out(&rooms, take::<U>(&*users, &typed)).await;
         drop((turn, place));
-        let taken = taken.map_err(|_| {
-            laravel::Error::msg(format!(
-                "a link to set a password was asked for, and whose address it is wasn't found out in {LOOK_TAKES} seconds"
-            ))
-        })?;
         if let Some((user, claim)) = taken? {
             hand_over(&lanes, &user, Asker::Visitor(from), Some(claim)).await?;
         }
@@ -185,6 +181,22 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     });
     // Refused only while the application stops.
     Ok(started.map_err(|_| TOO_MANY))
+}
+
+/// Does `look` with one of the connections there are for looks, all within [`LOOK_TAKES`]. Whoever asked is told the same
+/// whatever becomes of it, so the log is the only one to say that none was free.
+async fn found_out<T>(rooms: &Rooms, look: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+    let look = async {
+        let _connection = rooms.a_connection_to_look().await?;
+
+        look.await
+    };
+
+    laravel::task::timeout(LOOK_TAKES.seconds(), look).await.map_err(|_| {
+        laravel::Error::msg(format!(
+            "a link to set a password was asked for, and whose address it is wasn't found out in {LOOK_TAKES} seconds"
+        ))
+    })?
 }
 
 /// Finds whose address `typed` is and takes their turn for a link, when they may have one.
@@ -593,6 +605,8 @@ async fn write(user: &str, old: &Count, new: &Count) -> laravel::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const MINUTE: i64 = 60;
@@ -611,6 +625,20 @@ mod tests {
         }
 
         sent
+    }
+
+    /// With every connection there is for looks taken for good, whoever asked is told that a link is on its way. The log
+    /// says that it isn't, and the next has its turn.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_no_connection_is_free_for_is_given_up_with_a_line() {
+        let rooms = Rooms::beside(3);
+        let taken = rooms.a_connection_to_look().await;
+        let found = found_out(&rooms, async { Ok(()) });
+        let within = tokio::time::timeout(Duration::from_secs(60), found).await;
+        let error = within.expect("it has a limit").expect_err("no connection is free");
+        assert!(error.to_string().contains("wasn't found out in 10 seconds"), "{error}");
+        drop(taken);
+        assert!(found_out(&rooms, async { Ok(()) }).await.is_ok());
     }
 
     #[test]

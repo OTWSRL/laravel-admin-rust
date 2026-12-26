@@ -37,12 +37,18 @@ impl Queries {
     }
 }
 
+/// What a page asked, without the point a look on a server is taken back to (`look_in_turn`): it is outside a test a
+/// transaction, and ends once the answer is on its way.
+fn asked(ran: Vec<String>) -> Vec<String> {
+    ran.into_iter().filter(|query| !query.contains("SAVEPOINT")).collect()
+}
+
 /// The queries one visit to `path` runs.
 async fn visit(app: &Application, session: &TestResponse, queries: &Queries, path: &str) -> Vec<String> {
     queries.take();
     inertia(app, session, path).await;
 
-    queries.take()
+    asked(queries.take())
 }
 
 /// The queries `path` runs when a browser loads it as a document, not from inside the open page.
@@ -50,7 +56,7 @@ async fn document(app: &Application, session: &TestResponse, queries: &Queries, 
     queries.take();
     app.get(path).with_cookies_from(session).await.assert_ok();
 
-    queries.take()
+    asked(queries.take())
 }
 
 /// What each page may run. The signed-in user is one query and their grants are one more, on
@@ -176,8 +182,6 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
             .await
             .assert_redirect_to(path);
         let ran = queries.take();
-        // On a server a change asks first which connection it has, to end it there should it take too long.
-        let budget = budget + usize::from(on_a_server());
         assert_eq!(ran.len(), budget, "a save at {path} ran:\n  {}", ran.join("\n  "));
     }
     assert_eq!(named("Benny").await?.id, ben.id, "the saves were made");

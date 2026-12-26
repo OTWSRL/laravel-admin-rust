@@ -3,6 +3,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use common::*;
 use laravel::db;
@@ -28,6 +29,8 @@ struct State {
     optional: bool,
     /// Whether a save never comes to its end.
     hangs: bool,
+    /// How long the fields take to be said.
+    slow: Option<Duration>,
     checked: usize,
     /// What somebody else saves while the values are checked.
     meanwhile: Option<Values>,
@@ -45,6 +48,7 @@ impl Default for State {
             to: "editor",
             optional: false,
             hangs: false,
+            slow: None,
             checked: 0,
             meanwhile: None,
             saves: 0,
@@ -88,6 +92,12 @@ impl SettingsScreen for Letters {
             let state = self.state();
             (state.demote, state.to)
         };
+        let slow = self.state().slow;
+        if let Some(slow) = slow {
+            tokio::time::pause();
+            tokio::time::advance(slow).await;
+            tokio::time::resume();
+        }
         if let Some(id) = demote {
             Account::find(id).await?.unwrap().sync_roles([to]).await?;
         }
@@ -664,6 +674,30 @@ async fn a_save_that_came_in_between_the_check_and_the_lock_is_not_written_over(
     .await
 }
 
+/// A request is answered for good at its limit. What it did before its change took that time from the change: one
+/// that could end after the answer isn't begun, since its answer would say that it failed.
+#[laravel::test]
+async fn a_save_that_has_used_up_its_requests_time_changes_nothing() -> laravel::Result<()> {
+    let screen = Letters::default();
+    let app = with_screen(&screen).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let mark = seen(&inertia(&app, &session, PAGE).await);
+        let asked = async |seconds: u64| {
+            screen.state().slow = Some(Duration::from_secs(seconds));
+            let status = save(&app, &session, &mark, &[("by", "mail")]).await.status().as_u16();
+
+            (status, screen.state().saves)
+        };
+        assert_eq!(asked(28).await, (504, 0));
+        assert_eq!(asked(20).await, (302, 1));
+
+        Ok(())
+    })
+    .await
+}
+
 /// A password is never on the page, so nobody sees there that somebody else has changed it.
 #[laravel::test]
 async fn a_password_that_somebody_else_has_changed_is_not_written_over() -> laravel::Result<()> {
@@ -683,6 +717,7 @@ async fn a_password_that_somebody_else_has_changed_is_not_written_over() -> lara
         // What the page carries of it is of no use to whoever reads the page: it can't be made from a guess.
         let page = inertia(&app, &session, PAGE).await;
         assert!(!page.to_string().contains("manager's"));
+        assert_eq!(options(&page)["values"]["token"], "", "and the box is empty");
         let mark = seen(&page);
         let state = screen.state().kept.clone();
         let guess = otwdesign_admin::fingerprint(&state);

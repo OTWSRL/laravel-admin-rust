@@ -39,6 +39,7 @@ mod roles;
 mod section;
 mod settings;
 mod sign_in;
+mod tables;
 mod user;
 mod users;
 
@@ -53,8 +54,8 @@ use laravel::http::middleware::{LimitUploads, Timeout};
 use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use spatie_permission::Role;
 
-pub use access::{Access, authorize};
-pub use behind::{change_within, transaction_within};
+pub use access::{Access, authorize, look_in_turn};
+pub use behind::{Made, NotKnown, change_within, made_within, silent_connections, transaction_within};
 pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
@@ -74,6 +75,7 @@ pub use roles::role_choices;
 pub use section::{About, Act, Answer, Asks, Button, Card, Section};
 pub use settings::{Group, SettingsScreen, When};
 pub use sign_in::{Checked, Person, Sending, SignInStep, Visit, Way, Ways};
+pub use tables::begin_again;
 pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
@@ -249,6 +251,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         route.get("/login/new-password", new_password::show);
                         route
                             .post("/login/new-password", new_password::set::<U>)
+                            .middleware(Timeout::after(http::PAGE_TIME))
                             .middleware(http::SMALL_FORM)
                             .middleware(http::OnItsOwnPage(new_password::PAGE));
                         route
@@ -282,26 +285,35 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .middleware(http::OnItsOwnPage("confirm"))
                             .middleware(http::SMALL_FORM);
                         route.get("/profile", profile::show::<U>);
-                        route.put("/profile", profile::update::<U>).middleware(http::SMALL_FORM);
+                        // A change is made while whoever asked can be told, so each page that makes one says how
+                        // long that is, whatever the application gives its own pages.
+                        let page = || Timeout::after(http::PAGE_TIME);
+                        route
+                            .put("/profile", profile::update::<U>)
+                            .middleware(page())
+                            .middleware(http::SMALL_FORM);
                         // What packages add: a section's buttons, and settings screens.
                         if !sections.is_empty() {
                             route
                                 .post("/profile/sections/{section}/{action}", section::act_own::<U>)
+                                .middleware(page())
                                 .middleware(http::SMALL_FORM);
                             route
                                 .post("/users/{id}/sections/{section}/{action}", section::act_managed::<U>)
+                                .middleware(page())
                                 .middleware(http::SMALL_FORM);
                         }
                         if !screens.is_empty() {
                             route.get("/settings/{slug}", settings::show);
-                            route.put("/settings/{slug}", settings::update::<U>);
+                            route.put("/settings/{slug}", settings::update::<U>).middleware(page());
                         }
                         // The application's own pages, behind all that the admin's are behind.
                         pages.register(route);
                         route.get("/{resource}", list::index);
-                        route.post("/{resource}", form::create::<U>);
+                        route.post("/{resource}", form::create::<U>).middleware(page());
                         route
                             .post("/{resource}/bulk", list::bulk::<U>)
+                            .middleware(page())
                             .middleware(http::BULK_FORM);
                         route.get("/{resource}/pick", list::pick);
                         // One address shape for every resource's uploads, and one limit on it,
@@ -321,14 +333,16 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .middleware(form::MayUpload);
                         route.get("/{resource}/new", form::new);
                         route.get("/{resource}/{id}/edit", form::edit);
-                        route.put("/{resource}/{id}/edit", form::update::<U>);
+                        route.put("/{resource}/{id}/edit", form::update::<U>).middleware(page());
                         // A record that is looked at and not changed, and the buttons of a card.
                         route.get("/{resource}/{id}/card", card::show);
                         route
                             .post("/{resource}/{id}/card", card::press_on_record::<U>)
+                            .middleware(page())
                             .middleware(http::SMALL_FORM);
                         route
                             .post("/{resource}/card", card::press_on_list::<U>)
+                            .middleware(page())
                             .middleware(http::SMALL_FORM);
                         // A page under the admin that isn't there is answered through the admin's
                         // middleware too, not by the framework's bare `404`.

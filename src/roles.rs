@@ -268,9 +268,9 @@ impl<U: AdminUser> Resource for Roles<U> {
         };
         let name = values.get("name").cloned().unwrap_or_default();
         let values = values.clone();
-        let created = to_the_end(Room::Managers(access.clone()), async move {
+        let created = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let values = &values;
-            let created = one_after_another(async || {
+            let created = one_after_another(&allowed, async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let roles = now.roles().await?;
                 if let Some(problem) = name_problem(&name, &roles.iter().collect::<Vec<_>>()) {
@@ -289,12 +289,13 @@ impl<U: AdminUser> Resource for Roles<U> {
                 Ok(Ok((actor.auth_id().to_string(), role.id)))
             })
             .await?;
-            // Said once the role is kept, and by the task that added it.
-            if let Ok((actor, id)) = &created {
-                tracing::info!(actor = %actor, role = %id, "Admin: a role was added");
-            }
 
-            Ok(created)
+            // Said once the role is kept, and by the task that added it.
+            created.said(|created, kept| {
+                if let Ok((actor, id)) = created {
+                    tracing::info!(actor = %actor, role = %id, kept, "Admin: a role was added");
+                }
+            })
         })
         .await;
 
@@ -323,9 +324,9 @@ impl<U: AdminUser> Resource for Roles<U> {
         let fields = Resource::fields(self, request, Some(id)).await?;
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         // The role, the other roles and the person asking are read behind the lock.
-        let saved = to_the_end(Room::Managers(access.clone()), async move {
+        let saved = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let (values, id) = (&values, id.as_str());
-            let saved = one_after_another(async || {
+            let saved = one_after_another(&allowed, async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let roles = now.roles().await?;
                 let Some(known) = roles.iter().find(|known| known.role.id.to_string() == id) else {
@@ -384,19 +385,21 @@ impl<U: AdminUser> Resource for Roles<U> {
                 })))
             })
             .await?;
-            // Said once the change is kept, and by the task that made it.
-            if let Some(Ok(changed)) = &saved {
-                tracing::info!(
-                    actor = %changed.actor,
-                    role = %changed.role,
-                    renamed = changed.renamed,
-                    given = changed.given,
-                    taken = changed.taken,
-                    "Admin: a role was changed"
-                );
-            }
 
-            Ok(saved)
+            // Said once the change is kept, and by the task that made it.
+            saved.said(|saved, kept| {
+                if let Some(Ok(changed)) = saved {
+                    tracing::info!(
+                        actor = %changed.actor,
+                        role = %changed.role,
+                        renamed = changed.renamed,
+                        given = changed.given,
+                        taken = changed.taken,
+                        kept,
+                        "Admin: a role was changed"
+                    );
+                }
+            })
         })
         .await;
 
@@ -422,8 +425,8 @@ impl<U: AdminUser> Resource for Roles<U> {
         };
         let ids = ids.to_vec();
         // Whether a role is still in use is asked behind the lock that giving a role takes too.
-        let (gone, kept) = to_the_end(Room::Managers(access.clone()), async move {
-            let (actor, gone, kept) = one_after_another(async || {
+        let (_, gone, kept) = to_the_end(Room::Managers(access.clone()), |allowed| async move {
+            let deleted = one_after_another(&allowed, async || {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 let registrar = registrar().await?;
                 let (mut gone, mut kept) = (Vec::new(), BTreeSet::new());
@@ -444,12 +447,13 @@ impl<U: AdminUser> Resource for Roles<U> {
                 Ok((actor.auth_id().to_string(), gone, kept))
             })
             .await?;
-            // Said once the deletion is kept, and by the task that made it.
-            for role in &gone {
-                tracing::info!(actor = %actor, role = %role, "Admin: a role was deleted");
-            }
 
-            Ok((gone, kept))
+            // Said once the deletion is kept, and by the task that made it.
+            deleted.said(|(actor, gone, _), kept| {
+                for role in gone {
+                    tracing::info!(actor = %actor, role = %role, kept, "Admin: a role was deleted");
+                }
+            })
         })
         .await?;
         let deleted = gone.len();

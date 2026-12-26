@@ -17,10 +17,12 @@ use serde::Serialize;
 use crate::access::{Access, authorize};
 use crate::confirm;
 use crate::form::{bounded, capitalised, contained, record_path};
-use crate::http::{NOTICE, settings};
+use crate::http::{NOTICE, PAGE_TIME, settings};
 use crate::list::resource;
 use crate::resource::{Action, AnyResource, is_key};
-use crate::section::{ACT_TAKES, Card, SHOW_TAKES, Told, password, refused, standing, told, undrawn, values};
+use crate::section::{
+    ACT_TAKES, Card, SHOW_TAKES, Told, acts_until, password, refused, standing, told, undrawn, values,
+};
 use crate::user::AdminUser;
 
 /// What a button of a [`Resource::card`](crate::Resource::card) was pressed with.
@@ -260,6 +262,7 @@ async fn press<U: AdminUser>(
         laravel::abort!(403);
     }
     confirm::for_managers(resource, request).await?;
+    access.answers_within(PAGE_TIME);
     let values = match values(sent.values.unwrap_or_default(), sent.secrets.unwrap_or_default()) {
         Ok(values) => values,
         Err(invalid) => return Ok(refused(&invalid)),
@@ -274,6 +277,7 @@ async fn press<U: AdminUser>(
         ));
     }
     let press = Press { id, action, values };
+    access.answers_by(acts_until());
     let pressed = laravel::task::timeout(ACT_TAKES.seconds(), resource.press(request, &press)).await?;
     let answer = match contained(pressed)? {
         Ok(answer) => answer,

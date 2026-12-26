@@ -535,7 +535,7 @@ However many capabilities, roles, screens or packages there are, it stays two.
 | --- | --- |
 | Dashboard, Packages, a person's own Profile, any screen that reads nothing | 2 |
 | Roles, and a role's form | 4 |
-| Users | 10 |
+| Users | 10, and on a server four more on PostgreSQL and six on MySQL and MariaDB: it is a look (`look_in_turn`) |
 | A user's form | 9 |
 
 The page for a lost password and the one behind the link run none, and neither does the answer to somebody who asks for a
@@ -862,38 +862,174 @@ client that hangs up while its save is on its way stops neither, and an applicat
 (`SIGTERM`, a deployment's way) finishes such a change first, whether its client is still there or not. It waits as
 long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
 waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
-and a change waits for a lock someone else holds, for twelve seconds in all: while something outside the admin holds a
-user's row (an application's slow transaction, a migration), such changes wait behind it. A change that has the lock
-has eight seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
-is changed or deleted. One that takes longer is given up with a `504`, its connection is ended at the database server
-so that nothing it held is held any longer, and nothing of it is made then or later; the log says so. (A database user
-may end its own connections, on PostgreSQL, MySQL and MariaDB, with no right of its own. To know which one, each such
-change asks the server once: one statement more, on the three servers. It is ended on a connection opened for that alone,
-since those of the pool may all be waiting for it. Where a proxy in front of the server refuses it, or leads to another
-server, the log says that, and the others wait until the statement is through.) What the application does after the change is kept,
-in `db::after_commit` or a listener that waits for the commit, can't take it back: when that fails, the change is
-made, whoever made it is told so and the error is reported, and when it takes more than five seconds it goes on by
-itself. Each waiting change holds one database connection, so only a few are let wait: three changes to users and
-roles and two saves of people's own profiles at once, and the rest of the application keeps its connections. A
-change to users or roles takes one of its three places only for someone who manages users and roles, which is
-asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
-Anyone who may enter the admin saves their own profile, so those two places are shared out: one person's saves
-go one after another, and the one whose turn it is waits for a place in the order it arrived, holding no
-connection. A save that has waited five seconds for its turn and a place is answered `503` and has changed
-nothing. Someone who sends saves without end is one in that line, on however many connections, and so delays
-other people's saves by one of theirs at a time. The line is written
-after the change is kept, by the process that made it: a process killed between the two leaves a change without
-its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
+behind one lock, and such a change has fifteen seconds in all, the wait for that lock and for whatever something outside
+the admin holds (an application's slow transaction, a migration) included. A change that has the lock
+has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
+is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log
+says so. A request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
+
+The database server holds a limit too, since what a change is at goes on there when it is given up, or when this process can't see
+to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
+until it has kept the change or undone it. A change that has the lock may do nothing for six seconds, and one statement of
+it may take six. So the lock is free twelve seconds after a change got it at the latest, whatever became of that, and
+whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). Two such changes one after the
+other are longer than anybody waits: whoever comes third is told that nothing was changed. The server alone ends anything: this
+process never ends a session from outside, since it knows one by its number, and that may be somebody else's by then. (A
+person's save of their own profile, and a new password by a link, take their own row and not that lock. They have twelve seconds in
+all, and a statement of theirs thirteen: that row can be held for twenty-five.) What the servers do beside that, and don't:
+
+- PostgreSQL from 14 on, where it runs on Linux, looks once a second whether anybody is there still while a statement runs. The
+  lock is free two or three seconds after a change was given up there, and one after its process was killed. Any other lets
+  such a statement go on to its limit.
+- **On MySQL a single statement that writes and computes for long holds the lock until it is through.** That server has a limit for
+  what only reads, and none for this one. It takes such a statement in what the application or a package does as somebody is
+  changed or deleted: `update … set total = slow_function(..)`, say, one that goes through millions of rows, or a stored procedure
+  that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
+  nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
+  Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has.
+- PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
+  leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
+- PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no server has one of the
+  kind for a commit that waits until another server has it too: a synchronous standby, semi-synchronous replication (which gives up
+  by itself, after ten seconds as it comes), a cluster. Such a change is made, holds its rows until the other answers, as every
+  other write there does, and is answered as one nobody knows of. (PostgreSQL's standby was tried; the others are read in the documentation.)
+- ProxySQL lets all of this through but the limit for a transaction that does nothing, and has one of its own, of four
+  hours: set its `mysql-max_transaction_idle_time` to `7000`.
+- In a test of an application's (the environment `testing`) a change is a part of the test's own transaction, so the server
+  is told nothing.
+
+To tell the server is two statements more in each such change on PostgreSQL, and four on MySQL and MariaDB, and one more behind
+the lock on users and roles. They need no right that the application's own user hasn't.
+
+**Don't put a transaction round every request.** The admin's changes, its list of users and everything a package looks at in turn
+go on in a task of their own, so that they end when their client leaves, and the framework refuses them there: each is a `500`
+that says that a transaction is open in another task. Leave the admin's routes out of such a middleware.
+
+**When the connection breaks just as a change is to be kept, nobody knows whether it was.** Then the answer is a
+`504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
+What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
+can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
+when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, so it keeps
+its place among the few changes that are let in. The change's connection is back in the pool by then, so everything else, the
+list of users and a search included, goes on. A listener that never ends so takes a place until the application is started
+again, and with all of them taken the changes they are for are answered `503`: what takes long, or can hang, belongs in a job,
+or has a time limit of its own. (A connection that such a listener asks for itself is one of the pool's that nobody counts.)
+
+**A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
+own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
+made and whoever made it is told so, five seconds later at most. What the application does after it isn't begun, and one
+connection and one place are taken for as long as that lasts:
+
+| What happened | How long |
+| --- | --- |
+| The `COMMIT` never reached the server | Until the system gives up sending it: about a quarter of an hour on Linux |
+| It did, and its answer is lost | PostgreSQL: a little over two hours, when its driver asks after the connection. MySQL and MariaDB: until this copy is started again |
+| Something between them, such as a proxy, keeps the connection and never answers | Until this copy is started again |
+
+The log has a line for each, an error that begins with `Admin: a change is made, and its connection doesn't answer`. Everything
+else goes on, so a health check that asks for a page sees nothing of it. Have it ask for the number of them, and start the copy again
+when it is told so for a minute; a network that is back sooner makes them good by itself:
+
+```rust
+route.get("/healthy", async || {
+    if otwdesign_admin::silent_connections() > 0 {
+        laravel::abort!(503);
+    }
+
+    Ok::<_, laravel::Error>("Up")
+});
+```
+
+(What the change is told as, the line and this check are tested on each server. How long the system and the drivers wait is read in
+their source and documentation, and wasn't waited for.)
+
+Users who are deleted together are deleted one after another, each as a change of
+their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
+so only a few are let in: three changes to users and roles, two saves of people's
+own profiles and one of a settings screen at once, and two that only go on. All of these, the looks through whole tables below and
+the two that find whose address was typed at "Lost your password?" together hold no more connections than the pool has but two
+(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps, and looks always leave one of
+those to a change. **The admin is made for a
+pool of five or more**, and the log says so where it has fewer. In one of four a slow search keeps other searches and the list of
+users waiting, which are a `503` after ten seconds. In one of three there is one connection for changes and one for looks. In one
+of two or one these share one, and with a pool of one every page waits for them too.
+A change to users or roles takes one of its three places only for someone who manages users and roles,
+which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
+Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
+settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
+it arrived, holding no connection. A save that has waited five seconds for its turn and a place is answered `503` and
+has changed nothing. Someone who sends saves without end is one in that line, on however many connections, and so
+delays other people's saves by one of theirs at a time. The line is written after the change is kept, by the process
+that made it: a process killed between the two leaves a change without its line. One that is told to stop writes it. When its
+time to stop is over before the database has answered, a line of another kind stands there: a change was let go of as the
+database kept it, with whose it was. A resource of your own is stopped where it stands when its client
 leaves, as any handler is: what must follow a write goes into the same transaction. The database server doesn't stop
 with it: a statement that nobody waits for any more, because the client left or a time ran out, goes on there and
 holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
-`Access::manage` and `act.change(..)`, or, where the admin doesn't ask who is asking, at a sign-in, in a command or a
-job, `otwdesign_admin::change_within(5, async move { .. })`, which has five seconds and goes to its end once it has begun.
-A package that has given its changes a task of their own already uses `transaction_within(5, async |tx| { .. })`, which
-ends in the same way and may borrow from that task.
+
+- `Access::manage` and `act.change(..)`, where the admin asks who is asking.
+- `otwdesign_admin::change_within(5, async move { .. })` at a sign-in, in a command or a job: it has five seconds and goes
+  to its end once it has begun. A statement that is given up in its last moment has six more at a server that doesn't look
+  whether anybody is there (see above), so what the change locked is free after eleven at the latest. Who else needs those
+  rows should wait for longer than that, or be told no.
+- `transaction_within(5, async |tx| { .. })` in a task that a package has given its changes already: it ends in the same way
+  and may borrow from that task. Where that task stops waiting for it, it is undone at once.
+- `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
+  writes it, also when the database didn't say whether the change is kept.
+
+Nothing in a change sends a `COMMIT` or a `ROLLBACK` of its own. That ends the transaction which the change is, as it ends the
+framework's own `db::transaction`: what comes after it is in none, and the change may be told as made when it was undone, or the
+other way round. On MySQL and MariaDB every statement that makes or changes a table does that too.
+
+They are about the application's default connection. What a change does on another connection is no part of it: not ended with
+it, and not undone. None of the last three is made inside another change or another transaction: it is refused with an error
+that says so. Make it before that one or after it.
+
+How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
+A change that isn't through in its time is a `504` that says that nothing was changed. The error `NotKnown`, a `504` too, says
+that nobody knows whether a change is kept: don't make it again by yourself.
+
 Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
-application may answer nobody. What the change holds is let go at the server all the same, a second after its limit, and the
-change isn't made.
+application may answer nobody. A database server lets go of what the change holds all the same, once nothing was asked of it for
+a second longer than the change may take, and for six seconds in a change to users and roles. On every database a change that comes back too late
+isn't made. SQLite has no server: there such a call holds the only writer until it returns.
+
+**What reads much is looked at in turn.** A search that no index answers, over a table that grows, takes the database's time and a
+connection for as long as it reads, and a few of them at once keep everybody else from signing in. Put such a read in
+`otwdesign_admin::look_in_turn(request, ..)`, as the list of users has it:
+
+```rust
+async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+    look_in_turn(request, listed(query.clone())).await
+}
+```
+
+One person's looks go one after another, and three go on at once in all, whichever screens they are of. Whoever waits holds no
+connection, and is answered `503` after ten seconds. A look that has begun goes on in a task of its own, also when its
+client has left: the database is at it still, on the connection it has. So it takes what it needs with it. It has thirty
+seconds. Then whoever still waits gets a `504`, or the framework's own `503` where its limit for a request, thirty seconds as it
+comes, is over first. The database server is told to stop too, for the next one would be made
+beside it. That takes a transaction of its own, which is taken back whatever was found: a look costs four small statements more
+on PostgreSQL and six on MySQL and MariaDB, half of which come after the answer, and is asked where changes are made and not at a
+copy for reading. One look may be made inside another. So this is another in it than outside, on a server:
+
+- It asks one thing after another. Two at once, each in a task of its own, are an error that says why.
+- What it writes isn't kept, and what it gives `db::after_commit` isn't run. Neither is said: write before it or after it.
+- `change_within` and its kin are refused in it, with an error.
+- On PostgreSQL nothing can be asked any more once a statement has failed, so an error that is caught there is the look's error
+  all the same.
+
+SQLite has no server to tell, and its look is in no transaction: there two may be asked at once, a failed statement may be caught, and
+**what is written is kept and `db::after_commit` runs**. Only `change_within` is refused as on the others. An application that is
+developed on SQLite finds the rest of these where it is deployed, so run its tests on that server too.
+
+A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
+is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
+MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and so does one that another copy of
+the application is in the middle of; and on every database the table may be the application's own. Such a one is renamed with all
+that is in it, to a name that is free, so no row is lost by typing what is printed, also where a part of it fails. (SQLite takes an
+index away by its name alone, which the new table's has from then on. So what does that is printed apart: type it once, after the
+table has its other name.)
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
@@ -1522,12 +1658,15 @@ fn managers_only(&self) -> bool { true }
 - `Asks::Lately` sends whoever hasn't typed their password in the last fifteen minutes to type it first, and then back.
   `confirms_password` is the older way to say the same.
 - `Asks::EachTime` takes it with every change: the form has a box for it, a bulk action asks for it, and a script that
-  adds a record sends it as `password`. No password typed a moment ago counts, and `ADMIN_CONFIRM_PASSWORD=false`
-  doesn't switch it off. What is wrong with a field is said first, so a slip there costs none of the five tries. It is
+  adds a record sends it as `password`. No password typed a moment ago counts for a change, and
+  `ADMIN_CONFIRM_PASSWORD=false` doesn't switch it off. Before the form opens it is asked for as `Asks::Lately` asks, for
+  what stands on the form. What is wrong with a field is said first, so a slip there costs none of the five tries. It is
   for what a session left open must not change even in the minutes after its owner signed in, such as where the
   site's mail goes. A resource that takes `uploads` can't ask each time, and the application doesn't start.
 - `managers_only` answers everyone else with a `403` at every form and every change, before their password is asked for,
   whatever capabilities they hold. The list stays with its capability, and offers them none of it.
+- What the list shows, its card included, asks nobody's password. What only somebody who typed it should read belongs on
+  the form.
 
 All of that is true when the request arrives. Where a change must not be made by somebody who stopped being a manager a
 moment ago, `Access::manage` makes it behind the lock that every change to users and roles takes, and asks again there:
@@ -1564,8 +1703,10 @@ if seen(request).is_some_and(|seen| seen != fingerprint(&shown(&fields, &values_
 
 The fingerprint goes to the browser, and it is a plain hash, not a secret: whoever has one can try values against
 it for as long as they like. So it is made only of what that person's form shows, which `shown` gives: the fields
-`fields` gave them, and nothing for a password. `find` may hand back more than that. The other side of it: a change
-to a value a person isn't shown, a password included, doesn't make their open form an old one.
+`fields` gave them. `find` may hand back more than that, and a change to a field a person isn't shown doesn't make their
+open form an old one. For a password it holds a mark of the one that is stored, when `find` gives it (or a hash of it), so
+of two people who set one the second is told. The mark is made with `APP_KEY` and has four digits: nobody can try passwords
+against it, and in one case of 65,536 another password has the same.
 A save that carries no fingerprint, or an empty one, is taken as it is: a script, or a page loaded before this was
 added. The admin's own page always sends one.
 
@@ -2850,7 +2991,8 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
-administrators acting at the same moment, on the three servers. The browser tests run in Chromium. Seven files of
+administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
+server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Seven files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
@@ -2862,16 +3004,23 @@ also builds the crate under another brand, and packs the crate as it would be pu
 packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
-three database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
+database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
 installed with `npx playwright install chromium firefox webkit`. It starts each engine before the long part and
 stops there, with that command, when one does not start: it never runs with an engine left out. `E2E_FIREFOX`
 names a Firefox to start when the installed build isn't the one this version of Playwright looks for.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
 format, lint, the Rust tests and the links on SQLite, the other brand and the packed crate. Run it before a push, and the whole
-script before a release. The three servers are containers from
-`tests/databases.yml`, so Docker has to be running, with the three started as said below: the script itself
+script before a release. The servers are containers from
+`tests/databases.yml`, so Docker has to be running, with all of them started as said below: the script itself
 never starts or stops them.
+
+`./test-all.sh --part rust` and `./test-all.sh --part browsers` are the whole script in two parts, for a machine that ends
+a run after a while: format, lint, the Rust tests, the links, the other brand, the packed crate and a new application in
+the one, the browser tests and the two administrators in the other, and what both need in both. A release needs the two
+of them on one commit, which the last line of each names. Both empty the same two databases, so they run at the same time
+only where each has servers of its own. A step that is in neither part stops the script before it runs anything
+(`tests/parts.sh`).
 
 Before it builds anything, the script, its quick part too, checks that this repository's `Cargo.lock` holds one
 version of the framework (`tools/one-framework.sh`; `tests/one-framework.sh` holds that look), and stops with the

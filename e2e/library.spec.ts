@@ -76,6 +76,20 @@ function field(page: Page, label: 'File' | 'Picture') {
     };
 }
 
+/**
+ * Searches the library, and waits for its answer: one that is still on its way when the form is saved comes between
+ * that and the page it leads to, and takes the notice, which is shown once.
+ */
+async function search(page: Page, dialog: Locator, text: string) {
+    const answered = page.waitForResponse((response) => {
+        const asked = new URL(response.url());
+
+        return asked.pathname.endsWith('/pick') && asked.searchParams.get('s') === text;
+    });
+    await dialog.getByLabel('Search media').fill(text);
+    await (await answered).finished();
+}
+
 /** Saves the form, and gives what was sent for its fields once the page it leads to is in. */
 async function save(page: Page, button: string, said: string): Promise<Record<string, string>> {
     const answered = page.waitForResponse((response) => ['POST', 'PUT'].includes(response.request().method()));
@@ -108,7 +122,7 @@ test('a picture is chosen from the library\'s pictures, shown, replaced and remo
     // The library of the field for any file has all three, and its own choice of what to list.
     const file = field(page, 'File');
     await file.select.click();
-    await file.dialog.getByLabel('Search media').fill(run);
+    await search(page, file.dialog, run);
     await expect(file.tile(terms)).toBeVisible();
     await expect(file.tile(hills)).toBeVisible();
     await expect(file.dialog.getByLabel('Filter by kind')).toBeVisible();
@@ -117,7 +131,7 @@ test('a picture is chosen from the library\'s pictures, shown, replaced and remo
 
     // The library of the field for a picture has the two pictures, and nothing to choose by kind.
     await picture.select.click();
-    await picture.dialog.getByLabel('Search media').fill(run);
+    await search(page, picture.dialog, run);
     await expect(picture.tile(hills)).toBeVisible();
     await expect(picture.tile(sea)).toBeVisible();
     await expect(picture.tile(terms)).toHaveCount(0);

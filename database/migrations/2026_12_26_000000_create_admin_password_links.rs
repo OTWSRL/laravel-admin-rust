@@ -5,6 +5,7 @@
 use laravel::db::Transaction;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    crate::begin_again(tx, &["admin_password_links"]).await?;
     tx.schema()
         .create("admin_password_links", |table| {
             table.id();
