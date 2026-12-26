@@ -764,9 +764,14 @@ pub(crate) async fn one_after_another<T>(
 ) -> laravel::Result<Made<T>> {
     one_change_in(allowed, (IN_ALL, HELD), async |server, _| {
         crate::access::lock_management().await?;
-        server.has_the_lock(&db::default_connection()?).await?;
 
-        at_most(HELD, change()).await
+        // Others wait from now on, for as long as the server takes to answer as well.
+        at_most(HELD, async {
+            server.has_the_lock(&db::default_connection()?).await?;
+
+            change().await
+        })
+        .await
     })
     .await
 }

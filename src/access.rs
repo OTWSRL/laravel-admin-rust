@@ -1652,7 +1652,9 @@ mod tests {
             let given_up = laravel::task::timeout(10.seconds(), look)
                 .await
                 .expect("it has a limit");
-            assert_eq!(given_up.unwrap_err().status().as_u16(), 504);
+            let error = given_up.unwrap_err();
+            assert_eq!(error.status().as_u16(), 504);
+            assert!(error.to_string().starts_with("the search was not through"), "{error}");
             assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
             let next = laravel::task::timeout(3.seconds(), a_place_to_look(&rooms, "7")).await;
             assert!(next.is_ok_and(|next| next.is_ok()), "its place is taken still");
