@@ -386,7 +386,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
             ) : (
                 table
             )}
-            {card && !isBare && <Block key={JSON.stringify(card)} src={card.src} draw="sections" options={card} />}
+            {card && <Block key={JSON.stringify(card)} src={card.src} draw="sections" options={card} />}
         </div>
     );
 }

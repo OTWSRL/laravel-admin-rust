@@ -3,7 +3,7 @@ import { Block, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, Pass
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdminNotice } from '../layout';
 import { sure } from '../sure';
-import { keepsWords, useBare } from '../typed';
+import { keepsWords } from '../typed';
 import type { FormField, Library, ListResource, NewRecord, SharedProps } from '../types';
 import { holds } from '../when';
 
@@ -409,12 +409,11 @@ function own(record: Record<string, string | undefined>, key: string): string | 
  */
 export default function Edit(props: Props) {
     const { sections, card, ...form } = props;
-    const isBare = useBare();
 
     return (
         <>
             <EditForm key={props.seen ?? 'new'} {...form} />
-            {(isBare ? [] : [card, sections]).map(
+            {[card, sections].map(
                 (shown, index) =>
                     shown && (
                         <div className="wrap" key={index}>

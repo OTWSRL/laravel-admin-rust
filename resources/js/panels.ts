@@ -8,7 +8,7 @@
 // Nothing here is what keeps a site safe. Who may see what, whether a password or a code is right, and what a value
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
 
-import { DRAWS_AGAIN, TYPED, sure } from './sure';
+import { BARE, DRAWS_AGAIN, PRESSED, PRESSES, TOLD, TYPED, sure } from './sure';
 import { token } from './token';
 import type { FormField, When } from './types';
 import { holds } from './when';
@@ -67,42 +67,77 @@ function element<K extends keyof HTMLElementTagNameMap>(
     return made;
 }
 
-/** How many letters a word has at most before its line ends, and how many different ones a text has. */
+/** How many letters a word has at most before its line ends, and how many different ones a card has. */
 const LONGEST = 100;
 const MOST_LETTERS = 6_000;
 
-/**
- * Where a browser may end a line by itself: at a space, but for those that keep two words together, and between two
- * characters of Chinese, which has no spaces. Not beside a single one: what stands next to it may keep it from that.
- */
+/** How long a line with words in both directions is at most, and how often the words of a text may turn. */
+const LONGEST_TURNING = 2_000;
+const MOST_TURNS = 20_000;
+
+/** A space, but for those that keep two words together, what ends a line, and what words are made of. */
 const SPACE = /[^\S\u00a0\u2007\u202f\ufeff]/;
+const ENDS = /[\n\r\v\f\u2028\u2029]/;
+const WORD = /[\p{L}\p{N}]/u;
 const CHINESE = /\p{Unified_Ideograph}/u;
+
+/** Letters that are read from right to left, and signs that turn the direction of others. */
+const TURNING = /[\u0590-\u08ff\u200f\u202a-\u202e\u2066-\u2069\ufb1d-\ufdff\ufe70-\ufefe\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
 
 /**
  * Ends the line inside words that are longer than any, in all the texts it is given: one word may stand in many
  * elements. To find where a line can end in a word of some thousand letters holds a browser for minutes. An element that
  * only allows an end there, or a letter that does, frees one browser and holds another.
+ *
+ * A browser may end a line by itself at a space between two words, and between two characters of Chinese, which has no
+ * spaces. Not where a sign stands beside the space, as in `( a` and `a ,`: for it all of that is one word.
+ *
+ * A line in which words go both ways is a word of its own kind: the time for it grows with its square.
  */
 function shortener() {
-    let long = 0;
+    let word = 0;
+    let line = 0;
+    let isTurning = false;
     let wasChinese = false;
+    /** The last letter that is no space, and whether spaces stand behind it. */
+    let last = '';
+    let wasSpace = false;
+    const begin = () => {
+        word = line = 0;
+        isTurning = false;
+    };
 
     return {
         /** What follows begins a line. */
-        begin: () => void (long = 0),
+        begin,
         pieces(text: string): (Node | string)[] {
             const pieces: (Node | string)[] = [];
             let piece = '';
+            /** Behind the last space of the piece. */
+            let gap = 0;
             for (const letter of text) {
+                const isSpace = SPACE.test(letter);
                 const isChinese = CHINESE.test(letter);
-                if (SPACE.test(letter) || (isChinese && wasChinese)) long = 0;
-                else if (++long > LONGEST) {
-                    pieces.push(piece, document.createElement('br'));
-                    piece = '';
-                    long = 1;
+                word++;
+                line++;
+                if (ENDS.test(letter)) begin();
+                else {
+                    isTurning ||= TURNING.test(letter);
+                    if ((isChinese && wasChinese) || (!isSpace && wasSpace && WORD.test(last) && WORD.test(letter))) word = 1;
+                    if (word > LONGEST || (isTurning && line > LONGEST_TURNING)) {
+                        const next = piece.slice(gap || piece.length);
+                        pieces.push(piece.slice(0, piece.length - next.length), document.createElement('br'));
+                        piece = next;
+                        word = line = next.length + 1;
+                        isTurning = TURNING.test(next + letter);
+                        gap = 0;
+                    }
                 }
                 wasChinese = isChinese;
+                wasSpace = isSpace;
                 piece += letter;
+                if (isSpace) gap = piece.length;
+                else last = letter;
             }
 
             return [...pieces, piece];
@@ -113,12 +148,30 @@ function shortener() {
 /** The different letters of the card that is drawn. */
 const letters = new Set<string>();
 
-/** Each letter of its own is looked for in one font after the other: Chinese has some four thousand in use. */
-function hasTooManyLetters(text: string): boolean {
+/** How often the words of `text` change between left to right and right to left. */
+function turnsOf(text: string): number {
+    if (!TURNING.test(text)) return 0;
+    let turns = 0;
+    let wasTurning = false;
+    for (const letter of text) {
+        const isTurning = TURNING.test(letter);
+        if (isTurning === wasTurning || !(isTurning || WORD.test(letter))) continue;
+        wasTurning = isTurning;
+        turns++;
+    }
+
+    return turns;
+}
+
+/**
+ * Each letter of its own is looked for in one font after the other: Chinese has some four thousand in use. And each
+ * change of direction is laid out by itself. `seen` are the letters that are drawn beside it.
+ */
+function isTooMuch(text: string, seen = letters): boolean {
     const more = new Set(text);
-    for (const letter of letters) more.delete(letter);
-    if (letters.size + more.size > MOST_LETTERS) return true;
-    for (const letter of more) letters.add(letter);
+    for (const letter of seen) more.delete(letter);
+    if (seen.size + more.size > MOST_LETTERS || turnsOf(text) > MOST_TURNS) return true;
+    for (const letter of more) seen.add(letter);
 
     return false;
 }
@@ -126,7 +179,7 @@ function hasTooManyLetters(text: string): boolean {
 const TOO_MUCH = "This can't be shown: there is too much in it.";
 
 /** A text that somebody else may have written, for a place on the page. */
-const written = (text: string) => (hasTooManyLetters(text) ? [TOO_MUCH] : shortener().pieces(text));
+const written = (text: string, seen = letters) => (isTooMuch(text, seen) ? [TOO_MUCH] : shortener().pieces(text));
 
 /** What is `Object`'s own under a key a package or a visitor chose is not the record's. */
 const own = (record: Record<string, string>, key: string) => (Object.hasOwn(record, key) ? record[key]! : '');
@@ -135,7 +188,8 @@ function notice({ kind, message }: Notice): HTMLElement {
     return element(
         'div',
         { class: `notice notice-${kind} inline`, role: kind === 'error' ? 'alert' : 'status' },
-        element('p', {}, ...written(message)),
+        // The answer to a press says why, whatever stands in the card under it.
+        element('p', {}, ...written(message, new Set())),
     );
 }
 
@@ -145,6 +199,8 @@ const FORM = '_form';
 /** A field as it is drawn: its row of a form table, what it holds, and a place for what is wrong with it. */
 interface Drawn {
     row: HTMLElement;
+    /** What it is filled in with, without its label and all that is said of it. */
+    root: HTMLElement;
     /** Whether it holds a password, whose value is a JSON string. */
     secret: boolean;
     value(): string;
@@ -231,6 +287,7 @@ function row(label: string, required: boolean, help: string | null, id: string, 
 
     return {
         row: line(name, root, wrong, ...under),
+        root,
         value: made.value,
         secret: Boolean(made.clear),
         clear: () => made.clear?.(),
@@ -674,6 +731,23 @@ function leadsTo(href: string, base: string | undefined): string {
     return address.length > MOST_OF_AN_ADDRESS ? `${address.slice(0, MOST_OF_AN_ADDRESS)}…` : address;
 }
 
+/** Boxes whose words nobody sees, or that have none. */
+const WORDLESS = new Set('checkbox color file hidden password radio range'.split(' '));
+
+/**
+ * What stands on the page for a box or a button: its words, and where it sends what is typed, when that is somewhere
+ * else than the form round it says. It may belong to another form, and it may have an address of its own.
+ */
+function wordsOf(one: Element, leads: (href: string) => string): string {
+    let words = '';
+    if (one instanceof HTMLInputElement && !WORDLESS.has(one.type)) words = (one.type === 'image' ? one.alt : one.value || one.placeholder) + ' ';
+    if (!(one instanceof HTMLInputElement || one instanceof HTMLButtonElement) || !['submit', 'image'].includes(one.type)) return words;
+    const own = one.getAttribute('formaction');
+    const to = own ?? (one.form === one.closest('form') ? null : one.form?.getAttribute('action'));
+
+    return to ? `${words}(goes to ${leads(to)}) ` : words;
+}
+
 /**
  * The page a frame draws for `html`: its words, as headings, lists and tables, and nothing of how whoever wrote it
  * wants them to look. A box in a box, a border, a drawing or a height is enough to hold a browser for minutes, in some
@@ -690,7 +764,10 @@ function toDraw(html: string): string | null {
     const given = read(html);
     if (!given) return null;
     const { body } = document.implementation.createHTMLDocument();
-    const base = baseOf(given.querySelector('base[href]')?.getAttribute('href') ?? '');
+    // One in a drawing is no base, though it is called so.
+    const base = baseOf([...given.querySelectorAll('base[href]')].find((one) => one instanceof HTMLBaseElement)?.getAttribute('href') ?? '');
+    const goesTo = (href: string) => leadsTo(href, base);
+    for (const drawing of given.querySelectorAll('svg, math')) drawing.replaceWith('(a drawing that isn’t shown) ');
     const { begin, pieces } = shortener();
     let line: Element = body;
     let reached = 0;
@@ -710,6 +787,9 @@ function toDraw(html: string): string | null {
             line = its;
             const text = one instanceof Text ? one.data : (one.getAttribute('alt') ?? '');
             into.append(...pieces(text.replace(TURNS, '')));
+        } else if (name === 'input' || name === 'button') {
+            into.append(...pieces(wordsOf(one, goesTo).replace(TURNS, '')));
+            places.set(one, place);
         } else if (!(WRITTEN.has(name) || ON_LINES.has(name)) || deep === MOST_DEEP || (among >= MOST_IN_LINE && name !== 'a' && IN_LINE.has(name))) {
             places.set(one, place);
         } else {
@@ -720,9 +800,10 @@ function toDraw(html: string): string | null {
             }
             reached += Number(made.getAttribute('rowspan') ?? 0);
             if (reached > MOST_ROWS) return null;
-            const leads = name === 'form' ? 'action' : name === 'a' || name === 'area' ? 'href' : '';
-            const href = leads && one.getAttribute(leads);
-            if (href) made.title = leadsTo(href, base);
+            const href = name === 'a' || name === 'area' ? one.getAttribute('href') : '';
+            if (href) made.title = goesTo(href);
+            const action = name === 'form' && one.getAttribute('action');
+            if (action) made.append(...pieces(`(What is filled in here goes to ${goesTo(action)}) `.replace(TURNS, '')));
             if (name === 'area') made.append(...pieces((one.getAttribute('alt') ?? '').replace(TURNS, '')));
             into.append(made);
             if (name === 'br' || name === 'hr') begin();
@@ -730,7 +811,7 @@ function toDraw(html: string): string | null {
         }
     }
     for (const link of body.querySelectorAll('a[title]')) if (!/\S/.test(link.textContent)) link.append('(a link without words)');
-    if (hasTooManyLetters(body.textContent)) return null;
+    if (isTooMuch(body.textContent)) return null;
     const page = body.innerHTML;
 
     return read(page) && HEAD + page;
@@ -738,7 +819,7 @@ function toDraw(html: string): string | null {
 
 /** A text with lines of its own, as it is. */
 const lines = (label: string, text: string) =>
-    hasTooManyLetters(text)
+    isTooMuch(text)
         ? element('p', { tabindex: '-1' }, TOO_MUCH)
         : element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, ...written(text));
 
@@ -771,10 +852,65 @@ function frame({ label, html }: { label: string; html: string }): HTMLElement {
 }
 
 /**
- * What somebody typed into the fields of cards that are taken away and drawn again for them, by the page's address and
- * the fields' ids. A password isn't among it.
+ * What somebody typed into the fields of cards that are drawn again for them, by the page's address and the fields' ids.
+ * A password isn't among it.
  */
 const unsent = new Map<string, string>();
+
+/** The field of such a card that they were typing into, and where in it. */
+let typing: { id: string; from: number | null; to: number | null } | undefined;
+
+/** Goes on there, once the card stands on the page again. */
+function goOn() {
+    const box = typing && (document.getElementById(typing.id) as HTMLInputElement | null);
+    box?.focus({ preventScroll: true });
+    if (box && typing!.from !== null) box.setSelectionRange(typing!.from, typing!.to);
+    typing = undefined;
+}
+
+/** How many presses are on their way. The page waits for them before it is loaded again. */
+let presses = 0;
+function waits(more: 1 | -1) {
+    presses += more;
+    document.documentElement.toggleAttribute(PRESSES, presses > 0);
+    if (presses === 0) document.dispatchEvent(new Event(PRESSED));
+}
+
+/** What a card says of a press that was on its way while the card or its page was drawn again. No words of the answer's. */
+const MEANWHILE: Record<string, Notice> = {
+    done: { kind: 'success', message: 'What you pressed was done, and this page was drawn again meanwhile.' },
+    not: { kind: 'error', message: "What you pressed wasn't done: this page was drawn again meanwhile. Press it again." },
+    unknown: { kind: 'error', message: "It can't be told whether what you pressed was done. This page was drawn again meanwhile." },
+};
+/** Which of them, for which card, and when: whoever comes back much later isn't told. */
+type Meanwhile = [card: string, what: string, at: number];
+const FRESH = 60_000;
+let meanwhile: Meanwhile | undefined;
+
+function tell(card: string, what: string) {
+    meanwhile = [card, what, Date.now()];
+    try {
+        sessionStorage.setItem(TOLD, JSON.stringify(meanwhile));
+    } catch {
+        // A browser that keeps nothing says it as long as the page stands.
+    }
+    document.dispatchEvent(new Event(TOLD));
+}
+
+/** What `card` has to say of such a press, once. */
+function told(card: string): Notice | undefined {
+    let one = meanwhile;
+    try {
+        one ??= JSON.parse(sessionStorage.getItem(TOLD) ?? 'null') ?? undefined;
+        if (one?.[0] === card) sessionStorage.removeItem(TOLD);
+    } catch {
+        // As above.
+    }
+    if (one?.[0] !== card) return undefined;
+    meanwhile = undefined;
+
+    return Date.now() - one[2] < FRESH ? MEANWHILE[one[1]] : undefined;
+}
 
 function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]) {
     const body = element('div');
@@ -783,8 +919,13 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
     let busy = false;
     let fields = new Map<string, Drawn>();
     let given: Record<string, string> = {};
+    /** Whether all but what is typed is taken away. */
+    let isStripped = false;
+    const here = `${location.pathname} ${id}`;
+    const isTyped = ([key, field]: [string, Drawn]) => !field.secret && field.value() !== given[key];
 
     const draw = (card: Card | null, said?: Notice) => {
+        isStripped = false;
         letters.clear();
         fields = new Map();
         given = {};
@@ -794,29 +935,47 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         if (said) top.append(notice(said));
         if (!card) form.append(element('p', {}, "This part of the page can't be shown right now. Reload the page in a minute."));
 
-        const pressed = async ({ action, confirm, with: more }: Button, password?: string) => {
-            if (busy || (confirm && password === undefined && !(await sure(confirm)))) return;
+        const isGone = () => !form.isConnected || isStripped;
+        const pressed = async (button: Button, password?: string) => {
+            if (busy || isStripped || (button.confirm && password === undefined && !(await sure(button.confirm)))) return;
+            // It was drawn again while the question stood open.
+            if (isGone()) return tell(here, 'not');
+            waits(1);
+            try {
+                await send(button, password);
+            } finally {
+                waits(-1);
+            }
+        };
+        const send = async ({ action, with: more }: Button, password?: string) => {
             busy = true;
             for (const button of root.querySelectorAll('button')) button.classList.add('disabled');
             const typed = (secret: boolean) =>
                 Object.fromEntries([...fields].filter(([, field]) => field.secret === secret && (!secret || field.value())).map(([key, field]) => [key, field.value()]));
             const sent = { ...(to && { action }), values: { ...typed(false), ...more }, secrets: typed(true) };
-            const told = await press(to ?? `${at}/${id}/${action}`, sent, password);
+            const begun = Date.now();
+            const answer = await press(to ?? `${at}/${id}/${action}`, sent, password);
             busy = false;
             for (const button of root.querySelectorAll('button')) button.classList.remove('disabled');
-            // The page was left, or drawn again, while the answer was on its way.
-            if (!form.isConnected) return;
-            if (told.leave !== undefined) return location.assign(told.leave);
+            // The card was drawn again, or its page was left, while the answer was on its way.
+            const away = () => {
+                const isLeft = here !== `${location.pathname} ${id}`;
+                if (!isLeft) tell(here, answer.errors?.[FORM] === UNKNOWN ? 'unknown' : answer.errors || answer.password !== undefined ? 'not' : 'done');
+            };
+            if (isGone()) return away();
+            if (answer.leave !== undefined) return location.assign(answer.leave);
             top.replaceChildren();
-            if (told.password !== undefined) return ask({ action, label: '', ...(more && { with: more }) }, told.password, password !== undefined);
+            if (answer.password !== undefined) return ask({ action, label: '', ...(more && { with: more }) }, answer.password, password !== undefined);
             asks.replaceChildren();
-            if (told.errors) {
-                const rest = say(fields, told.errors);
+            if (answer.errors) {
+                const rest = say(fields, answer.errors);
                 if (rest !== '') top.append(notice({ kind: 'error', message: rest }));
                 return;
             }
-            if (told.typed !== undefined) document.dispatchEvent(new CustomEvent(TYPED, { detail: told.typed }));
-            draw(told.card ?? null, told.notice);
+            if (answer.typed !== undefined) document.dispatchEvent(new CustomEvent(TYPED, { detail: { typed: answer.typed, sent: begun } }));
+            // Somebody signed out meanwhile, and nothing is left of the page.
+            if (isGone()) return away();
+            draw(answer.card ?? null, answer.notice);
             heading.focus();
         };
         /** The person's password, wanted before `button` does anything. */
@@ -860,7 +1019,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                 const key = part.part === 'field' ? part.field.key : part.key;
                 let made: Drawn;
                 given[key] = part.part === 'field' ? part.value : '';
-                const value = unsent.get(`${location.pathname} ${id}-${key}`) ?? given[key];
+                const value = unsent.get(`${here}-${key}`) ?? given[key];
                 if (part.part === 'field') made = drawn(part.field, `${id}-${key}`, value);
                 else {
                     const box = element('input', {
@@ -898,13 +1057,31 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         });
         body.replaceChildren(top, asks, form);
     };
-    draw(first);
+    draw(first, told(here));
 
     return {
         root,
         /** Keeps what was typed for the next drawing. */
         keep() {
-            for (const [key, field] of fields) if (!field.secret && field.value() !== given[key]) unsent.set(`${location.pathname} ${id}-${key}`, field.value());
+            for (const [key, field] of [...fields].filter(isTyped)) unsent.set(`${here}-${key}`, field.value());
+            const box = document.activeElement as HTMLInputElement | null;
+            if (box?.id && body.contains(box)) typing = { id: box.id, from: box.selectionStart ?? null, to: box.selectionEnd };
+        },
+        /** Takes everything away but what was typed, and whoever types goes on. */
+        strip() {
+            if (isStripped) return;
+            isStripped = true;
+            const kept = [...fields].filter(isTyped).map(([, { root }]) => root);
+            for (const one of body.querySelectorAll('*')) if (!kept.some((root) => root.contains(one) || one.contains(root))) one.remove();
+        },
+        /** Draws it as it was at first, when the server has nothing else for it now. */
+        restore() {
+            if (isStripped) draw(first, told(here));
+        },
+        /** Says what became of a press that was made before it was drawn. */
+        tells() {
+            const said = !isStripped && root.isConnected && told(here);
+            if (said) body.prepend(notice(said));
         },
     };
 }
@@ -916,10 +1093,31 @@ export function sections(host: HTMLElement, options: Sections): Mounted<Sections
     const drawn = options.sections.map((one) => section(options, one));
     unsent.clear();
     host.replaceChildren(...back, ...drawn.map(({ root }) => root));
+    goOn();
+    const isBare = () => document.documentElement.hasAttribute(DRAWS_AGAIN);
+    const each = (does: 'keep' | 'strip' | 'restore' | 'tells') => {
+        for (const one of drawn) one[does]();
+    };
+    const bare = () => {
+        // They may have gone to another place on the page since it was told last.
+        typing = undefined;
+        each('keep');
+        each(isBare() ? 'strip' : 'restore');
+        if (isBare()) return;
+        unsent.clear();
+        goOn();
+    };
+    const tells = () => each('tells');
+    document.addEventListener(BARE, bare);
+    document.addEventListener(TOLD, tells);
+    // Its file came late, and what it is told may be over already.
+    if (isBare()) bare();
 
     return {
         destroy() {
-            if (document.documentElement.hasAttribute(DRAWS_AGAIN)) for (const one of drawn) one.keep();
+            document.removeEventListener(BARE, bare);
+            document.removeEventListener(TOLD, tells);
+            if (isBare()) each('keep');
             host.replaceChildren();
         },
     };
