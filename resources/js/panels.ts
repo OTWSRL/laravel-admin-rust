@@ -487,165 +487,140 @@ function codes(list: string[]): Node[] {
 /**
  * What a letter is written with. Of everything else in HTML from elsewhere only what it holds is drawn, which is looked
  * at in the same way: so a letter from a word processor, with elements of its own, keeps its words.
+ *
+ * None of these makes a browser read what follows as anything but HTML, as a `style` or a `title` does. So what is
+ * written with them alone is read as nothing else.
  */
 const WRITTEN = new Set(
     (
-        'a abbr acronym address article aside b bdi bdo big blockquote body br button caption center cite code col colgroup dd del details dfn dir div dl dt ' +
-        'em fieldset figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hr html i img ins kbd label legend li main mark menu nav nobr ol p picture ' +
-        'pre q rp rt ruby s samp section small span strike strong style sub summary sup table tbody td tfoot th thead time title tr tt u ul var wbr'
+        'a abbr address article aside b blockquote br caption center cite code dd del dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header ' +
+        'hr i ins kbd li main mark nav ol p pre q s samp section small span strike strong sub sup table tbody td tfoot th thead tr tt u ul var wbr'
     ).split(' '),
 );
 
-/**
- * What goes with all it holds. A template becomes a part of the page of its own when a browser reads it, which nothing
- * here can look into, a frame brings a page of its own, in a drawing an animation writes an address back, and the
- * others hold no words but something to be read by a program.
- */
-const WHOLE = new Set('iframe math noembed noframes script svg template'.split(' '));
+/** What goes with all it holds: no words of a letter, but something to be read by a program, and pages of their own. */
+const WHOLE = new Set('iframe math noembed noframes script style svg template title'.split(' '));
+
+/** How many elements are drawn, how deep one stands in others, and how long reading may take, in milliseconds. */
+const MOST_ELEMENTS = 10_000;
+const MOST_DEEP = 150;
+const PATIENCE = 2_000;
 
 /**
- * What a style may say: colours, letters, and boxes in lines and tables. Two kilobytes of grids inside grids hold a
- * browser for minutes, and so do columns, filters and shadows, and whatever browsers learn next.
- */
-const LOOK = /^(?!.*(image|shadow))(color|background-color|clear|direction|display|float|height|visibility|width|(border|font|letter|line|list|margin|max|min|padding|table|text|vertical|white|word)-.*)$/;
-/** What it may say it with: of all functions only colours. A `<` could end the style it stands in. */
-const COSTLY = /box|flex|grid|<|[^ab]\(/;
-/** Which elements it may be about: by their names, classes and what they are in. */
-const SELECTOR = /^[\w\s.,#*>-]+$/;
-/** How many steps all selectors may have together. Each is held against every element, and all it stands in. */
-const MOST_STEPS = 500;
-
-/**
- * How many brackets it may open. Rules inside rules, a few thousand deep, end the whole tab in some browsers, as soon
- * as they are read.
+ * How many brackets are read. Rules inside rules, or conditions inside conditions in an attribute, some thousands deep,
+ * end the whole tab in some browsers and hold it for half a minute in others, as soon as they are read. A pair with only
+ * words in it, as in `rgb(1, 2, 3)` or `(555) 010`, is nowhere deep and isn't counted. HTML has two more ways to write
+ * a bracket: by its number and by its name.
  */
 const MOST_BRACKETS = 2_000;
-
-/**
- * How many elements are drawn, how many each of them stands in, all added up, and how long reading them may take, in
- * milliseconds.
- */
-const MOST_ELEMENTS = 10_000;
-const MOST_DEPTH = 1_000_000;
-const PATIENCE = 2_000;
+const PAIR = /\([^()[\]{}"'\\/&]*\)/g;
+const BRACKET = /[([{]|&(?:#0*(?:40|91|123)(?!\d)|#x0*(?:28|5b|7b)(?![\da-f])|lpar|lsqb|lbrack|lcub|lbrace)/i;
 
 /** How much of it is read before that is looked at, in characters. */
 const PIECE = 100;
 
-/** What a frame begins with. The policy is in front of all the HTML says, so nothing in it comes before that. */
-const HEAD =
-    `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">` +
-    '<style>a{color:#2271b1;text-decoration:underline}</style>';
-
 /**
- * Whether `html` is too much to draw. A few kilobytes can be read as a million elements, which holds a browser for
- * minutes, and nothing stops it once it has them all. So it is read here piece by piece, to be thrown away.
+ * What a frame begins with. The policy is in front of all that is drawn. Letters have sizes that don't multiply: a
+ * heading in a heading, a hundred deep, is one letter as large as a house, and some browsers draw at it for minutes.
  */
-function isTooMuch(html: string): boolean {
-    if (html.split(/[([{]/).length > MOST_BRACKETS) return true;
-    const read = document.implementation.createHTMLDocument();
-    const all = read.getElementsByTagName('*');
+const HEAD =
+    `<!doctype html><html dir="auto"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">` +
+    '<style>*{font-size:14px}h1{font-size:24px}h2{font-size:20px}h3{font-size:17px}small,sub,sup{font-size:12px}body{font-family:sans-serif;line-height:1.5;overflow-wrap:anywhere}' +
+    'td,th{padding:2px 8px 2px 0;text-align:start;vertical-align:top}a{color:#2271b1;text-decoration:underline}</style>';
+
+/**
+ * Reads `html` as the frame would, for no page. A few kilobytes can be read as a million elements, which holds a
+ * browser for minutes, and nothing stops it once it has them all. So it is read piece by piece, and `null` is what was
+ * too much.
+ */
+function read(html: string): Document | null {
+    const page = document.implementation.createHTMLDocument();
+    const all = page.getElementsByTagName('*');
     const until = performance.now() + PATIENCE;
-    read.open();
-    read.write(HEAD);
+    page.open();
+    page.write(HEAD);
     for (let at = 0; at < html.length; at += PIECE) {
-        read.write(html.slice(at, at + PIECE));
-        if (all.length > MOST_ELEMENTS || performance.now() > until) return true;
+        page.write(html.slice(at, at + PIECE));
+        if (all.length > MOST_ELEMENTS || performance.now() > until) return null;
     }
+    page.close();
 
-    return false;
-}
-
-/** What of a style is drawn. */
-function look(style: CSSStyleDeclaration): string {
-    return Array.from(style)
-        .filter((name) => LOOK.test(name) && !COSTLY.test(style.getPropertyValue(name)))
-        .map((name) => `${name}:${style.getPropertyValue(name)}${style.getPropertyPriority(name) && '!important'}`)
-        .join(';');
-}
-
-/** The same for all of a page's rules. The browser reads them, for no page. */
-function looks(rules: string): string {
-    const read = new CSSStyleSheet();
-    read.replaceSync(rules);
-    let left = MOST_STEPS;
-
-    return Array.from(read.cssRules as Iterable<CSSRule> & ArrayLike<CSSRule>)
-        .filter((rule) => rule instanceof CSSStyleRule)
-        .filter(({ selectorText }) => SELECTOR.test(selectorText) && (left -= selectorText.split(/[\s,>]+/).length) >= 0)
-        .map((rule) => `${rule.selectorText}{${look(rule.style)}}`)
-        .join('');
+    return page;
 }
 
 /**
- * The page a frame draws for `html`: only what a letter is written with, and no address on anything. A link says where
- * it leads when it is pointed at, and leads nowhere. With its address on it a browser may look the name up when the
- * page is drawn, or connect when the link is pressed, and either tells whoever wrote it that it was opened; so does a
- * hint to connect beforehand, which no policy covers, and Firefox fetches a picture's `srcset` before it reads one. What is written down again can be read another way than it was,
- * so it is read as the frame will read it, until nothing is left to take out. `null` for what never gets there, and
- * for what is too much to draw.
+ * The page a frame draws for `html`: its words, as headings, lists and tables, and nothing of how whoever wrote it
+ * wants them to look. A box in a box, a border, a drawing or a height is enough to hold a browser for minutes, in some
+ * of them with less than a kilobyte, and each engine has others. There is no address on anything, either. A link says
+ * where it leads when it is pointed at, and leads nowhere: with its address on it a browser may look the name up when
+ * the page is drawn, or connect when the link is pressed, and either tells whoever wrote it that it was opened. For a
+ * picture stands what is said in its place.
+ *
+ * What is drawn is made anew. It is read once more as the frame will read it, which can be more than was written: what
+ * is open when a paragraph ends is opened again in the next one. `null` is too much to draw.
  */
 function toDraw(html: string): string | null {
-    if (isTooMuch(html)) return null;
-    for (let round = 0; round < 5; round++) {
-        const read = new DOMParser().parseFromString(HEAD + html, 'text/html');
-        const all = read.querySelectorAll('*');
-        let clean = true;
-        // The page, its head and the three this put there itself come first.
-        const ours = [...all].slice(2, 5);
-        const depths = new Map<Element | null, number>();
-        let deep = 0;
-        for (const one of all) {
-            const depth = (depths.get(one.parentElement) ?? 0) + 1;
-            depths.set(one, depth);
-            if ((deep += depth) > MOST_DEPTH) return null;
-            if (ours.includes(one)) continue;
-            const change = (name: string, to: string | null) => {
-                if (one.getAttribute(name) === to) return;
-                clean = false;
-                if (to === null) one.removeAttribute(name);
-                else one.setAttribute(name, to);
-            };
-            if (!WRITTEN.has(one.localName)) {
-                clean = false;
-                one.replaceWith(...(WHOLE.has(one.localName) ? [] : one.childNodes));
-                continue;
-            }
-            change('title', one.getAttribute('href') ?? one.getAttribute('title'));
-            change('href', null);
-            change('srcset', null);
-            if (one.hasAttribute('style')) change('style', look((one as HTMLElement).style));
-            if (one.localName !== 'style') continue;
-            const rules = looks(one.textContent ?? '');
-            clean &&= rules === one.textContent;
-            one.textContent = rules;
+    if (html.replace(PAIR, '').split(BRACKET).length > MOST_BRACKETS) return null;
+    const given = read(html);
+    if (!given) return null;
+    const { body } = document.implementation.createHTMLDocument();
+    const places = new Map<Node, readonly [into: Element, deep: number]>([[given, [body, 0]]]);
+    const walk = document.createTreeWalker(given, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (one) =>
+        WHOLE.has((one as Element).localName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    );
+    while (walk.nextNode()) {
+        const one = walk.currentNode as Element | Text;
+        const place = places.get(one.parentNode!)!;
+        const [into, deep] = place;
+        if (one instanceof Text) {
+            into.append(one.data);
+        } else if (one.localName === 'img') {
+            into.append(one.getAttribute('alt') ?? '');
+        } else if (!WRITTEN.has(one.localName) || deep === MOST_DEEP) {
+            places.set(one, place);
+        } else {
+            const made = body.ownerDocument.createElement(one.localName);
+            const across = one.getAttribute('colspan') ?? '';
+            if (one.localName === 'a') made.title = one.getAttribute('href') ?? '';
+            if (/^[2-9]$/.test(across)) made.setAttribute('colspan', across);
+            into.append(made);
+            places.set(one, [made, deep + 1]);
         }
-        if (clean) return HEAD + html;
-        for (const one of ours) one.remove();
-        html = read.documentElement.outerHTML;
     }
+    const page = body.innerHTML;
 
-    return null;
+    return read(page) && HEAD + page;
 }
+
+/** A text with lines of its own, as it is. */
+const lines = (label: string, text: string) => element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, text);
 
 /**
  * HTML from elsewhere, in a frame that runs nothing, sends nothing and fetches nothing. The sandbox keeps it from
- * scripts, forms, new windows, from sending itself on and from the page round it; the policy lets it use its own
- * styles and the pictures it carries. It is drawn when somebody asks for it: how long a browser needs for that is up
- * to whoever wrote it, and the rest of the page is there all the same.
+ * scripts, forms, new windows, from sending itself on and from the page round it; the policy lets it fetch nothing. It
+ * is drawn when somebody asks for it: a long one takes a moment, and the rest of the page is there all the same. And
+ * whoever doesn't trust the drawing reads what it was made from.
  */
 function frame({ label, html }: { label: string; html: string }): HTMLElement {
-    const show = element('button', { type: 'button', class: 'button' }, 'Show it as it looks');
-    const root = element('p', {}, show);
-    show.addEventListener('click', () => {
+    const place = element('div');
+    const button = (says: string, shown: () => HTMLElement) => {
+        const made = element('button', { type: 'button', class: 'button' }, says);
+        made.addEventListener('click', () => {
+            const one = shown();
+            place.replaceChildren(one);
+            one.focus();
+        });
+
+        return made;
+    };
+    const page = button('Show it as a page', () => {
         const srcdoc = toDraw(html);
-        if (srcdoc === null) return root.replaceChildren("This can't be shown as it looks: there is too much in it.");
-        const made = element('iframe', { class: 'panel-frame', title: label, sandbox: '', referrerpolicy: 'no-referrer', srcdoc });
-        root.replaceWith(made);
-        made.focus();
+        if (srcdoc === null) return element('p', { tabindex: '-1' }, "This can't be shown as a page: there is too much in it.");
+
+        return element('iframe', { class: 'panel-frame', title: label, sandbox: '', referrerpolicy: 'no-referrer', srcdoc });
     });
 
-    return root;
+    return element('div', {}, element('p', { class: 'panel-buttons' }, page, button('Show its HTML', () => lines(`${label} as HTML`, html))), place);
 }
 
 function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]): HTMLElement {
@@ -746,7 +721,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                 else if (part.part === 'squares') form.append(squares(part));
                 else if (part.part === 'codes') form.append(...codes(part.codes));
                 else if (part.part === 'heading') form.append(element('h2', {}, part.text));
-                else if (part.part === 'lines') form.append(element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': part.label }, part.text));
+                else if (part.part === 'lines') form.append(lines(part.label, part.text));
                 else if (part.part === 'frame') form.append(frame(part));
                 else {
                     // Enter in a field presses the first of the card's own buttons.

@@ -1144,7 +1144,7 @@ Three places are open to any package, beside a menu item, a page and a list of r
 password, a section on Profile and Edit User, and a settings screen. For each the package gives data and answers, and
 the admin draws the page, asks for the password, checks who is asking, and holds the locks. No script, stylesheet or
 HTML of a package's is on any of the three, so the content security policy stays as it is. The file that draws them,
-`panels.js` (17 kB; 7 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
+`panels.js` (16 kB; 7 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
 packages add none has no route, no query and no byte of page data more.
 
 The example site has a user of each that is nobody's idea of what they are for: a watchword
@@ -2770,15 +2770,20 @@ inside `Access::manage`, and ask `Access::now` once more right before something 
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
 `editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.
 
-**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`: a button "Show it as it
-looks", which draws it in a frame of its own with nothing of it running. No script, no form, no window and nothing of the
-page round it is open to it. It fetches nothing: not a picture, a style or a font, so no counter in it learns that it was
-opened, and only pictures that are part of the text (`data:`) are there. A link says where it leads when it is pointed
-at, and leads nowhere. Of what a letter isn't written with the words stay; frames, templates and drawings (`svg`) are left
-out. Its styles set colours, letters, borders, margins, sizes and tables, on elements, classes and what stands in them:
-grids, columns, shadows, filters and rules for a small screen aren't drawn. More than 10,000 elements, or 2,000 brackets of
-one kind and another, are too much, and the page says so. How long a browser needs for the rest is up to whoever wrote it, which
-is why it waits for the button: put the plain text beside it with `Card::lines` when there is one.
+**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`, whoever wrote it. It puts
+two buttons on the card:
+
+- **"Show it as a page"** draws a plain page in a frame of its own: the words, as headings, paragraphs, lists and tables,
+  bold and italic, code and quotes, and where a link leads when it is pointed at. That is all of it. There are no colours,
+  fonts, sizes, widths, borders or pictures: where a picture was stands its description. So it says what the HTML says and
+  isn't what somebody saw who got it. Styles, scripts, frames, templates and drawings (`svg`) are left out with all they
+  hold, and of every other element the words stay. A cell of a table may be up to nine columns wide.
+- **"Show its HTML"** shows the text of it as it is, with nothing left out.
+
+Nothing in it runs, is sent or is fetched, no link leads anywhere, and nobody learns that it was opened. More than 10,000
+elements are too much to draw, and so are more than 2,000 brackets of its styles or its text that hold more than a few
+plain words; the page says so then. When there is a plain text of it too, put that on the card first, with
+`Card::lines`.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
 rest of the page stands and one line on it says that this part can't be shown. The example site's printers

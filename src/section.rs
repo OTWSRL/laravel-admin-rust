@@ -244,19 +244,18 @@ impl Card {
         })
     }
 
-    /// Adds HTML from elsewhere as it would look, such as a mail the site sent, behind a button "Show it
-    /// as it looks". `label` is read out for it.
+    /// Adds HTML from elsewhere, such as a mail the site sent, behind two buttons: "Show it as a page" and
+    /// "Show its HTML". `label` is read out for it.
     ///
-    /// Give it any HTML: it is drawn in a frame of its own that knows nothing of the page. There no
-    /// script runs, no form is sent and no link leads anywhere, and nothing is fetched: a picture
-    /// shows only when it is in the text itself (`data:`). So whoever sent it doesn't learn that it
-    /// was looked at either. Only what a letter is written with is drawn: of anything else its words
-    /// stay, and frames and drawings (`svg`) are left out. Of its styles colours, letters, borders,
-    /// margins, sizes and tables are drawn, and no grids, columns or shadows, which can hold a browser
-    /// for minutes.
+    /// Give it any HTML. The page is a plain one, in a frame of its own that knows nothing of the page
+    /// round it: the words, as headings, paragraphs, lists and tables, bold and italic, and where a link
+    /// leads when it is pointed at. **Nothing else is drawn:** no colours, fonts, widths, borders or
+    /// pictures, for which their descriptions stand. So it isn't what whoever got it saw, and nothing in
+    /// it runs, is fetched, leads anywhere or holds the browser, whoever wrote it. The second button
+    /// shows the text of the HTML as it is, whole.
     ///
-    /// It is drawn when somebody presses, since how long a browser needs for it is up to whoever wrote
-    /// it. When there is a plain text of it too, put that first, with [`Card::lines`].
+    /// What is too much to draw, more than 10,000 elements or thousands of rules, says so, and has the second
+    /// button.
     #[must_use]
     pub fn html(self, label: impl Into<String>, html: impl Into<String>) -> Self {
         self.with(Part::Frame {

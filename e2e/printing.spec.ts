@@ -125,10 +125,15 @@ test('a card under a form does its work, and a record that is looked at has a pa
     await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
     // Nothing of it is drawn before somebody asks for it.
     await expect(page.locator('iframe')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Show it as it looks' }).click();
+    await page.getByRole('button', { name: 'Show it as a page' }).click();
     await expect(page.frameLocator('iframe').getByRole('heading', { name: 'Hello from the desk' })).toBeVisible();
     await expect(page.locator('iframe')).toBeFocused();
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toHaveText('<h1>Hello from the desk</h1>');
+    // Whoever doesn't trust the drawing reads what it was made from, in its place.
+    await page.getByRole('button', { name: 'Show its HTML' }).click();
+    await expect(page.getByRole('group', { name: 'The page as HTML' })).toHaveText('<h1>Hello from the desk</h1>');
+    await expect(page.getByRole('group', { name: 'The page as HTML' })).toBeFocused();
+    await expect(page.locator('iframe')).toHaveCount(0);
     await page.getByRole('link', { name: 'Back to Print Jobs' }).click();
 
     page.on('dialog', (dialog) => void dialog.accept());
@@ -163,12 +168,12 @@ async function print(page: Page, html: string) {
     await expect(card.getByRole('status')).toHaveText('Printed.');
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
-    await page.getByRole('button', { name: 'Show it as it looks' }).click();
+    await page.getByRole('button', { name: 'Show it as a page' }).click();
 
     return page.frameLocator('iframe[title="The page"]');
 }
 
-test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, context }) => {
+test('HTML from elsewhere is drawn as a plain page, and does nothing', async ({ page, context }) => {
     const { visits, at, close } = await listener();
     await signIn(page);
 
@@ -176,7 +181,7 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
         `<html><head><base href="${at}/base/"><meta http-equiv="refresh" content="0;url=${at}/refresh">`,
         `<link rel="stylesheet" href="${at}/style.css"><link rel="preconnect" href="${at}">`,
         `<style>@import url(${at}/import.css);h1{color:rgb(1,2,3);background:url(${at}/background)}</style></head>`,
-        `<body><h1>A page</h1><img id="own" src="${RED}"><img src="${at}/pixel" srcset="${at}/large 2x">`,
+        `<body><h1>A page</h1><img alt="A red dot" src="${RED}"><img src="${at}/pixel" srcset="${at}/large 2x">`,
         `<iframe src="${at}/frame"></iframe><object data="${at}/object"></object><video poster="${at}/poster"></video>`,
         // The page round it may show the site's own pictures. This one may not: it would tell the site who reads what.
         `<img src="/own-picture">`,
@@ -186,9 +191,10 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
         await route.fulfill({ status: 204 });
     });
     const inside = await print(page, loads);
-    await expect(inside.getByRole('heading', { name: 'A page' })).toHaveCSS('color', 'rgb(1, 2, 3)');
-    // A picture the text brings along is there.
-    await expect.poll(() => inside.locator('#own').evaluate((picture: HTMLImageElement) => picture.naturalWidth)).toBe(1);
+    await expect(inside.getByRole('heading', { name: 'A page' })).toHaveCSS('color', 'rgb(0, 0, 0)');
+    // A picture is what is said in its place, also one the text brings along.
+    await expect(inside.getByText('A red dot')).toBeVisible();
+    await expect(inside.locator('img')).toHaveCount(0);
 
     const acts = [
         `<h1>Acts</h1><script>parent.document.title='taken';fetch('${at}/script')</script>`,
@@ -203,11 +209,12 @@ test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, c
     await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
     await expect(page).toHaveTitle(/^Print job/);
     const title = await page.title();
-    await acting.getByRole('button', { name: 'Send' }).click();
+    await expect(acting.getByRole('button')).toHaveCount(0);
+    await expect(acting.locator('body')).toContainText('Send');
     // A link says where it leads. No address is on it: a browser may look the name up as soon as the page is drawn,
     // and connect when the link is pressed.
     await expect(acting.getByText('Out', { exact: true })).toHaveAttribute('title', `${at}/out`);
-    expect(await acting.locator('html').evaluate((page) => page.outerHTML)).not.toMatch(/<[^>]*\shref=/i);
+    expect(await acting.locator('html').evaluate((page) => page.outerHTML)).not.toMatch(/<[^>]*\s(href|src|style)=/i);
     // A drawing isn't something a letter is written with.
     await expect(acting.getByText('Drawn')).toHaveCount(0);
     for (const name of ['Out', 'Top', 'In']) await acting.getByText(name, { exact: true }).click();
@@ -240,10 +247,10 @@ test('no part of a page that nothing here can look into is drawn', async ({ page
         `<iframe srcdoc='${hint}${link}'></iframe>`,
         `<svg width="200" height="40"><a><text y="20">Read more</text><set attributeName="href" to="${at}/set"/></a></svg>`,
         `<svg><foreignObject><div><template shadowrootmode="open">${hint}${link}</template></div></foreignObject></svg>`,
-        `<p id="last">The end</p>`,
+        `<p>The end</p>`,
     ].join('');
     const drawn = await print(page, hidden);
-    await expect(drawn.locator('#last')).toBeVisible();
+    await expect(drawn.getByText('The end')).toBeVisible();
     // Playwright looks into the parts of a page that a script can't.
     await expect(drawn.getByText('Read more')).toHaveCount(0);
     await expect(drawn.locator('iframe, svg, template, link')).toHaveCount(0);
@@ -268,56 +275,90 @@ test('a page that would hold the browser is not drawn, and the rest of its card 
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toBeVisible();
-    await page.getByRole('button', { name: 'Show it as it looks' }).click();
-    await expect(page.getByText("This can't be shown as it looks")).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: 'Show it as a page' }).click();
+    await expect(page.getByText("This can't be shown as a page")).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('iframe')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Show its HTML' }).click();
+    await expect(page.getByRole('group', { name: 'The page as HTML' })).toContainText('<b a><i a>');
 });
 
-test('a letter keeps its words, and what a style says of its look and nothing that holds the browser', async ({ page }) => {
+test('a letter keeps its words, and nothing of its looks', async ({ page }) => {
     const { visits, at, close } = await listener();
     await signIn(page);
     // As a word processor writes it, and with a picture for finer screens, which Firefox would fetch on its own.
     const words = await print(
         page,
         [
-            `<p>Meet me in <st1:city>Rome</st1:city> on <o:p>Monday</o:p>.</p><hgroup><h1>Winter sale</h1></hgroup>`,
-            `<p>All <output>paid</output></p><script>1</script><img alt="" srcset="${at}/large 2x">`,
+            `<title>Not a word of it</title><p>Meet me in <st1:city>Rome</st1:city> on <o:p>Monday</o:p>.</p>`,
+            `<hgroup><h1>Winter sale</h1></hgroup><p>All <output>paid</output></p><script>1</script>`,
+            `<img alt="Our shop" srcset="${at}/large 2x"><form><textarea>12 Via Roma</textarea></form>`,
+            `<details><summary>Terms</summary>all of them</details></template><p>The end</p>`,
         ].join(''),
     );
-    await expect(words.getByText('Meet me in Rome on Monday.')).toBeVisible();
+    for (const text of ['Meet me in Rome on Monday.', 'All paid', 'Our shop', '12 Via Roma', 'all of them', 'The end'])
+        await expect(words.getByText(text)).toBeVisible();
     await expect(words.getByRole('heading', { name: 'Winter sale' })).toBeVisible();
-    await expect(words.getByText('All paid')).toBeVisible();
-    await expect(words.locator('img')).toHaveCount(1);
+    await expect(words.getByText('Not a word of it')).toHaveCount(0);
 
     const styled = await print(
         page,
         [
-            `<style>.big{font-size:30px;color:#010203}.big:hover{color:red}@media all{p{color:red}}`,
-            `div{display:grid;columns:3;filter:blur(9px);margin:1px}p{background:url(${at}/own) #040506}</style>`,
-            `<p class="big">Big</p><p id="own" style="display:grid;color:rgb(7,8,9);width:50%">Bye</p><div id="grid">The end</div>`,
+            `<style>.big{font-size:90px;color:#010203}*{display:none!important}</style><h1><font size="7">Big</font></h1>`,
+            `<p class="big" id="own" dir="rtl" style="color:#fff;background:url(${at}/own);width:50%">Bye</p>`,
+            `<table border="9" height="100%"><tr><th width="9000" colspan="2" rowspan="9">Both</th></tr>`,
+            `<tr><td colspan="1000">Total</td><td bgcolor="red">9.00</td></tr></table><ul><li>One</li></ul>`,
         ].join(''),
     );
-    await expect(styled.getByText('Big')).toHaveCSS('font-size', '30px');
-    await expect(styled.getByText('Big')).toHaveCSS('color', 'rgb(1, 2, 3)');
-    await expect(styled.getByText('Big')).toHaveCSS('background-color', 'rgb(4, 5, 6)');
-    await expect(styled.locator('#own')).toHaveCSS('color', 'rgb(7, 8, 9)');
-    await expect(styled.locator('#own')).toHaveCSS('display', 'block');
-    await expect(styled.locator('#grid')).toHaveCSS('display', 'block');
-    await expect(styled.locator('#grid')).toHaveCSS('margin-top', '1px');
-    await expect(styled.locator('#grid')).toHaveCSS('filter', 'none');
+    await expect(styled.getByText('Big')).toHaveCSS('font-size', '24px');
+    await expect(styled.getByText('Bye')).toHaveCSS('color', 'rgb(0, 0, 0)');
+    await expect(styled.getByText('Bye')).toHaveCSS('display', 'block');
+    await expect(styled.getByRole('listitem')).toBeVisible();
+    // What each element says of itself: one cell how many columns it is wide, and nothing else at all.
+    const said = await styled.locator('body').evaluate((body) =>
+        [...body.querySelectorAll('*')].flatMap((one) => [...one.attributes].map(({ name, value }) => `${one.localName} ${name}=${value}`)),
+    );
+    expect(said).toEqual(['th colspan=2']);
     await page.waitForTimeout(500);
     expect(visits).toEqual([]);
     close();
 });
 
-test('a letter whose rules a browser breaks on is not drawn', async ({ page }) => {
+test('no letter holds the browser', async ({ page }) => {
     await signIn(page);
+    let letter = '';
     // Longer than what can be typed on the card it is printed from.
     await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
         const answer = await route.fetch();
-        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('RULES', 'b{'.repeat(10_000)) });
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
     });
-    await print(page, '<style>RULES</style><b>Hello</b>');
-    await expect(page.getByText("This can't be shown as it looks")).toBeVisible();
-    await expect(page.locator('iframe')).toHaveCount(0);
+    // Many of a pair, and a pair in every cell, hold nobody.
+    letter = `<p>${'(555) 010-1234<br>'.repeat(3_000)}</p>`;
+    const drawn = await print(page, 'LETTER<b>Hello</b>');
+    await expect(drawn.getByText('Hello')).toBeVisible();
+    const again = async (one: string) => {
+        letter = one;
+        await page.reload();
+        await page.getByRole('button', { name: 'Show it as a page' }).click();
+    };
+    // Each of these held one browser or another for minutes, or ended its tab.
+    for (const one of [
+        '<table height=100%><tr><td height=100%>'.repeat(40),
+        `<table>${`<tr>${'<td colspan=1000 rowspan=65534>x'.repeat(20)}`.repeat(300)}</table>`,
+        `<style>div{display:inline-table}</style>${'<div>'.repeat(400)}`,
+        '<big><h1><div>'.repeat(70),
+    ]) {
+        await again(one);
+        await expect(drawn.getByText('Hello')).toBeVisible({ timeout: 10_000 });
+    }
+    for (const one of [
+        `<style>${'b{'.repeat(50_000)}</style>`,
+        `<style>${':not('.repeat(20_000)}</style>`,
+        `<b style='--x:${'{)'.repeat(90_000)}'></b>`,
+        `<picture><source media='${'(/*)*/'.repeat(30_000)}'></picture>`,
+        `<svg><style>${'b&#123;'.repeat(27_000)}</style></svg>`,
+        `<picture><source media='${'(&lpar;)'.repeat(20_000)}'></picture>`,
+    ]) {
+        await again(one);
+        await expect(page.getByText("This can't be shown as a page")).toBeVisible({ timeout: 10_000 });
+    }
 });
