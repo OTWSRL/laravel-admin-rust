@@ -1074,6 +1074,24 @@ async fn a_slow_mail_service_holds_nobody_up() -> laravel::Result<()> {
     .await
 }
 
+/// The names of a table's columns. What the framework asks PostgreSQL for them, 11 has no answer for.
+async fn columns(table: &str) -> laravel::Result<Vec<String>> {
+    let database = db::default_connection()?;
+    if database.driver() != db::Driver::Postgres {
+        let columns = database.schema().columns(table).await?;
+
+        return Ok(columns.into_iter().map(|column| column.name).collect());
+    }
+
+    database
+        .query(
+            "select attname::text from pg_attribute where attrelid = $1::regclass and attnum > 0 and not attisdropped",
+        )
+        .bind(table.to_owned())
+        .select_as()
+        .await
+}
+
 /// Every value in every table, as text.
 async fn stored() -> laravel::Result<String> {
     let database = db::default_connection()?;
@@ -1083,14 +1101,14 @@ async fn stored() -> laravel::Result<String> {
     };
     let mut all = String::new();
     for table in database.schema().tables().await? {
-        for column in database.schema().columns(&table.name).await? {
+        for column in columns(&table.name).await? {
             let sql = format!(
-                "select cast({quote}{}{quote} as {text}) from {quote}{}{quote}",
-                column.name, table.name
+                "select cast({quote}{column}{quote} as {text}) from {quote}{}{quote}",
+                table.name
             );
             let values: Vec<Option<String>> = database.query(db::AssertSqlSafe(sql)).select_as().await?;
             for value in values.into_iter().flatten() {
-                all.push_str(&format!("{}.{}: {value}\n", table.name, column.name));
+                all.push_str(&format!("{}.{column}: {value}\n", table.name));
             }
         }
     }

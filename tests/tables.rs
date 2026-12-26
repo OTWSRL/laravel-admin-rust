@@ -111,18 +111,29 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
     .await
 }
 
-/// Types all that is printed between backquotes and isn't `migrate`, on one connection, and reads on after an error, as
-/// somebody at a database's own prompt does. Says whether everything went through.
-async fn types_all_of_it(says: &str) -> laravel::Result<bool> {
+/// Types `statements` on one connection, and reads on after an error, as somebody at a database's own prompt does. Says
+/// whether everything went through.
+async fn types(statements: &str) -> laravel::Result<bool> {
     let mut went_through = true;
     let database = db::default_connection()?;
-    let printed = says.split('`').skip(1).step_by(2).filter(|told| *told != "migrate");
-    for statement in printed.flat_map(|told| told.split_inclusive(';')) {
+    for statement in statements.split_inclusive(';') {
         let statement = AssertSqlSafe(statement.trim().to_owned());
         went_through &= database.query(statement).unprepared().await.is_ok();
     }
 
     Ok(went_through)
+}
+
+/// What is printed between backquotes and isn't `migrate`.
+fn printed(says: &str) -> Vec<&str> {
+    let printed = says.split('`').skip(1).step_by(2);
+
+    printed.filter(|told| *told != "migrate").collect()
+}
+
+/// Types all of that.
+async fn types_all_of_it(says: &str) -> laravel::Result<bool> {
+    types(&printed(says).concat()).await
 }
 
 /// How many rows there are of the application's own, in whichever table they are.
@@ -205,6 +216,75 @@ async fn no_row_is_lost_by_doing_what_a_migration_says() -> laravel::Result<()> 
             let there: u64 = halls().await?.iter().map(|(_, halls)| halls).sum();
             assert_eq!((went_through, there), (is_taken_before, 1), "{says}");
         }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Whatever else the application has there: names as long as they may be, two of which begin alike, and a view of the name
+/// that would be proposed.
+#[laravel::test]
+async fn what_a_migration_says_works_with_long_names_and_beside_a_view() -> laravel::Result<()> {
+    let app = on_a_database_of_its_own("admin_tables_long").await?;
+    app.scope(async || {
+        a_table_of_its_own(1).await?;
+        let long = "shelves_by_the_room_they_stand_in_and_by_the_name_they_have_xx";
+        assert_eq!(long.len(), 62);
+        for (number, column) in ["room", "name"].into_iter().enumerate() {
+            runs(&format!("CREATE INDEX {long}{number} ON shelves ({column})")).await?;
+        }
+        runs("CREATE VIEW shelves_own AS SELECT 1 AS note").await?;
+        let says = migrated().await.expect_err("it is there").to_string();
+        assert!(
+            types_all_of_it(&says[says.find("for itself").expect(&says)..]).await?,
+            "{says}"
+        );
+        migrated().await?;
+        assert_eq!(halls().await?, [("shelves_own_2".to_owned(), 1)]);
+        runs("DROP VIEW shelves_own").await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// On PostgreSQL the names of the indexes are the schema's. One that is taken meanwhile keeps all of it from being done,
+/// and no table is left with half of its names.
+#[laravel::test]
+async fn what_a_migration_says_is_done_whole_or_not_at_all() -> laravel::Result<()> {
+    if database().0 != "postgres" {
+        return Ok(());
+    }
+    let app = on_a_database_of_its_own("admin_tables_whole").await?;
+    app.scope(async || {
+        a_table_of_its_own(1).await?;
+        let says = migrated().await.expect_err("it is there").to_string();
+        runs("CREATE TABLE shelves_name_unique_own (note INTEGER)").await?;
+        assert!(!types_all_of_it(&says).await?, "{says}");
+        assert_eq!(halls().await?, [("shelves".to_owned(), 1)]);
+        runs("DROP TABLE shelves_name_unique_own").await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// SQLite takes an index away by its name alone, which the package's own has from then on. So that is no part of what
+/// renames the table: whoever types that a second time takes nothing away.
+#[laravel::test]
+async fn renaming_a_table_twice_takes_no_index_of_the_new_one() -> laravel::Result<()> {
+    let app = on_a_database_of_its_own("admin_tables_twice").await?;
+    app.scope(async || {
+        a_table_of_its_own(1).await?;
+        let says = migrated().await.expect_err("it is there").to_string();
+        let says = &says[says.find("for itself").expect(&says)..];
+        assert!(types_all_of_it(says).await?, "{says}");
+        migrated().await?;
+        assert!(!types(printed(says)[0]).await?, "it is renamed already");
+        let twice = async || db::table("shelves").insert(values! { name: "New" }).await;
+        twice().await?;
+        assert!(twice().await.is_err(), "the package's own index is there");
 
         Ok::<_, laravel::Error>(())
     })

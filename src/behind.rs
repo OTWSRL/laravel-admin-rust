@@ -1214,6 +1214,41 @@ mod tests {
         .await
     }
 
+    /// Where the system can't tell whether anybody is there, PostgreSQL refuses to be told to look, and the change would
+    /// fail with that: so it isn't told. The server says here that it runs on such a one.
+    #[laravel::test]
+    async fn a_server_that_cannot_look_for_its_client_is_not_told_to() -> laravel::Result<()> {
+        on_a_server(async |database| {
+            if database.driver() != Driver::Postgres {
+                return Ok(());
+            }
+            let mut tx = database.begin().await?;
+            let looks = tx.scope(async |_| {
+                for words in [
+                    "create schema elsewhere",
+                    "create function elsewhere.version() returns text language sql as \
+                     $$ select 'PostgreSQL 14.1 on aarch64-apple-darwin23.6.0'::text $$",
+                    "set local search_path = elsewhere, pg_catalog",
+                    &Ends::of(12, HELD).for_postgres(),
+                ] {
+                    says(database, words.to_owned()).await?;
+                }
+                let looks: Option<(Option<String>,)> = database
+                    .query("select current_setting('client_connection_check_interval', true)")
+                    .select_one_as()
+                    .await?;
+
+                Ok::<_, laravel::Error>(looks.expect("a row").0)
+            });
+            let looks = looks.await?;
+            tx.rollback().await?;
+            assert!(matches!(looks.as_deref(), None | Some("0")), "{looks:?}");
+
+            Ok(())
+        })
+        .await
+    }
+
     /// What the framework never sent isn't kept, and nobody is told that it may be.
     #[test]
     fn a_question_that_was_not_sent_is_a_no() {

@@ -9,7 +9,8 @@
 # script is the check before a release.
 #
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
-# and MariaDB. The three servers come from tests/databases.yml and have to be running: this
+# and MariaDB, and what a change, a look and a migration ask of their server on PostgreSQL 11 too,
+# which knows less of it. The servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
 #
 # The browser tests run in Chromium, and the seven files named in playwright.config.ts (adding,
@@ -159,22 +160,26 @@ if ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the tests need it for PostgreSQL, MySQL and MariaDB. Start Docker and run this again." >&2
     exit 1
 fi
-# The three servers are not this script's to start, stop or remove. Three versions of it tried to
+# The servers are not this script's to start, stop or remove. Three versions of it tried to
 # tell its own containers from someone else's, and each got it wrong once, with someone's
-# databases gone. So it asks for all three, running and healthy, and touches nothing of theirs
+# databases gone. So it asks for all of them, running and healthy, and touches nothing of theirs
 # but its own two databases and the copies the tests make of one of them.
 START="docker compose -p admin-tests -f tests/databases.yml up -d --wait"
-for server in postgres mysql mariadb; do
+for server in postgres postgres11 mysql mariadb; do
     state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "admin-tests-$server-1" 2>/dev/null || true)
     if [ "$state" != "running healthy" ]; then
         echo "The test database admin-tests-$server-1 isn't running and healthy (it is: ${state:-not there})." >&2
-        echo "Start the three with:  $START" >&2
+        echo "Start them with:  $START" >&2
         echo "and remove them when you are done with:  docker compose -p admin-tests -f tests/databases.yml down --volumes" >&2
         exit 1
     fi
 done
 # The copies of the tests' database that the framework makes, one for each test running at once.
 drop_copies() {
+    # 11 has no words for dropping a database that somebody is connected to. Nobody is, once the tests are through.
+    for copy in $(docker exec admin-tests-postgres11-1 psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
+        docker exec admin-tests-postgres11-1 psql -U postgres -qc "DROP DATABASE IF EXISTS \"$copy\"" >/dev/null 2>&1 || true
+    done
     for copy in $(docker exec admin-tests-postgres-1 psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
         docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
     done
@@ -197,6 +202,7 @@ for database in admin_tests admin_e2e; do
     docker exec admin-tests-mysql-1 mysql -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
     docker exec admin-tests-mariadb-1 mariadb -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
 done
+docker exec admin-tests-postgres11-1 psql -U postgres -qc "DROP DATABASE IF EXISTS admin_tests" -c "CREATE DATABASE admin_tests"
 # The browser tests' application listens on this port. Something else there would be taken for
 # it, and signed in to with the test accounts' password.
 port_is_free() { ! lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; }
@@ -229,6 +235,8 @@ while IFS='|' read -r name url _ <&3; do
 done 3<<LIST
 $SERVERS
 LIST
+step "What a change, a look and a migration ask of their server, on PostgreSQL 11"
+ADMIN_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54340/admin_tests cargo test --lib --test change_within --test kept_or_not --test lost_password --test tables
 
 other_brand
 

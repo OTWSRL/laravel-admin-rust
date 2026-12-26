@@ -1,5 +1,5 @@
 # Everything here is what ./test-all.sh runs on a developer's machine, on SQLite, PostgreSQL,
-# MySQL and MariaDB. The script starts the three servers itself with Docker, which the runner has.
+# MySQL and MariaDB. The step before it starts the servers with Docker, which the runner has.
 #
 # This repository is private, so the jobs don't run on GitHub unless switched on:
 #   gh variable set CI_ON_GITHUB -R <owner>/<repo> --body true    turns them on for every push
@@ -35,6 +35,6 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: npx playwright install --with-deps chromium
-      # The script uses the three test databases and never starts them itself.
+      # The script uses the test databases and never starts them itself.
       - run: docker compose -p admin-tests -f tests/databases.yml up -d --wait
       - run: ./test-all.sh

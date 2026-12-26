@@ -975,6 +975,10 @@ holds every row its transaction locked. So a change that locks rows others need 
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
   writes it, also when the database didn't say whether the change is kept.
 
+Nothing in a change sends a `COMMIT` or a `ROLLBACK` of its own. That ends the transaction which the change is, as it ends the
+framework's own `db::transaction`: what comes after it is in none, and the change may be told as made when it was undone, or the
+other way round. On MySQL and MariaDB every statement that makes or changes a table does that too.
+
 They are about the application's default connection. What a change does on another connection is no part of it: not ended with
 it, and not undone. None of the last three is made inside another change or another transaction: it is refused with an error
 that says so. Make it before that one or after it.
@@ -1021,7 +1025,9 @@ A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves
 is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
 MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and so does one that another copy of
 the application is in the middle of; and on every database the table may be the application's own. Such a one is renamed with all
-that is in it, to a name that is free, so nothing is lost by typing what is printed, also where a part of it fails.
+that is in it, to a name that is free, so no row is lost by typing what is printed, also where a part of it fails. (SQLite takes an
+index away by its name alone, which the new table's has from then on. So what does that is printed apart: type it once, after the
+table has its other name.)
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
@@ -2983,7 +2989,8 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
-administrators acting at the same moment, on the three servers. The browser tests run in Chromium. Seven files of
+administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
+server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Seven files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
@@ -2995,15 +3002,15 @@ also builds the crate under another brand, and packs the crate as it would be pu
 packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
-three database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
+database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
 installed with `npx playwright install chromium firefox webkit`. It starts each engine before the long part and
 stops there, with that command, when one does not start: it never runs with an engine left out. `E2E_FIREFOX`
 names a Firefox to start when the installed build isn't the one this version of Playwright looks for.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
 format, lint, the Rust tests and the links on SQLite, the other brand and the packed crate. Run it before a push, and the whole
-script before a release. The three servers are containers from
-`tests/databases.yml`, so Docker has to be running, with the three started as said below: the script itself
+script before a release. The servers are containers from
+`tests/databases.yml`, so Docker has to be running, with all of them started as said below: the script itself
 never starts or stops them.
 
 Before it builds anything, the script, its quick part too, checks that this repository's `Cargo.lock` holds one
