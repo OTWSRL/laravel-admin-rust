@@ -501,7 +501,8 @@ async fn whoever_made_a_change_does_not_wait_for_what_comes_after_it() -> larave
         let id = account("Ada", true).await?.id;
         logged_elsewhere();
         line.after.store(1, Ordering::SeqCst);
-        line.at("set session", SWALLOWS);
+        // Of one connection that is silent the server's own limit tells here, which ends it.
+        line.at("set session", DARK);
         let begun = Instant::now();
         let change = change_within(1, async move { is_called(id, "Ada Two").await });
         let answer = laravel::task::timeout(20.seconds(), change).await;
