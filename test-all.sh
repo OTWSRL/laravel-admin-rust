@@ -63,6 +63,7 @@ parts_of() {
         "Rust: format, lint" | \
             "Rust tests on "* | \
             "Links to a new password at the same moment, on "* | \
+            "What a change, a look and a migration ask of their server, on PostgreSQL 11" | \
             "The crate as it is packed" | \
             "The crate under another brand" | \
             "A new application, installed as the README says") echo rust ;;
@@ -299,7 +300,10 @@ done 3<<LIST
 $SERVERS
 LIST
 step "What a change, a look and a migration ask of their server, on PostgreSQL 11"
-ADMIN_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54340/admin_tests cargo test --lib --test change_within --test kept_or_not --test lost_password --test tables
+if here; then
+    ADMIN_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54340/admin_tests \
+        cargo test --lib --test change_within --test kept_or_not --test lost_password --test tables
+fi
 
 other_brand
 
