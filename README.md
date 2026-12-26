@@ -898,7 +898,8 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
   changed or deleted: `update … set total = slow_function(..)`, say, one that goes through millions of rows, or a stored procedure
   that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
   nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
-  Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has.
+  Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has, but for a called procedure that pauses or polls
+  (`do sleep(..)`, `do get_lock(..)`): the limit ends the pause it falls into, and the procedure goes on until it is through.
 - Code that blocks its thread and asks the database again and again from there (an older library that isn't async, run with
   `block_on`) can't be given up between its statements, and each of them begins a new six seconds: it holds the lock until it is
   through. From 17 on PostgreSQL ends it after sixteen seconds. Put work like that in a job as well.
