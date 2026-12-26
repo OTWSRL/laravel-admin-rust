@@ -820,23 +820,21 @@ impl Allowed {
         }
     }
 
-    /// One that holds the only place there is, with none for what goes on afterwards, and that place.
+    /// One that holds the only place there is, with none for what goes on afterwards, and leave to hold the only
+    /// connection: that place, and then that leave.
     #[cfg(test)]
-    pub(crate) fn in_the_only_place() -> (Self, Arc<Semaphore>) {
+    pub(crate) fn in_the_only_place() -> (Self, [Arc<Semaphore>; 2]) {
         let mut rooms = crate::registry::Rooms::default();
         rooms.afterwards = Arc::new(Semaphore::new(0));
-        let places = Arc::new(Semaphore::new(1));
-        let one = || Arc::clone(&places).try_acquire_owned().expect("nobody has it");
+        let there_are = [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))];
+        let one = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_owned().expect("nobody has it");
         let held = Held {
-            place: one(),
+            place: one(&there_are[0]),
             turn: None,
-            _connection: (
-                Arc::new(Semaphore::new(1)).try_acquire_owned().expect("nobody has it"),
-                None,
-            ),
+            connection: Some((one(&there_are[1]), None)),
         };
 
-        (Self::with(held, &rooms, None, "7"), places)
+        (Self::with(held, &rooms, None, "7"), there_are)
     }
 
     /// How many of `seconds` a change may still take: see [`Access::seconds_left`].
@@ -861,6 +859,20 @@ impl Allowed {
     /// Whether what the application does after a change made with this goes on still, with nobody waiting for it.
     pub(crate) fn has_gone_on(&self) -> bool {
         self.has_gone_on.load(Ordering::Acquire)
+    }
+
+    /// For a change that is kept, once its connection is back in the pool. What the application does after it is no
+    /// part of what holds one for long, and may never end.
+    pub(crate) fn has_no_connection(&self) {
+        if let Some(place) = &self.place {
+            let was = place
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .connection
+                .take();
+            drop(was);
+        }
     }
 
     /// For a change that is made, while what the application does after it goes on: that moves to one of the few
@@ -926,7 +938,7 @@ async fn a_managers_place(rooms: &crate::registry::Rooms) -> laravel::Result<Hel
     Ok(Held {
         place,
         turn: None,
-        _connection: connection?,
+        connection: Some(connection?),
     })
 }
 
@@ -962,7 +974,7 @@ async fn waited_for(
     Ok(Held {
         place,
         turn: Some(turn),
-        _connection: connection?,
+        connection: Some(connection?),
     })
 }
 
@@ -1052,7 +1064,7 @@ struct Held {
     place: OwnedSemaphorePermit,
     turn: Option<Turn>,
     /// Of those there are for all of them together: see [`Rooms::a_connection`](crate::registry::Rooms::a_connection).
-    _connection: crate::registry::MayHold,
+    connection: Option<crate::registry::MayHold>,
 }
 
 /// Which kind of change is asking for a place, and for whom.

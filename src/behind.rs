@@ -170,7 +170,7 @@ impl Ends {
     ///
     /// The last setting has the server look, each second while a statement runs, whether anybody is there still: a
     /// statement that nobody waits for any more, since the process is gone, ends then. PostgreSQL knows it from 14 on
-    /// and refuses it on Windows. `transaction_timeout`, which also ends a commit that is busy for too long with what
+    /// and refuses it where the system can't tell: so it is told so on the one that surely can. `transaction_timeout`, which also ends a commit that is busy for too long with what
     /// it was left to check, came with 17.
     fn for_postgres(&self) -> String {
         let least = |name: &str, seconds: i64, if_it: &str| {
@@ -190,7 +190,7 @@ impl Ends {
             least(
                 "client_connection_check_interval",
                 1,
-                " and current_setting('server_version_num')::int >= 140000 and version() !~* 'windows|mingw|visual'"
+                " and current_setting('server_version_num')::int >= 140000 and version() ~* 'linux'"
             ),
         )
     }
@@ -712,10 +712,18 @@ async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), No
     let place = under_way.allowed.clone();
     let silent = Arc::new(OnceLock::new());
     let while_silent = Arc::clone(&silent);
+    let is_over = tx.observe();
     let committed = spawn(async move {
-        let _place = (place, while_silent);
+        let _while_silent = while_silent;
+        let mut commit = std::pin::pin!(tx.commit());
+        tokio::select! {
+            biased;
+            done = &mut commit => return done,
+            // The framework gives the connection back before the application is told of the commit.
+            _ = is_over.wait() => place.has_no_connection(),
+        }
 
-        tx.commit().await
+        commit.await
     });
     let error = match timeout_at(by, committed).await {
         Ok(Ok(Ok(()))) => return Ok(Ok(())),
@@ -1130,7 +1138,7 @@ mod tests {
             } else {
                 "select cast(sleep(20) as signed)"
             };
-            let (allowed, places) = Allowed::in_the_only_place();
+            let (allowed, [places, _]) = Allowed::in_the_only_place();
             let change = one_change_in(&allowed, (5, 5), async |_| {
                 database.query(computes).select_one_as::<(i64,)>().await
             });
@@ -1199,10 +1207,14 @@ mod tests {
             .create();
         there
             .scope(async || {
-                let (allowed, places) = Allowed::in_the_only_place();
+                let (allowed, [places, connections]) = Allowed::in_the_only_place();
                 let (lets_go, waits) = tokio::sync::oneshot::channel::<()>();
                 let made = one_change_in(&allowed, (20, HELD), async |_| {
+                    let is_kept = Arc::clone(&connections);
+                    assert_eq!(is_kept.available_permits(), 0, "the change has one");
                     db::after_commit(move || async move {
+                        laravel::task::sleep(Duration::from_millis(100)).await;
+                        assert_eq!(is_kept.available_permits(), 1, "nothing of it has one any more");
                         let _ = waits.await;
 
                         Ok(())

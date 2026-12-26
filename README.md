@@ -879,7 +879,7 @@ their own row and not that lock: they have the twelve seconds in all, and the se
   held for six more. Whoever waited for the change since then may be refused.
 - MySQL has no limit for a statement that computes for long. This process ends such a one from another connection. When
   the process is gone, it goes on until it is through.
-- PostgreSQL 13 and older, and any version on Windows, don't look whether anybody is there while a statement runs. This
+- PostgreSQL 13 and older, and any version that isn't on Linux, don't look whether anybody is there while a statement runs. This
   process ends one that it has given up from another connection, as on the others. When the process is killed, the statement
   goes on until thirteen seconds after the change began.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
@@ -905,10 +905,11 @@ that says that a transaction is open in another task. Leave the admin's routes o
 `504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
 What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
-when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it from outside, so it keeps
-its place among the few changes that are let in, and its connection if it holds one. A listener that never ends so
-takes a place until the application is started again, and with all of them taken the changes they are for are answered `503`,
-while the rest of the application goes on: what takes long, or can hang, belongs in a job, or has a time limit of its own.
+when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, so it keeps
+its place among the few changes that are let in. The change's connection is back in the pool by then, so everything else, the
+list of users and a search included, goes on. A listener that never ends so takes a place until the application is started
+again, and with all of them taken the changes they are for are answered `503`: what takes long, or can hang, belongs in a job,
+or has a time limit of its own. (A connection that such a listener asks for itself is one of the pool's that nobody counts.)
 
 **A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
 own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
