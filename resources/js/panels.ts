@@ -69,8 +69,12 @@ function element<K extends keyof HTMLElementTagNameMap>(
 const LONGEST = 100;
 const MOST_LETTERS = 6_000;
 
-/** After these a browser may end a line by itself: they have no space between their words. */
-const ENDS_LINES = /[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+/**
+ * Where a browser may end a line by itself: at a space, but for those that keep two words together, and between two
+ * characters of Chinese, which has no spaces. Not beside a single one: what stands next to it may keep it from that.
+ */
+const SPACE = /[^\S\u00a0\u2007\u202f\ufeff]/;
+const CHINESE = /\p{Unified_Ideograph}/u;
 
 /**
  * Ends the line inside words that are longer than any, in all the texts it is given: one word may stand in many
@@ -79,6 +83,7 @@ const ENDS_LINES = /[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
  */
 function shortener() {
     let long = 0;
+    let wasChinese = false;
 
     return {
         /** What follows begins a line. */
@@ -87,12 +92,14 @@ function shortener() {
             const pieces: (Node | string)[] = [];
             let piece = '';
             for (const letter of text) {
-                if (ENDS_LINES.test(letter)) long = 0;
+                const isChinese = CHINESE.test(letter);
+                if (SPACE.test(letter) || (isChinese && wasChinese)) long = 0;
                 else if (++long > LONGEST) {
                     pieces.push(piece, document.createElement('br'));
                     piece = '';
                     long = 1;
                 }
+                wasChinese = isChinese;
                 piece += letter;
             }
 

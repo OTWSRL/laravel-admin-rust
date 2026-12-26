@@ -614,6 +614,9 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
         `<b>${'W</b><b>'.repeat(9_000)}</b>`,
         `<i>${'\u202ea\u202c'.repeat(30_000)}</i>`,
         '漢\ufe0f'.repeat(30_000),
+        // Spaces that end no line, and signs of Chinese and Japanese that no line begins with.
+        'a\ufe0f\ufeff'.repeat(25_000),
+        '々\ufe0f'.repeat(30_000),
     ].entries()) {
         const begun = await again(one);
         await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
