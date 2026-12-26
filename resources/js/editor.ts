@@ -471,6 +471,9 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             }
             editor = made;
             if (tab === 'visual') give();
+            // The word count hears of a text only from a moment after the editor has started, so the one it
+            // starts with is told to it then.
+            window.setTimeout(() => gone || made.dispatch('ViewUpdate'));
         });
 
     return {
