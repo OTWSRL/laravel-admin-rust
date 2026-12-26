@@ -882,9 +882,10 @@ says so. A request is answered for good at its own limit, so a change also ends 
 The database server holds a limit too, since what a change is at goes on there when it is given up, or when this process can't see
 to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
 until it has kept the change or undone it. A change that has the lock may do nothing for six seconds, and one statement of
-it may take six. So the lock is free twelve seconds after a change got it at the latest, whatever became of that, and
+it may take six. So the lock is free thirteen seconds after a change got it at the latest, and
 whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). Two such changes one after the
-other are longer than anybody waits: whoever comes third is told that nothing was changed. The server alone ends anything: this
+other are longer than anybody waits: whoever comes third is told that nothing was changed, and so is whoever waits for one of the
+exceptions below, or on a network that answers seconds late, which adds as many. The server alone ends anything: this
 process never ends a session from outside, since it knows one by its number, and that may be somebody else's by then. (A
 person's save of their own profile, and a new password by a link, take their own row and not that lock. They have twelve seconds in
 all, and a statement of theirs thirteen: that row can be held for twenty-five.) What the servers do beside that, and don't:
@@ -898,6 +899,9 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
   that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
   nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
   Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has.
+- Code that blocks its thread and asks the database again and again from there (an older library that isn't async, run with
+  `block_on`) can't be given up between its statements, and each of them begins a new six seconds: it holds the lock until it is
+  through. From 17 on PostgreSQL ends it after sixteen seconds. Put work like that in a job as well.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
   leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
 - PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no server has one of the

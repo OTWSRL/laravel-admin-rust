@@ -416,6 +416,46 @@ async fn whoever_waits_for_the_lock_outlasts_whoever_has_it() -> laravel::Result
     .await
 }
 
+/// Whoever has the lock tells the server so, and the five seconds that they have run from the lock and not from the
+/// server's answer to that.
+#[laravel::test]
+async fn the_time_behind_the_lock_runs_while_the_server_is_told_of_it() -> laravel::Result<()> {
+    on_a_line("admin_told_of_the_lock", 10, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        account("Ada", true).await?;
+        let ben = account_as("Ben", "editor").await?;
+        let session = enter(app, "Ada").await;
+        // It is told of its limits as the change begins, and again behind the lock.
+        line.after.store(1, Ordering::SeqCst);
+        let words = if database().0 == "postgres" {
+            "statement_timeout"
+        } else {
+            "set session"
+        };
+        line.at(words, SWALLOWS);
+        let begun = Instant::now();
+        let saved = app
+            .put(format!("/admin/users/{}/edit", ben.id))
+            .with_cookies_from(&session)
+            .form([
+                ("values[name]", "Ben Two"),
+                ("values[email]", ben.email.as_str()),
+                ("values[password]", ""),
+                ("values[role]", "editor"),
+            ])
+            .await;
+        let told = begun.elapsed();
+        assert_eq!(line.does.load(Ordering::SeqCst), PASSES, "the server was told of it");
+        assert_eq!(saved.status().as_u16(), 504);
+        assert!(told < Duration::from_secs(9), "{told:?}");
+        line.at("nothing", PASSES);
+        assert_eq!(named(ben.id).await?, "Ben");
+
+        Ok(())
+    })
+    .await
+}
+
 /// The network goes silent as a change is to be kept, or undone: nobody can end it from here, and the server lets go
 /// of what it holds by itself, as it does at any other moment.
 #[laravel::test]
