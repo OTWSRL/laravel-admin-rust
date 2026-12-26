@@ -34,6 +34,7 @@ const STYLE = `
 .panel-section .panel-ask{margin:16px 0;padding:12px 16px;border:1px solid #c3c4c7;background:#fff}
 .panel-section .panel-ask p{margin:0 0 10px}
 .panel-lines{max-height:480px;margin:12px 0;padding:12px 16px;border:1px solid #dcdcde;background:#fff;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
+.panel-piece{display:block;outline:0}
 .panel-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:16px 0}
 .panel-squares{display:block;width:220px;max-width:100%;height:auto;margin:12px 0;border:1px solid #dcdcde;background:#fff}
 .panel-codes{display:grid;grid-template-columns:repeat(2,max-content);gap:6px 28px;margin:12px 0;padding:14px 18px;border:1px solid #dcdcde;background:#fff;list-style:none;font:14px/1.6 Consolas,Monaco,monospace;width:max-content;max-width:100%;box-sizing:border-box}
@@ -46,7 +47,6 @@ const STYLE = `
 
 /** To be called before a page is drawn. */
 function style() {
-    letters.clear();
     if (document.getElementById('admin-panels-style')) return;
     const sheet = document.createElement('style');
     sheet.id = 'admin-panels-style';
@@ -66,110 +66,52 @@ function element<K extends keyof HTMLElementTagNameMap>(
     return made;
 }
 
-/** How many letters a word has at most before its line ends, and how many different ones a card has. */
-const LONGEST = 100;
-const MOST_LETTERS = 6_000;
-
-/** How long a line with words in both directions is at most, and how often the words of a text may turn. */
-const LONGEST_TURNING = 2_000;
-const MOST_TURNS = 20_000;
-
-/** A space, but for those that keep two words together, what ends a line, and what words are made of. */
-const SPACE = /[^\S\u00a0\u2007\u202f\ufeff]/;
-const ENDS = /[\n\r\v\f\u2028\u2029]/;
-const WORD = /[\p{L}\p{N}]/u;
-const CHINESE = /\p{Unified_Ideograph}/u;
-
-/** Letters that are read from right to left, and signs that turn the direction of others. */
-const TURNING = /[\u0590-\u08ff\u200f\u202a-\u202e\u2066-\u2069\ufb1d-\ufdff\ufe70-\ufefe\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
-
 /**
- * `text` with line ends inside words that are longer than any. To find where a line can end in a word of some thousand
- * letters holds a browser for minutes. An element that only allows an end there, or a letter that does, frees one
- * browser and holds another.
- *
- * A browser may end a line by itself at a space between two words, and between two characters of Chinese, which has no
- * spaces. Not where a sign stands beside the space, as in `( a` and `a ,`: for it all of that is one word.
- *
- * A line in which words go both ways is a word of its own kind: the time for it grows with its square.
+ * How many letters of what a card says are drawn at first, and how many more for each press of "Show more". A stranger may
+ * have written them, and some letters hold a browser: one that no font has, a word of some thousand, words both ways. No list
+ * of those is ever whole, and what each costs grows with how many there are.
  */
-function shortened(text: string): (Node | string)[] {
-    const pieces: (Node | string)[] = [];
-    let piece = '';
-    /** Behind the last space of the piece. */
-    let gap = 0;
-    let word = 0;
-    let line = 0;
-    let isTurning = false;
-    let wasChinese = false;
-    /** The last letter that is no space, and whether spaces stand behind it. */
-    let last = '';
-    let wasSpace = false;
-    for (const letter of text) {
-        const isSpace = SPACE.test(letter);
-        const isChinese = CHINESE.test(letter);
-        word++;
-        line++;
-        if (ENDS.test(letter)) {
-            word = line = 0;
-            isTurning = false;
-        } else {
-            isTurning ||= TURNING.test(letter);
-            if ((isChinese && wasChinese) || (!isSpace && wasSpace && WORD.test(last) && WORD.test(letter))) word = 1;
-            if (word > LONGEST || (isTurning && line > LONGEST_TURNING)) {
-                const next = piece.slice(gap || piece.length);
-                pieces.push(piece.slice(0, piece.length - next.length), document.createElement('br'));
-                piece = next;
-                word = line = next.length + 1;
-                isTurning = TURNING.test(next + letter);
-                gap = 0;
-            }
-        }
-        wasChinese = isChinese;
-        wasSpace = isSpace;
-        piece += letter;
-        if (isSpace) gap = piece.length;
-        else last = letter;
+const AT_ONCE = 3_000;
+
+/** How many of each text are drawn whatever stands before it. How many texts a card has, a package says. */
+const ALWAYS = 200;
+
+/** How many the card that is drawn may still draw. */
+let room = { left: AT_ONCE };
+
+/** Where the first piece of `text` ends that is no longer than `most`: behind a line, or else a word, that ends in its second half. */
+function endOf(text: string, most: number): number {
+    if (text.length <= most) return text.length;
+    const half = text.slice(0, most);
+    for (const between of ['\n', ' ']) {
+        const end = half.lastIndexOf(between) + 1;
+        if (end > most / 2) return end;
     }
 
-    return [...pieces, piece];
+    // Between the two halves of one letter it ends nowhere.
+    return /[\ud800-\udbff]$/.test(half) ? most - 1 : most;
 }
 
-/** The different letters of the card that is drawn. */
-const letters = new Set<string>();
+/** A text that somebody else may have written, for a place on the page: as it is, or its beginning with a button for more. */
+function written(text: string, card = room): (Node | string)[] {
+    const end = endOf(text, Math.max(card.left, ALWAYS));
+    card.left -= end;
+    if (end === text.length) return [text];
 
-/** How often the words of `text` change between left to right and right to left. */
-function turnsOf(text: string): number {
-    if (!TURNING.test(text)) return 0;
-    let turns = 0;
-    let wasTurning = false;
-    for (const letter of text) {
-        const isTurning = TURNING.test(letter);
-        if (isTurning === wasTurning || !(isTurning || WORD.test(letter))) continue;
-        wasTurning = isTurning;
-        turns++;
-    }
+    // Each piece is laid out by itself, or the time for it would be that of all of them.
+    const piece = (from: number, to: number) => element('span', { class: 'panel-piece', tabindex: '-1' }, text.slice(from, to));
+    let shown = end;
+    const more = element('button', { type: 'button', class: 'button button-small' }, 'Show more');
+    more.addEventListener('click', () => {
+        const next = piece(shown, (shown += endOf(text.slice(shown), AT_ONCE)));
+        more.before(next);
+        if (shown < text.length) return;
+        more.remove();
+        next.focus({ preventScroll: true });
+    });
 
-    return turns;
+    return [piece(0, end), more];
 }
-
-/**
- * Each letter of its own is looked for in one font after the other: Chinese has some four thousand in use. And each
- * change of direction is laid out by itself. `seen` are the letters that are drawn beside it.
- */
-function isTooMuch(text: string, seen = letters): boolean {
-    const more = new Set(text);
-    for (const letter of seen) more.delete(letter);
-    if (seen.size + more.size > MOST_LETTERS || turnsOf(text) > MOST_TURNS) return true;
-    for (const letter of more) seen.add(letter);
-
-    return false;
-}
-
-const TOO_MUCH = "This can't be shown: there is too much in it.";
-
-/** A text that somebody else may have written, for a place on the page. */
-const written = (text: string, seen = letters) => (isTooMuch(text, seen) ? [TOO_MUCH] : shortened(text));
 
 /** What is `Object`'s own under a key a package or a visitor chose is not the record's. */
 const own = (record: Record<string, string>, key: string) => (Object.hasOwn(record, key) ? record[key]! : '');
@@ -179,7 +121,7 @@ function notice({ kind, message }: Notice): HTMLElement {
         'div',
         { class: `notice notice-${kind} inline`, role: kind === 'error' ? 'alert' : 'status' },
         // The answer to a press says why, whatever stands in the card under it.
-        element('p', {}, ...written(message, new Set())),
+        element('p', {}, ...written(message, { left: AT_ONCE })),
     );
 }
 
@@ -598,9 +540,7 @@ function codes(list: string[]): Node[] {
 
 /** A text with lines of its own, as it is. */
 const lines = (label: string, text: string) =>
-    isTooMuch(text)
-        ? element('p', { tabindex: '-1' }, TOO_MUCH)
-        : element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, ...written(text));
+    element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, ...written(text));
 
 /**
  * What somebody typed into the fields of cards that are drawn again for them, by the page's address and the fields' ids.
@@ -677,7 +617,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
 
     const draw = (card: Card | null, said?: Notice) => {
         isStripped = false;
-        letters.clear();
+        room = { left: AT_ONCE };
         fields = new Map();
         given = {};
         const top = element('div');

@@ -722,88 +722,141 @@ test('a sign-out is heard without storage and by a page on its way, and one that
     await expect(page.getByText('4711')).toHaveCount(0);
 });
 
-test('a text of one long word is drawn in seconds, and an ordinary one as it is', async ({ page }) => {
-    test.setTimeout(180_000);
-    await signIn(page);
-    let letter = '';
+/** Has the page of a printed job say `letter()` in place of LETTER, and `name()` in place of its printer's name. */
+async function says(page: Page, letter: () => string, name?: () => string) {
     // Longer than what can be typed on the card it is printed from.
     await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
         const answer = await route.fetch();
-        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => JSON.stringify(letter).slice(1, -1)) });
+        const within = (text: string) => JSON.stringify(text).slice(1, -1);
+        const body = (await answer.text()).replaceAll('LETTER', () => within(letter()));
+        await route.fulfill({ response: answer, body: name ? body.replace(/Odd \d+/g, () => within(name())) : body });
     });
     await print(page, 'LETTER');
+}
+
+test('a text of any letters is drawn in seconds, and an ordinary one as it is', async ({ page }) => {
+    test.setTimeout(240_000);
+    await signIn(page);
+    let letter = '';
+    await says(page, () => letter);
     const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    const more = sent.getByRole('button', { name: 'Show more' });
     const again = async (one: string) => {
         letter = one;
         await page.reload();
     };
 
-    // Neither a text without spaces in Chinese is broken anywhere, nor an ordinary one with words both ways, numbers and
-    // brackets.
     for (const one of [
         '今天的会议改到下午三点。'.repeat(200),
-        'שלום Ada, הזמנה 1234 (שני פריטים) נשלחה ב-12.5. Your order (2 items) is on its way.\n'.repeat(40),
+        'שלום Ada, הזמנה 1234 (שני פריטים) נשלחה ב-12.5. Your order (2 items) is on its way.\n'.repeat(33),
+        'a'.repeat(2_900),
     ]) {
         await again(one);
         await expect(sent).toHaveText(one);
-        await expect(sent.locator('br')).toHaveCount(0);
+        await expect(sent.locator('*')).toHaveCount(0);
     }
 
     for (const [nth, one] of [
-        'a\ufe0f'.repeat(48_000),
-        '\u0628\u064e'.repeat(48_000),
-        '\u202ea\u202c'.repeat(30_000),
-        '漢\ufe0f'.repeat(30_000),
-        // Spaces that end no line, and signs of Chinese and Japanese that no line begins with.
-        'a\ufe0f\ufeff'.repeat(25_000),
-        '々\ufe0f'.repeat(30_000),
-        // Words both ways: with signs beside each space, with a space between two words now and then, and as many as are drawn.
-        '\u05e9 ,a ,1 .'.repeat(9_000),
-        '\u05e9( a( 1( '.repeat(9_000),
-        '\u05e9( a a '.repeat(9_900),
-        '\u05e9[a\u05e9(1] a '.repeat(4_900),
-        '\u2067a( \u2069'.repeat(9_900),
-        '\u05e9( a'.repeat(30_000),
-        '\u05e9 a'.repeat(60_000),
-        '\u05e9a'.repeat(90_000),
-        // Signs of Chinese beside each space.
-        '\u3002 \u3001 \u6f22 ('.repeat(30_000),
+        // Words of some thousand letters, for one browser or another.
+        'a\ufe0f',
+        '\u0628\u064e',
+        '漢\ufe0f',
+        'a\ufe0f\ufeff',
+        '々\ufe0f',
+        // Words both ways.
+        '\u202ea\u202c',
+        '\u05e9 ,a ,1 .',
+        '\u05e9( a a ',
+        '\u05e9[a\u05e9(1] a ',
+        '\u2067a( \u2069',
+        '\u05e9a',
+        '\u2067a\u2066\u05e9',
+        // Letters that no font has, a few of them again and again.
+        '\ud83c\uddea\u0640',
+        '\u2028(\u20e3\u00a0\u094d',
+        '\u1039a.',
+        '\u0660+',
+        '\u2068"\ud83c\udffd',
     ].entries()) {
         const begun = Date.now();
-        await again(one);
-        await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
-        await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
-        expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(5_000);
+        await again(one.repeat(Math.ceil(100_000 / one.length)));
+        await expect(more).toBeVisible({ timeout: 20_000 });
+        await more.click();
+        await expect(sent.locator('.panel-piece')).toHaveCount(2);
+        expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(8_000);
     }
 
-    // Among other letters a character of Chinese ends no word by itself.
-    await again('漢\ufe0f'.repeat(1_000));
-    await expect(sent.locator('br')).toHaveCount(19);
-
-    // Each of so many different letters is looked for in all fonts.
+    // And as many different ones.
     let different = '';
     for (let code = 0x4e00; code < 0x4e00 + 7_000; code++) different += String.fromCharCode(code);
     await again(different);
-    await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
+    await expect(sent.locator('.panel-piece')).toHaveText(new RegExp(`^${different.slice(0, 2_900)}`));
+});
 
-    // All that a card says is counted together: a sender's name is on it before anybody presses anything.
-    const half = different.slice(0, 3_500);
-    await page.unroute(/\/admin\/print-jobs\/\d+\/card$/);
-    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
-        const answer = await route.fetch();
-        const body = (await answer.text()).replace(/Odd \d+/g, half).replaceAll('LETTER', different.slice(3_500));
-        await route.fulfill({ response: answer, body });
-    });
+test('a long text is shown piece by piece, and nothing of it is lost', async ({ page }) => {
+    await signIn(page);
+    let letter = '';
+    await says(page, () => letter);
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    const pieces = sent.locator('.panel-piece');
+    const more = sent.getByRole('button', { name: 'Show more' });
+    const all = async () => (await pieces.allTextContents()).join('');
+
+    // It ends behind a line, behind a word, and never between the two halves of a letter. The name of the printer is on the
+    // card as well, and counts.
+    for (const [one, ends] of [
+        [`${'word '.repeat(500)}\n${'more '.repeat(900)}`, /^(word ){500}\n$/],
+        ['words '.repeat(1_200), /^(words ){480,500}$/],
+        [`a${'\ud83d\ude00'.repeat(3_500)}`, /^a(\ud83d\ude00){1450,1499}$/],
+        [`${'\ud83d\ude00'.repeat(3_500)}`, /^(\ud83d\ude00){1450,1500}$/],
+        ['a'.repeat(7_000), /^a{2900,3000}$/],
+    ] as const) {
+        letter = one;
+        await page.reload();
+        await expect(pieces).toHaveCount(1);
+        expect(await all()).toMatch(ends);
+        await more.focus();
+        await page.keyboard.press('Enter');
+        await expect(pieces).toHaveCount(2);
+        await expect(more).toBeFocused();
+        // On a line of its own: within the first one's last line, the browser would lay out both again, and in the end all.
+        const [first, second] = await pieces.evaluateAll((all) => all.map((one) => one.getClientRects()[0]!));
+        expect(second!.left).toBe(first!.left);
+        expect(second!.top - first!.bottom).toBeGreaterThan(-1);
+        await page.keyboard.press('Enter');
+        await expect(more).toHaveCount(0);
+        expect(await all()).toBe(one);
+        // Whoever reads with the keyboard goes on where they were.
+        await expect(pieces.last()).toBeFocused();
+    }
+});
+
+test('all that a card says is counted together, and nothing on it is left out', async ({ page }) => {
+    await signIn(page);
+    let name = '';
+    await says(
+        page,
+        () => 'The page. '.repeat(100),
+        () => name,
+    );
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    await expect(sent).toHaveText('The page. '.repeat(100));
+    // A sender's name is on it before anybody presses anything.
+    name = 'x'.repeat(5_000);
     await page.reload();
-    await expect(page.getByText(half.slice(0, 50)).first()).toBeVisible();
-    await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
+    const card = page.locator('.panel-section');
+    await expect(card.locator('.panel-piece').first()).toHaveText('x'.repeat(3_000));
+    await expect(sent.locator('.panel-piece')).toHaveText('The page. '.repeat(20));
+    await expect(card.getByRole('button', { name: 'Show more' })).toHaveCount(2);
+    await sent.getByRole('button', { name: 'Show more' }).click();
+    await expect(sent).toHaveText('The page. '.repeat(100));
 });
 
 test('the answer to a press says why, whatever stands in the card', async ({ page }) => {
     await signIn(page);
     await addPrinter(page, named('Odd letters'));
     let different = '';
-    for (let code = 0x4e00; code < 0x4e00 + 5_960; code++) different += String.fromCharCode(code);
+    for (let code = 0x4e00; code < 0x4e00 + 2_990; code++) different += String.fromCharCode(code);
     await page.route('**/admin/printers/*/edit', async (route) => {
         const answer = await route.fetch();
         await route.fulfill({ response: answer, body: (await answer.text()).replace('"parts":[', `"parts":[${JSON.stringify({ part: 'text', text: different })},`) });

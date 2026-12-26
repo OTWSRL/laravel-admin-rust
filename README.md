@@ -2800,10 +2800,9 @@ what is looked at and not changed, such as the lines of a log. It is for whoever
 `editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.
 
 **A text that somebody else wrote**, such as a mail that was sent, is shown with `Card::lines(label, text)`, as text. There is
-no way to show HTML from elsewhere. In a word of more than 100 letters the line ends after each hundred, there and in every
-text on a card, and so it does after 2,000 letters of a line in which words are read both from left to right and from right
-to left. Whoever copies such a text copies these line ends with it: a browser can take minutes to break it by itself. What
-has more than 6,000 different letters, or changes its direction more than 20,000 times, isn't shown, and the card says so.
+no way to show HTML from elsewhere. Of all that a card says 3,000 letters are drawn at first, and 200 of each text in any
+case. Behind a longer one stands "Show more", for the next 3,000 each time: some letters take a browser long to draw, and
+whoever wrote the text may have chosen them.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
 rest of the page stands and one line on it says that this part can't be shown. The example site's printers
