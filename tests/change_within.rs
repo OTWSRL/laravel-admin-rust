@@ -16,6 +16,8 @@ use otwdesign_admin::{change_within, transaction_within};
 use tokio::sync::oneshot;
 
 const TABLE: &str = "rows_of_change_within";
+/// How often a statement is given up, in the test of that.
+const ROUNDS: i64 = 40;
 /// How long a row that nobody holds takes to be written, however busy the machine is.
 const AT_ONCE: Duration = Duration::from_secs(4);
 
@@ -179,9 +181,10 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
         .await
 }
 
-/// What a change costs a server for the time it has, beside what it does itself and BEGIN and COMMIT: on PostgreSQL the time and the end of it,
-/// and on MySQL and MariaDB which session it is and what that had as well, before it and after it. In a test of the admin's,
-/// or of an application's, it costs nothing, since a change is a part of the test's own transaction there.
+/// What a change costs a server for the time it has, beside what it does itself and BEGIN and COMMIT: on PostgreSQL
+/// the time and the end of it, and on MySQL and MariaDB which session it is and what that had as well, before it and
+/// after it. In a test of the admin's, or of an application's, it costs nothing, since a change is a part of the
+/// test's own transaction there.
 #[laravel::test]
 async fn telling_the_server_costs_a_fixed_number_of_statements() -> laravel::Result<()> {
     let expected = match database().0.as_str() {
@@ -213,8 +216,8 @@ fn took_too_long(error: &laravel::Error) -> bool {
     error.status().as_u16() == 504 && error.to_string().starts_with("nothing was changed: ")
 }
 
-/// Inside another transaction, or another change, it would wait for what that one holds, and its limit would end that one's
-/// connection.
+/// Inside another transaction, or another change, it would wait for what that one holds, and its limit would end that
+/// one's connection.
 #[laravel::test]
 async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Result<()> {
     bare()
@@ -341,8 +344,8 @@ fn runs(threads: usize) -> laravel::Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// It has as few connections as can be: one for the change and one that waits for what it holds. It is as one that is served:
-/// in the environment `testing` a change is a part of a test's transaction, and the server is told nothing.
+/// It has as few connections as can be: one for the change and one that waits for what it holds. It is as one that is
+/// served: in the environment `testing` a change is a part of a test's transaction, and the server is told nothing.
 fn copy() -> Application {
     let (connection, url) = database();
 
@@ -361,6 +364,22 @@ async fn drops() -> laravel::Result<()> {
         .unprepared()
         .await
         .map(drop)
+}
+
+/// PostgreSQL ends a statement by itself where nobody is at the other end any more, but not before version 14 and not
+/// on Windows. With this it is one of those, whichever it is.
+async fn looks_at_nobody() -> laravel::Result<()> {
+    if database().0 == "postgres" {
+        let _: Option<String> = db::default_connection()?
+            .query(
+                "select set_config('client_connection_check_interval', '0', true) \
+                 where current_setting('server_version_num')::int >= 140000",
+            )
+            .scalar()
+            .await?;
+    }
+
+    Ok(())
 }
 
 /// Given up in the middle of a statement, over and over: what it held is free each time, and every connection the
@@ -388,11 +407,9 @@ fn a_statement_given_up_is_ended_each_time() -> laravel::Result<()> {
                     .await
                 });
                 had.await.expect("the first row is held");
-                // PostgreSQL ends the statement by itself, three seconds later: the others are ended from here, at
-                // once, and in any order with what the framework does.
-                let rounds = if database().0 == "postgres" { 3 } else { 40 };
-                for round in 0..rounds {
+                for round in 0..ROUNDS {
                     let given_up = change_within(20, async {
+                        looks_at_nobody().await?;
                         adds_one(2).await?;
                         timeout(Duration::from_millis(20), adds_one(1)).await?
                     });
@@ -404,7 +421,7 @@ fn a_statement_given_up_is_ended_each_time() -> laravel::Result<()> {
                 }
                 let _ = let_go.send(());
                 holder.await??;
-                assert_eq!(n(2).await?, rounds);
+                assert_eq!(n(2).await?, ROUNDS);
                 for _ in 0..20 {
                     adds_one(2).await?;
                 }
@@ -432,8 +449,8 @@ async fn held_to() -> laravel::Result<String> {
         .0)
 }
 
-/// A caller that waits no longer, as a handler does whose client has left, lets go of the change where it is: in a statement
-/// that waits, or between two. It is undone, and its connection goes back as it was, or not at all.
+/// A caller that waits no longer, as a handler does whose client has left, lets go of the change where it is: in a
+/// statement that waits, or between two. It is undone, and its connection goes back as it was, or not at all.
 #[test]
 fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<()> {
     if !on_a_server() {
@@ -476,9 +493,26 @@ fn a_change_its_caller_lets_go_of_is_undone_like_any_other() -> laravel::Result<
                     );
                     assert_eq!(held_to().await?, before, "let go of in a statement: {in_a_statement}");
                 }
+                // A handler whose client has left is dropped whole, with all of the application that is around it.
+                let theirs = copy();
+                let request = theirs.scope(async || {
+                    transaction_within(20, async |_| {
+                        adds_one(2).await?;
+                        adds_one(1).await
+                    })
+                    .await
+                });
+                let answered = tokio::time::timeout(Duration::from_millis(500), request).await;
+                assert!(answered.is_err());
+                assert!(
+                    timeout(AT_ONCE, adds_one(2)).await.is_ok(),
+                    "held still by one that was dropped whole"
+                );
+                assert_eq!(theirs.scope(held_to).await?, before);
+
                 let _ = let_go.send(());
                 holder.await??;
-                assert_eq!((n(1).await?, n(2).await?), (0, 4));
+                assert_eq!((n(1).await?, n(2).await?), (0, 5));
 
                 drops().await
             })

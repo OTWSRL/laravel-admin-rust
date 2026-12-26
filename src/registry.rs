@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use laravel::container::Registrar;
+use laravel::db;
 use laravel::http::header::HeaderValue;
 use laravel::routing::Router;
 use serde::Serialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::mail::{AnyCheck, MailCheck};
@@ -604,6 +605,82 @@ pub(crate) struct Rooms {
     pub(crate) looks: Arc<Semaphore>,
     /// Whose turn it is among one person's looks.
     pub(crate) looking: crate::access::Turns,
+    /// How many of all these hold a connection at once.
+    connections: Arc<OnceLock<Connections>>,
+}
+
+/// How many of the application's connections what takes long may hold at once.
+#[derive(Debug)]
+struct Connections {
+    all: Arc<Semaphore>,
+    /// Those of them that looks may hold. One is never theirs: a look has half a minute, and whoever sends one after
+    /// another would keep everybody from being changed or removed meanwhile.
+    looks: Arc<Semaphore>,
+    /// Whether there are enough for the looks to be among all. In the smallest pools the one is for changes, and a look
+    /// goes on beside it.
+    has_looks: bool,
+}
+
+/// Leave to hold one of them.
+pub(crate) type MayHold = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
+impl Connections {
+    /// All but two of `pool`, which every page and the sign-in have, and one in any case, without which nothing could
+    /// be changed.
+    fn of(pool: u32) -> Self {
+        let all = usize::try_from(pool.saturating_sub(2))
+            .unwrap_or(Semaphore::MAX_PERMITS)
+            .clamp(1, Semaphore::MAX_PERMITS);
+
+        Self {
+            all: Arc::new(Semaphore::new(all)),
+            looks: Arc::new(Semaphore::new((all - 1).max(1))),
+            has_looks: all > 1,
+        }
+    }
+}
+
+impl Rooms {
+    /// Those of an application with a pool of `connections`.
+    #[cfg(test)]
+    pub(crate) fn beside(connections: u32) -> Self {
+        let rooms = Self::default();
+        rooms.connections.get_or_init(|| Connections::of(connections));
+
+        rooms
+    }
+
+    fn connections(&self) -> laravel::Result<&Connections> {
+        if let Some(connections) = self.connections.get() {
+            return Ok(connections);
+        }
+        let pool = db::default_connection()?.configuration().max_connections;
+
+        Ok(self.connections.get_or_init(|| Connections::of(pool)))
+    }
+
+    /// Waits for one of the connections there are for everything that may hold one for long: what is counted above,
+    /// and the looks for whose address one is ([`Lanes`](crate::lost_password::Lanes)). Each kind has a count of its
+    /// own, so that none takes all, and together they may be more than the application has. So this many hold one at
+    /// once.
+    pub(crate) async fn a_connection(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+
+        Ok((Arc::clone(&connections.all).acquire_owned().await?, None))
+    }
+
+    /// The same for a look.
+    pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+        let look = Arc::clone(&connections.looks).acquire_owned().await?;
+        let one_of_all = if connections.has_looks {
+            Some(Arc::clone(&connections.all).acquire_owned().await?)
+        } else {
+            None
+        };
+
+        Ok((look, one_of_all))
+    }
 }
 
 impl Default for Rooms {
@@ -617,6 +694,7 @@ impl Default for Rooms {
             lanes: crate::lost_password::Lanes::default(),
             looks: Arc::new(Semaphore::new(3)),
             looking: crate::access::Turns::default(),
+            connections: Arc::default(),
         }
     }
 }

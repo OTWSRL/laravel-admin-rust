@@ -163,15 +163,17 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
             );
         });
     }
-    let lanes = laravel::resolve::<Admin>().await?.rooms().lanes.clone();
+    let rooms = laravel::resolve::<Admin>().await?.rooms().clone();
+    let lanes = rooms.lanes.clone();
     let Ok(place) = Arc::clone(&lanes.waiting).try_acquire_owned() else {
         return Ok(Err(TOO_MANY));
     };
     let users = provider::<U>().await?;
     let started = laravel::task::background(async move {
         let turn = Arc::clone(&lanes.looks).acquire_owned().await;
+        let connection = rooms.a_connection_to_look().await?;
         let taken = laravel::task::timeout(LOOK_TAKES.seconds(), take::<U>(&*users, &typed)).await;
-        drop((turn, place));
+        drop((connection, turn, place));
         let taken = taken.map_err(|_| {
             laravel::Error::msg(format!(
                 "a link to set a password was asked for, and whose address it is wasn't found out in {LOOK_TAKES} seconds"

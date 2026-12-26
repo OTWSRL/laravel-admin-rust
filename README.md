@@ -879,17 +879,27 @@ their own row and not that lock: they have the twelve seconds in all, and the se
   held for six more. Whoever waited for the change since then may be refused.
 - MySQL has no limit for a statement that computes for long. This process ends such a one from another connection. When
   the process is gone, it goes on until it is through.
+- PostgreSQL 13 and older, and any version on Windows, don't look whether anybody is there while a statement runs. This
+  process ends one that it has given up from another connection, as on the others. When the process is killed, the statement
+  goes on until thirteen seconds after the change began.
+- PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
+  leaves a warning in the server's own log, `there is no transaction in progress`, and nothing else is different. (The oldest
+  version this was run on is 11.)
 - PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no version has one for
   a commit that waits for a synchronous standby. Such a change is made, holds its rows until the standby answers, as every
   other write there does, and is answered as one nobody knows of.
 - ProxySQL lets all of this through but the limit for a transaction that does nothing, and has one of its own, of four
   hours: set its `mysql-max_transaction_idle_time` to `7000`. A proxy that refuses the connection from which a statement is
   ended leaves it to the server's own limit, and the log says so.
-- Where a change is made inside another transaction, as in a test of an application's (the environment `testing`) or
-  behind a middleware that puts one round every request, the server is told nothing: its limits are that transaction's.
+- In a test of an application's (the environment `testing`) a change is a part of the test's own transaction, so the server
+  is told nothing.
 
-This is two statements more in each such change on PostgreSQL, and four on MySQL and MariaDB. They need no right that the
-application's own user hasn't.
+To tell the server is two statements more in each such change on PostgreSQL, and four on MySQL and MariaDB. They need no right
+that the application's own user hasn't, and neither does ending a session of its own.
+
+**Don't put a transaction round every request.** The admin's changes, its list of users and everything a package looks at in turn
+go on in a task of their own, so that they end when their client leaves, and the framework refuses them there: each is a `500`
+that says that a transaction is open in another task. Leave the admin's routes out of such a middleware.
 
 **When the connection breaks just as a change is to be kept, nobody knows whether it was.** Then the answer is a
 `504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
@@ -898,11 +908,43 @@ can't take it back: when that fails, the change is made, whoever made it is told
 when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it from outside, so it keeps
 its place among the few changes that are let in, and its connection if it holds one. A listener that never ends so
 takes a place until the application is started again, and with all of them taken the changes they are for are answered `503`,
-while the rest of the application goes on: what takes long, or can hang, belongs in a job, or has a time limit of its own. Users who are deleted together are deleted one after another, each as a change of
+while the rest of the application goes on: what takes long, or can hang, belongs in a job, or has a time limit of its own.
+
+**A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
+own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
+made and whoever made it is told so, five seconds later at most. What the application does after it isn't begun, and one
+connection and one place are taken for as long as that lasts:
+
+| What happened | How long |
+| --- | --- |
+| The `COMMIT` never reached the server | Until the system gives up sending it: about a quarter of an hour on Linux |
+| It did, and its answer is lost | PostgreSQL: a little over two hours, when its driver asks after the connection. MySQL and MariaDB: until this copy is started again |
+| Something between them, such as a proxy, keeps the connection and never answers | Until this copy is started again |
+
+The log has a line for each, an error that begins with `Admin: a change is made, and its connection doesn't answer`. Everything
+else goes on, so a health check that asks for a page sees nothing of it. Have it ask for the number of them, and start the copy again
+when it is told so for a minute; a network that is back sooner makes them good by itself:
+
+```rust
+route.get("/healthy", async || {
+    if otwdesign_admin::silent_connections() > 0 {
+        laravel::abort!(503);
+    }
+
+    Ok::<_, laravel::Error>("Up")
+});
+```
+
+(What the change is told as, the line and this check are tested on each server. How long the system and the drivers wait is read in
+their source and documentation, and wasn't waited for.)
+
+Users who are deleted together are deleted one after another, each as a change of
 their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
 and so may what goes on after it, so only a few are let in: three changes to users and roles, two saves of people's
-own profiles and one of a settings screen at once, and two that only go on; the rest of the application keeps its
-connections. A change to users or roles takes one of its three places only for someone who manages users and roles,
+own profiles and one of a settings screen at once, and two that only go on. All of these, the looks through whole tables below and
+the two that find whose address was typed at "Lost your password?" together hold no more connections than the pool has but two
+(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps, and looks always leave one of
+those to a change. In a pool of three or fewer there is one for changes and one for looks. A change to users or roles takes one of its three places only for someone who manages users and roles,
 which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
 Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
 settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
@@ -948,14 +990,18 @@ async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Li
 ```
 
 One person's looks go one after another, and three go on at once in all, whichever screens they are of. Whoever waits holds no
-connection, and is answered `503` after ten seconds. A look that has begun goes to its end in a task of its own, also when its
-client has left: the database is at it still, on the connection it has. So it takes what it needs with it. One look may be made
-inside another.
+connection, and is answered `503` after ten seconds. A look that has begun goes on in a task of its own, also when its
+client has left: the database is at it still, on the connection it has. So it takes what it needs with it. It has thirty
+seconds. Then whoever still waits gets a `504`, and the database server is told to stop too, for the next one would be made
+beside it. That takes a transaction of its own, which is taken back whatever was found: a look costs four small statements more
+on PostgreSQL and six on MySQL and MariaDB, half of which come after the answer, is asked where changes are made and not at a
+copy for reading, and what it writes isn't kept. One look may be made inside another.
 
 A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
 is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
 MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and so does one that another copy of
-the application is in the middle of; and on every database the table may be the application's own.
+the application is in the middle of; and on every database the table may be the application's own. Such a one is renamed with all
+that is in it, to a name that is free, so nothing is lost by typing what is printed, also where a part of it fails.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An

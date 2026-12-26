@@ -16,7 +16,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 use laravel::task::spawn;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{NotKnown, change_within, made_within};
+use otwdesign_admin::{NotKnown, change_within, made_within, transaction_within};
 
 /// What becomes of the next message that says the words it is told of.
 const PASSES: u8 = 0;
@@ -34,6 +34,8 @@ struct Line {
     port: u16,
     does: AtomicU8,
     at: Mutex<&'static str>,
+    /// How many of those messages it lets by first.
+    after: AtomicU8,
     is_dark: AtomicBool,
     is_late: AtomicBool,
 }
@@ -45,6 +47,7 @@ impl Line {
             port: listener.local_addr().expect("its address").port(),
             does: AtomicU8::new(PASSES),
             at: Mutex::new("COMMIT"),
+            after: AtomicU8::new(0),
             is_dark: AtomicBool::new(false),
             is_late: AtomicBool::new(false),
         });
@@ -75,7 +78,14 @@ impl Line {
 
     fn is_told(&self, message: &[u8]) -> u8 {
         let words = self.at.lock().unwrap().as_bytes();
-        if message.windows(words.len()).any(|said| said == words) {
+        let is_it = message.windows(words.len()).any(|said| said == words);
+        let one_less = |after: u8| after.checked_sub(1);
+        if is_it
+            && self
+                .after
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                .is_err()
+        {
             self.does.swap(PASSES, Ordering::SeqCst)
         } else {
             PASSES
@@ -95,7 +105,11 @@ impl Line {
             };
             match does {
                 SWALLOWS => {
-                    std::thread::sleep(Duration::from_mins(1));
+                    let words = *self.at.lock().unwrap();
+                    // Until the line is told of something else.
+                    while *self.at.lock().unwrap() == words {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     break;
                 }
                 // Nobody hears what the server says to it.
@@ -122,6 +136,9 @@ impl Line {
     }
 }
 
+/// The log is the whole program's.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Two copies of an application on a database of their own, `name`: one reaches it through a line, with as many
 /// connections as it is told, and the other as it is. No test of the framework's is round what they do, as in an
 /// application that is served.
@@ -133,6 +150,7 @@ async fn on_a_line(
     if !on_a_server() {
         return Ok(());
     }
+    let _alone = ONE_AT_A_TIME.lock().await;
     let (connection, url) = database();
     let there = served(&connection, &url).create();
     there
@@ -162,6 +180,17 @@ async fn on_a_line(
             })
             .with_providers(|providers| {
                 providers.add(otwdesign_admin::service_provider::<Account>());
+            })
+            .with_routing(|routing, _| {
+                routing.web(|route| {
+                    route.get("/healthy", async || {
+                        if otwdesign_admin::silent_connections() > 0 {
+                            laravel::abort!(503);
+                        }
+
+                        Ok::<_, laravel::Error>("Up")
+                    });
+                });
             })
             .create()
     };
@@ -278,8 +307,8 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
     .await
 }
 
-/// The network goes silent as a change is to be kept, or undone: nobody can end it from here, and the server lets go of what
-/// it holds by itself, as it does at any other moment.
+/// The network goes silent as a change is to be kept, or undone: nobody can end it from here, and the server lets go
+/// of what it holds by itself, as it does at any other moment.
 #[laravel::test]
 async fn what_a_change_held_is_free_when_the_network_is_silent_at_its_end() -> laravel::Result<()> {
     on_a_line("admin_silent_at_the_end", 10, async |line, app, beside| {
@@ -323,7 +352,8 @@ async fn what_a_change_held_is_free_when_the_network_is_silent_at_its_end() -> l
     .await
 }
 
-/// The clock runs out just as the server has been told a change's limits: the connection has its own again all the same.
+/// The clock runs out just as the server has been told a change's limits: the connection has its own again all the
+/// same.
 #[laravel::test]
 async fn a_connection_keeps_no_limit_of_a_change_that_was_never_begun() -> laravel::Result<()> {
     on_a_line("admin_told_too_late", 1, async |line, _, _| {
@@ -354,8 +384,8 @@ async fn a_connection_keeps_no_limit_of_a_change_that_was_never_begun() -> larav
     .await
 }
 
-/// A statement of the change failed, and the change went on as if it hadn't. PostgreSQL answers the wish to keep that with
-/// a yes, and undoes it.
+/// A statement of the change failed, and the change went on as if it hadn't. PostgreSQL answers the wish to keep that
+/// with a yes, and undoes it.
 #[laravel::test]
 async fn a_change_that_hides_an_error_is_told_as_the_database_has_it() -> laravel::Result<()> {
     on_a_line("admin_hides_an_error", 10, async |_, app, _| {
@@ -399,6 +429,157 @@ async fn a_change_nobody_waits_for_as_it_is_kept_leaves_a_line() -> laravel::Res
         let lines = logged("its own line is missing");
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("look whether it was made"), "{lines:?}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// What the framework ends a transaction with that has nothing in it any more, as it is sent, so that no other words
+/// are taken for it.
+fn the_frameworks_own_commit() -> &'static str {
+    if database().0 == "postgres" {
+        "COMMIT\0"
+    } else {
+        "\u{7}\0\0\0\u{3}COMMIT"
+    }
+}
+
+/// Once a change is kept the framework ends an empty transaction in its place. Whatever becomes of that, the change is
+/// made and told as made, and where what the application does after it isn't begun, the log says so.
+#[laravel::test]
+async fn what_the_framework_cannot_end_is_said() -> laravel::Result<()> {
+    keep_the_log();
+    on_a_line("admin_ends_nothing", 10, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        // Before PostgreSQL 12 the admin asks in the same words, just before.
+        let asks_alike = database().0 == "postgres" && {
+            let version = "select current_setting('server_version_num')::int < 120000";
+            let asked: Option<(bool,)> = db::default_connection()?.query(version).select_one_as().await?;
+
+            asked.is_some_and(|(is_old,)| is_old)
+        };
+        let id = account("Ada", true).await?.id;
+        let is_healthy = async || app.get("/healthy").await.status().as_u16();
+        for (does, name, said) in [(LOSES, "Lost", ""), (SWALLOWS, "Silent", "own COMMIT after it")] {
+            assert_eq!(is_healthy().await, 200, "{name}");
+            logged("");
+            logged_elsewhere();
+            let heard = Arc::new(AtomicBool::new(false));
+            let hears = Arc::clone(&heard);
+            line.after.store(asks_alike.into(), Ordering::SeqCst);
+            line.at(the_frameworks_own_commit(), does);
+            let answer = change_within(5, async move {
+                db::after_commit(move || async move {
+                    hears.store(true, Ordering::SeqCst);
+
+                    Ok(())
+                })
+                .await?;
+
+                is_called(id, name).await
+            });
+            answer.await?;
+            assert_eq!(line.does.load(Ordering::SeqCst), PASSES, "{name}: it was asked");
+            assert_eq!(named(id).await?, name);
+            assert!(!heard.load(Ordering::SeqCst), "{name}");
+            let lines = logged("");
+            if said.is_empty() {
+                assert_eq!(
+                    (lines, logged_elsewhere()),
+                    (vec![], 1),
+                    "{name}: the error is reported"
+                );
+            } else {
+                assert!(lines.len() == 1 && lines[0].contains(said), "{name}: {lines:?}");
+                assert_eq!(is_healthy().await, 503, "{name}");
+            }
+        }
+        // The network ends the connection at last.
+        line.at("nothing", PASSES);
+        let from = Instant::now();
+        while is_healthy().await != 200 {
+            assert!(from.elapsed() < Duration::from_secs(5), "it is gone");
+            laravel::task::sleep(50.milliseconds()).await;
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A package that ends the transaction itself has its change kept there and then. Whoever asked isn't told that
+/// nothing was made.
+#[laravel::test]
+async fn a_change_that_commits_itself_is_not_told_as_undone() -> laravel::Result<()> {
+    on_a_line("admin_commits_itself", 10, async |_, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let id = account("Ada", true).await?.id;
+        let answer = change_within(5, async move {
+            is_called(id, "Ada Two").await?;
+
+            run("commit".to_owned()).await
+        })
+        .await;
+        assert_eq!(named(id).await?, "Ada Two");
+        assert!(
+            answer.as_ref().err().is_none_or(|error| error.is::<NotKnown>()),
+            "{answer:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever asked has left when it goes wrong: what went wrong is in the log, as it is where somebody is told.
+#[laravel::test]
+async fn an_error_that_nobody_waits_for_is_reported() -> laravel::Result<()> {
+    keep_the_log();
+    on_a_line("admin_nobody_is_told", 10, async |_, _, _| {
+        for waits in [true, false] {
+            logged_elsewhere();
+            let change = change_within(5, async {
+                laravel::task::sleep(300.milliseconds()).await;
+
+                Err::<(), _>(laravel::Error::msg("the printer is on fire"))
+            });
+            let answer = laravel::task::timeout(if waits { 5_000 } else { 50 }.milliseconds(), change).await;
+            laravel::task::sleep(600.milliseconds()).await;
+            // The one who is told has the framework report it, or does it themselves.
+            assert_eq!((answer.is_ok(), logged_elsewhere()), (waits, usize::from(!waits)));
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// One that is let go of before it is through is undone, and the log says that there was one.
+#[laravel::test]
+async fn a_change_that_is_let_go_of_leaves_a_line() -> laravel::Result<()> {
+    keep_the_log();
+    on_a_line("admin_lets_go", 10, async |_, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let id = account("Ada", true).await?.id;
+        logged("");
+        let change = transaction_within(5, async |_| {
+            is_called(id, "Ada Two").await?;
+
+            std::future::pending::<laravel::Result<()>>().await
+        });
+        assert!(laravel::task::timeout(200.milliseconds(), change).await.is_err());
+        assert_eq!(logged("let go of before it was through").len(), 1);
+        assert_eq!(named(id).await?, "Ada");
+
+        // One that is through, whatever it came to, is no such one.
+        change_within(5, is_called(id, "Ada Three")).await?;
+        assert!(
+            change_within(1, std::future::pending::<laravel::Result<()>>())
+                .await
+                .is_err()
+        );
+        assert!(logged("let go of before it was through").is_empty());
 
         Ok(())
     })
