@@ -425,26 +425,6 @@ fn a_change_that_sqlite_is_not_through_with_is_told_as_one_that_may_have_been_ma
     told
 }
 
-/// One change at a time has a place here. The network of one goes silent and its caller leaves: the next is let in
-/// once that one's connection is given back or ended, so there are never more connections at it than places.
-#[laravel::test]
-async fn a_change_that_is_being_undone_has_its_place_still() -> laravel::Result<()> {
-    on_a_line("admin_place_of_one", 3, async |line, app, _| {
-        app.command("migrate --force").await.assert_exit_code(0);
-        let id = account("Ada", true).await?.id;
-        line.at("Silent", SWALLOWS);
-        let left = laravel::task::timeout(500.milliseconds(), change_within(5, is_called(id, "Silent"))).await;
-        assert!(left.is_err());
-        let begun = Instant::now();
-        change_within(5, is_called(id, "Next")).await?;
-        assert!(begun.elapsed() > Duration::from_millis(1_500), "{:?}", begun.elapsed());
-        assert_eq!(named(id).await?, "Next");
-
-        Ok(())
-    })
-    .await
-}
-
 /// The clock runs out just as the server has been told a change's limits: the connection has its own again all the
 /// same.
 #[laravel::test]

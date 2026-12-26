@@ -1120,6 +1120,35 @@ mod tests {
         .await
     }
 
+    /// The next change is let in once the connection of one that was let go of is given back or ended, and not before:
+    /// otherwise changes have more connections than there are places.
+    #[laravel::test]
+    async fn a_change_has_its_place_until_it_is_undone() -> laravel::Result<()> {
+        on_a_server(async |database| {
+            let computes = if database.driver() == Driver::Postgres {
+                "select 1::bigint from pg_sleep(20)"
+            } else {
+                "select cast(sleep(20) as signed)"
+            };
+            let (allowed, places) = Allowed::in_the_only_place();
+            let change = one_change_in(&allowed, (5, 5), async |_| {
+                database.query(computes).select_one_as::<(i64,)>().await
+            });
+            assert!(timeout(whole(1), change).await.is_err());
+            drop(allowed);
+            laravel::task::sleep(Duration::from_millis(500)).await;
+            assert_eq!(places.available_permits(), 0, "it is being undone still");
+            let by = Instant::now() + whole(8);
+            while places.available_permits() == 0 {
+                assert!(Instant::now() < by, "it has its place still");
+                laravel::task::sleep(Duration::from_millis(50)).await;
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
     /// SQLite computes in this process, and stops when nobody waits any more.
     #[laravel::test]
     async fn a_look_that_computes_in_this_process_ends_at_its_limit() -> laravel::Result<()> {
