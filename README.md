@@ -869,10 +869,12 @@ is changed or deleted. One that takes longer is given up with a `504`, and nothi
 says so. The database server holds a limit too. It is told as the change begins, so what the change held is free three
 seconds after its limit at the latest, which is sooner than others give up waiting for it. That is so also where this
 process can't see to it: it was killed, it was told to stop, a call blocks its thread, or the network is silent. (That
-is one statement more in each such change on PostgreSQL, and three on MySQL and MariaDB, which are told, asked which
-connection it is, and told again to forget it. They need no right that the application's own user hasn't. On MySQL and
+is one statement more in each such change on PostgreSQL, and three on MySQL and MariaDB, which are asked which
+connection it is, told, and told again what they had before. They need no right that the application's own user hasn't. On MySQL and
 MariaDB a statement that is given up is ended from a connection opened for that as well, which a proxy in front of
-them may refuse: then the log says so, and the server's own limit ends it.) A server can't do two things. PostgreSQL
+them may refuse: then the log says so, and the server's own limit ends it. ProxySQL lets all of it through but the limit
+for a transaction that does nothing, and has one of its own, of four hours: set its `mysql-max_transaction_idle_time` to
+`10000`.) A server can't do two things. PostgreSQL
 before 17 has no limit for a commit that takes long, and MySQL has none for a statement that computes for long: such a
 one that nobody waits for any more goes on until it is through when the process that would end it is gone. A request
 is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.

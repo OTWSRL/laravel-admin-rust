@@ -152,8 +152,60 @@ enum Server {
     None,
     /// It holds the limit until the transaction ends, and forgets it with that.
     Postgres,
-    /// It holds the limit until it is told to forget it, and a statement given up is ended as well.
-    MySql(Session),
+    /// It holds the limit until it is told what there was before, and a statement given up is ended as well.
+    MySql(Session, Limits),
+}
+
+/// What a session of MySQL or MariaDB is held to, in seconds. These settings are the session's and not the
+/// transaction's, so what they were is written again when a change is over.
+///
+/// They are written as plain numbers: a proxy in front of several servers follows those. Behind an expression or a
+/// variable of the session it can't, and ProxySQL then keeps the connection for the server that changes are made on: every
+/// read on it that goes to another is an error from then on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Limits {
+    /// How long it waits for a row, and for a table.
+    row: i64,
+    table: i64,
+    /// How long it may do nothing.
+    idle: i64,
+    /// How long a statement may run, where the server knows such a limit for one that changes rows: MariaDB does, and
+    /// nothing is no limit.
+    statement: Option<f64>,
+}
+
+impl Limits {
+    /// The same, or `ends` where that is sooner.
+    fn within(self, ends: &Ends) -> Self {
+        let all = ends.all;
+
+        Self {
+            row: self.row.min(all),
+            table: self.table.min(all),
+            idle: self.idle.min(ends.idle),
+            statement: self.statement.map(|has| {
+                let all = f64::from(u16::try_from(all).unwrap_or(u16::MAX));
+                if has > 0.0 { has.min(all) } else { all }
+            }),
+        }
+    }
+
+    fn written(&self) -> String {
+        let Self {
+            row,
+            table,
+            idle,
+            statement,
+        } = self;
+        let statement = statement.map_or_else(String::new, |seconds| {
+            format!(", session max_statement_time = {seconds}")
+        });
+
+        format!(
+            "set session innodb_lock_wait_timeout = {row}, session lock_wait_timeout = {table}, \
+             session wait_timeout = {idle}{statement}"
+        )
+    }
 }
 
 /// The settings of a PostgreSQL transaction that end it.
@@ -204,36 +256,7 @@ impl Ends {
             ),
         )
     }
-
-    /// The same for MySQL and MariaDB, whose settings are the session's and not the transaction's. What they
-    /// were is kept beside them, for [`FORGET`].
-    fn for_mysql(&self, driver: Driver) -> String {
-        let Self { idle, all } = self;
-        let least = |name: &str, seconds: &i64| {
-            format!("session {name} = cast(least(@@session.{name}, {seconds}) as unsigned)")
-        };
-        let mut sql = format!(
-            "set @admin_had_row = @@session.innodb_lock_wait_timeout, @admin_had_table = @@session.lock_wait_timeout, \
-             @admin_had_idle = @@session.wait_timeout, {}, {}, {}",
-            least("innodb_lock_wait_timeout", all),
-            least("lock_wait_timeout", all),
-            least("wait_timeout", idle),
-        );
-        // MySQL has no such limit for a statement that changes rows.
-        if matches!(driver, Driver::MariaDb) {
-            sql.push_str(&format!(
-                ", @admin_had_statement = @@session.max_statement_time, session max_statement_time = \
-                 if(@@session.max_statement_time > 0, least(@@session.max_statement_time, {all}), {all})"
-            ));
-        }
-
-        sql
-    }
 }
-
-/// Puts back what [`Ends::for_mysql`] set.
-const FORGET: &str = "set session innodb_lock_wait_timeout = @admin_had_row, session lock_wait_timeout = \
-                      @admin_had_table, session wait_timeout = @admin_had_idle";
 
 impl Server {
     /// Tells the server of the transaction this is asked in how long it lasts. It reads no table: MySQL and
@@ -253,14 +276,14 @@ impl Server {
                 Ok(Self::Postgres)
             }
             _ => {
-                let session = session_of(database).await?;
+                let (session, had) = session_and_limits(database).await?;
                 database
-                    .query(AssertSqlSafe(ends.for_mysql(driver)))
+                    .query(AssertSqlSafe(had.within(ends).written()))
                     .use_write_connection()
                     .unprepared()
                     .await?;
 
-                Ok(Self::MySql(session))
+                Ok(Self::MySql(session, had))
             }
         }
     }
@@ -270,14 +293,13 @@ impl Server {
     ///
     /// On PostgreSQL the end of the transaction does it.
     async fn forgets(&self, database: &Connection) -> laravel::Result<()> {
-        let sql = match (self, database.driver()) {
-            (Self::MySql(_), Driver::MariaDb) => {
-                format!("{FORGET}, session max_statement_time = @admin_had_statement")
-            }
-            (Self::MySql(_), _) => FORGET.to_owned(),
-            _ => return Ok(()),
+        let Self::MySql(_, had) = self else {
+            return Ok(());
         };
-        let forgets = database.query(AssertSqlSafe(sql)).use_write_connection().unprepared();
+        let forgets = database
+            .query(AssertSqlSafe(had.written()))
+            .use_write_connection()
+            .unprepared();
 
         timeout(UNDOES.seconds(), forgets).await?.map(drop)
     }
@@ -285,7 +307,7 @@ impl Server {
     /// Ends the change's connection at the server, where a statement on it may still run. `is_ours` is asked last:
     /// a connection that was given back may be somebody else's.
     async fn ended(&self, database: &Connection, is_ours: impl Fn() -> bool) {
-        let Self::MySql(session) = self else {
+        let Self::MySql(session, _) = self else {
             return;
         };
         let ended = tokio::time::timeout(Duration::from_secs(ENDS), end(database, session, is_ours)).await;
@@ -302,24 +324,63 @@ impl Server {
     }
 }
 
-async fn session_of(database: &Connection) -> laravel::Result<Session> {
+/// How a session of MySQL or MariaDB is asked for its number and its server.
+fn who_it_is(driver: Driver) -> String {
     // A server's name can be another's too: MySQL has a number of its own for each, and MariaDB
     // one that whoever runs them gives.
-    let its_own = match database.driver() {
+    let its_own = match driver {
         Driver::MariaDb => "@@server_id",
         _ => "@@server_uuid",
     };
+
+    format!("cast(connection_id() as signed), concat(@@hostname, ':', @@port, ':', {its_own})")
+}
+
+const NOT_SAID: &str = "the database server didn't say which connection this is";
+
+async fn session_of(database: &Connection) -> laravel::Result<Session> {
+    let who = who_it_is(database.driver());
     let asked: Option<(i64, String)> = database
-        .query(AssertSqlSafe(format!(
-            "select cast(connection_id() as signed), concat(@@hostname, ':', @@port, ':', {its_own})"
-        )))
+        .query(AssertSqlSafe(format!("select {who}")))
         .use_write_connection()
         .select_one_as()
         .await?;
 
     asked
         .map(|(number, server)| Session { number, server })
-        .ok_or_else(|| laravel::Error::msg("the database server didn't say which connection this is"))
+        .ok_or_else(|| laravel::Error::msg(NOT_SAID))
+}
+
+/// The same, and what the session is held to, in one statement.
+async fn session_and_limits(database: &Connection) -> laravel::Result<(Session, Limits)> {
+    let driver = database.driver();
+    let statement = match driver {
+        Driver::MariaDb => "cast(@@session.max_statement_time as double)",
+        _ => "null",
+    };
+    let asked: Option<(i64, String, i64, i64, i64, Option<f64>)> = database
+        .query(AssertSqlSafe(format!(
+            "select {}, cast(@@session.innodb_lock_wait_timeout as signed), cast(@@session.lock_wait_timeout as signed), \
+             cast(@@session.wait_timeout as signed), {statement}",
+            who_it_is(driver)
+        )))
+        .use_write_connection()
+        .select_one_as()
+        .await?;
+
+    asked
+        .map(|(number, server, row, table, idle, statement)| {
+            (
+                Session { number, server },
+                Limits {
+                    row,
+                    table,
+                    idle,
+                    statement,
+                },
+            )
+        })
+        .ok_or_else(|| laravel::Error::msg(NOT_SAID))
 }
 
 /// Ends `session` at its server. The database lets a user do that to a connection of the same user, with no right
@@ -347,33 +408,35 @@ async fn end(database: &Connection, session: &Session, is_ours: impl Fn() -> boo
     for host in hosts {
         config.write = host;
         let beside = db::manager().connect(config.clone())?;
-        let here = match session_of(&beside).await {
-            Ok(here) => here,
+        // In one transaction, which a proxy that chooses among several servers has at one of them: the number is
+        // somebody else's at another. Both are prepared, for ProxySQL takes a `kill` that is sent as it is for a word
+        // to itself, and a number for one of its own.
+        let mut tx = match beside.begin().await {
+            Ok(tx) => tx,
             Err(error) => {
                 why = error;
                 continue;
             }
         };
-        if here.server != session.server {
-            continue;
-        }
-        // A proxy that counts connections itself answers this with its own number, and takes the number in a
-        // `kill` for one of those: it would end somebody else's.
-        let told: Option<i64> = beside
-            .query("select connection_id()")
-            .use_write_connection()
-            .scalar()
-            .await?;
-        if told != Some(here.number) {
-            why = laravel::Error::msg("a proxy in front of it counts the connections in its own way");
-            continue;
-        }
-        if is_ours() {
-            beside
-                .query(AssertSqlSafe(format!("kill {}", session.number)))
-                .use_write_connection()
-                .unprepared()
-                .await?;
+        let reached = tx
+            .scope(async |_| {
+                let is_here = session_of(&beside).await?.server == session.server;
+                if is_here && is_ours() {
+                    let kill = AssertSqlSafe(format!("kill {}", session.number));
+                    beside.query(kill).use_write_connection().statement().await?;
+                }
+
+                Ok(is_here)
+            })
+            .await;
+        let _ = tx.rollback().await;
+        match reached {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                why = error;
+                continue;
+            }
         }
 
         return Ok(());
@@ -651,4 +714,121 @@ fn in_no_other(database: Connection) -> laravel::Result<Connection> {
     }
 
     Ok(database)
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+
+    use super::*;
+
+    /// Runs `test` on one connection of its own to the server the tests are told of, and nothing without one.
+    async fn on_a_server(test: impl AsyncFn(&Connection) -> laravel::Result<()>) -> laravel::Result<()> {
+        let url = std::env::var("ADMIN_TEST_DATABASE_URL").unwrap_or_default();
+        if url.is_empty() {
+            return Ok(());
+        }
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("DB_CONNECTION", url.split("://").next().unwrap_or_default())
+            .with_env("DATABASE_URL", &url)
+            .create()
+            .scope(async || {
+                let mut config = db::default_connection()?.configuration().clone();
+                config.max_connections = 1;
+
+                test(&db::manager().connect(config)?).await
+            })
+            .await
+    }
+
+    fn has_sessions(database: &Connection) -> bool {
+        matches!(database.driver(), Driver::MySql | Driver::MariaDb)
+    }
+
+    /// A number is a session's at its own server, and somebody else's at another.
+    #[laravel::test]
+    async fn a_session_is_ended_at_its_own_server_alone() -> laravel::Result<()> {
+        on_a_server(async |theirs| {
+            if !has_sessions(theirs) {
+                return Ok(());
+            }
+            let session = session_of(theirs).await?;
+            let elsewhere = Session {
+                server: "another".to_owned(),
+                ..session.clone()
+            };
+            assert!(end(theirs, &elsewhere, || true).await.is_err());
+            end(theirs, &session, || false).await?;
+            assert_eq!(session_of(theirs).await?, session, "it is there still");
+
+            end(theirs, &session, || true).await?;
+            assert_ne!(session_of(theirs).await.ok(), Some(session), "it is gone");
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Where whoever runs the server set less than a change has, that stays; and everything is as it was afterwards.
+    #[laravel::test]
+    async fn a_session_has_its_own_limits_again_after_a_change() -> laravel::Result<()> {
+        on_a_server(async |database| {
+            if !has_sessions(database) {
+                return Ok(());
+            }
+            let (_, was) = session_and_limits(database).await?;
+            assert_eq!(was.statement.is_some(), matches!(database.driver(), Driver::MariaDb));
+            for had in [
+                was,
+                Limits {
+                    row: 2,
+                    idle: 3,
+                    statement: was.statement.map(|_| 1.5),
+                    ..was
+                },
+            ] {
+                database.query(AssertSqlSafe(had.written())).unprepared().await?;
+                let allowed = Allowed::default();
+                let during = one_change_in(database, &allowed, 20, async |_| {
+                    session_and_limits(database).await.map(|(_, limits)| limits)
+                });
+                let ends = Ends::of(20);
+                assert_eq!(during.await?.known_to_be()?, had.within(&ends));
+                assert_eq!(session_and_limits(database).await?.1, had);
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    #[test]
+    fn a_session_is_told_plain_numbers() {
+        let had = Limits {
+            row: 50,
+            table: 31_536_000,
+            idle: 5,
+            statement: None,
+        };
+        let ends = Ends { idle: 10, all: 13 };
+        assert_eq!(
+            had.within(&ends).written(),
+            "set session innodb_lock_wait_timeout = 13, session lock_wait_timeout = 13, session wait_timeout = 5"
+        );
+        let with = |statement| Limits { statement, ..had }.within(&ends).statement;
+        assert_eq!(
+            [with(Some(0.0)), with(Some(1.5)), with(Some(60.0))],
+            [Some(13.0), Some(1.5), Some(13.0)]
+        );
+        let written = Limits {
+            statement: Some(1.5),
+            ..had
+        }
+        .written();
+        assert!(
+            written.ends_with(", session wait_timeout = 5, session max_statement_time = 1.5"),
+            "{written}"
+        );
+    }
 }
