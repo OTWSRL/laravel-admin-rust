@@ -3029,14 +3029,15 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 `./test-all.sh` runs everything CI runs: the frontend's types and build, `cargo fmt`, `cargo clippy`, then the Rust
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
-administrators acting at the same moment, on the three servers. The browser tests run in Chromium. Eight files of
+administrators acting at the same moment, on the three servers. The browser tests run in Chromium. Nine files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
 field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
 `e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, `e2e/printing.spec.ts` with HTML from
-elsewhere in a frame, and `e2e/history.spec.ts` with a form that is kept while somebody types in it. The whole script
-runs those eight in Firefox and WebKit as well (by hand, with each file's path:
+elsewhere in a frame, `e2e/history.spec.ts` with a form that is kept while somebody types in it, and
+`e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known. The whole script
+runs those nine in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
