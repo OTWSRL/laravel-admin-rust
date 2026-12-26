@@ -1122,6 +1122,7 @@ async fn nothing_that_opens_an_account_is_stored() -> laravel::Result<()> {
         }
         post.state().mood = Mood::Well;
         laravel::task::sleep(100.milliseconds()).await;
+        app.travel(1.minutes());
         // No worker runs here: the link goes out without one.
         let secret = link_for(&app, &post, "ada@example.test").await.secret();
         set(&app, &secret, ANOTHER).await.assert_ok();
@@ -1146,20 +1147,75 @@ async fn nothing_that_opens_an_account_is_stored() -> laravel::Result<()> {
     .await
 }
 
+/// Asks for a link for Ada `minutes` after the last time, and says whether the mail was given one to send.
+async fn asks_after(app: &Application, post: &Post, minutes: i64) -> bool {
+    app.travel(minutes.minutes());
+    let before = post.state().asked;
+    let answer = ask(app, "ada@example.test").await;
+    assert!(said(&answer).starts_with("If an account"));
+    laravel::task::sleep(250.milliseconds()).await;
+
+    post.state().asked > before
+}
+
+/// An error is no proof that nothing went: the mail may be delivered, and only the answer lost. Each ask would
+/// mail the person again, past the limit.
 #[laravel::test]
-async fn a_mail_that_fails_does_not_count() -> laravel::Result<()> {
+async fn a_mail_that_fails_may_have_gone_so_it_counts() -> laravel::Result<()> {
     let post = Post::default();
-    let app = with_post(bare(), &post).with_env("QUEUE_CONNECTION", "sync").create();
+    let app = host(&post);
     app.scope(async || {
         account("Ada", true).await?;
-        post.state().mood = Mood::Fails;
+        post.state().mood = Mood::TakesAndFails;
+        assert!(asks_after(&app, &post, 0).await);
         for _ in 0..3 {
-            assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
-            post.none().await;
+            assert!(!asks_after(&app, &post, 0).await);
         }
-        assert_eq!(post.state().asked, 3);
-        post.state().mood = Mood::Well;
-        link_for(&app, &post, "ada@example.test").await;
+        for (minutes, goes) in [
+            (1, true),
+            (4, false),
+            (1, true),
+            (29, false),
+            (1, true),
+            (119, false),
+            (1, true),
+        ] {
+            assert_eq!(asks_after(&app, &post, minutes).await, goes, "{minutes} minutes later");
+        }
+        post.letters(5).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever asked while the mail was broken has no link to use meanwhile. So after a mail that failed the wait
+/// grows to two hours and no further, whoever asked and however often.
+#[laravel::test]
+async fn whoever_asks_while_the_mail_is_broken_waits_two_hours_at_most() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        for mood in [Mood::Fails, Mood::TakesAndFails] {
+            // A stranger asks for her every half hour, for a day and a half.
+            post.state().mood = mood;
+            for _ in 0..(36 * 2) {
+                app.travel(30.minutes());
+                ask(&app, "ada@example.test").await;
+                laravel::task::sleep(30.milliseconds()).await;
+            }
+            post.state().mood = Mood::Well;
+            post.taken();
+            // It works again. She has her link after two hours at the latest, and its wait is a usual one.
+            let mut tries = Vec::new();
+            for _ in 0..13 {
+                tries.push(asks_after(&app, &post, 10).await);
+            }
+            assert_eq!(tries.iter().filter(|goes| **goes).count(), 1, "{mood:?}: {tries:?}");
+            post.letter().await;
+            app.travel(8.days());
+        }
 
         Ok(())
     })

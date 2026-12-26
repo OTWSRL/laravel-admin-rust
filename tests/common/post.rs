@@ -27,6 +27,8 @@ pub enum Mood {
     Well,
     /// It refuses, with an error that quotes the letter.
     Fails,
+    /// It delivers the letter, and an error is what comes back.
+    TakesAndFails,
     /// It never answers.
     Hangs,
 }
@@ -131,11 +133,14 @@ impl Transport for Post {
             private: Private::marks(email),
         };
         match mood {
-            Mood::Well => {}
+            Mood::Well | Mood::TakesAndFails => {}
             Mood::Fails => return Err(laravel::Error::msg(format!("refused: {} {}", letter.to, letter.text))),
             Mood::Hangs => std::future::pending().await,
         }
         self.state().letters.push(letter);
+        if mood == Mood::TakesAndFails {
+            return Err(laravel::Error::msg("the connection was lost before the answer"));
+        }
 
         Ok(SentMessage::default())
     }

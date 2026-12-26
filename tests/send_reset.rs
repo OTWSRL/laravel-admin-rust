@@ -8,6 +8,7 @@ use common::*;
 use laravel::db;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::capability::ADMINISTRATOR;
 use post::*;
 use serde_json::{Value, json};
@@ -251,10 +252,44 @@ async fn a_managers_link_waits_for_no_strangers_and_has_a_limit_of_its_own() -> 
         let pressed = send(&app, &adas, &["Ben"]).await;
         let (sent, said) = notice(&app, &pressed).await;
         assert!(
-            !sent && said.starts_with("This user was sent several links in the last hour"),
+            !sent && said.starts_with("Several links for this user were asked for in the last hour"),
             "{said}"
         );
         post.none().await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// While the mail is broken the manager's tries count too, and after twelve minutes there is another one, however
+/// long it lasted. What strangers asked for meanwhile doesn't hold the manager.
+#[laravel::test]
+async fn a_managers_link_is_twelve_minutes_away_at_most_while_the_mail_is_broken() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = with_post(bare(), &post).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account("Ben", true).await?;
+        post.state().mood = Mood::Fails;
+        for _ in 0..12 {
+            ask(&app, "ben@example.test").await;
+            app.travel(1.hours());
+        }
+        post.none().await;
+        post.state().asked = 0;
+        let adas = enter(&app, "Ada").await;
+        for tries in 1..=6 {
+            let pressed = send(&app, &adas, &["Ben"]).await;
+            assert_eq!(notice(&app, &pressed).await.0, tries < 6, "{tries}");
+        }
+        post.none().await;
+        assert_eq!(post.state().asked, 5);
+
+        post.state().mood = Mood::Well;
+        app.travel(12.minutes());
+        assert!(notice(&app, &send(&app, &adas, &["Ben"]).await).await.0);
+        assert_eq!(post.letter().await.to, "ben@example.test");
 
         Ok(())
     })
