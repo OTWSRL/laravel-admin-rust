@@ -1632,6 +1632,27 @@ mod tests {
                 let look = in_a_moment(a_place_to_look(&rooms, "7")).await;
                 assert!(look.is_some(), "of a pool of {pool}");
             }
+            // The same of managers' changes alone, and of different people's own saves after them: the README's table.
+            for (pool, managers, own) in [(1, 1, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0), (5, 2, 0), (10, 5, 2)] {
+                let rooms = crate::registry::Rooms::beside(pool);
+                let mut go_on = Vec::new();
+                while let Some(place) = in_a_moment(a_managers_place(&rooms)).await {
+                    let allowed = Allowed::with(place, &rooms, None, "1");
+                    allowed.goes_on();
+                    go_on.push(allowed);
+                }
+                assert_eq!(go_on.len(), managers, "of a pool of {pool}");
+                for whose in ["2", "3", "4"] {
+                    if let Some(place) = in_a_moment(a_place_of_ones_own(&rooms, &rooms.own, whose)).await {
+                        let allowed = Allowed::with(place, &rooms, None, whose);
+                        allowed.goes_on();
+                        go_on.push(allowed);
+                    }
+                }
+                assert_eq!(go_on.len() - managers, own, "of a pool of {pool}");
+                let look = in_a_moment(a_place_to_look(&rooms, "7")).await;
+                assert_eq!(look.is_some(), pool > 2, "of a pool of {pool}");
+            }
         })
         .await;
     }

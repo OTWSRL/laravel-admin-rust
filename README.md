@@ -927,10 +927,18 @@ What the application does after the change is kept, in `db::after_commit` or a l
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
 when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, and nobody can tell from
 outside whether it holds a connection of its own. So it keeps its place among the few changes that are let in and is counted with a
-connection, to its end. Everybody can go on signing in, opening pages and lists and searching, however many of these there are. Changes are
-answered `503` once there are too many: with a pool of ten after three of one person's own profile, or five to users and roles, and
-with a pool of five after one or two. (A listener that holds two connections at once holds one that isn't counted.) One that never
-ends counts until the application is started again: what takes long, or can hang, belongs in a job, or has a time limit of its own.
+connection, to its end. (A listener that holds two connections at once holds one that isn't counted.)
+
+One that hangs for ever counts until this copy of the application is started again, and that is its price:
+
+| `DB_MAX_CONNECTIONS` | Changes are a `503` | Pages, sign-in, lists, searches, "Lost your password?" |
+| --- | --- | --- |
+| 10, as it comes | to users and roles after five of those, and people's own profiles after two more | go on |
+| 5 | after two, and people's own profiles after one | go on |
+| 3 or 4 | after one | go on |
+| 1 or 2 | after one | pages, sign-in and "Lost your password?" go on; the list of users and searches are a `503` too |
+
+What takes long after a change, or can hang, belongs in a job, or has a time limit of its own.
 
 **A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
 own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
