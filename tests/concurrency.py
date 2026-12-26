@@ -260,6 +260,9 @@ def waiting_for_a_lock():
     if POSTGRES:
         return int(one("select count(*) from pg_stat_activity "
                        "where datname = current_database() and wait_event_type = 'Lock'"))
+    # MySQL and MariaDB answer this from a copy, made anew only when nobody has asked for a tenth of a second. Asked
+    # more often, as on a quick machine, they say what they said first for as long as they are asked.
+    time.sleep(0.15)
     return int(one("select count(*) from information_schema.innodb_trx t "
                    "join information_schema.processlist p on p.id = t.trx_mysql_thread_id "
                    "where t.trx_state = 'LOCK WAIT' and p.db = database()"))
