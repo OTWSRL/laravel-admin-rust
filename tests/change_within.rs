@@ -5,13 +5,14 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
 use laravel::db::{self, AssertSqlSafe, col, values};
 use laravel::prelude::*;
 use laravel::task::{TimedOut, sleep, spawn, timeout};
-use otwdesign_admin::{change_within, made_within_on, transaction_within};
+use otwdesign_admin::{change_within, transaction_within};
 use tokio::sync::oneshot;
 
 const TABLE: &str = "rows_of_change_within";
@@ -109,25 +110,6 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
 
                 Ok::<_, laravel::Error>(())
             };
-            // A change on another connection has a limit of its own, also one that is made inside a change here.
-            let beside = db::manager().connect(db::default_connection()?.configuration().clone())?;
-            let other = beside.clone();
-            let on_it = async move {
-                made_within_on(&other, 1, async |_| {
-                    for id in [2, 1] {
-                        let held = other.table(TABLE).filter(col("id").eq(id));
-                        held.update(values! { n: db::raw!("n + 1") }).await?;
-                    }
-
-                    Ok(())
-                })
-                .await
-                .map(drop)
-            };
-            given_up.push((
-                "at the limit of the change, on another connection",
-                change_within(20, async { Ok(on_it.await) }).await?,
-            ));
             free("the limit").await?;
             given_up.push((
                 "at a limit of its own, which it hands on",
@@ -160,11 +142,8 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
             free("a limit in it that ends in a panic").await?;
             for (what, answer) in given_up {
                 let error = answer.expect_err(what);
-                assert_eq!(
-                    error.is::<TimedOut>(),
-                    what.contains("of the change") || what.contains("hands on"),
-                    "{what}: {error}"
-                );
+                assert_eq!(error.is::<TimedOut>(), what.contains("hands on"), "{what}: {error}");
+                assert_eq!(took_too_long(&error), what.contains("of the change"), "{what}: {error}");
             }
 
             // One that fails in words of its own is undone and nothing more: its connection is the pool's again.
@@ -184,14 +163,7 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
                 .await?,
                 1
             );
-            // What it made is there however the change round it ends.
-            let other = beside.clone();
-            let made = change_within(5, async move {
-                let one = made_within_on(&other, 5, async |_| Ok(7)).await?;
-
-                Err::<(), _>(laravel::Error::msg(format!("made {}", one.known_to_be()?)))
-            });
-            assert_eq!(made.await.unwrap_err().to_string(), "made 7");
+            assert_eq!(transaction_within(5, async |_| Ok(7)).await?, 7);
 
             let _ = let_go.send(());
             holder.await??;
@@ -207,16 +179,53 @@ async fn what_a_change_held_is_free_whoever_gave_it_up() -> laravel::Result<()> 
         .await
 }
 
-/// Inside another transaction it would wait for what that one holds, and its limit would end that one's connection.
+/// What a change costs a server for the time it has, beside what it does itself and BEGIN and COMMIT: on PostgreSQL the time and the end of it,
+/// and on MySQL and MariaDB which session it is and what that had as well, before it and after it. In a test of the admin's,
+/// or of an application's, it costs nothing, since a change is a part of the test's own transaction there.
+#[laravel::test]
+async fn telling_the_server_costs_a_fixed_number_of_statements() -> laravel::Result<()> {
+    let expected = match database().0.as_str() {
+        "sqlite" => 0,
+        "postgres" => 2,
+        _ => 4,
+    };
+    let _alone = ONE_AT_A_TIME.lock().await;
+    copy()
+        .scope(async || {
+            rows().await?;
+            let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen = Arc::clone(&ran);
+            db::listen(move |query| seen.lock().unwrap().push(query.sql.clone()));
+            for round in 0..2 {
+                ran.lock().unwrap().clear();
+                transaction_within(5, async |_| adds_one(1).await).await?;
+                let ran = ran.lock().unwrap();
+                assert_eq!(ran.len(), 3 + expected, "round {round}: {ran:#?}");
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+/// Whether whoever asked is told that the change took too long and that nothing was changed.
+fn took_too_long(error: &laravel::Error) -> bool {
+    error.status().as_u16() == 504 && error.to_string().starts_with("nothing was changed: ")
+}
+
+/// Inside another transaction, or another change, it would wait for what that one holds, and its limit would end that one's
+/// connection.
 #[laravel::test]
 async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Result<()> {
     bare()
         .create()
         .scope(async || {
-            let connection = db::default_connection()?;
             let refused = |which: &str, answer: laravel::Result<()>| {
                 let said = answer.unwrap_err().to_string();
-                assert!(said.contains("inside another transaction"), "{which}: {said}");
+                assert!(
+                    said.contains("inside another transaction or another change"),
+                    "{which}: {said}"
+                );
             };
             refused(
                 "of a task of its own",
@@ -227,11 +236,11 @@ async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Resul
                 db::transaction(async |_| transaction_within(5, async |_| Ok(())).await).await,
             );
             refused(
-                "on a connection",
-                connection
-                    .transaction(async |_| made_within_on(&connection, 5, async |_| Ok(())).await.map(drop))
-                    .await,
+                "in another change",
+                change_within(5, change_within(5, async { Ok(()) })).await,
             );
+            // After it there is nothing in the way.
+            change_within(5, async { Ok(()) }).await?;
 
             Ok(())
         })
@@ -242,6 +251,7 @@ async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Resul
 /// leaves no limit of its own on what goes on around it.
 #[laravel::test(app = create)]
 async fn a_change_inside_a_test_leaves_that_no_limit(_app: Application) -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
     account("Ada", true).await?;
     let refused = change_within(1, async { Err::<(), _>(laravel::Error::msg("refused")) }).await;
     assert_eq!(refused.unwrap_err().to_string(), "refused");
@@ -288,7 +298,7 @@ fn what_blocks_its_thread_holds_no_row_for_long() -> laravel::Result<()> {
                 .expect_err("the change is not made");
                 let waited = other.join().expect("the other copy")?;
                 assert!(waited < Duration::from_secs(5), "the row was held for {waited:?}");
-                assert!(answer.is::<TimedOut>(), "it says why: {answer}");
+                assert!(took_too_long(&answer), "it says why: {answer}");
                 assert_eq!(n(2).await?, 10);
 
                 drops().await
@@ -314,7 +324,7 @@ async fn what_comes_back_too_late_is_not_made() -> laravel::Result<()> {
                 })
                 .await;
                 assert_eq!(made.is_ok(), blocks.is_zero());
-                assert_eq!(made.is_err_and(|error| error.is::<TimedOut>()), !blocks.is_zero());
+                assert_eq!(made.is_err_and(|error| took_too_long(&error)), !blocks.is_zero());
                 assert_eq!(n(2).await?, i64::from(blocks.is_zero()));
             }
 
@@ -331,12 +341,14 @@ fn runs(threads: usize) -> laravel::Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// It has as few connections as can be: one for the change and one that waits for what it holds.
+/// It has as few connections as can be: one for the change and one that waits for what it holds. It is as one that is served:
+/// in the environment `testing` a change is a part of a test's transaction, and the server is told nothing.
 fn copy() -> Application {
     let (connection, url) = database();
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("APP_ENV", "staging")
         .with_env("DB_CONNECTION", &connection)
         .with_env("DATABASE_URL", &url)
         .with_env("DB_MAX_CONNECTIONS", "2")

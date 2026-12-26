@@ -176,8 +176,6 @@ async fn a_save_runs_a_fixed_number_of_queries(app: Application) -> laravel::Res
             .await
             .assert_redirect_to(path);
         let ran = queries.take();
-        // A server is told how long the change has.
-        let budget = budget + to_tell_the_server();
         assert_eq!(ran.len(), budget, "a save at {path} ran:\n  {}", ran.join("\n  "));
     }
     assert_eq!(named("Benny").await?.id, ben.id, "the saves were made");

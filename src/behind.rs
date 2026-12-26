@@ -5,43 +5,43 @@
 //! users and roles held, no manager could remove or reset anybody, on any copy of the application.
 //!
 //! **A limit on our wait is none on the lock.** The lock is held by the transaction, at the database server, and
-//! what goes wrong here can be that this process is the one that stopped: it was killed, it was told to stop, a
-//! call blocks its last thread, the network is silent. So the server holds the limit itself. It is told
-//! as the change begins ([`Server::told`]), and lets go of everything the change held without being asked.
-//! On MySQL and MariaDB a statement that nobody waits for any more is ended from another connection
-//! as well, sooner than their own limits would.
-//!
-//! What a change does on another connection than its own is no part of it: [`made_within_on`] is for that.
+//! what goes wrong here can be that this process is the one that stopped: it was killed, a call blocks its last
+//! thread, the network is silent. So the server is told the limit as the change begins ([`Server::told`]), and lets go of
+//! everything the change held without being asked. It is told what it had before only once the change is kept or undone:
+//! the admin asks for that itself ([`KEEPS`]), and the framework then ends an empty transaction in its place.
 
-use std::pin::pin;
 use std::time::Duration;
 
-use laravel::config::database::Endpoint;
+use laravel::config::app::Environment;
+use laravel::config::database::{Endpoint, Host};
 use laravel::db::{self, AfterCommitError, AssertSqlSafe, Connection, Driver, Transaction, TransactionOutcome};
-use laravel::task::{spawn, timeout};
-use laravel::time::ToSpan;
-use tokio::time::{Instant, timeout_at};
+use laravel::task::spawn;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::access::Allowed;
 use crate::section::standing;
 
 /// How long a change waits for the locks and holds them, together, in seconds.
 const IN_ALL: u16 = 12;
-/// How long a change holds the lock on every change to users and roles, in seconds: shorter than the
-/// others wait for it, so that whoever waits is served after it and not refused.
-const HELD: i64 = 8;
+/// How long a change holds the lock on every change to users and roles, in seconds. The server lets go of it when nothing
+/// was asked of it for a second longer ([`Ends`]), so of a change whose thread is blocked in its last moment, or whose
+/// process is gone, it is free after twice that and one: sooner than the others give up waiting for it.
+const HELD: i64 = 5;
+const _: () = assert!(HELD + Ends::of(IN_ALL as i64, HELD).idle < IN_ALL as i64);
 /// How long what a package does may take in one, in seconds.
 pub(crate) const FOR_A_PACKAGE: i64 = 3;
 /// How long whoever asked waits for the database to keep a change, and for what the application does once
 /// it is kept, together, in seconds.
 const AFTERWARDS: i64 = 5;
-/// How long what the application does afterwards may go on by itself, in seconds. It keeps the place the change
-/// had, and may hold a connection.
-const GOES_ON: i64 = 60;
-/// How long the database has to undo a change, or to say that nothing runs on its connection, in seconds.
+/// How long the database has to undo a change, and how long it may take to end its connection from another, in seconds.
 const UNDOES: i64 = 2;
-/// How long it may take to end a connection from another one, in seconds.
-const ENDS: u64 = 3;
+const ENDS: i64 = 3;
+
+/// How the server is asked for the end of a change. `AND CHAIN` is every server's way to begin the next transaction with
+/// the same words, and that one is the framework's to end. It would ask in a task of its own that nobody can end: asked here,
+/// an answer that never comes is waited for no longer than anything else, and the connection is nobody's any more.
+const KEEPS: &str = "COMMIT AND CHAIN";
+const TAKES_BACK: &str = "ROLLBACK AND CHAIN";
 
 /// The error of a change whose end the database didn't tell: the connection was gone, or silent, before it
 /// said whether the change is kept. It may have been made and it may not, so whoever asked has to look
@@ -62,8 +62,25 @@ impl std::fmt::Display for NotKnown {
 
 impl std::error::Error for NotKnown {}
 
+/// The error of a change that took longer than its seconds, or waited as long for others: nothing of it was made.
+#[derive(Debug)]
+pub(crate) struct TookTooLong(i64);
+
+impl std::fmt::Display for TookTooLong {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.0;
+
+        write!(
+            formatter,
+            "nothing was changed: the change was not through in the time it has, {seconds} s"
+        )
+    }
+}
+
+impl std::error::Error for TookTooLong {}
+
 /// What a change made, and whether the database said that it is kept: what [`made_within`] gives.
-#[must_use = "a change that may have been made leaves its line too: `said` or `known_to_be`"]
+#[must_use = "a change that may have been made leaves its line too: `said`"]
 #[derive(Debug)]
 pub struct Made<T> {
     value: T,
@@ -88,11 +105,7 @@ impl<T> Made<T> {
     }
 
     /// What it made, where the lines are somebody else's to write.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`NotKnown`], a `504`, when the database didn't say whether the change is kept.
-    pub fn known_to_be(self) -> laravel::Result<T> {
+    pub(crate) fn known_to_be(self) -> laravel::Result<T> {
         if self.known {
             Ok(self.value)
         } else {
@@ -101,115 +114,36 @@ impl<T> Made<T> {
     }
 }
 
-/// Does `work`, for `seconds` at most, inside a change of [`one_change`]. At the limit it fails with a `504`, and
-/// nothing of the change is kept.
+const fn whole(seconds: i64) -> Duration {
+    Duration::from_secs(seconds.unsigned_abs())
+}
+
+/// Does `work`, for `seconds` at most, inside a change of [`one_change`]. At the limit it fails with
+/// [`TookTooLong`], and nothing of the change is kept.
+pub(crate) async fn at_most<T>(seconds: i64, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+    until(Instant::now() + whole(seconds), seconds, work).await
+}
+
+/// The same for a part of what has `seconds` until `end`.
 ///
 /// Work that comes back too late is too late, whatever it brings: a call in it that blocked its thread
 /// kept the clock from being looked at, and nobody waits for it any more.
-pub(crate) async fn at_most<T>(seconds: i64, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    until(Instant::now() + whole(seconds), work).await
-}
-
-/// The same, up to a moment that several parts of a change have in common.
-async fn until<T>(end: Instant, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+async fn until<T>(end: Instant, seconds: i64, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
     // On the heap: a change of the admin's is a large future, and this stands in it more than once.
-    let done = timeout_at(end, Box::pin(work)).await;
-    match done {
+    match timeout_at(end, Box::pin(work)).await {
         Ok(done) if Instant::now() < end => done,
         _ => {
             tracing::error!(
                 "Admin: a change was given up at its limit, and nothing of it is kept: others wait for what it held"
             );
 
-            Err(too_late().await)
+            Err(laravel::Error::new(504, TookTooLong(seconds)))
         }
-    }
-}
-
-const fn whole(seconds: i64) -> Duration {
-    Duration::from_secs(seconds.unsigned_abs())
-}
-
-/// The framework's own error of a limit.
-async fn too_late() -> laravel::Error {
-    match timeout(0.seconds(), std::future::pending::<()>()).await {
-        Err(error) => error,
-        Ok(()) => laravel::abort(504),
-    }
-}
-
-/// A connection as the database server knows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Session {
-    /// Its number, which another server gives to somebody else.
-    number: i64,
-    server: String,
-}
-
-/// The database server of a change that is on its way, as far as it has been told about it.
-enum Server {
-    /// SQLite has none: what a change holds there is this process's.
-    None,
-    /// It holds the limit until the transaction ends, and forgets it with that.
-    Postgres,
-    /// It holds the limit until it is told what there was before, and a statement given up is ended as well.
-    MySql(Session, Limits),
-}
-
-/// What a session of MySQL or MariaDB is held to, in seconds. These settings are the session's and not the
-/// transaction's, so what they were is written again when a change is over.
-///
-/// They are written as plain numbers: a proxy in front of several servers follows those. Behind an expression or a
-/// variable of the session it can't, and ProxySQL then keeps the connection for the server that changes are made on: every
-/// read on it that goes to another is an error from then on.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Limits {
-    /// How long it waits for a row, and for a table.
-    row: i64,
-    table: i64,
-    /// How long it may do nothing.
-    idle: i64,
-    /// How long a statement may run, where the server knows such a limit for one that changes rows: MariaDB does, and
-    /// nothing is no limit.
-    statement: Option<f64>,
-}
-
-impl Limits {
-    /// The same, or `ends` where that is sooner.
-    fn within(self, ends: &Ends) -> Self {
-        let all = ends.all;
-
-        Self {
-            row: self.row.min(all),
-            table: self.table.min(all),
-            idle: self.idle.min(ends.idle),
-            statement: self.statement.map(|has| {
-                let all = f64::from(u16::try_from(all).unwrap_or(u16::MAX));
-                if has > 0.0 { has.min(all) } else { all }
-            }),
-        }
-    }
-
-    fn written(&self) -> String {
-        let Self {
-            row,
-            table,
-            idle,
-            statement,
-        } = self;
-        let statement = statement.map_or_else(String::new, |seconds| {
-            format!(", session max_statement_time = {seconds}")
-        });
-
-        format!(
-            "set session innodb_lock_wait_timeout = {row}, session lock_wait_timeout = {table}, \
-             session wait_timeout = {idle}{statement}"
-        )
     }
 }
 
 /// How long the server itself lets a change go on, in seconds. PostgreSQL holds the whole transaction to it, MySQL
-/// and MariaDB each statement.
+/// and MariaDB each statement. A setting of the server's that is stricter already stays: whoever runs it set that.
 struct Ends {
     /// How long it may do nothing: a call that blocks its thread, a network that is silent.
     idle: i64,
@@ -220,23 +154,19 @@ struct Ends {
 impl Ends {
     /// A second later than the change itself, which then ends as every other does: it has `seconds`, and may do
     /// something else than ask the database for `held` of them.
-    fn of(seconds: i64, held: i64) -> Self {
+    const fn of(seconds: i64, held: i64) -> Self {
         Self {
-            idle: seconds.min(held) + 1,
+            idle: if seconds < held { seconds } else { held } + 1,
             all: seconds + 1,
         }
     }
 
-    /// One statement, which reads no table. A setting that the server doesn't have is left out, and one
-    /// that is stricter already stays: whoever runs the server set it.
+    /// One statement, which reads no table, and holds until the transaction ends. A setting the server doesn't have is left out.
     ///
     /// The last of them has the server look, each second while a statement runs, whether anybody is there
     /// still: a statement that was given up, by a limit in here or with the process, ends then.
-    /// PostgreSQL knows it from 15 on and refuses it on Windows; `transaction_timeout`, which also ends a commit
-    /// that takes too long, came with 17.
-    ///
-    /// None of it is set in a transaction that has written something already. That is a test's own, around everything the
-    /// test does: a limit would end it with all it has made, some time after the change.
+    /// PostgreSQL knows it from 15 on and refuses it on Windows. `transaction_timeout`, which also ends a commit that is
+    /// busy for too long with what it was left to check, came with 17.
     fn for_postgres(&self) -> String {
         let least = |name: &str, seconds: i64, if_it: &str| {
             format!(
@@ -247,7 +177,7 @@ impl Ends {
         };
 
         format!(
-            "select {}, {}, {}, {} where txid_current_if_assigned() is null",
+            "select {}, {}, {}, {}",
             least("idle_in_transaction_session_timeout", self.idle, ""),
             least("statement_timeout", self.all, ""),
             least("transaction_timeout", self.all, ""),
@@ -258,209 +188,274 @@ impl Ends {
             ),
         )
     }
+
+    /// What a session of MySQL or MariaDB that `had` its limits has for this change.
+    fn within(&self, had: &Limits) -> Limits {
+        let least = |&(name, had): &(&'static str, f64)| {
+            let ends = if name == "wait_timeout" { self.idle } else { self.all };
+            let ends = f64::from(i32::try_from(ends).unwrap_or(i32::MAX));
+            // Of this one nothing is no limit.
+            let is_none = name == "max_statement_time" && had <= 0.0;
+
+            (name, if is_none { ends } else { had.min(ends) })
+        };
+
+        had.iter().map(least).collect()
+    }
+}
+
+/// What a session of MySQL or MariaDB is held to: how long it waits for a row and for a table, how long it may do nothing, and
+/// on MariaDB, which knows such a limit for what changes rows, how long a statement may run. These settings are the
+/// session's and not the transaction's, so what they were is written again when a change is over.
+type Limits = Vec<(&'static str, f64)>;
+
+/// They are written as plain numbers: a proxy in front of several servers follows those. Behind an expression or a
+/// variable of the session it can't, and ProxySQL then keeps the connection for the server that changes are made on: every
+/// read on it that goes to another is an error from then on.
+fn written(limits: &Limits) -> String {
+    let each: Vec<String> = limits
+        .iter()
+        .map(|(name, seconds)| format!("session {name} = {seconds}"))
+        .collect();
+
+    format!("set {}", each.join(", "))
+}
+
+/// A connection as its server of MySQL or MariaDB knows it.
+#[derive(Debug, Clone, PartialEq)]
+struct Session {
+    /// Its number, which another server gives to somebody else.
+    number: i64,
+    server: String,
+    had: Limits,
+}
+
+impl Session {
+    /// The one of this transaction. It reads no table: these servers answer every plain read of a transaction as of the
+    /// first one, and that has to come after the lock.
+    async fn of(database: &Connection) -> laravel::Result<Self> {
+        // A server's name can be another's too: MySQL has a number of its own for each, and MariaDB one that whoever runs
+        // them gives.
+        let (its_own, statement) = match database.driver() {
+            Driver::MariaDb => ("@@server_id", "@@session.max_statement_time + 0e0"),
+            _ => ("@@server_uuid", "null"),
+        };
+        let asked: Option<(i64, String, f64, f64, f64, Option<f64>)> = database
+            .query(AssertSqlSafe(format!(
+                "select cast(connection_id() as signed), concat(@@hostname, ':', @@port, ':', {its_own}), \
+                 @@session.innodb_lock_wait_timeout + 0e0, @@session.lock_wait_timeout + 0e0, \
+                 @@session.wait_timeout + 0e0, {statement}"
+            )))
+            .use_write_connection()
+            .select_one_as()
+            .await?;
+        let (number, server, row, table, idle, statement) =
+            asked.ok_or_else(|| laravel::Error::msg("the database server didn't say which connection this is"))?;
+        let mut had = vec![
+            ("innodb_lock_wait_timeout", row),
+            ("lock_wait_timeout", table),
+            ("wait_timeout", idle),
+        ];
+        had.extend(statement.map(|seconds| ("max_statement_time", seconds)));
+
+        Ok(Self { number, server, had })
+    }
+
+    /// Ends it at its server, where a statement of it that nobody waits for any more may still run and hold what the change
+    /// holds. The database lets a user do that to a connection of the same user, with no right of its own.
+    ///
+    /// It is asked on a connection made for it: those of the pool may all be waiting for what this one holds. And it is asked
+    /// where the session is, since the writer may have several hosts, or stand behind something that chooses one.
+    async fn end(&self, database: &Connection) -> laravel::Result<()> {
+        let mut config = database.configuration().clone();
+        config.max_connections = 1;
+        config.acquire_timeout = whole(ENDS).into();
+        let hosts = match &config.write {
+            Some(writer) if writer.hosts.len() > 1 => {
+                let alone = |host: &Host| {
+                    Some(Endpoint {
+                        hosts: vec![host.clone()],
+                    })
+                };
+
+                writer.hosts.iter().map(alone).collect()
+            }
+            writer => vec![writer.clone()],
+        };
+        let mut why = laravel::Error::msg("the server that has it was not reached");
+        for host in hosts {
+            config.write = host;
+            match self.end_at(&db::manager().connect(config.clone())?).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => why = error,
+            }
+        }
+
+        Err(why)
+    }
+
+    /// The same at one server, and says whether it is the session's.
+    ///
+    /// In one transaction, which a proxy that chooses among several servers has at one of them. All of it is prepared,
+    /// for ProxySQL takes a `kill` that is sent as it is for a word to itself, and a number for one of its own.
+    async fn end_at(&self, beside: &Connection) -> laravel::Result<bool> {
+        let mut tx = beside.begin().await?;
+        let ended = tx.scope(async |_| {
+            if Self::of(beside).await?.server != self.server {
+                return Ok(false);
+            }
+            let kill = AssertSqlSafe(format!("kill {}", self.number));
+            let killed = beside.query(kill).use_write_connection().statement().await;
+
+            // `ER_NO_SUCH_THREAD`: it is gone already, and what it held with it.
+            match killed {
+                Err(error) if server_error(&error).is_none_or(|server| server.mysql_errno != Some(1094)) => Err(error),
+                _ => Ok(true),
+            }
+        });
+        let ended = ended.await;
+        let _ = tx.rollback().await;
+
+        ended
+    }
+}
+
+fn server_error(error: &laravel::Error) -> Option<&db::ServerError> {
+    error
+        .downcast_ref::<db::DatabaseError>()
+        .and_then(db::DatabaseError::as_server_error)
+}
+
+/// The database server, as far as it holds a change that is on its way to a limit.
+enum Server {
+    /// Not at all: SQLite has none, and what a change holds there is this process's. Nor does it where the change is a part of another
+    /// transaction, whose limits aren't the admin's to set: that is so in a test of an application's.
+    None,
+    /// Until the transaction ends, and it forgets it with that.
+    Postgres,
+    /// Until it is told what it had before.
+    MySql(Session),
 }
 
 impl Server {
-    /// Tells the server of the transaction this is asked in how long it lasts. It reads no table: MySQL and
-    /// MariaDB answer every plain read of a transaction as of the first one, and that has to come
-    /// after the lock.
-    async fn told(database: &Connection, ends: &Ends) -> laravel::Result<Self> {
-        let driver = database.driver();
-        match driver {
-            Driver::Sqlite => Ok(Self::None),
+    /// Tells it how long the transaction lasts. What it had is known by the time it is told, so that whatever becomes of
+    /// that word is made good.
+    async fn told(&mut self, database: &Connection, ends: &Ends) -> laravel::Result<()> {
+        let within = match database.driver() {
+            Driver::Sqlite => return Ok(()),
             Driver::Postgres => {
-                database
-                    .query(AssertSqlSafe(ends.for_postgres()))
-                    .use_write_connection()
-                    .unprepared()
-                    .await?;
+                *self = Self::Postgres;
 
-                Ok(Self::Postgres)
+                ends.for_postgres()
             }
             _ => {
-                let (session, had) = session_and_limits(database).await?;
-                database
-                    .query(AssertSqlSafe(had.within(ends).written()))
-                    .use_write_connection()
-                    .unprepared()
-                    .await?;
+                let session = Session::of(database).await?;
+                let within = written(&ends.within(&session.had));
+                *self = Self::MySql(session);
 
-                Ok(Self::MySql(session, had))
+                within
             }
+        };
+
+        says(database, within).await
+    }
+
+    /// Tells it what it had before, so that the connection goes back to the pool as it was.
+    async fn forgets(&self, database: &Connection) -> laravel::Result<()> {
+        match self {
+            Self::MySql(session) => timeout(whole(UNDOES), says(database, written(&session.had))).await?,
+            _ => Ok(()),
         }
     }
 
-    /// Has the server forget it, before the connection is given back to the pool. It fails when the framework
-    /// doesn't use this connection any more, and then the pool doesn't get it back either.
-    ///
-    /// On PostgreSQL the end of the transaction does it.
-    async fn forgets(&self, database: &Connection) -> laravel::Result<()> {
-        let Self::MySql(_, had) = self else {
-            return Ok(());
-        };
-        let forgets = database
-            .query(AssertSqlSafe(had.written()))
-            .use_write_connection()
-            .unprepared();
-
-        timeout(UNDOES.seconds(), forgets).await?.map(drop)
-    }
-
-    /// Ends the change's connection at the server, where a statement on it may still run. `is_ours` is asked last:
-    /// a connection that was given back may be somebody else's.
-    async fn ended(&self, database: &Connection, is_ours: impl Fn() -> bool) {
-        let Self::MySql(session, _) = self else {
+    /// Ends the change's connection at the server. It is asked while the change has it still: a moment after, it may be
+    /// somebody else's.
+    async fn ends(&self, database: &Connection) {
+        let Self::MySql(session) = self else {
             return;
         };
-        let ended = tokio::time::timeout(Duration::from_secs(ENDS), end(database, session, is_ours)).await;
-        let error = match ended {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => error,
-            Err(_) => laravel::Error::msg("the server didn't answer in time"),
-        };
-        tracing::error!(
-            %error,
-            "Admin: a change was given up, and its connection could not be ended at the database server: what it holds \
-             is free when its statement is through, or at the server's own limit for it"
-        );
+        let ended = timeout(whole(ENDS), session.end(database)).await;
+        if let Err(error) = ended.unwrap_or_else(|_| Err(laravel::Error::msg("the server didn't answer in time"))) {
+            tracing::error!(
+                %error,
+                "Admin: a change was given up, and its connection could not be ended at the database server: what it \
+                 holds is free when its statement is through, or at the server's own limit for it"
+            );
+        }
     }
-}
 
-/// How a session of MySQL or MariaDB is asked for its number and its server.
-fn who_it_is(driver: Driver) -> String {
-    // A server's name can be another's too: MySQL has a number of its own for each, and MariaDB
-    // one that whoever runs them gives.
-    let its_own = match driver {
-        Driver::MariaDb => "@@server_id",
-        _ => "@@server_uuid",
-    };
+    /// Undoes a change, and gives its connection back as it was. One that doesn't answer to that is ended, and no use is
+    /// made of it again.
+    async fn undoes(&self, mut tx: Transaction<'static>, database: &Connection) {
+        if matches!(self, Self::MySql(_)) {
+            let undone = tx.scope(async |_| {
+                says(database, TAKES_BACK.to_owned()).await?;
 
-    format!("cast(connection_id() as signed), concat(@@hostname, ':', @@port, ':', {its_own})")
-}
-
-const NOT_SAID: &str = "the database server didn't say which connection this is";
-
-async fn session_of(database: &Connection) -> laravel::Result<Session> {
-    let who = who_it_is(database.driver());
-    let asked: Option<(i64, String)> = database
-        .query(AssertSqlSafe(format!("select {who}")))
-        .use_write_connection()
-        .select_one_as()
-        .await?;
-
-    asked
-        .map(|(number, server)| Session { number, server })
-        .ok_or_else(|| laravel::Error::msg(NOT_SAID))
-}
-
-/// The same, and what the session is held to, in one statement.
-async fn session_and_limits(database: &Connection) -> laravel::Result<(Session, Limits)> {
-    let driver = database.driver();
-    let statement = match driver {
-        Driver::MariaDb => "cast(@@session.max_statement_time as double)",
-        _ => "null",
-    };
-    let asked: Option<(i64, String, i64, i64, i64, Option<f64>)> = database
-        .query(AssertSqlSafe(format!(
-            "select {}, cast(@@session.innodb_lock_wait_timeout as signed), cast(@@session.lock_wait_timeout as signed), \
-             cast(@@session.wait_timeout as signed), {statement}",
-            who_it_is(driver)
-        )))
-        .use_write_connection()
-        .select_one_as()
-        .await?;
-
-    asked
-        .map(|(number, server, row, table, idle, statement)| {
-            (
-                Session { number, server },
-                Limits {
-                    row,
-                    table,
-                    idle,
-                    statement,
-                },
-            )
-        })
-        .ok_or_else(|| laravel::Error::msg(NOT_SAID))
-}
-
-/// Ends `session` at its server. The database lets a user do that to a connection of the same user, with no right
-/// of its own.
-///
-/// It is asked on a connection made for it: those of the pool may all be waiting for what this one holds. And it is asked
-/// where the session is, since the writer may have several hosts, or stand behind something that chooses one.
-async fn end(database: &Connection, session: &Session, is_ours: impl Fn() -> bool) -> laravel::Result<()> {
-    let mut config = database.configuration().clone();
-    config.max_connections = 1;
-    config.acquire_timeout = Duration::from_secs(ENDS).into();
-    let hosts = match &config.write {
-        Some(writer) if writer.hosts.len() > 1 => writer
-            .hosts
-            .iter()
-            .map(|host| {
-                Some(Endpoint {
-                    hosts: vec![host.clone()],
-                })
-            })
-            .collect(),
-        writer => vec![writer.clone()],
-    };
-    let mut why = laravel::Error::msg("the server that has it was not reached");
-    for host in hosts {
-        config.write = host;
-        let beside = db::manager().connect(config.clone())?;
-        // In one transaction, which a proxy that chooses among several servers has at one of them: the number is
-        // somebody else's at another. Both are prepared, for ProxySQL takes a `kill` that is sent as it is for a word
-        // to itself, and a number for one of its own.
-        let mut tx = match beside.begin().await {
-            Ok(tx) => tx,
-            Err(error) => {
-                why = error;
-                continue;
-            }
-        };
-        let reached = tx
-            .scope(async |_| {
-                let is_here = session_of(&beside).await?.server == session.server;
-                if is_here && is_ours() {
-                    let kill = AssertSqlSafe(format!("kill {}", session.number));
-                    beside.query(kill).use_write_connection().statement().await?;
-                }
-
-                Ok(is_here)
-            })
-            .await;
-        let _ = tx.rollback().await;
-        match reached {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                why = error;
-                continue;
+                self.forgets(database).await
+            });
+            if !matches!(timeout(whole(UNDOES), undone).await, Ok(Ok(()))) {
+                self.ends(database).await;
             }
         }
-
-        return Ok(());
+        // The change has failed already, and whoever asked is told of that.
+        let _ = timeout(whole(UNDOES), tx.rollback()).await;
     }
-
-    Err(why)
 }
 
-/// Whether `error` is how the framework refuses to go on with a transaction in which a statement was given up
-/// before the server answered it. It says so without asking the server, and never uses that connection again: so
-/// the connection that is ended is this change's, however late. For any other error the transaction ends as it
-/// should, gives everything back, and its connection may be somebody else's a moment later.
-fn says_given_up(error: &laravel::Error) -> bool {
-    let error = format!("{error:#}");
+/// Sends `words` to the server as they are, in the transaction this is asked in.
+async fn says(database: &Connection, words: String) -> laravel::Result<()> {
+    database
+        .query(AssertSqlSafe(words))
+        .use_write_connection()
+        .unprepared()
+        .await
+        .map(drop)
+}
 
-    [
-        "canceled before the database answered",
-        "was interrupted, such as by a timeout",
-        "ended while the connection was still in use",
-    ]
-    .iter()
-    .any(|words| error.contains(words))
+/// Whether `error` is the server's own no to a change it was asked to keep: nothing of it is kept. For anything else, a
+/// connection that broke or an error of MySQL's that can come once the change is made, nobody knows. The framework
+/// tells them apart in the same way, for itself.
+fn is_a_no(driver: Driver, error: &laravel::Error) -> bool {
+    if !error.is::<db::DatabaseError>() {
+        // The framework refused to send the question, since a statement of the change had failed or was given up.
+        return true;
+    }
+
+    server_error(error).is_some_and(|server| match driver {
+        Driver::MySql | Driver::MariaDb => matches!(server.mysql_errno, Some(1020 | 1205 | 1206 | 1213)),
+        _ => server.kind != db::ErrorKind::LostConnection && server.code.as_deref() != Some("40003"),
+    })
+}
+
+/// There while the database is asked to keep a change. Let go of before that is through, by an application whose time to
+/// stop is over, it leaves a line: nobody is there any more to write the change's own.
+struct Unheard<'allowed>(Option<&'allowed Allowed>);
+
+impl Unheard<'_> {
+    /// Nobody can say whether the change is kept, for all that was waited for.
+    fn is_not_said(&mut self, error: &laravel::Error) -> bool {
+        self.0 = None;
+        tracing::error!(
+            %error,
+            "Admin: the database did not say whether a change is kept. The change's own line says which one, with \
+             `kept`: look whether it was made"
+        );
+
+        false
+    }
+}
+
+impl Drop for Unheard<'_> {
+    fn drop(&mut self) {
+        if let Some(allowed) = self.0 {
+            tracing::error!(
+                actor = allowed.whose(),
+                "Admin: a change was let go of while the database kept it, by an application that stops or a client \
+                 that left, so its own line is missing: look whether it was made"
+            );
+        }
+    }
 }
 
 /// Makes a change as one transaction, for `seconds` at most, the wait for what others hold included, and for as long
@@ -469,43 +464,42 @@ fn says_given_up(error: &laravel::Error) -> bool {
 ///
 /// What the application does once it is kept (`db::after_commit`, a listener that waits for the commit) can't
 /// take it back. When that fails the change is made all the same: the error is reported, and whoever asked
-/// is told what is so, since a change that is sent again because of it would be made twice. When it takes
-/// long it goes on by itself, as the framework has it.
+/// is told what is so, since a change that is sent again because of it would be made twice.
 async fn one_change_in<T>(
-    database: &Connection,
     allowed: &Allowed,
     (seconds, held): (u16, i64),
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
+    let database = db::default_connection()?;
     let seconds = i64::from(allowed.seconds_left(seconds)?);
     let end = Instant::now() + whole(seconds);
-    let mut tx = until(end, database.begin()).await?;
-    let (mut server, mut is_given_up) = (Server::None, false);
-    let came_to = tx
-        .scope(async |tx| {
-            server = until(end, Server::told(database, &Ends::of(seconds, held))).await?;
-            // A package that takes "too late" for a mistake of its own may panic over it.
-            let made = standing(|| Box::pin(until(end, change(tx)))).await;
-            let forgot = server.forgets(database).await;
-            is_given_up = forgot
-                .as_ref()
-                .is_err_and(|error| says_given_up(error) || error.is::<laravel::task::TimedOut>());
+    // The framework doesn't say that a test's transaction is around everything a test does, but for the environment it
+    // runs those tests in.
+    let is_whole = !database.in_transaction() && laravel::config().app.env != Environment::Testing;
+    let mut server = Server::None;
+    let told = &mut server;
+    let mut tx = until(end, seconds, database.begin()).await?;
+    let came_to = tx.scope(async |tx| {
+        let made = async {
+            if is_whole {
+                told.told(&database, &Ends::of(seconds, held)).await?;
+            }
 
-            made.and_then(|made| forgot.map(|()| made))
-        })
-        .await;
+            // On the heap: it stands in what is around it more than once, and a thread's stack is 2 MB.
+            Box::pin(change(tx)).await
+        };
 
-    match came_to {
-        Ok(made) => Ok(Made {
-            known: kept(allowed, tx, &server, database).await?,
-            value: made,
+        // A package that takes "too late" for a mistake of its own may panic over it.
+        standing(|| Box::pin(until(end, seconds, made))).await
+    });
+
+    match came_to.await {
+        Ok(value) => Ok(Made {
+            known: is_kept(allowed, tx, &server, &database).await?,
+            value,
         }),
         Err(error) => {
-            // Unanswered, it is let go of, and the server undoes what it has nobody for any more.
-            let undone = timeout(UNDOES.seconds(), tx.rollback()).await;
-            if is_given_up || undone.is_err() {
-                server.ended(database, || true).await;
-            }
+            server.undoes(tx, &database).await;
 
             Err(error)
         }
@@ -513,68 +507,93 @@ async fn one_change_in<T>(
 }
 
 /// Has the database keep a change, and says whether it told so. A change that it didn't keep is an error.
-async fn kept(
+async fn is_kept(
     allowed: &Allowed,
-    tx: Transaction<'static>,
+    mut tx: Transaction<'static>,
     server: &Server,
     database: &Connection,
 ) -> laravel::Result<bool> {
-    let outcome = tx.observe();
-    let place = allowed.clone();
-    // It goes to its end whoever waits, and what the change was let in with is held until then: so what the
-    // application does afterwards, however slowly, never holds more connections than there are places. What never
-    // ends would keep its place from everybody after it, so it is ended.
-    let mut committing = pin!(spawn(async move {
-        let kept = timeout((AFTERWARDS + GOES_ON).seconds(), tx.commit()).await;
-        drop(place);
-        if kept.is_err() {
-            tracing::error!(
-                "Admin: what the application does after a change was not through a minute later, and was ended: \
-                 what takes long belongs in a job"
-            );
-        }
+    let by = allowed.answer_by(whole(AFTERWARDS));
+    let mut unheard = Unheard(Some(allowed));
+    let asks_itself = !matches!(server, Server::None);
+    if asks_itself {
+        let asked = tx.scope(async |_| says(database, KEEPS.to_owned()).await);
+        let error = match timeout_at(by, asked).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) if is_a_no(database.driver(), &error) => {
+                unheard.0 = None;
+                server.undoes(tx, database).await;
 
-        kept?
-    }));
-    let ended = timeout_at(allowed.answer_by(whole(AFTERWARDS)), committing.as_mut()).await;
-    let error = match ended {
-        Ok(Ok(Ok(()))) => return Ok(true),
-        Ok(Ok(Err(error))) => error,
-        Ok(Err(stopped)) => laravel::Error::msg(format!("a change stopped as it was kept: {stopped}")),
-        Err(_) if outcome.outcome() == Some(TransactionOutcome::Committed) => {
-            allowed.goes_on();
-            tracing::warn!("Admin: a change is made, and what the application does after it goes on");
+                return Err(error);
+            }
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some(no_answer()),
+        };
+        if let Some(error) = error {
+            // The server may be at it still.
+            server.ends(database).await;
+
+            return Ok(unheard.is_not_said(&error));
+        }
+        if let Err(error) = tx.scope(async |_| server.forgets(database).await).await {
+            unheard.0 = None;
+            server.ends(database).await;
+            laravel::report(error.context(
+                "the connection broke just after a change was kept, so what the application does after it was not begun",
+            ));
 
             return Ok(true);
         }
-        Err(_) => {
-            server.ended(database, || !committing.is_finished()).await;
+    }
 
-            too_late().await
-        }
-    };
-    match outcome.outcome() {
-        Some(TransactionOutcome::Committed) => {
-            laravel::report(error);
+    let outcome = tx.observe();
+    let is_kept = || asks_itself || outcome.outcome() == Some(TransactionOutcome::Committed);
+    // What the application does afterwards goes to its end whoever waits: the framework does it in a task of its own,
+    // which nothing here can end. The change's place is held until then, so however slow it is, it never holds
+    // more connections than there are places.
+    let place = allowed.clone();
+    let committed = spawn(async move {
+        let _place = place;
 
-            Ok(true)
-        }
-        _ if error.is::<AfterCommitError>() => {
-            laravel::report(error);
-
-            Ok(true)
-        }
-        Some(TransactionOutcome::RolledBack) => Err(error),
-        _ => {
-            tracing::error!(
-                %error,
-                "Admin: the database did not say whether a change is kept. The change's own line says which one, with \
-                 `kept`: look whether it was made"
+        tx.commit().await
+    });
+    let error = match timeout_at(by, committed).await {
+        Err(_) if is_kept() => {
+            unheard.0 = None;
+            allowed.goes_on();
+            tracing::warn!(
+                "Admin: a change is made, and what the application does after it goes on. It can't be ended, and until its \
+                 end one change fewer is let in: what takes long belongs in a job"
             );
 
-            Ok(false)
+            return Ok(true);
         }
+        Err(_) => no_answer(),
+        Ok(Err(stopped)) => laravel::Error::msg(format!("a change stopped as it was kept: {stopped}")),
+        Ok(Ok(Err(error))) => error,
+        Ok(Ok(Ok(()))) => {
+            unheard.0 = None;
+
+            return Ok(true);
+        }
+    };
+    if is_kept() || error.is::<AfterCommitError>() {
+        unheard.0 = None;
+        laravel::report(error);
+
+        return Ok(true);
     }
+    if outcome.outcome() == Some(TransactionOutcome::RolledBack) {
+        unheard.0 = None;
+
+        return Err(error);
+    }
+
+    Ok(unheard.is_not_said(&error))
+}
+
+fn no_answer() -> laravel::Error {
+    laravel::Error::msg("no answer came in time")
 }
 
 /// The same, for [`IN_ALL`] seconds.
@@ -582,13 +601,7 @@ pub(crate) async fn one_change<T>(
     allowed: &Allowed,
     change: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    one_change_in(
-        &db::default_connection()?,
-        allowed,
-        (IN_ALL, IN_ALL.into()),
-        async |_| change().await,
-    )
-    .await
+    one_change_in(allowed, (IN_ALL, IN_ALL.into()), async |_| change().await).await
 }
 
 /// The same behind the lock that every change to users and roles takes, held for [`HELD`] seconds at most.
@@ -596,7 +609,7 @@ pub(crate) async fn one_after_another<T>(
     allowed: &Allowed,
     change: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    one_change_in(&db::default_connection()?, allowed, (IN_ALL, HELD), async |_| {
+    one_change_in(allowed, (IN_ALL, HELD), async |_| {
         crate::access::lock_management().await?;
 
         at_most(HELD, change()).await
@@ -622,31 +635,24 @@ pub(crate) async fn one_after_another<T>(
 /// [`Access::manage`](crate::Access::manage) or [`Act::change`](crate::Act::change), which end in the same way.
 ///
 /// It is about the application's default connection. What `change` does on another connection is not part of
-/// it: not ended with it, and not undone. A change there is made with [`made_within_on`].
+/// it: not ended with it, and not undone.
 ///
 /// What waits for the commit (`db::after_commit`) can't take the change back: when that fails, the error is
 /// reported, and this answers with what was made.
 ///
 /// # Errors
 ///
-/// Fails with the framework's [`TimedOut`](laravel::task::TimedOut), a `504`, when it takes longer; inside another
-/// transaction; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`] when the database
+/// Fails with a `504` that says that nothing was changed when it takes longer; inside another transaction or another change;
+/// and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too, when the database
 /// didn't say whether the change is kept: it may have been made.
 pub async fn change_within<T: Send + 'static>(
     seconds: u16,
     change: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
     // Asked here: the task it goes on in is in no transaction.
-    let database = in_no_other(db::default_connection()?)?;
+    in_no_other()?;
 
-    spawn(async move {
-        one_change_in(&database, &Allowed::default(), (seconds, seconds.into()), async |_| {
-            change.await
-        })
-        .await?
-        .known_to_be()
-    })
-    .await?
+    spawn(transaction_within(seconds, async |_| change.await)).await?
 }
 
 /// Makes a change of a package's as one transaction that has `seconds`, as [`change_within`] does, in the task it is
@@ -687,44 +693,21 @@ pub async fn made_within<T>(
     seconds: u16,
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    made_within_on(&db::default_connection()?, seconds, change).await
+    in_no_other()?;
+
+    one_change_in(&Allowed::default(), (seconds, seconds.into()), change).await
 }
 
-/// The same on a connection of the package's choice, for what it keeps in another database than the
-/// application's:
-///
-/// ```ignore
-/// let archive = db::connection("archive")?;
-/// made_within_on(&archive, 5, async |_| archive.table("printed").insert(values! { page: 7 }).await).await?
-/// ```
-///
-/// A change that is made elsewhere, in `Access::manage` say, may make one of these in it. Each is ended at its own
-/// server and by its own limit. They are two transactions still: this one is kept when it returns, whatever becomes of
-/// the other.
-///
-/// # Errors
-///
-/// As [`made_within`].
-pub async fn made_within_on<T>(
-    connection: &Connection,
-    seconds: u16,
-    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
-) -> laravel::Result<Made<T>> {
-    let database = in_no_other(connection.clone())?;
-
-    one_change_in(&database, &Allowed::default(), (seconds, seconds.into()), change).await
-}
-
-/// `database`, when it is in no transaction. A limit inside another one would end that one's connection, and what waits
-/// for the commit would wait for its.
-fn in_no_other(database: Connection) -> laravel::Result<Connection> {
-    if database.in_transaction() {
+/// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for its.
+fn in_no_other() -> laravel::Result<()> {
+    if db::in_transaction()? {
         return Err(laravel::Error::msg(
-            "a change with a time of its own can't be made inside another transaction",
+            "a change with a time of its own can't be made inside another transaction or another change: make it before that \
+             one or after it",
         ));
     }
 
-    Ok(database)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -741,15 +724,12 @@ mod tests {
         }
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("APP_ENV", "staging")
             .with_env("DB_CONNECTION", url.split("://").next().unwrap_or_default())
             .with_env("DATABASE_URL", &url)
+            .with_env("DB_MAX_CONNECTIONS", "1")
             .create()
-            .scope(async || {
-                let mut config = db::default_connection()?.configuration().clone();
-                config.max_connections = 1;
-
-                test(&db::manager().connect(config)?).await
-            })
+            .scope(async || test(&db::default_connection()?).await)
             .await
     }
 
@@ -764,17 +744,17 @@ mod tests {
             if !has_sessions(theirs) {
                 return Ok(());
             }
-            let session = session_of(theirs).await?;
+            let session = Session::of(theirs).await?;
             let elsewhere = Session {
                 server: "another".to_owned(),
                 ..session.clone()
             };
-            assert!(end(theirs, &elsewhere, || true).await.is_err());
-            end(theirs, &session, || false).await?;
-            assert_eq!(session_of(theirs).await?, session, "it is there still");
+            assert!(elsewhere.end(theirs).await.is_err());
+            assert_eq!(Session::of(theirs).await?, session, "it is there still");
 
-            end(theirs, &session, || true).await?;
-            assert_ne!(session_of(theirs).await.ok(), Some(session), "it is gone");
+            session.end(theirs).await?;
+            assert_ne!(Session::of(theirs).await.ok(), Some(session.clone()), "it is gone");
+            session.end(theirs).await?;
 
             Ok(())
         })
@@ -788,30 +768,76 @@ mod tests {
             if !has_sessions(database) {
                 return Ok(());
             }
-            let (_, was) = session_and_limits(database).await?;
-            assert_eq!(was.statement.is_some(), matches!(database.driver(), Driver::MariaDb));
-            for had in [
-                was,
-                Limits {
-                    row: 2,
-                    idle: 3,
-                    statement: was.statement.map(|_| 1.5),
-                    ..was
-                },
-            ] {
-                database.query(AssertSqlSafe(had.written())).unprepared().await?;
+            let was = Session::of(database).await?.had;
+            assert_eq!(was.len(), 3 + usize::from(database.driver() == Driver::MariaDb));
+            let stricter = was
+                .iter()
+                .map(|&(name, _)| (name, if name == "wait_timeout" { 3.0 } else { 1.0 }))
+                .collect();
+            for had in [was, stricter] {
+                says(database, written(&had)).await?;
                 let allowed = Allowed::default();
-                let during = one_change_in(database, &allowed, (20, HELD), async |_| {
-                    session_and_limits(database).await.map(|(_, limits)| limits)
-                });
-                let ends = Ends::of(20, HELD);
-                assert_eq!(during.await?.known_to_be()?, had.within(&ends));
-                assert_eq!(session_and_limits(database).await?.1, had);
+                let during = one_change_in(&allowed, (20, HELD), async |_| Ok(Session::of(database).await?.had));
+                assert_eq!(during.await?.known_to_be()?, Ends::of(20, HELD).within(&had));
+                assert_eq!(Session::of(database).await?.had, had);
             }
 
             Ok(())
         })
         .await
+    }
+
+    /// What the application does after a change can't be ended from here, however long it takes: so its place isn't given
+    /// back either, and there are never more of them than places.
+    #[laravel::test]
+    async fn what_goes_on_after_a_change_keeps_its_place_to_its_end() -> laravel::Result<()> {
+        let there = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("DB_CONNECTION", "sqlite")
+            .with_env("DATABASE_URL", "sqlite::memory:")
+            .create();
+        there
+            .scope(async || {
+                let (allowed, places) = Allowed::in_the_only_place();
+                let (lets_go, waits) = tokio::sync::oneshot::channel::<()>();
+                let made = one_change_in(&allowed, (20, HELD), async |_| {
+                    db::after_commit(move || async move {
+                        let _ = waits.await;
+
+                        Ok(())
+                    })
+                    .await?;
+
+                    Ok(())
+                });
+                made.await?.known_to_be()?;
+                assert!(allowed.has_gone_on());
+                drop(allowed);
+                laravel::task::sleep(std::time::Duration::from_secs(3)).await;
+                assert_eq!(places.available_permits(), 0, "it goes on, and its place is free");
+
+                let _ = lets_go.send(());
+                let free = timeout(whole(2), places.acquire()).await;
+                assert!(free.is_ok(), "it is through, and its place is held");
+
+                Ok(())
+            })
+            .await
+    }
+
+    /// The stack that a change needs doesn't grow several times with what is done in it: a build that isn't for release, whose
+    /// futures are copied where they are awaited, came close to the end of a thread's.
+    #[test]
+    fn a_large_change_is_not_a_large_future_around_it() {
+        let allowed = Allowed::default();
+        let change = one_change_in(&allowed, (20, HELD), async |_| {
+            let large = [0_u8; 100_000];
+            tokio::task::yield_now().await;
+
+            Ok(large.len())
+        });
+        let size = size_of_val(&change);
+        assert!(size < 20_000, "{size}");
     }
 
     /// A change that may wait for a mail service for ten seconds isn't ended by the server after nine.
@@ -822,36 +848,30 @@ mod tests {
             [idle, all]
         };
         assert_eq!(ends(12, 12), [13, 13]);
-        assert_eq!(ends(12, HELD), [9, 13]);
+        assert_eq!(ends(12, HELD), [6, 13]);
         assert_eq!(ends(2, HELD), [3, 3]);
     }
 
     #[test]
     fn a_session_is_told_plain_numbers() {
-        let had = Limits {
-            row: 50,
-            table: 31_536_000,
-            idle: 5,
-            statement: None,
-        };
         let ends = Ends { idle: 10, all: 13 };
+        let had = vec![
+            ("innodb_lock_wait_timeout", 50.0),
+            ("lock_wait_timeout", 31_536_000.0),
+            ("wait_timeout", 5.0),
+        ];
         assert_eq!(
-            had.within(&ends).written(),
+            written(&had),
+            "set session innodb_lock_wait_timeout = 50, session lock_wait_timeout = 31536000, session wait_timeout = 5"
+        );
+        assert_eq!(
+            written(&ends.within(&had)),
             "set session innodb_lock_wait_timeout = 13, session lock_wait_timeout = 13, session wait_timeout = 5"
         );
-        let with = |statement| Limits { statement, ..had }.within(&ends).statement;
+        let statement = |had| written(&ends.within(&vec![("max_statement_time", had)]));
         assert_eq!(
-            [with(Some(0.0)), with(Some(1.5)), with(Some(60.0))],
-            [Some(13.0), Some(1.5), Some(13.0)]
-        );
-        let written = Limits {
-            statement: Some(1.5),
-            ..had
-        }
-        .written();
-        assert!(
-            written.ends_with(", session wait_timeout = 5, session max_statement_time = 1.5"),
-            "{written}"
+            [statement(0.0), statement(1.5), statement(60.0)],
+            ["13", "1.5", "13"].map(|seconds| format!("set session max_statement_time = {seconds}"))
         );
     }
 }

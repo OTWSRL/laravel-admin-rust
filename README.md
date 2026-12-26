@@ -864,31 +864,41 @@ long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as 
 waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
 and a change waits for a lock someone else holds, for twelve seconds in all: while something outside the admin holds a
 user's row (an application's slow transaction, a migration), such changes wait behind it. A change that has the lock
-has eight seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
+has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
 is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log
-says so. The database server holds a limit too. It is told as the change begins, so the lock is free three
-seconds after the change's limit at the latest, which is sooner than others give up waiting for it. (A person's save of their
-own profile, and a new password by a link, take their own row and not that lock: they have the twelve seconds in all, and the
-server one more.) That is so also where this
-process can't see to it: it was killed, it was told to stop, a call blocks its thread, or the network is silent. One case
-is slower: MySQL and MariaDB hold each statement to a limit and not the whole change, so when the process is killed while a
-statement waits for a row, that wait goes on until thirteen seconds after it began, and whoever waited for the change since
-then may be refused. (The limit
-is one statement more in each such change on PostgreSQL, and three on MySQL and MariaDB, which are asked which
-connection it is, told, and told again what they had before. They need no right that the application's own user hasn't. On MySQL and
-MariaDB a statement that is given up is ended from a connection opened for that as well, which a proxy in front of
-them may refuse: then the log says so, and the server's own limit ends it. ProxySQL lets all of it through but the limit
-for a transaction that does nothing, and has one of its own, of four hours: set its `mysql-max_transaction_idle_time` to
-`10000`.) A server can't do two things. PostgreSQL
-before 17 has no limit for a commit that takes long, and MySQL has none for a statement that computes for long: such a
-one that nobody waits for any more goes on until it is through when the process that would end it is gone. A request
-is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
+says so. A request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
+
+The database server holds a limit too, for where this process can't see to it: it was killed, a call blocks its thread, or the
+network is silent. The server is told as the change begins, and holds to it until it has kept the change or undone it. It lets go
+of the lock when nothing was asked of it for six seconds, so the lock is free eleven seconds after a change got it at the latest,
+which is sooner than others give up waiting for it. (A person's save of their own profile, and a new password by a link, take
+their own row and not that lock: they have the twelve seconds in all, and the server one more.) What the servers don't do:
+
+- MySQL and MariaDB hold each statement to a limit and not the whole change. When the process is killed while a statement
+  waits for a row or a table, that wait goes on until thirteen seconds after it began, and with a silent network the lock is
+  held for six more. Whoever waited for the change since then may be refused.
+- MySQL has no limit for a statement that computes for long. This process ends such a one from another connection. When
+  the process is gone, it goes on until it is through.
+- PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no version has one for
+  a commit that waits for a synchronous standby. Such a change is made, holds its rows until the standby answers, as every
+  other write there does, and is answered as one nobody knows of.
+- ProxySQL lets all of this through but the limit for a transaction that does nothing, and has one of its own, of four
+  hours: set its `mysql-max_transaction_idle_time` to `7000`. A proxy that refuses the connection from which a statement is
+  ended leaves it to the server's own limit, and the log says so.
+- Where a change is made inside another transaction, as in a test of an application's (the environment `testing`) or
+  behind a middleware that puts one round every request, the server is told nothing: its limits are that transaction's.
+
+This is two statements more in each such change on PostgreSQL, and four on MySQL and MariaDB. They need no right that the
+application's own user hasn't.
+
 **When the connection breaks just as a change is to be kept, nobody knows whether it was.** Then the answer is a
 `504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
 What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
-when it takes more than five seconds it goes on by itself, for a minute more. Then it is ended, and the log says so:
-what takes long belongs in a job. Users who are deleted together are deleted one after another, each as a change of
+when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it from outside, so it keeps
+its place among the few changes that are let in, and its connection if it holds one. A listener that never ends so
+takes a place until the application is started again, and with all of them taken the changes they are for are answered `503`,
+while the rest of the application goes on: what takes long, or can hang, belongs in a job, or has a time limit of its own. Users who are deleted together are deleted one after another, each as a change of
 their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
 and so may what goes on after it, so only a few are let in: three changes to users and roles, two saves of people's
 own profiles and one of a settings screen at once, and two that only go on; the rest of the application keeps its
@@ -899,7 +909,9 @@ settings screens: one person's saves go one after another, and the one whose tur
 it arrived, holding no connection. A save that has waited five seconds for its turn and a place is answered `503` and
 has changed nothing. Someone who sends saves without end is one in that line, on however many connections, and so
 delays other people's saves by one of theirs at a time. The line is written after the change is kept, by the process
-that made it: a process killed between the two leaves a change without its line, which a graceful stop does not. A resource of your own is stopped where it stands when its client
+that made it: a process killed between the two leaves a change without its line. One that is told to stop writes it. When its
+time to stop is over before the database has answered, a line of another kind stands there: a change was let go of as the
+database kept it, with whose it was. A resource of your own is stopped where it stands when its client
 leaves, as any handler is: what must follow a write goes into the same transaction. The database server doesn't stop
 with it: a statement that nobody waits for any more, because the client left or a time ran out, goes on there and
 holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
@@ -911,15 +923,18 @@ holds every row its transaction locked. So a change that locks rows others need 
   and may borrow from that task.
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
   writes it, also when the database didn't say whether the change is kept.
-- `made_within_on(&connection, 5, async |tx| { .. })` on another connection than the application's own. What a change does on
-  another connection is no part of it otherwise: not ended with it, and not undone.
+
+They are about the application's default connection. What a change does on another connection is no part of it: not ended with
+it, and not undone. None of the last three is made inside another change or another transaction: it is refused with an error
+that says so. Make it before that one or after it.
 
 How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
-The error `NotKnown` says that nobody knows whether a change is kept: don't make it again by yourself.
+A change that isn't through in its time is a `504` that says that nothing was changed. The error `NotKnown`, a `504` too, says
+that nobody knows whether a change is kept: don't make it again by yourself.
 
 Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
-application may answer nobody. A database server lets go of what the change holds all the same: a second after its limit, and
-after nine seconds where the change has the lock on users and roles. On every database a change that comes back too late
+application may answer nobody. A database server lets go of what the change holds all the same, once nothing was asked of it for
+a second longer than the change may take, and for six seconds where the change has the lock on users and roles. On every database a change that comes back too late
 isn't made. SQLite has no server: there such a call holds the only writer until it returns.
 
 **What reads much is looked at in turn.** A search that no index answers, over a table that grows, takes the database's time and a

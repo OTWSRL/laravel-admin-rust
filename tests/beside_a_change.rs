@@ -1,5 +1,5 @@
 //! What the application does of its own when the admin changes something: it can't hide a change, and it
-//! can't hold everybody up. The tests take turns: the log is the whole program's, and so is the clock.
+//! can't hold everybody up. The tests take turns: the log is the whole program's.
 
 mod common;
 
@@ -41,10 +41,13 @@ async fn asks_a_service(event: Event<Updated<Account>>) -> laravel::Result<()> {
     Ok(())
 }
 
-/// What it does once the change is kept, which never ends either.
+/// How many of those who are waited for below have been given their answer.
+static ANSWERED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// What it does once the change is kept, which ends when it is answered.
 async fn tells_a_service(event: Event<Updated<Account>>) -> laravel::Result<()> {
     if event.model.name.starts_with("Told") {
-        std::future::pending::<()>().await;
+        ANSWERED.acquire().await?.forget();
     }
 
     Ok(())
@@ -158,22 +161,19 @@ async fn what_the_application_does_beside_a_change_neither_hides_nor_holds_it() 
         assert_eq!(save("Cara Two").await, 302, "whoever comes next finds nothing held");
 
         // One that never ends after it: the change is made, and answered. What goes on may hold a connection, so
-        // it keeps a place: five of them, and the application has the rest of its connections.
+        // it keeps a place: five of them, and the application has the rest of its connections. Nothing can end it, and
+        // the log says so there and then.
+        assert!(logged("what takes long belongs in a job").is_empty());
         for nth in 0..5 {
             let from = Instant::now();
             assert_eq!(save(&format!("Told {nth}")).await, 302);
             assert!(from.elapsed().as_secs() < 8, "{:?}", from.elapsed());
         }
-        assert_eq!(save("One more").await, 503);
-        // A minute later they are ended, so nobody is kept from changing anything for good.
-        assert!(logged("what takes long belongs in a job").is_empty());
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(66)).await;
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::resume();
         assert_eq!(logged("what takes long belongs in a job").len(), 5);
+        assert_eq!(save("One more").await, 503);
+        // One that comes to its end gives its place back.
+        ANSWERED.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(save("One more").await, 302);
 
         Ok(())

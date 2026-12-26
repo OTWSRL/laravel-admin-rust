@@ -52,12 +52,11 @@ use std::sync::Arc;
 use laravel::auth::Auth;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel::task::TimedOut;
 use laravel::time::ToSpan;
 use serde::Serialize;
 
 use crate::access::{Access, Room, actor_now, authorize, manager_now, to_the_end};
-use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another};
+use crate::behind::{FOR_A_PACKAGE, TookTooLong, at_most, one_after_another};
 use crate::confirm;
 use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
 use crate::http::{NOTICE, PAGE_TIME, settings};
@@ -615,7 +614,7 @@ async fn save<U: AdminUser>(
     };
 
     at_most(FOR_A_PACKAGE, stored).await.inspect_err(|error| {
-        if error.is::<TimedOut>() {
+        if error.is::<TookTooLong>() {
             tracing::error!(
                 screen = screen.slug(),
                 "Admin: a settings screen took longer than {FOR_A_PACKAGE} seconds to store its values, so nothing was \

@@ -305,8 +305,8 @@ async fn each_page_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
         set(&app, &secret, ANOTHER).await.assert_ok();
         post.letter().await;
         // The same, and in a transaction that nothing breaks off: the account held, what it may, the
-        // password, and the account as it is then. A database server is told how long the change has.
-        assert_eq!(ran().await, (3, 6 + to_tell_the_server()), "setting");
+        // password, and the account as it is then.
+        assert_eq!(ran().await, (3, 6), "setting");
 
         Ok(())
     })

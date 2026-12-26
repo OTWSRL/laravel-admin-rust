@@ -733,6 +733,11 @@ where
 {
     let admin = laravel::resolve::<crate::registry::Admin>().await?;
     let rooms = admin.rooms();
+    let whose = match &room {
+        Room::Managers(access) | Room::Own(access) | Room::Settings(access) => access.user_id(),
+        Room::ByLink { user, .. } => user,
+    };
+    let whose = Some(Arc::from(whose));
     let (answer_by, held) = match room {
         Room::Managers(access) => {
             // Asked of what the request already carries, before anything is taken. Taken first,
@@ -763,6 +768,7 @@ where
             held: Mutex::new(Some(held)),
             afterwards: Arc::clone(&rooms.afterwards),
         })),
+        whose,
         ..Allowed::default()
     };
     // What is held goes with the change, and is given back when that has ended, not when
@@ -799,16 +805,36 @@ where
 }
 
 /// What a change was let in with: its place among those on their way, which is given back when the last copy of
-/// this is dropped, and the moment by which whoever asked for it is told what became of it. A change that
-/// nobody asked for in a request, as a command's is, has neither.
+/// this is dropped, the moment by which whoever asked for it is told what became of it, and who that is. A change that
+/// nobody asked for in a request, as a command's is, has none of them.
 #[derive(Clone, Default)]
 pub(crate) struct Allowed {
     answer_by: Option<Instant>,
     place: Option<Arc<Place>>,
     has_gone_on: Arc<AtomicBool>,
+    whose: Option<Arc<str>>,
 }
 
 impl Allowed {
+    /// One that holds the only place there is, with none for what goes on afterwards, and that place.
+    #[cfg(test)]
+    pub(crate) fn in_the_only_place() -> (Self, Arc<Semaphore>) {
+        let places = Arc::new(Semaphore::new(1));
+        let place = Arc::clone(&places).try_acquire_owned().expect("nobody has it");
+        let allowed = Self {
+            place: Some(Arc::new(Place {
+                held: Mutex::new(Some(Held {
+                    _place: place,
+                    _turn: None,
+                })),
+                afterwards: Arc::new(Semaphore::new(0)),
+            })),
+            ..Self::default()
+        };
+
+        (allowed, places)
+    }
+
     /// How many of `seconds` a change may still take: see [`Access::seconds_left`].
     pub(crate) fn seconds_left(&self, seconds: u16) -> laravel::Result<u16> {
         seconds_left(self.answer_by, seconds)
@@ -823,6 +849,11 @@ impl Allowed {
             .map_or(by, |answer_by| by.min(answer_by.max(now + Duration::from_secs(1))))
     }
 
+    /// The key of the person who asked for it.
+    pub(crate) fn whose(&self) -> Option<&str> {
+        self.whose.as_deref()
+    }
+
     /// Whether what the application does after a change made with this goes on still, with nobody waiting for it.
     pub(crate) fn has_gone_on(&self) -> bool {
         self.has_gone_on.load(Ordering::Acquire)
@@ -830,19 +861,25 @@ impl Allowed {
 
     /// For a change that is made, while what the application does after it goes on: that moves to one of the few
     /// places there are for it, and the change's own is free for the next. With all of those taken it stays where it
-    /// is. So a listener that never ends doesn't keep everybody from changing anything at once, and any number of
-    /// them never holds more connections than there are places.
+    /// is until one is free. So a listener that never ends doesn't keep everybody from changing anything at once, and any
+    /// number of them never holds more connections than there are places.
     pub(crate) fn goes_on(&self) {
         self.has_gone_on.store(true, Ordering::Release);
-        if let Some(place) = &self.place
-            && let Ok(afterwards) = Arc::clone(&place.afterwards).try_acquire_owned()
-        {
-            let held = place.held.lock().unwrap_or_else(PoisonError::into_inner).replace(Held {
-                _place: afterwards,
-                _turn: None,
-            });
-            drop(held);
+        let Some(place) = &self.place else {
+            return;
+        };
+        let afterwards = Arc::clone(&place.afterwards);
+        if let Ok(free) = Arc::clone(&afterwards).try_acquire_owned() {
+            return place.moves_to(free);
         }
+        let place = Arc::downgrade(place);
+        laravel::task::spawn(async move {
+            if let Ok(free) = afterwards.acquire_owned().await
+                && let Some(place) = place.upgrade()
+            {
+                place.moves_to(free);
+            }
+        });
     }
 }
 
@@ -850,6 +887,18 @@ impl Allowed {
 struct Place {
     held: Mutex<Option<Held>>,
     afterwards: Arc<Semaphore>,
+}
+
+impl Place {
+    fn moves_to(&self, place: OwnedSemaphorePermit) {
+        let there = Held {
+            _place: place,
+            _turn: None,
+        };
+        // Given back once the lock is let go of.
+        let was = self.held.lock().unwrap_or_else(PoisonError::into_inner).replace(there);
+        drop(was);
+    }
 }
 
 /// Ends a change when it is dropped. A change that has ended by itself is left as it is.
