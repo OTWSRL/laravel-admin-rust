@@ -9,9 +9,13 @@ use laravel::config::mail::MailerConfig;
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::mail::{self, Email, Message, SentMessage, Transport, TransportOption};
+use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::RegistersAdmin;
-use otwdesign_admin::mail::{MailCheck, Private, Reach, check_of, mailer_reaches_people, reaches_people};
+use otwdesign_admin::mail::{
+    Leaving, MailCheck, Private, Reach, SwitchedOff, check_of, leaves_site, mailer_leaves_site, mailer_reaches_people,
+    reaches_people,
+};
+use otwdesign_admin::{Checked, Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
 use serde::{Deserialize, Serialize};
 use spatie_permission::HasRoles;
 
@@ -45,6 +49,8 @@ enum Says {
     Fails,
     Hangs,
     Panics,
+    /// Somebody switched it off.
+    IsOff,
     /// What is true of the mailer behind it.
     AsBehind(&'static str),
 }
@@ -55,6 +61,7 @@ impl MailCheck for Says {
             Self::Yes => Ok(true),
             Self::No => Ok(false),
             Self::Fails => Err(laravel::Error::msg("the loft is locked")),
+            Self::IsOff => Err(laravel::Error::from(SwitchedOff).context("the pigeons are kept in")),
             Self::Hangs => {
                 std::future::pending::<()>().await;
                 Ok(true)
@@ -220,6 +227,148 @@ async fn a_mailer_in_front_of_another_answers_for_it() {
         }
     })
     .await;
+}
+
+// ── A page that promises a mail ─────────────────────────────────────────────────────────────
+
+/// Each answer to the one question beside the answer to the other. "Switched off" is never "nobody", for which
+/// somebody may be let in without a code.
+#[laravel::test]
+async fn a_page_is_told_that_the_mail_was_switched_off_and_a_sign_in_only_that_it_cannot_be_told() {
+    let (app, _) = host(
+        "off",
+        &[
+            ("off", Some(Says::IsOff)),
+            ("sends", Some(Says::Yes)),
+            ("horse", None),
+            ("shut", Some(Says::No)),
+            ("broken", Some(Says::Fails)),
+            ("mute", Some(Says::Panics)),
+            ("in-front-of-it", Some(Says::AsBehind("off"))),
+            ("in-front-of-the-front", Some(Says::AsBehind("in-front-of-it"))),
+        ],
+    );
+    let app = app
+        .with_config(|config, _| {
+            for (name, members) in [
+                ("off-first", vec!["off", "sends"]),
+                ("off-first-inside", vec!["off-first", "log"]),
+                ("off-behind", vec!["sends", "off"]),
+                ("off-behind-a-broken-one", vec!["broken", "off"]),
+            ] {
+                config.mail.add_mailer(name, MailerConfig::failover(members));
+            }
+        })
+        .create();
+    app.scope(async || {
+        assert_eq!(leaves_site().await, Leaving::SwitchedOff);
+        assert_eq!(reaches_people().await, Reach::CantTell);
+        for (mailer, leaves, reaches) in [
+            ("sends", Leaving::MayArrive, Reach::People),
+            ("horse", Leaving::MayArrive, Reach::People),
+            ("log", Leaving::NeverSetUp, Reach::Nobody),
+            ("shut", Leaving::NeverSetUp, Reach::Nobody),
+            ("broken", Leaving::MayArrive, Reach::CantTell),
+            ("mute", Leaving::MayArrive, Reach::CantTell),
+            ("no-such-mailer", Leaving::MayArrive, Reach::CantTell),
+            ("in-front-of-it", Leaving::SwitchedOff, Reach::CantTell),
+            ("in-front-of-the-front", Leaving::SwitchedOff, Reach::CantTell),
+            // It takes every mail, so none comes to the next one. Behind another, it may never be asked.
+            ("off-first", Leaving::SwitchedOff, Reach::CantTell),
+            ("off-first-inside", Leaving::SwitchedOff, Reach::CantTell),
+            ("off-behind", Leaving::MayArrive, Reach::CantTell),
+            ("off-behind-a-broken-one", Leaving::MayArrive, Reach::CantTell),
+        ] {
+            assert_eq!(mailer_leaves_site(mailer).await, leaves, "{mailer}");
+            assert_eq!(mailer_reaches_people(mailer).await, reaches, "{mailer}");
+        }
+    })
+    .await;
+    assert!(Leaving::MayArrive.may_arrive());
+    assert!(!Leaving::SwitchedOff.may_arrive() && !Leaving::NeverSetUp.may_arrive());
+}
+
+/// A step whose codes go by mail, and which lets in whom none can be sent, as on a new site.
+struct ByMail;
+
+impl SignInStep for ByMail {
+    fn name(&self) -> &str {
+        "by mail"
+    }
+
+    async fn ways(&self, _: &Person, _: &Visit) -> laravel::Result<Ways> {
+        Ok(match reaches_people().await {
+            Reach::People => Ways::of([Way::new("mail", "Email", "Type the code from the mail.").sends()]),
+            Reach::Nobody => Ways::none(),
+            Reach::CantTell => Ways::closed("No code can be sent now."),
+        })
+    }
+
+    async fn check(&self, _: &Person, _: &str, _: &str, _: &Visit) -> laravel::Result<Checked> {
+        Ok(false.into())
+    }
+}
+
+/// Whoever has one manager's session can switch the site's mail off. Nobody's code falls away for it.
+#[laravel::test]
+async fn nobody_is_let_in_without_a_code_because_the_mail_was_switched_off() -> laravel::Result<()> {
+    for (says, is_in) in [(Says::No, true), (Says::IsOff, false), (Says::Fails, false)] {
+        let app = host("pigeon", &[("pigeon", Some(says))])
+            .0
+            .with_services(|app| {
+                app.admin().sign_in_step(ByMail);
+            })
+            .create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let answer = app
+                .post("/admin/login")
+                .form([("email", "ada@example.test"), ("password", PASSWORD)])
+                .await;
+            answer.assert_redirect_to(if is_in { "/admin" } else { "/admin/login/code" });
+            app.get("/admin/profile")
+                .with_cookies_from(&answer)
+                .await
+                .assert_status(if is_in { 200 } else { 302 });
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// The question is for what promises a mail. Another file that asks it, one of the sign-in above all, is
+/// looked at first: there it would be a way past the code.
+#[test]
+fn only_what_promises_a_mail_asks_whether_one_leaves_the_site() {
+    fn files(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = Vec::new();
+    files(&source, &mut all);
+    let mut asking: Vec<String> = all
+        .iter()
+        .filter(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            ["leaves_site", "Leaving", "SwitchedOff"]
+                .iter()
+                .any(|word| text.contains(word))
+        })
+        .map(|path| path.strip_prefix(&source).unwrap().display().to_string())
+        .collect();
+    asking.sort();
+
+    assert_eq!(asking, ["lost_password.rs", "mail.rs", "users.rs"]);
 }
 
 #[laravel::test]

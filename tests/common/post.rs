@@ -11,7 +11,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
-use otwdesign_admin::mail::{MailCheck, Private};
+use otwdesign_admin::mail::{MailCheck, Private, SwitchedOff};
 use serde_json::{Value, json};
 
 pub const LOST: &str = "/admin/login/lost-password";
@@ -38,6 +38,8 @@ pub enum Reaches {
     People,
     Nobody,
     CantTell,
+    /// Somebody switched it off.
+    SwitchedOff,
 }
 
 #[derive(Default)]
@@ -145,6 +147,7 @@ impl MailCheck for Post {
             Reaches::People => Ok(true),
             Reaches::Nobody => Ok(false),
             Reaches::CantTell => Err(laravel::Error::msg("the mail service's own store is gone")),
+            Reaches::SwitchedOff => Err(laravel::Error::from(SwitchedOff).context("the post office is shut")),
         }
     }
 }

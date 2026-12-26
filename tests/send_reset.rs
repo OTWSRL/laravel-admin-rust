@@ -269,9 +269,14 @@ async fn where_mail_reaches_nobody_the_manager_is_told() -> laravel::Result<()> 
         account("Ada", true).await?;
         account("Ben", true).await?;
         account("Cid", true).await?;
-        post.state().reaches = Reaches::Nobody;
         let adas = enter(&app, "Ada").await;
-        for names in [&["Ben"][..], &["Ben", "Cid"]] {
+        for (reaches, names) in [
+            (Reaches::Nobody, &["Ben"][..]),
+            (Reaches::Nobody, &["Ben", "Cid"]),
+            (Reaches::SwitchedOff, &["Ben"]),
+            (Reaches::SwitchedOff, &["Ben", "Cid"]),
+        ] {
+            post.state().reaches = reaches;
             let pressed = send(&app, &adas, names).await;
             assert_eq!(
                 notice(&app, &pressed).await,

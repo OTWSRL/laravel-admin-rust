@@ -14,7 +14,7 @@ use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, L
 use crate::config::LostPassword;
 use crate::http::settings;
 use crate::lost_password;
-use crate::mail::{Reach, reaches_people};
+use crate::mail::leaves_site;
 use crate::registry::Admin;
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
@@ -392,7 +392,7 @@ fn mails_links() -> bool {
 /// the same link, that "Lost your password?" sends. Whoever sends it never sees the link.
 async fn send_links<U: AdminUser>(access: Access, keys: Vec<U::Key>) -> laravel::Result<Notice> {
     // Asked in front of everything, and said as it is: a link in a log would be a way in.
-    if reaches_people().await == Reach::Nobody {
+    if !leaves_site().await.may_arrive() {
         return Ok(Notice::error(lost_password::NO_MAIL_FOR_MANAGERS));
     }
     let (me, ticked) = to_the_end(Room::Managers(access.clone()), async move {

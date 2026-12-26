@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
-use crate::mail::{Private, Reach, reaches_people};
+use crate::mail::{Private, Reach, leaves_site, reaches_people};
 use crate::registry::Admin;
 use crate::reset_link::{HOURS, Keys, end};
 use crate::resource::Notice;
@@ -94,7 +94,7 @@ impl Default for Lanes {
 /// admin's pages, so it needs no script, and the sign-in page's doesn't grow by it.
 pub(crate) async fn show(request: Request) -> laravel::Result<Response> {
     let said: Option<Notice> = request.session()?.get(SAID);
-    let closed = reaches_people().await == Reach::Nobody;
+    let closed = !leaves_site().await.may_arrive();
     let settings = settings();
 
     Ok(view(
@@ -142,7 +142,7 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     if !crate::form::looks_like_email(&typed) {
         return Ok(Err(NOT_ONE));
     }
-    if reaches_people().await == Reach::Nobody {
+    if !leaves_site().await.may_arrive() {
         // The page says it, with no form under it. No link is made that would end up in a log.
         return Ok(Err(NO_MAIL));
     }

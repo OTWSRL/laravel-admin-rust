@@ -282,8 +282,8 @@ browser it was set in or in any other: the page signs nobody in, and it opens no
 It needs three things of the application, and nothing is switched on for it:
 
 - **The table**: `cargo run -- migrate`.
-- **Mail that reaches people** ("The application's mail"). While it reaches nobody, the page says so to everybody and
-  no link is made, since a link in a log would let in whoever reads the log.
+- **Mail that reaches people** ("The application's mail"). While it reaches nobody, or somebody switched it off, the page
+  says so to everybody and no link is made, since a link in a log would let in whoever reads the log.
 - **`APP_URL`**, the address people reach the site at. The link leads there, and never to the address a request came
   to, which whoever sends the request can choose. In production, while `APP_URL` leads to `localhost` or can't be
   used, the log says so once.
@@ -2820,6 +2820,25 @@ switched off, or whose key can't be read, stands still for the moment: its `Mail
 is one that panics or doesn't say within two seconds, with the reason in the log. No mail is sent to find out, so
 `People` says nothing of a wrong key, an address that doesn't exist, or a `ses` mailer in an application built without
 the framework's `ses` feature.
+
+**May a page promise a mail?** Not while somebody has switched the site's mail off. A page that says "an email is on its
+way", and a button that sends one, ask that before they say it:
+
+```rust
+if !otwdesign_admin::mail::leaves_site().await.may_arrive() {
+    return Ok(Answer::refused(Invalid::form("This site can't send email at the moment.")));
+}
+```
+
+It asks what `reaches_people` asks and costs the same, so ask one of the two, and `mailer_leaves_site("name")` is there
+for one mailer. Its answers are `MayArrive`, also when it can't be told; `SwitchedOff`, where no mail leaves the site now
+because somebody had it so; and `NeverSetUp`, which is `Nobody`. "Lost your password?" and "Send password reset" ask it.
+A `MailCheck` says the second by the error it fails with: `Err(SwitchedOff.into())`, from a mailer that takes what it is
+given and sends none of it. Without a package that says so, no mailer is switched off.
+
+**Never let somebody in for an answer of this one.** "Switched off" is said of a site whose people get their codes by
+mail, and one manager's session is enough to switch it. A step after the password asks `reaches_people`, which says of
+such a site that it can't be told.
 
 **May this mail be kept?** A package that keeps what is sent must not keep a code or a link that opens an account. The
 mark says so on the mail itself, and goes with it through the queue:

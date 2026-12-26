@@ -1172,18 +1172,25 @@ async fn where_mail_reaches_nobody_everybody_is_told_and_no_link_is_made() -> la
     let app = host(&post);
     app.scope(async || {
         account("Ada", true).await?;
-        post.state().reaches = Reaches::Nobody;
         let why = "This site can't send email at the moment, so no link can be sent. Ask an administrator of the site";
-        let page = app.get(LOST).await;
-        page.assert_ok().assert_see(why).assert_dont_see("Get New Password");
-        for email in ["ada@example.test", "nobody@example.test"] {
-            let answer = ask(&app, email).await;
-            assert!(said(&answer).starts_with(why));
-            let page = app.get(LOST).with_cookies_from(&answer).await;
-            assert_eq!(page.text().matches("so no link can be sent").count(), 1);
+        for reaches in [Reaches::Nobody, Reaches::SwitchedOff] {
+            post.state().reaches = reaches;
+            let page = app.get(LOST).await;
+            page.assert_ok().assert_see(why).assert_dont_see("Get New Password");
+            for email in ["ada@example.test", "nobody@example.test"] {
+                let answer = ask(&app, email).await;
+                assert!(said(&answer).starts_with(why), "{reaches:?}");
+                let page = app.get(LOST).with_cookies_from(&answer).await;
+                assert_eq!(page.text().matches("so no link can be sent").count(), 1);
+            }
+            post.none().await;
+            assert_eq!(post.state().asked, 0);
+            assert_eq!(
+                db::table("admin_password_links").count().await?,
+                0,
+                "nobody's turn is used up"
+            );
         }
-        post.none().await;
-        assert_eq!(post.state().asked, 0);
 
         // Not knowing is no "no": the usual answer, and the mail.
         post.state().reaches = Reaches::CantTell;
