@@ -33,14 +33,26 @@ async fn migrated() -> laravel::Result<()> {
     db::transaction(async |tx| shelves(tx).await).await
 }
 
-/// Does what stands between backquotes in `says` and begins with `word`, each statement as it is printed.
-async fn does_as_told(says: &str, word: &str) -> laravel::Result<()> {
-    let told = says.split('`').find(|told| told.starts_with(word));
-    for statement in told.expect(says).split_inclusive(';') {
-        runs(statement.trim()).await?;
-    }
+/// The names that `says` tells of behind `words`, up to the end of that sentence.
+fn named<'a>(says: &'a str, words: &str) -> Vec<&'a str> {
+    let Some((_, told)) = says.split_once(words) else {
+        return Vec::new();
+    };
+    let told = told.split_once("`.").map_or(told, |(told, _)| told);
 
-    Ok(())
+    told.split('`').skip(1).step_by(2).collect()
+}
+
+/// `name` as the database takes any, a schema before it included.
+fn quoted(name: &str) -> String {
+    let sign = if ["mysql", "mariadb"].contains(&database().0.as_str()) {
+        "`"
+    } else {
+        "\""
+    };
+    let parts: Vec<_> = name.split('.').map(|part| format!("{sign}{part}{sign}")).collect();
+
+    parts.join(".")
 }
 
 async fn runs(statement: &str) -> laravel::Result<()> {
@@ -53,7 +65,7 @@ async fn runs(statement: &str) -> laravel::Result<()> {
 
 async fn drops(tables: &[&str]) -> laravel::Result<()> {
     for table in tables {
-        runs(&format!("DROP TABLE IF EXISTS {table}")).await?;
+        runs(&format!("DROP TABLE IF EXISTS {}", quoted(table))).await?;
     }
 
     Ok(())
@@ -100,7 +112,9 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
             assert!(says.contains(&format!("({})", left.join(", "))), "{says}");
             assert_eq!(says.contains("cut short"), keeps_each_table, "{says}");
             if keeps_each_table {
-                does_as_told(&says, "DROP").await?;
+                for table in named(&says, "drop them, in this order: ") {
+                    runs(&format!("DROP TABLE {}", quoted(table))).await?;
+                }
                 migrated().await?;
                 assert_eq!(are_there().await?, SHELVES);
             }
@@ -111,180 +125,112 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
     .await
 }
 
-/// Types `statements` on one connection, and reads on after an error, as somebody at a database's own prompt does. Says
-/// whether everything went through.
-async fn types(statements: &str) -> laravel::Result<bool> {
-    let mut went_through = true;
-    let database = db::default_connection()?;
-    for statement in statements.split_inclusive(';') {
-        let statement = AssertSqlSafe(statement.trim().to_owned());
-        went_through &= database.query(statement).unprepared().await.is_ok();
+/// Does what the migration `says` to do for a table of the application's own, `table`: gives it and its indexes other names,
+/// as somebody at the database's own prompt does it.
+async fn gives_way(says: &str, table: &str) -> laravel::Result<()> {
+    assert!(
+        says.contains("If the application has a table of that name for itself"),
+        "{says}"
+    );
+    let (schema, name) = table.rsplit_once('.').unwrap_or(("", table));
+    let indexes = named(says, "They are ");
+    if database().0 == "sqlite" {
+        assert!(says.contains("drop each before that"), "{says}");
+        for index in &indexes {
+            runs(&format!("DROP INDEX {}", quoted(index))).await?;
+        }
+    }
+    let renames = if ["mysql", "mariadb"].contains(&database().0.as_str()) {
+        format!("RENAME TABLE {} TO {}", quoted(table), quoted("the application's"))
+    } else {
+        format!(
+            "ALTER TABLE {} RENAME TO {}",
+            quoted(table),
+            quoted("the application's")
+        )
+    };
+    runs(&renames).await?;
+    for (number, index) in indexes.iter().enumerate() {
+        let other = quoted(&format!("{number} of {}", name.len()));
+        if database().0 == "sqlite" {
+            runs(&format!(
+                "CREATE INDEX {other} ON {} (name)",
+                quoted("the application's")
+            ))
+            .await?;
+        } else {
+            let index = if schema.is_empty() {
+                quoted(index)
+            } else {
+                format!("{}.{}", quoted(schema), quoted(index))
+            };
+            runs(&format!("ALTER INDEX {index} RENAME TO {other}")).await?;
+        }
     }
 
-    Ok(went_through)
+    Ok(())
 }
 
-/// What is printed between backquotes and isn't `migrate`.
-fn printed(says: &str) -> Vec<&str> {
-    let printed = says.split('`').skip(1).step_by(2);
-
-    printed.filter(|told| *told != "migrate").collect()
-}
-
-/// Types all of that.
-async fn types_all_of_it(says: &str) -> laravel::Result<bool> {
-    types(&printed(says).concat()).await
-}
-
-/// How many rows there are of the application's own, in whichever table they are.
-async fn halls() -> laravel::Result<Vec<(String, u64)>> {
-    let mut found = Vec::new();
-    for table in ["shelves", "shelves_own", "shelves_own_2"] {
-        let halls = db::table(table).filter(col("room").eq("Hall")).count().await;
-        found.extend(halls.ok().map(|halls| (table.to_owned(), halls)));
-    }
-
-    Ok(found)
-}
-
-async fn a_table_of_its_own(rows: u64) -> laravel::Result<()> {
-    drops(&["shelf_books", "shelves", "shelves_own", "shelves_own_2"]).await?;
+/// What a package's migration does that makes one table.
+async fn makes(table: &str) -> laravel::Result<()> {
     db::transaction(async |tx| {
+        begin_again(tx, &[table]).await?;
         tx.schema()
-            .create("shelves", |table| {
+            .create(table, |table| {
                 table.id();
                 table.string("name").unique();
                 table.string("room").default("");
             })
             .await
     })
-    .await?;
-    for _ in 0..rows {
-        db::table("shelves")
-            .insert(values! { name: "Mine", room: "Hall" })
-            .await?;
-    }
-
-    Ok(())
+    .await
 }
 
 /// An application's own table of that name, with rows and without: it is as it was, and has the package's beside it
-/// once somebody did as the migration says.
+/// once somebody did as the migration says. So it is whatever its name is: a word of the database's own, one with a capital
+/// or a sign in it, one as long as a name may be, and one in a schema of its own.
 #[laravel::test]
 async fn a_table_of_the_applications_own_stays_as_it_is() -> laravel::Result<()> {
     let app = on_a_database_of_its_own("admin_tables_own").await?;
     app.scope(async || {
-        for rows in [0, 1] {
-            a_table_of_its_own(rows).await?;
-            let says = migrated().await.expect_err("it is there").to_string();
-            assert_eq!(halls().await?, [("shelves".to_owned(), rows)]);
-            assert!(!says.contains("cut short") || rows == 0, "{says}");
-            let says = &says[says.find("for itself").expect(&says)..];
-            assert!(types_all_of_it(says).await?, "{says}");
-            migrated().await?;
-            assert_eq!(db::table("shelves").count().await?, 0);
-            assert_eq!(halls().await?, [("shelves_own".to_owned(), rows)]);
+        let long = "b".repeat(52);
+        let mut names = vec!["shelves", "order", "Shelves", "shelf-books", &*long];
+        if database().0 == "postgres" {
+            runs("CREATE SCHEMA shop").await?;
+            // Nobody has to know that this is there: the name is for whoever gives it.
+            runs("CREATE TYPE shelves_own AS ENUM ('a')").await?;
+            names.push("shop.shelves");
         }
-
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-}
-
-/// The name that is proposed is taken, before it is printed or after: by an earlier try, or by the application.
-/// Whoever types what is printed to its end, whatever the database says to it, has every row still.
-#[laravel::test]
-async fn no_row_is_lost_by_doing_what_a_migration_says() -> laravel::Result<()> {
-    let app = on_a_database_of_its_own("admin_tables_taken").await?;
-    app.scope(async || {
-        for is_taken_before in [true, false] {
-            a_table_of_its_own(1).await?;
-            if is_taken_before {
-                runs("CREATE TABLE shelves_own (note INTEGER)").await?;
+        for table in names {
+            for rows in [0, 1] {
+                drops(&[table]).await?;
+                let own = if table.starts_with("shop.") {
+                    "shop.the application's"
+                } else {
+                    "the application's"
+                };
+                drops(&[own]).await?;
+                makes(table).await?;
+                for _ in 0..rows {
+                    db::table(table.to_owned())
+                        .insert(values! { name: "Mine", room: "Hall" })
+                        .await?;
+                }
+                let says = makes(table).await.expect_err("it is there").to_string();
+                assert!(says.contains(&format!("({table})")), "{says}");
+                assert!(!says.contains("cut short") || rows == 0, "{says}");
+                assert_eq!(
+                    db::table(table.to_owned()).count().await?,
+                    rows,
+                    "nothing is done to it"
+                );
+                gives_way(&says, table).await?;
+                makes(table).await?;
+                assert_eq!(db::table(table.to_owned()).count().await?, 0);
+                let halls = db::table(own).filter(col("room").eq("Hall")).count().await?;
+                assert_eq!(halls, rows, "{says}");
             }
-            let says = migrated().await.expect_err("it is there").to_string();
-            let own = if is_taken_before {
-                "shelves_own_2"
-            } else {
-                "shelves_own"
-            };
-            assert!(says.contains(own), "{says}");
-            if !is_taken_before {
-                runs("CREATE TABLE shelves_own (note INTEGER)").await?;
-            }
-            let went_through = types_all_of_it(&says).await?;
-            let there: u64 = halls().await?.iter().map(|(_, halls)| halls).sum();
-            assert_eq!((went_through, there), (is_taken_before, 1), "{says}");
         }
-
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-}
-
-/// Whatever else the application has there: names as long as they may be, two of which begin alike, and a view of the name
-/// that would be proposed.
-#[laravel::test]
-async fn what_a_migration_says_works_with_long_names_and_beside_a_view() -> laravel::Result<()> {
-    let app = on_a_database_of_its_own("admin_tables_long").await?;
-    app.scope(async || {
-        a_table_of_its_own(1).await?;
-        let long = "shelves_by_the_room_they_stand_in_and_by_the_name_they_have_xx";
-        assert_eq!(long.len(), 62);
-        for (number, column) in ["room", "name"].into_iter().enumerate() {
-            runs(&format!("CREATE INDEX {long}{number} ON shelves ({column})")).await?;
-        }
-        runs("CREATE VIEW shelves_own AS SELECT 1 AS note").await?;
-        let says = migrated().await.expect_err("it is there").to_string();
-        assert!(
-            types_all_of_it(&says[says.find("for itself").expect(&says)..]).await?,
-            "{says}"
-        );
-        migrated().await?;
-        assert_eq!(halls().await?, [("shelves_own_2".to_owned(), 1)]);
-        runs("DROP VIEW shelves_own").await?;
-
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-}
-
-/// On PostgreSQL the names of the indexes are the schema's. One that is taken meanwhile keeps all of it from being done,
-/// and no table is left with half of its names.
-#[laravel::test]
-async fn what_a_migration_says_is_done_whole_or_not_at_all() -> laravel::Result<()> {
-    if database().0 != "postgres" {
-        return Ok(());
-    }
-    let app = on_a_database_of_its_own("admin_tables_whole").await?;
-    app.scope(async || {
-        a_table_of_its_own(1).await?;
-        let says = migrated().await.expect_err("it is there").to_string();
-        runs("CREATE TABLE shelves_name_unique_own (note INTEGER)").await?;
-        assert!(!types_all_of_it(&says).await?, "{says}");
-        assert_eq!(halls().await?, [("shelves".to_owned(), 1)]);
-        runs("DROP TABLE shelves_name_unique_own").await?;
-
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-}
-
-/// SQLite takes an index away by its name alone, which the package's own has from then on. So that is no part of what
-/// renames the table: whoever types that a second time takes nothing away.
-#[laravel::test]
-async fn renaming_a_table_twice_takes_no_index_of_the_new_one() -> laravel::Result<()> {
-    let app = on_a_database_of_its_own("admin_tables_twice").await?;
-    app.scope(async || {
-        a_table_of_its_own(1).await?;
-        let says = migrated().await.expect_err("it is there").to_string();
-        let says = &says[says.find("for itself").expect(&says)..];
-        assert!(types_all_of_it(says).await?, "{says}");
-        migrated().await?;
-        assert!(!types(printed(says)[0]).await?, "it is renamed already");
-        let twice = async || db::table("shelves").insert(values! { name: "New" }).await;
-        twice().await?;
-        assert!(twice().await.is_err(), "the package's own index is there");
 
         Ok::<_, laravel::Error>(())
     })

@@ -1039,10 +1039,8 @@ developed on SQLite finds the rest of these where it is deployed, so run its tes
 A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
 is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
 MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and so does one that another copy of
-the application is in the middle of; and on every database the table may be the application's own. Such a one is renamed with all
-that is in it, to a name that is free, so no row is lost by typing what is printed, also where a part of it fails. (SQLite takes an
-index away by its name alone, which the new table's has from then on. So what does that is printed apart: type it once, after the
-table has its other name.)
+the application is in the middle of; and on every database the table may be the application's own. Such a one needs another name, and
+on PostgreSQL and SQLite so do its indexes, which are named there.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An

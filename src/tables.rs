@@ -1,6 +1,7 @@
 //! Tables that are there before the migration that makes them has run.
 
-use laravel::db::{AssertSqlSafe, Driver, Transaction};
+use laravel::db::schema::Index;
+use laravel::db::{self, Driver, Transaction};
 
 /// Says what to do when some of `tables`, which a migration is about to make, are there already. Call it before the
 /// first of them is made: by itself the migration would fail at that one, with the database's own words.
@@ -25,134 +26,69 @@ use laravel::db::{AssertSqlSafe, Driver, Transaction};
 ///
 /// Fails when one of the tables is there, or the database can't be asked.
 pub async fn begin_again(tx: &mut Transaction<'_>, tables: &[&str]) -> laravel::Result<()> {
-    let (mut empty, mut with_rows) = (Vec::new(), Vec::new());
+    let (mut there, mut has_rows, mut indexes) = (Vec::new(), false, Vec::new());
     for &table in tables {
         if !tx.schema().has_table(table).await? {
             continue;
         }
-        let row = AssertSqlSafe(format!("SELECT 1 FROM {table} LIMIT 1"));
-        if tx.query(row).scalar::<i64>().await?.is_some() {
-            with_rows.push(table);
-        } else {
-            empty.push(table);
-        }
+        there.push(table);
+        has_rows |= tx.scope(async |_| db::table(table.to_owned()).exists().await).await?;
+        indexes.extend(tx.schema().indexes(table).await?);
     }
-    let Some(table) = with_rows.first().or_else(|| empty.first()) else {
+    if there.is_empty() {
         return Ok(());
-    };
-    let gives_way = gives_way(tx, table).await?;
+    }
 
-    Err(laravel::Error::msg(what_to_do(
-        tx.driver(),
-        (&empty, &with_rows),
-        &gives_way,
-    )))
+    Err(laravel::Error::msg(what_to_do(tx.driver(), &there, has_rows, &indexes)))
 }
 
-/// The longest name that PostgreSQL keeps, in bytes: it cuts off the rest without a word. The others take no shorter one.
-const LONGEST: usize = 63;
+/// It names what is in the way and prints no words for the database: those would have to be right for every name, schema
+/// and kind of index that an application may have.
+fn what_to_do(driver: Driver, there: &[&str], has_rows: bool, indexes: &[Index]) -> String {
+    let named = |names: &mut dyn Iterator<Item = &str>| {
+        let names: Vec<_> = names.map(|name| format!("`{name}`")).collect();
 
-/// `name` with an ending that makes it one which neither the database has, for whatever it may be, nor `taken` holds.
-async fn free_name(tx: &mut Transaction<'_>, name: &str, taken: &mut Vec<String>) -> laravel::Result<String> {
-    let is_there = match tx.driver() {
-        Driver::Postgres => "SELECT count(*) FROM pg_class WHERE relname = $1",
-        Driver::Sqlite => "SELECT count(*) FROM sqlite_master WHERE name = ? COLLATE NOCASE",
-        _ => "SELECT count(*) FROM information_schema.tables WHERE table_schema = database() AND table_name = ?",
+        names.join(", ")
     };
-    let mut ending = "_own".to_owned();
-    let mut more = 2;
-    loop {
-        let kept = name.floor_char_boundary(LONGEST - ending.len());
-        let free = format!("{}{ending}", &name[..kept]);
-        let there = tx.query(is_there).bind(free.clone()).scalar::<i64>().await?;
-        if there.unwrap_or(0) == 0 && !taken.contains(&free) {
-            taken.push(free.clone());
-
-            return Ok(free);
-        }
-        ending = format!("_own_{more}");
-        more += 1;
-    }
-}
-
-/// How `table` is given a name that nothing has yet, with all that is in it, and is out of the way of another of its
-/// name. Whoever types it to its end loses nothing where a part of it fails, since nothing in it drops or copies a
-/// row.
-///
-/// The names of indexes are each table's own on MySQL and MariaDB. Elsewhere the new table needs them as well:
-/// PostgreSQL gives them others, and SQLite can only have them made again. What it takes them away with goes by their
-/// names alone, which are the new table's from then on, so it is told apart, for once: what comes behind it here.
-async fn gives_way(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<(String, String)> {
-    let mut taken = Vec::new();
-    let own = free_name(tx, table, &mut taken).await?;
-    let driver = tx.driver();
-    if matches!(driver, Driver::MySql | Driver::MariaDb) {
-        return Ok((format!("RENAME TABLE {table} TO {own};"), String::new()));
-    }
-    let mut says = format!("ALTER TABLE {table} RENAME TO {own};");
-    let mut drops = Vec::new();
-    for index in tx.schema().indexes(table).await? {
-        let quoted = index.name.replace('"', "\"\"");
-        if driver == Driver::Postgres {
-            let other = free_name(tx, &index.name, &mut taken).await?.replace('"', "\"\"");
-            says += &format!(" ALTER INDEX \"{quoted}\" RENAME TO \"{other}\";");
-        } else if !index.primary && !index.name.starts_with("sqlite_") {
-            drops.push(format!("DROP INDEX \"{quoted}\";"));
-        }
-    }
-    if driver == Driver::Postgres {
-        says = format!("BEGIN; {says} COMMIT;");
-    }
-
-    Ok((says, drops.join(" ")))
-}
-
-fn what_to_do(
-    driver: Driver,
-    (empty, with_rows): (&[&str], &[&str]),
-    (gives_way, drops_indexes): &(String, String),
-) -> String {
-    // The one that is made last may point at one before it.
-    let drops = |tables: &[&str]| {
-        let drops: Vec<_> = tables
-            .iter()
-            .rev()
-            .map(|table| format!("DROP TABLE {table};"))
-            .collect();
-
-        drops.join(" ")
-    };
-    let all = [empty, with_rows].concat().join(", ");
     let mut says = format!(
-        "This migration makes tables that are there already ({all}), and it has never come to its end. Nothing was \
-         changed."
+        "This migration makes tables that are there already ({}), and it has never come to its end. Nothing was changed.",
+        there.join(", ")
     );
-    if matches!(driver, Driver::MySql | Driver::MariaDb) && with_rows.is_empty() {
+    let keeps_each_table = matches!(driver, Driver::MySql | Driver::MariaDb);
+    if keeps_each_table && !has_rows {
+        // The one that is made last may point at one before it.
         says += &format!(
             " If another copy of the application is running `migrate` at this moment, wait for it and run `migrate` again. \
-             If a run of it was cut short, these are what it left, without a row in them: run `{}` in the database, and \
-             then `migrate` again.",
-            drops(empty)
+             If a run of it was cut short, these are what it left, without a row in them: drop them, in this order: {}. Then \
+             run `migrate` again.",
+            named(&mut there.iter().rev().copied())
         );
     }
-    let then = if drops_indexes.is_empty() {
-        String::new()
-    } else {
-        format!(
-            ". Once that went through, and only then, run `{drops_indexes}` too: an index keeps its name, and the new table \
-             needs it. Make each again on yours by another name"
-        )
-    };
-    says += &format!(
-        " If the application has a table of that name for itself, it needs another one, and so does whatever reads it: run \
-         `{gives_way}` in the database{then}, and then `migrate` again. All that is in it stays."
-    );
-    says += match driver {
-        Driver::MySql | Driver::MariaDb => {
-            " (Its foreign keys keep their names. Where the new table has one of the same name, `migrate` says so.)"
-        }
-        _ => "",
-    };
+    says += " If the application has a table of that name for itself, give it another name in the database, and in whatever \
+             reads it, and then run `migrate` again: all that is in it stays.";
+    let theirs = indexes.iter().filter(|index| match driver {
+        // The names of indexes are each table's own.
+        Driver::MySql | Driver::MariaDb => false,
+        // It makes these by itself, and names them after the table.
+        Driver::Sqlite => !index.primary && !index.name.starts_with("sqlite_"),
+        Driver::Postgres => true,
+    });
+    let theirs = named(&mut theirs.map(|index| &*index.name));
+    if !theirs.is_empty() {
+        says += &match driver {
+            Driver::Sqlite => format!(
+                " Its indexes keep their names, which the new table may need, and SQLite can't rename one: drop each \
+                 before that, and make it again by another name after it. They are {theirs}."
+            ),
+            _ => format!(
+                " Its indexes keep their names, which the new table may need: give each another one as well. They are \
+                 {theirs}."
+            ),
+        };
+    }
+    if keeps_each_table {
+        says += " Its foreign keys keep their names: where the new table has one of the same name, `migrate` says so.";
+    }
 
     says
 }
