@@ -72,10 +72,19 @@ const BUDGET: [(&str, usize); 9] = [
     ("/admin/users/{user}/edit", 9),
 ];
 
+/// What `path` may run on this database. The list of users is a look (`look_in_turn`): on a server it has a transaction
+/// of its own, which inside a test's is one point to go back to.
+fn may_run(path: &str, budget: usize) -> usize {
+    let is_a_server = db::default_connection().unwrap().driver() != db::Driver::Sqlite;
+
+    budget + usize::from(is_a_server && path == "/admin/users")
+}
+
 /// `role` and `user` are the ids of a role and of a user to open: on a database server ids keep
 /// counting from one test to the next, so the paths can't name them ahead.
 async fn assert_within_budget(app: &Application, session: &TestResponse, queries: &Queries, role: i64, user: i64) {
     for (path, budget) in BUDGET {
+        let budget = may_run(path, budget);
         let path = &path
             .replace("{role}", &role.to_string())
             .replace("{user}", &user.to_string());
@@ -667,6 +676,7 @@ async fn naming_a_pages_pictures_costs_the_resources_own_read_and_only_where_the
     // A list that shows nothing of the library, the dashboard and the sign-in page: nothing more
     // than without a library, as a document or from inside the page.
     for (path, budget) in [("/admin/leaflets", 2), ("/admin", 2), ("/admin/users", 10)] {
+        let budget = may_run(path, budget);
         let ran = document(&app, &session, &queries, path).await;
         assert_eq!(
             (ran.len(), reads(&ran).1),
