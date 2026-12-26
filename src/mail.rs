@@ -9,6 +9,8 @@
 //!   whether that is so, whatever package sends the mail.
 //! - **May this mail be kept?** A package that keeps what is sent, a log of mails say, must not
 //!   keep a code or a link that opens an account. [`Private`] says so on the mail itself.
+//! - **Which mail can't wait?** A mailer that has more mails than its server takes at once has to choose.
+//!   [`Awaited`] marks the ones somebody waits for who has given their password.
 //! - **Who has to hear of it?** When something changed that is about the whole site, the one who
 //!   changed it is the last to tell: it may be somebody with their session. [`managers`] are the
 //!   people to write to.
@@ -127,6 +129,36 @@ impl TransportOption for Private {
 impl Private {
     /// Whether `email` carries the mark. A mark that is there and can't be read counts: whoever
     /// wrote it meant something by the name.
+    #[must_use]
+    pub fn marks(email: &laravel::mail::Email) -> bool {
+        !matches!(email.option::<Self>(), Ok(None))
+    }
+}
+
+/// Marks a mail that somebody waits for at a page, and that nobody can have sent who hasn't shown who they are: a
+/// sign-in code, which goes out after the right password.
+///
+/// A mail server takes a few mails at a time, so a mailer that has more of them has to choose. One that knows this
+/// mark lets such a mail go before all others. **Never put it on a mail that a stranger can have sent**, such as the
+/// link of a page that asks for an address: whoever sends thousands of those would hold up everybody's sign-in
+/// codes. That one is [`Private`] and no more.
+///
+/// It says nothing of who may read the mail, so a code has both marks:
+///
+/// ```ignore
+/// let mail = Message::new().subject("Your code").text(text).with(Private).with(Awaited);
+/// ```
+///
+/// What counts is the name `mail.awaited`, as with the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Awaited;
+
+impl TransportOption for Awaited {
+    const NAME: &'static str = "mail.awaited";
+}
+
+impl Awaited {
+    /// Whether `email` carries the mark, whoever's type of the name it is.
     #[must_use]
     pub fn marks(email: &laravel::mail::Email) -> bool {
         !matches!(email.option::<Self>(), Ok(None))

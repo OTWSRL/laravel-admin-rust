@@ -11,7 +11,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::mail::{self, Email, Message, SentMessage, Transport, TransportOption};
 use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
-use otwdesign_admin::mail::{MailCheck, Private, Reach, check_of, mailer_reaches_people, reaches_people};
+use otwdesign_admin::mail::{Awaited, MailCheck, Private, Reach, check_of, mailer_reaches_people, reaches_people};
 use serde::{Deserialize, Serialize};
 use spatie_permission::HasRoles;
 
@@ -525,6 +525,15 @@ mod elsewhere {
     impl TransportOption for Secret {
         const NAME: &'static str = "mail.private";
     }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Waiting {
+        pub since: u32,
+    }
+
+    impl TransportOption for Waiting {
+        const NAME: &'static str = "mail.awaited";
+    }
 }
 
 #[laravel::test]
@@ -545,6 +554,34 @@ async fn a_private_mail_is_known_by_its_mark_sent_at_once_or_through_the_queue()
             .await?;
         let marked: Vec<bool> = pigeon.given().iter().map(Private::marks).collect();
         assert_eq!(marked, [false, true, true, true]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_mail_that_somebody_waits_for_is_known_by_its_own_mark() -> laravel::Result<()> {
+    let (app, pigeon) = host("pigeon", &[("pigeon", None)]);
+    let app = app
+        .with_config(|config, _| config.mail.queue_connection = Some("sync".into()))
+        .create();
+    app.scope(async || {
+        let message = || Message::new().subject("Your code").text("123456");
+        mail::to("ada@example.test").send(message().with(Private)).await?;
+        mail::to("ada@example.test").send(message().with(Awaited)).await?;
+        mail::to("ada@example.test")
+            .queue(message().with(Private).with(Awaited))
+            .await?;
+        mail::to("ada@example.test")
+            .send(message().with(elsewhere::Waiting { since: 5 }))
+            .await?;
+        let given = pigeon.given();
+        let marked: Vec<_> = given
+            .iter()
+            .map(|one| (Private::marks(one), Awaited::marks(one)))
+            .collect();
+        assert_eq!(marked, [(true, false), (false, true), (true, true), (false, true)]);
 
         Ok(())
     })

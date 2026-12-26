@@ -2832,6 +2832,12 @@ Whatever keeps mails asks `Private::marks(&email)`, and then keeps neither the c
 nothing about how the mail is sent. The mark is the transport option `mail.private`, so a package that doesn't use the
 admin gives the same mark with a type of its own of that name.
 
+**Which mail can't wait?** A mail server takes a few mails at a time. `mail::Awaited` marks a mail that somebody waits for
+at a page and that nobody can have sent who hasn't shown who they are, such as the code after the right password:
+`.with(Private).with(Awaited)`. A mailer that has to choose lets it go before all others. Never put it on a mail that a
+stranger can have sent: a page that sends a link to whoever types an address could then hold up everybody's sign-in codes.
+It is the transport option `mail.awaited`.
+
 **Who has to hear of it?** Whoever changes something about the whole site is the last to tell the others, when it is
 somebody with one manager's session. `mail::managers::<User>()` gives everybody who manages users, for a mail to each of
 them. Ask for them inside the change: they are then written to by the addresses they had before it.
