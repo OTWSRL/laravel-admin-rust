@@ -172,3 +172,16 @@ test('an admin page that does not exist says so inside the frame', async ({ page
     await expect(page.getByRole('heading', { name: "This admin page doesn't exist." })).toBeVisible();
     await expect(page.locator('#adminmenu')).toBeVisible();
 });
+
+test('a page that was asked for too often says to try again', async ({ page }) => {
+    await openAccounts(page);
+    await page.route('/admin/nothing-here', async (route) => {
+        const answer = await route.fetch();
+        const body = (await answer.text()).replace('"status":404', '"status":429');
+        await route.fulfill({ response: answer, status: 429, body });
+    });
+
+    await page.goto('/admin/nothing-here');
+
+    await expect(page.getByRole('heading', { name: 'Too much was asked at once. Try again in a moment.' })).toBeVisible();
+});

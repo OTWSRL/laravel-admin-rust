@@ -8,6 +8,7 @@
 // Nothing here is what keeps a site safe. Who may see what, whether a password or a code is right, and what a value
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
 
+import { BARE, DRAWS_AGAIN, PRESSED, PRESSES, TOLD, TYPED, sure } from './sure';
 import { token } from './token';
 import type { FormField, When } from './types';
 import { holds } from './when';
@@ -33,7 +34,7 @@ const STYLE = `
 .panel-section .panel-ask{margin:16px 0;padding:12px 16px;border:1px solid #c3c4c7;background:#fff}
 .panel-section .panel-ask p{margin:0 0 10px}
 .panel-lines{max-height:480px;margin:12px 0;padding:12px 16px;border:1px solid #dcdcde;background:#fff;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
-.panel-frame{display:block;box-sizing:border-box;width:100%;height:480px;margin:12px 0;border:1px solid #dcdcde;background:#fff}
+.panel-piece{display:block;outline:0}
 .panel-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:16px 0}
 .panel-squares{display:block;width:220px;max-width:100%;height:auto;margin:12px 0;border:1px solid #dcdcde;background:#fff}
 .panel-codes{display:grid;grid-template-columns:repeat(2,max-content);gap:6px 28px;margin:12px 0;padding:14px 18px;border:1px solid #dcdcde;background:#fff;list-style:none;font:14px/1.6 Consolas,Monaco,monospace;width:max-content;max-width:100%;box-sizing:border-box}
@@ -44,6 +45,7 @@ const STYLE = `
 .form-table tr[hidden]{display:none!important}
 `;
 
+/** To be called before a page is drawn. */
 function style() {
     if (document.getElementById('admin-panels-style')) return;
     const sheet = document.createElement('style');
@@ -64,6 +66,53 @@ function element<K extends keyof HTMLElementTagNameMap>(
     return made;
 }
 
+/**
+ * How many letters of what a card says are drawn at first, and how many more for each press of "Show more". A stranger may
+ * have written them, and some letters hold a browser: one that no font has, a word of some thousand, words both ways. No list
+ * of those is ever whole, and what each costs grows with how many there are.
+ */
+const AT_ONCE = 3_000;
+
+/** How many of each text are drawn whatever stands before it. How many texts a card has, a package says. */
+const ALWAYS = 200;
+
+/** How many the card that is drawn may still draw. */
+let room = { left: AT_ONCE };
+
+/** Where the first piece of `text` ends that is no longer than `most`: behind a line, or else a word, that ends in its second half. */
+function endOf(text: string, most: number): number {
+    if (text.length <= most) return text.length;
+    const half = text.slice(0, most);
+    for (const between of ['\n', ' ']) {
+        const end = half.lastIndexOf(between) + 1;
+        if (end > most / 2) return end;
+    }
+
+    // Between the two halves of one letter it ends nowhere.
+    return /[\ud800-\udbff]$/.test(half) ? most - 1 : most;
+}
+
+/** A text that somebody else may have written, for a place on the page: as it is, or its beginning with a button for more. */
+function written(text: string, card = room): (Node | string)[] {
+    const end = endOf(text, Math.max(card.left, ALWAYS));
+    card.left -= end;
+    if (end === text.length) return [text];
+
+    // Each piece is laid out by itself, or the time for it would be that of all of them.
+    const piece = (from: number, to: number) => element('span', { class: 'panel-piece', tabindex: '-1' }, text.slice(from, to));
+    let shown = end;
+    const more = element('button', { type: 'button', class: 'button button-small' }, 'Show more');
+    more.addEventListener('click', () => {
+        const next = piece(shown, (shown += endOf(text.slice(shown), AT_ONCE)));
+        more.before(next);
+        if (shown < text.length) return;
+        more.remove();
+        next.focus({ preventScroll: true });
+    });
+
+    return [piece(0, end), more];
+}
+
 /** What is `Object`'s own under a key a package or a visitor chose is not the record's. */
 const own = (record: Record<string, string>, key: string) => (Object.hasOwn(record, key) ? record[key]! : '');
 
@@ -71,7 +120,8 @@ function notice({ kind, message }: Notice): HTMLElement {
     return element(
         'div',
         { class: `notice notice-${kind} inline`, role: kind === 'error' ? 'alert' : 'status' },
-        element('p', {}, message),
+        // The answer to a press says why, whatever stands in the card under it.
+        element('p', {}, ...written(message, { left: AT_ONCE })),
     );
 }
 
@@ -81,6 +131,8 @@ const FORM = '_form';
 /** A field as it is drawn: its row of a form table, what it holds, and a place for what is wrong with it. */
 interface Drawn {
     row: HTMLElement;
+    /** What it is filled in with, without its label and all that is said of it. */
+    root: HTMLElement;
     /** Whether it holds a password, whose value is a JSON string. */
     secret: boolean;
     value(): string;
@@ -167,6 +219,7 @@ function row(label: string, required: boolean, help: string | null, id: string, 
 
     return {
         row: line(name, root, wrong, ...under),
+        root,
         value: made.value,
         secret: Boolean(made.clear),
         clear: () => made.clear?.(),
@@ -387,7 +440,6 @@ type Part =
     | { part: 'codes'; codes: string[] }
     | { part: 'heading'; text: string }
     | { part: 'lines'; label: string; text: string }
-    | { part: 'frame'; label: string; html: string };
 
 interface Card {
     parts: Part[];
@@ -412,6 +464,8 @@ interface Told {
     password?: string;
     /** The page to go to in place of this one, loaded afresh. */
     leave?: string;
+    /** For how many seconds the password counts that the card shows more for. */
+    typed?: number;
 }
 
 const SIGNED_OUT = 'You are signed out. Reload the page and sign in again.';
@@ -484,84 +538,135 @@ function codes(list: string[]): Node[] {
     return [shown, element('p', { class: 'panel-buttons' }, copy, said)];
 }
 
+/** A text with lines of its own, as it is. */
+const lines = (label: string, text: string) =>
+    element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': label }, ...written(text));
+
 /**
- * `html` with no address left on anything. A link says where it leads when it is pointed at, and leads nowhere. With
- * its address on it a browser may look the name up when the page is drawn, or connect when the link is pressed, and
- * either tells whoever wrote it that it was opened; so does a hint to connect beforehand, which no policy covers. What
- * is written down again can be read another way than it was, so it is read until nothing is left to take out; what
- * never gets there isn't shown.
+ * What somebody typed into the fields of cards that are drawn again for them, by the page's address and the fields' ids.
+ * A password isn't among it.
  */
-function unlinked(html: string): string {
-    for (let round = 0; round < 5; round++) {
-        const read = new DOMParser().parseFromString(html, 'text/html');
-        const links = read.querySelectorAll('[href],[*|href]:not([href])');
-        if (!links.length) return html;
-        for (const link of links) {
-            for (const { name, localName, value } of [...link.attributes]) {
-                if (localName !== 'href' && name !== 'xlink:href') continue;
-                link.removeAttribute(name);
-                if (link.localName === 'a') link.setAttribute('title', value);
-            }
-        }
-        html = read.documentElement.outerHTML;
+const unsent = new Map<string, string>();
+
+/** The field of such a card that they were typing into, and where in it. */
+let typing: { id: string; from: number | null; to: number | null } | undefined;
+
+/** Goes on there, once the card stands on the page again. */
+function goOn() {
+    const box = typing && (document.getElementById(typing.id) as HTMLInputElement | null);
+    box?.focus({ preventScroll: true });
+    if (box && typing!.from !== null) box.setSelectionRange(typing!.from, typing!.to);
+    typing = undefined;
+}
+
+/** How many presses are on their way. The page waits for them before it is loaded again. */
+let presses = 0;
+function waits(more: 1 | -1) {
+    presses += more;
+    document.documentElement.toggleAttribute(PRESSES, presses > 0);
+    if (presses === 0) document.dispatchEvent(new Event(PRESSED));
+}
+
+/** What a card says of a press that was on its way while the card or its page was drawn again. No words of the answer's. */
+const MEANWHILE: Record<string, Notice> = {
+    done: { kind: 'success', message: 'What you pressed was done, and this page was drawn again meanwhile.' },
+    not: { kind: 'error', message: "What you pressed wasn't done: this page was drawn again meanwhile. Press it again." },
+    unknown: { kind: 'error', message: "It can't be told whether what you pressed was done. This page was drawn again meanwhile." },
+};
+/** Which of them, for which card, and when: whoever comes back much later isn't told. */
+type Meanwhile = [card: string, what: string, at: number];
+const FRESH = 60_000;
+let meanwhile: Meanwhile | undefined;
+
+function tell(card: string, what: string) {
+    meanwhile = [card, what, Date.now()];
+    try {
+        sessionStorage.setItem(TOLD, JSON.stringify(meanwhile));
+    } catch {
+        // A browser that keeps nothing says it as long as the page stands.
     }
-
-    return '';
+    document.dispatchEvent(new Event(TOLD));
 }
 
-/**
- * HTML from elsewhere, in a frame that runs nothing, sends nothing and fetches nothing. The sandbox keeps it from
- * scripts, forms, new windows, from sending itself on and from the page round it. The policy is in front of all it
- * says, so nothing in it comes before that: it may use its own styles and the pictures it carries.
- */
-function frame({ label, html }: { label: string; html: string }): HTMLElement {
-    const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+/** What `card` has to say of such a press, once. */
+function told(card: string): Notice | undefined {
+    let one = meanwhile;
+    try {
+        one ??= JSON.parse(sessionStorage.getItem(TOLD) ?? 'null') ?? undefined;
+        if (one?.[0] === card) sessionStorage.removeItem(TOLD);
+    } catch {
+        // As above.
+    }
+    if (one?.[0] !== card) return undefined;
+    meanwhile = undefined;
 
-    return element('iframe', {
-        class: 'panel-frame',
-        title: label,
-        sandbox: '',
-        referrerpolicy: 'no-referrer',
-        srcdoc: `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>a{color:#2271b1;text-decoration:underline}</style>${unlinked(html)}`,
-    });
+    return Date.now() - one[2] < FRESH ? MEANWHILE[one[1]] : undefined;
 }
 
-function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]): HTMLElement {
+function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]) {
     const body = element('div');
     const heading = title ? element('h2', { tabindex: '-1' }, title) : element('div', { tabindex: '-1' });
     const root = element('section', { class: 'panel-section', 'aria-label': title ?? label ?? '' }, heading, body);
     let busy = false;
+    let fields = new Map<string, Drawn>();
+    let given: Record<string, string> = {};
+    /** Whether all but what is typed is taken away. */
+    let isStripped = false;
+    const here = `${location.pathname} ${id}`;
+    const isTyped = ([key, field]: [string, Drawn]) => !field.secret && field.value() !== given[key];
 
     const draw = (card: Card | null, said?: Notice) => {
-        const fields = new Map<string, Drawn>();
+        isStripped = false;
+        room = { left: AT_ONCE };
+        fields = new Map();
+        given = {};
         const top = element('div');
         const asks = element('div');
-        const form = element('form', { novalidate: '' });
+        const form = element('form', { novalidate: '', 'data-words': '' });
         if (said) top.append(notice(said));
         if (!card) form.append(element('p', {}, "This part of the page can't be shown right now. Reload the page in a minute."));
 
-        const pressed = async ({ action, confirm, with: more }: Button, password?: string) => {
-            if (busy || (confirm && password === undefined && !window.confirm(confirm))) return;
+        const isGone = () => !form.isConnected || isStripped;
+        const pressed = async (button: Button, password?: string) => {
+            if (busy || isStripped || (button.confirm && password === undefined && !(await sure(button.confirm)))) return;
+            // It was drawn again while the question stood open.
+            if (isGone()) return tell(here, 'not');
+            waits(1);
+            try {
+                await send(button, password);
+            } finally {
+                waits(-1);
+            }
+        };
+        const send = async ({ action, with: more }: Button, password?: string) => {
             busy = true;
             for (const button of root.querySelectorAll('button')) button.classList.add('disabled');
             const typed = (secret: boolean) =>
                 Object.fromEntries([...fields].filter(([, field]) => field.secret === secret && (!secret || field.value())).map(([key, field]) => [key, field.value()]));
             const sent = { ...(to && { action }), values: { ...typed(false), ...more }, secrets: typed(true) };
-            const told = await press(to ?? `${at}/${id}/${action}`, sent, password);
+            const begun = Date.now();
+            const answer = await press(to ?? `${at}/${id}/${action}`, sent, password);
             busy = false;
             for (const button of root.querySelectorAll('button')) button.classList.remove('disabled');
-            // The page was left, or drawn again, while the answer was on its way.
-            if (!form.isConnected) return;
-            if (told.leave !== undefined) return location.assign(told.leave);
+            // The card was drawn again, or its page was left, while the answer was on its way.
+            const away = () => {
+                const isLeft = here !== `${location.pathname} ${id}`;
+                if (!isLeft) tell(here, answer.errors?.[FORM] === UNKNOWN ? 'unknown' : answer.errors || answer.password !== undefined ? 'not' : 'done');
+            };
+            if (isGone()) return away();
+            if (answer.leave !== undefined) return location.assign(answer.leave);
             top.replaceChildren();
-            if (told.password !== undefined) return ask({ action, label: '', ...(more && { with: more }) }, told.password, password !== undefined);
+            if (answer.password !== undefined) return ask({ action, label: '', ...(more && { with: more }) }, answer.password, password !== undefined);
             asks.replaceChildren();
-            if (told.errors) {
-                const rest = say(fields, told.errors);
+            if (answer.errors) {
+                const rest = say(fields, answer.errors);
                 if (rest !== '') top.append(notice({ kind: 'error', message: rest }));
                 return;
             }
-            draw(told.card ?? null, told.notice);
+            if (answer.typed !== undefined) document.dispatchEvent(new CustomEvent(TYPED, { detail: { typed: answer.typed, sent: begun } }));
+            // Somebody signed out meanwhile, and nothing is left of the page.
+            if (isGone()) return away();
+            draw(answer.card ?? null, answer.notice);
             heading.focus();
         };
         /** The person's password, wanted before `button` does anything. */
@@ -599,12 +704,14 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         };
         for (const part of card?.parts ?? []) {
             if (part.part === 'row') {
-                const said = element('div', { class: 'panel-row' }, element('span', {}, part.text), ...(part.button ? [pressable(part.button)] : []));
+                const said = element('div', { class: 'panel-row' }, element('span', {}, ...written(part.text)), ...(part.button ? [pressable(part.button)] : []));
                 rows.push(line(part.label, said));
             } else if (part.part === 'field' || part.part === 'code') {
                 const key = part.part === 'field' ? part.field.key : part.key;
                 let made: Drawn;
-                if (part.part === 'field') made = drawn(part.field, `${id}-${key}`, part.value);
+                given[key] = part.part === 'field' ? part.value : '';
+                const value = unsent.get(`${here}-${key}`) ?? given[key];
+                if (part.part === 'field') made = drawn(part.field, `${id}-${key}`, value);
                 else {
                     const box = element('input', {
                         id: `${id}-${key}`,
@@ -613,19 +720,19 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                         autocomplete: 'one-time-code',
                         maxlength: '64',
                     });
+                    box.value = value;
                     made = row(part.label, false, null, box.id, { root: box, value: () => box.value });
                 }
                 fields.set(key, made);
                 rows.push(made.row);
             } else {
                 flush();
-                if (part.part === 'text') form.append(element('p', {}, part.text));
+                if (part.part === 'text') form.append(element('p', {}, ...written(part.text)));
                 else if (part.part === 'notice') form.append(notice(part.notice));
                 else if (part.part === 'squares') form.append(squares(part));
                 else if (part.part === 'codes') form.append(...codes(part.codes));
                 else if (part.part === 'heading') form.append(element('h2', {}, part.text));
-                else if (part.part === 'lines') form.append(element('pre', { class: 'panel-lines', tabindex: '0', role: 'group', 'aria-label': part.label }, part.text));
-                else if (part.part === 'frame') form.append(frame(part));
+                else if (part.part === 'lines') form.append(lines(part.label, part.text));
                 else {
                     // Enter in a field presses the first of the card's own buttons.
                     const buttons = part.buttons.map((button) => pressable(button, first === undefined && (first = button) ? 'submit' : 'button'));
@@ -640,18 +747,70 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         });
         body.replaceChildren(top, asks, form);
     };
-    draw(first);
+    draw(first, told(here));
 
-    return root;
+    return {
+        root,
+        /** Keeps what was typed for the next drawing. */
+        keep() {
+            for (const [key, field] of [...fields].filter(isTyped)) unsent.set(`${here}-${key}`, field.value());
+            const box = document.activeElement as HTMLInputElement | null;
+            if (box?.id && body.contains(box)) typing = { id: box.id, from: box.selectionStart ?? null, to: box.selectionEnd };
+        },
+        /** Takes everything away but what was typed, and whoever types goes on. */
+        strip() {
+            if (isStripped) return;
+            isStripped = true;
+            const kept = [...fields].filter(isTyped).map(([, { root }]) => root);
+            for (const one of body.querySelectorAll('*')) if (!kept.some((root) => root.contains(one) || one.contains(root))) one.remove();
+        },
+        /** Draws it as it was at first, when the server has nothing else for it now. */
+        restore() {
+            if (isStripped) draw(first, told(here));
+        },
+        /** Says what became of a press that was made before it was drawn. */
+        tells() {
+            const said = !isStripped && root.isConnected && told(here);
+            if (said) body.prepend(notice(said));
+        },
+    };
 }
 
 /** What packages show of a person, each under its heading. */
 export function sections(host: HTMLElement, options: Sections): Mounted<Sections> {
     style();
     const back = options.back ? [element('p', {}, element('a', { href: options.back.href }, `← ${options.back.label}`))] : [];
-    host.replaceChildren(...back, ...options.sections.map((one) => section(options, one)));
+    const drawn = options.sections.map((one) => section(options, one));
+    unsent.clear();
+    host.replaceChildren(...back, ...drawn.map(({ root }) => root));
+    goOn();
+    const isBare = () => document.documentElement.hasAttribute(DRAWS_AGAIN);
+    const each = (does: 'keep' | 'strip' | 'restore' | 'tells') => {
+        for (const one of drawn) one[does]();
+    };
+    const bare = () => {
+        // They may have gone to another place on the page since it was told last.
+        typing = undefined;
+        each('keep');
+        each(isBare() ? 'strip' : 'restore');
+        if (isBare()) return;
+        unsent.clear();
+        goOn();
+    };
+    const tells = () => each('tells');
+    document.addEventListener(BARE, bare);
+    document.addEventListener(TOLD, tells);
+    // Its file came late, and what it is told may be over already.
+    if (isBare()) bare();
 
-    return { destroy: () => host.replaceChildren() };
+    return {
+        destroy() {
+            document.removeEventListener(BARE, bare);
+            document.removeEventListener(TOLD, tells);
+            if (isBare()) each('keep');
+            host.replaceChildren();
+        },
+    };
 }
 
 // ── A settings screen ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -687,7 +846,7 @@ export function settings(host: HTMLElement, first: Settings): Mounted<Settings> 
         fields = new Map();
         top = element('div');
         const save = element('button', { type: 'submit', class: 'button button-primary' }, 'Save Changes');
-        const form = element('form', { novalidate: '' });
+        const form = element('form', { novalidate: '', 'data-words': '' });
         for (const { title, text, fields: inside } of groups) {
             const rows = inside.map(({ field }) => {
                 const made = drawn(field, `field-${field.key}`, own(values, field.key));

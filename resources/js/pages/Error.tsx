@@ -8,6 +8,7 @@ interface Props {
 const TITLES: Record<number, string> = {
     403: 'Sorry, you are not allowed to access this page.',
     404: "This admin page doesn't exist.",
+    429: 'Too much was asked at once. Try again in a moment.',
 };
 
 /** WordPress's wp_die() box. Inside the admin's frame it sits where the screen would. */

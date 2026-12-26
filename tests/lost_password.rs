@@ -65,6 +65,8 @@ async fn a_link_sets_a_new_password_once_and_signs_nobody_in() -> laravel::Resul
         let secret = letter.secret();
         assert_eq!(letter.address(), format!("{SITE}{NEW}#{secret}"));
         assert!(letter.private, "a log of the site's mails may not keep the link");
+        let line = Some("admin.new-password");
+        assert_eq!(letter.line, line, "a flood of another page's mails doesn't hold it up");
         assert_eq!(letter.subject, "[OTW Admin] Password reset");
         for body in [&letter.text, &letter.html] {
             for told in [
@@ -1140,6 +1142,7 @@ async fn nothing_that_opens_an_account_is_stored() -> laravel::Result<()> {
         }
         post.state().mood = Mood::Well;
         laravel::task::sleep(100.milliseconds()).await;
+        app.travel(1.minutes());
         // No worker runs here: the link goes out without one.
         let secret = link_for(&app, &post, "ada@example.test").await.secret();
         set(&app, &secret, ANOTHER).await.assert_ok();
@@ -1164,20 +1167,75 @@ async fn nothing_that_opens_an_account_is_stored() -> laravel::Result<()> {
     .await
 }
 
+/// Asks for a link for Ada `minutes` after the last time, and says whether the mail was given one to send.
+async fn asks_after(app: &Application, post: &Post, minutes: i64) -> bool {
+    app.travel(minutes.minutes());
+    let before = post.state().asked;
+    let answer = ask(app, "ada@example.test").await;
+    assert!(said(&answer).starts_with("If an account"));
+    laravel::task::sleep(250.milliseconds()).await;
+
+    post.state().asked > before
+}
+
+/// An error is no proof that nothing went: the mail may be delivered, and only the answer lost. Each ask would
+/// mail the person again, past the limit.
 #[laravel::test]
-async fn a_mail_that_fails_does_not_count() -> laravel::Result<()> {
+async fn a_mail_that_fails_may_have_gone_so_it_counts() -> laravel::Result<()> {
     let post = Post::default();
-    let app = with_post(bare(), &post).with_env("QUEUE_CONNECTION", "sync").create();
+    let app = host(&post);
     app.scope(async || {
         account("Ada", true).await?;
-        post.state().mood = Mood::Fails;
+        post.state().mood = Mood::TakesAndFails;
+        assert!(asks_after(&app, &post, 0).await);
         for _ in 0..3 {
-            assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
-            post.none().await;
+            assert!(!asks_after(&app, &post, 0).await);
         }
-        assert_eq!(post.state().asked, 3);
-        post.state().mood = Mood::Well;
-        link_for(&app, &post, "ada@example.test").await;
+        for (minutes, goes) in [
+            (1, true),
+            (4, false),
+            (1, true),
+            (29, false),
+            (1, true),
+            (119, false),
+            (1, true),
+        ] {
+            assert_eq!(asks_after(&app, &post, minutes).await, goes, "{minutes} minutes later");
+        }
+        post.letters(5).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever asked while the mail was broken has no link to use meanwhile. So after a mail that failed the wait
+/// grows to two hours and no further, whoever asked and however often.
+#[laravel::test]
+async fn whoever_asks_while_the_mail_is_broken_waits_two_hours_at_most() -> laravel::Result<()> {
+    let post = Post::default();
+    let app = host(&post);
+    app.scope(async || {
+        account("Ada", true).await?;
+        for mood in [Mood::Fails, Mood::TakesAndFails] {
+            // A stranger asks for her every half hour, for a day and a half.
+            post.state().mood = mood;
+            for _ in 0..(36 * 2) {
+                app.travel(30.minutes());
+                ask(&app, "ada@example.test").await;
+                laravel::task::sleep(30.milliseconds()).await;
+            }
+            post.state().mood = Mood::Well;
+            post.taken();
+            // It works again. She has her link after two hours at the latest, and its wait is a usual one.
+            let mut tries = Vec::new();
+            for _ in 0..13 {
+                tries.push(asks_after(&app, &post, 10).await);
+            }
+            assert_eq!(tries.iter().filter(|goes| **goes).count(), 1, "{mood:?}: {tries:?}");
+            post.letter().await;
+            app.travel(8.days());
+        }
 
         Ok(())
     })
@@ -1190,18 +1248,25 @@ async fn where_mail_reaches_nobody_everybody_is_told_and_no_link_is_made() -> la
     let app = host(&post);
     app.scope(async || {
         account("Ada", true).await?;
-        post.state().reaches = Reaches::Nobody;
         let why = "This site can't send email at the moment, so no link can be sent. Ask an administrator of the site";
-        let page = app.get(LOST).await;
-        page.assert_ok().assert_see(why).assert_dont_see("Get New Password");
-        for email in ["ada@example.test", "nobody@example.test"] {
-            let answer = ask(&app, email).await;
-            assert!(said(&answer).starts_with(why));
-            let page = app.get(LOST).with_cookies_from(&answer).await;
-            assert_eq!(page.text().matches("so no link can be sent").count(), 1);
+        for reaches in [Reaches::Nobody, Reaches::SwitchedOff] {
+            post.state().reaches = reaches;
+            let page = app.get(LOST).await;
+            page.assert_ok().assert_see(why).assert_dont_see("Get New Password");
+            for email in ["ada@example.test", "nobody@example.test"] {
+                let answer = ask(&app, email).await;
+                assert!(said(&answer).starts_with(why), "{reaches:?}");
+                let page = app.get(LOST).with_cookies_from(&answer).await;
+                assert_eq!(page.text().matches("so no link can be sent").count(), 1);
+            }
+            post.none().await;
+            assert_eq!(post.state().asked, 0);
+            assert_eq!(
+                db::table("admin_password_links").count().await?,
+                0,
+                "nobody's turn is used up"
+            );
         }
-        post.none().await;
-        assert_eq!(post.state().asked, 0);
 
         // Not knowing is no "no": the usual answer, and the mail.
         post.state().reaches = Reaches::CantTell;

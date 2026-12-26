@@ -20,7 +20,8 @@ export default function Panel({ src, draw, title, alone, options }: Props) {
     const { name, logo, root } = admin;
     const send = (method: 'post' | 'put', url: string, data: Record<string, string>, onFinish: () => void) =>
         router[method](url, data, { preserveScroll: true, onFinish });
-    const panel = <Block src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
+    // Cards are drawn anew when they change. A form keeps what was typed into it, and is told.
+    const panel = <Block key={draw === 'sections' ? JSON.stringify(options) : undefined} src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
     const head = <Head title={`${title} · ${name}`} />;
     if (alone)
         return (

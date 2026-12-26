@@ -2,6 +2,8 @@ import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Block, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdminNotice } from '../layout';
+import { sure } from '../sure';
+import { keepsWords } from '../typed';
 import type { FormField, Library, ListResource, NewRecord, SharedProps } from '../types';
 import { holds } from '../when';
 
@@ -429,6 +431,10 @@ export function EditForm(props: Props) {
     const { admin, errors: said } = usePage<SharedProps>().props;
     const { name, root } = admin;
     const form = useForm({ values });
+    useEffect(() => {
+        keepsWords(form.isDirty);
+        return () => keepsWords(false);
+    }, [form.isDirty]);
     const [password, setPassword] = useState('');
     const errors = form.errors as Record<string, string | undefined>;
     const base = `${root}/${resource.slug}`;
@@ -526,8 +532,8 @@ export function EditForm(props: Props) {
                       key={offered.key}
                       type="button"
                       className={offered.plain ? 'button' : 'button-link button-link-delete submitdelete'}
-                      onClick={() => {
-                          if (offered.confirm && !window.confirm(offered.confirm)) return;
+                      onClick={async () => {
+                          if (offered.confirm && !(await sure(offered.confirm))) return;
                           router.post(
                               `${base}/bulk`,
                               { action: offered.key, ids: [id], ...(asks && { password: asTyped(password), on_form: true }) },

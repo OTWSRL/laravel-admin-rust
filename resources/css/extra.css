@@ -316,3 +316,13 @@ body {
     color: #646970;
     font-size: 13px;
 }
+
+/* A question the page asks itself, where the browser's own would hold it up. */
+.cms-admin dialog {
+    max-width: 420px;
+    box-sizing: border-box;
+    padding: 8px 20px;
+    border: 1px solid #c3c4c7;
+    background: #fff;
+    color: inherit;
+}

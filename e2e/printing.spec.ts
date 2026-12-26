@@ -1,6 +1,4 @@
-import { createServer } from 'node:net';
-import type { AddressInfo } from 'node:net';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page, type Route } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 
 /**
@@ -27,6 +25,8 @@ async function addPrinter(page: Page, name: string) {
     await page.getByLabel('Your password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Add Printer' }).click();
     await expect(page).toHaveURL('/admin/printers');
+    // The newest is on the last page, which is where a page past the end leads.
+    await page.goto('/admin/printers?paged=99');
     await page.getByRole('link', { name: `Edit ${name}` }).click();
     await expect(page.getByLabel('Name')).toHaveValue(name);
 }
@@ -71,13 +71,23 @@ test('a form has the fields of the choice made, and takes the password with each
     await expect(page.getByLabel('Connected by')).toBeDisabled();
     await expect(address).toHaveValue('10.0.0.9');
     await expect(page.getByText("this site's mail reaches nobody")).toBeVisible();
-    // Deleting it from its own form takes the password too, and says so there.
-    page.on('dialog', (dialog) => void dialog.accept());
+    // Deleting it from its own form takes the password too, and says so there. The page shows the PIN, so it asks
+    // whether that is meant by itself.
+    const sure = page.getByRole('dialog', { name: 'Delete' });
     await page.getByRole('button', { name: 'Delete' }).click();
+    await sure.getByRole('button', { name: 'Cancel' }).click();
+    await expect(sure).toHaveCount(0);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.keyboard.press('Escape');
+    await expect(sure).toHaveCount(0);
+    await expect(alert).toHaveCount(0);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await sure.getByRole('button', { name: 'OK' }).click();
     await expect(alert).toHaveText('Type your password to go on.');
     await expect(page).toHaveURL(/\/admin\/printers\/\d+\/edit$/);
     await password.fill(PASSWORD);
     await page.getByRole('button', { name: 'Delete' }).click();
+    await sure.getByRole('button', { name: 'OK' }).click();
     await expect(page.getByRole('status')).toHaveText(/Printers deleted: 1/);
 });
 
@@ -120,8 +130,8 @@ test('a card under a form does its work, and a record that is looked at has a pa
 
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
-    await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
-    await expect(page.frameLocator('iframe').getByRole('heading', { name: 'Hello from the desk' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
+    // What somebody wrote is a text, whatever it is.
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toHaveText('<h1>Hello from the desk</h1>');
     await page.getByRole('link', { name: 'Back to Print Jobs' }).click();
 
@@ -132,79 +142,753 @@ test('a card under a form does its work, and a record that is looked at has a pa
     await expect(page.getByRole('button', { name: 'Forget every job' })).toHaveCount(0);
 });
 
-/** Something that listens, and counts who comes. */
-async function listener() {
-    const visits: string[] = [];
-    const server = createServer((socket) => {
-        visits.push('connected');
-        socket.on('data', (data) => visits.push(String(data).split('\r\n')[0]!));
-        socket.on('error', () => undefined);
-        socket.end('HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
-    });
-    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-
-    return { visits, at: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
-}
-
-const RED = 'data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==';
-
-/** Prints `html` as a test page of a printer of its own, and opens the job's page. */
-async function print(page: Page, html: string) {
+/** Prints `text` as a test page of a printer of its own, and opens the job's page. */
+async function print(page: Page, text: string) {
     await addPrinter(page, named('Odd'));
     const card = page.getByRole('region', { name: 'Printer' });
-    await card.getByLabel('What it says').fill(html);
+    await card.getByLabel('What it says').fill(text);
     await card.getByRole('button', { name: 'Print' }).click();
     await expect(card.getByRole('status')).toHaveText('Printed.');
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
-
-    return page.frameLocator('iframe[title="The page"]');
+    await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
 }
 
-test('HTML from elsewhere shows as it looks, and does nothing', async ({ page, context }) => {
-    const { visits, at, close } = await listener();
+test('what a typed password opened is not left standing, on the page or behind Back', async ({ page }) => {
+    await page.clock.install();
     await signIn(page);
+    await print(page, '<p>For your eyes only</p>');
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    const asked: string[] = [];
+    page.on('request', (request) => asked.push(new URL(request.url()).pathname));
+    const job = new URL(page.url()).pathname;
+    const dashboard = async () => {
+        await page.getByRole('link', { name: 'Dashboard' }).first().click();
+        await expect(page).toHaveURL('/admin');
+        asked.length = 0;
+    };
 
-    const loads = [
-        `<html><head><base href="${at}/base/"><meta http-equiv="refresh" content="0;url=${at}/refresh">`,
-        `<link rel="stylesheet" href="${at}/style.css"><link rel="preconnect" href="${at}">`,
-        `<style>@import url(${at}/import.css);h1{color:rgb(1,2,3);background:url(${at}/background)}</style></head>`,
-        `<body><h1>A page</h1><img id="own" src="${RED}"><img src="${at}/pixel" srcset="${at}/large 2x">`,
-        `<iframe src="${at}/frame"></iframe><object data="${at}/object"></object><video poster="${at}/poster"></video>`,
-    ].join('');
-    const inside = await print(page, loads);
-    await expect(inside.getByRole('heading', { name: 'A page' })).toHaveCSS('color', 'rgb(1, 2, 3)');
-    // A picture the text brings along is there.
-    await expect.poll(() => inside.locator('#own').evaluate((picture: HTMLImageElement) => picture.naturalWidth)).toBe(1);
+    // A step back asks the server whether it may still be shown, while the password counts and after. The clock goes
+    // on without a timer, as it does while the machine sleeps.
+    await dashboard();
+    await page.goBack();
+    await expect(sent).toBeVisible();
+    expect(asked).toContain(job);
+    await dashboard();
+    await page.clock.setSystemTime(Date.now() + 16 * 60 * 1_000);
+    await page.goBack();
+    await expect(sent).toBeVisible();
+    expect(asked).toContain(job);
 
-    const acts = [
-        `<h1>Acts</h1><script>parent.document.title='taken';fetch('${at}/script')</script>`,
-        `<img src="x" onerror="top.location='${at}/onerror'"><form action="${at}/form"><button>Send</button></form>`,
-        `<a href="${at}/out">Out</a> <a target="_top" href="${at}/top">Top</a> <a href="/admin/notes">In</a>`,
-        `<svg width="50" height="20"><a xlink:href="${at}/drawn"><text y="15">Drawn</text></a></svg>`,
-        // Read once this is a style. Written down and read again it is a link, and a page that sends itself on.
-        `<form><math><mtext></form><form><mglyph><style></math><a href="${at}/hidden">Hidden</a>`,
-        `<meta http-equiv="refresh" content="0;url=${at}/later">`,
-    ].join('');
-    const acting = await print(page, acts);
-    await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
-    await expect(page).toHaveTitle(/^Print job/);
-    const title = await page.title();
-    await acting.getByRole('button', { name: 'Send' }).click();
-    // A link says where it leads. No address is on it: a browser may look the name up as soon as the page is drawn,
-    // and connect when the link is pressed.
-    await expect(acting.getByText('Out', { exact: true })).toHaveAttribute('title', `${at}/out`);
-    expect(await acting.locator('html').evaluate((page) => page.outerHTML)).not.toMatch(/<[^>]*\shref=/i);
-    for (const name of ['Out', 'Top', 'In', 'Drawn']) await acting.getByText(name, { exact: true }).click();
-    await page.waitForTimeout(1500);
-    await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
-    expect(await page.title()).toBe(title);
-    await expect(page).toHaveURL(/\/admin\/print-jobs\/\d+\/card$/);
-    expect(context.pages()).toHaveLength(1);
-    expect(visits).toEqual([]);
+    // And the page that was left open is loaded again by itself. The clock was wound on here and not at the server.
+    asked.length = 0;
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => asked).toContain(job);
+    await expect(sent).toBeVisible();
+});
 
-    // And the listener was there all the time.
-    await fetch(at);
-    expect(visits.length).toBeGreaterThan(0);
-    close();
+/** Has the site give no page for an address, so that the browser stays where it is, and counts how often it is asked. */
+async function silent(page: Page, address: string) {
+    const count = { asked: 0 };
+    await page.route(address, async (route) => {
+        count.asked++;
+        await route.fulfill({ status: 204 });
+    });
+
+    return count;
+}
+
+/** A page that shows what is only for whoever typed their password lately, on a clock of the test's. */
+async function opened(page: Page) {
+    await page.clock.install();
+    await signIn(page);
+    await print(page, '<p>For your eyes only</p>');
+
+    return page.getByRole('group', { name: 'The page as it was sent' });
+}
+
+test('what a typed password opened goes when its time is over, whether or not the server answers', async ({ page }) => {
+    const sent = await opened(page);
+    const count = await silent(page, '**/admin/print-jobs/*/card');
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => count.asked).toBe(1);
+    // Nothing is left to look for, and Playwright waits for a page that doesn't come before it looks.
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('whoever sets the clock back has no more time for it', async ({ page }) => {
+    const sent = await opened(page);
+    const count = await silent(page, '**/admin/print-jobs/*/card');
+    await page.clock.setSystemTime(Date.now() - 60 * 60 * 1_000);
+    await page.clock.fastForward('14:00');
+    await expect(sent).toBeVisible();
+    await page.clock.fastForward('01:01');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('a browser that has no room forgets it all the same, and so does a page that it kept whole', async ({ page }) => {
+    await page.addInitScript(() => {
+        const { setItem } = Storage.prototype;
+        // What Inertia itself keeps has to be there: it shows no page without it.
+        Storage.prototype.setItem = function (key: string, value: string) {
+            if (key.startsWith('admin-')) throw new DOMException('There is no room.', 'QuotaExceededError');
+            setItem.call(this, key, value);
+        };
+    });
+    const sent = await opened(page);
+    let count = await silent(page, '**/admin/print-jobs/*/card');
+    await page.clock.fastForward('14:50');
+    await expect(sent).toBeVisible();
+    await page.clock.fastForward('00:20');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+
+    await page.unroute('**/admin/print-jobs/*/card');
+    await page.reload();
+    await expect(sent).toBeVisible();
+    count = await silent(page, '**/admin/print-jobs/*/card');
+    // Playwright starts its browsers without this, so the page is told what they would tell it.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('signing out in one tab ends what a typed password opened in the others', async ({ page, context }) => {
+    const sent = await opened(page);
+    // One tab stands on the page, and one has it behind Back.
+    const left = await context.newPage();
+    await left.goto(page.url());
+    await expect(left.getByRole('group', { name: 'The page as it was sent' })).toBeVisible();
+    await left.getByRole('link', { name: 'Dashboard' }).first().click();
+    await expect(left).toHaveURL('/admin');
+    const other = await context.newPage();
+    await other.goto('/admin');
+    await other.getByRole('button', { name: /Howdy/ }).click();
+    await other.getByRole('button', { name: 'Log Out' }).click();
+    await expect(other).toHaveURL('/admin/login');
+    await expect(page).toHaveURL('/admin/login');
+    await expect(sent).toHaveCount(0);
+    await left.goBack();
+    await expect(left).toHaveURL('/admin/login');
+    await expect(left.getByText('your eyes')).toHaveCount(0);
+});
+
+/** Adds a printer with a PIN, which its page shows to whoever typed their password lately. */
+async function addWithPin(page: Page, name: string) {
+    await page.goto('/admin/printers/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Connected by').selectOption('network');
+    await page.getByLabel('Address').fill('10.0.0.9');
+    await page.getByLabel('PIN').fill('4711');
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Add Printer' }).click();
+    await expect(page).toHaveURL('/admin/printers');
+    await page.goto('/admin/printers?paged=99');
+    await page.getByRole('link', { name: `Edit ${name}` }).click();
+    await expect(page.getByRole('region', { name: 'Printer' }).getByText('4711')).toBeVisible();
+}
+
+test('a question that stands open when the time is over goes with the page', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Safe'));
+    const count = await silent(page, '**/admin/printers/*/edit');
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByRole('dialog', { name: 'Delete' })).toBeVisible();
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+test('the words in a form stay when what a card under it showed is over', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Vault'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const address = page.getByLabel('Address');
+
+    // The server takes its time: the PIN is gone at once, and what was typed stands.
+    await address.fill('10.0.0.77');
+    const held: (() => Promise<void>)[] = [];
+    await page.route('**/admin/printers/*/edit', (route) => void held.push(() => route.continue()));
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => held.length).toBe(1);
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(address).toHaveValue('10.0.0.77');
+    // Then the card is there again, as the server has it now, and the words still are.
+    await held.pop()!();
+    await expect(card.getByRole('heading', { name: 'The PIN' })).toBeVisible();
+    await expect(address).toHaveValue('10.0.0.77');
+
+});
+
+test('words typed into a form or a card stay, whatever the server answers when the time is over', async ({ page, context }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Loft'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const address = page.getByLabel('Address');
+    const text = card.getByLabel('What it says');
+    await address.fill('10.0.0.77');
+    await text.fill('Half a page');
+
+    // An error page of the admin's own is no reason to lose them, and shows no PIN either.
+    let answers = 0;
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        const said = await answer.json();
+        await route.fulfill({ response: answer, json: { ...said, component: 'Error', props: { ...said.props, error: { status: 429, message: '' } } } });
+        answers++;
+    });
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => answers).toBe(1);
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(address).toHaveValue('10.0.0.77');
+    await page.unroute('**/admin/printers/*/edit');
+
+    // Nor is somebody else who saved the same record.
+    await page.reload();
+    await expect(card.getByText('4711')).toBeVisible();
+    await address.fill('10.0.0.78');
+    await text.fill('Another half');
+    const other = await context.newPage();
+    await other.goto(page.url());
+    await other.getByLabel('Address').fill('10.0.0.5');
+    await other.getByLabel('Your password').fill(PASSWORD);
+    await other.getByRole('button', { name: 'Update' }).click();
+    await expect(other.getByText('Printer updated.')).toBeVisible();
+    await other.close();
+    // The password was typed again meanwhile, so the server shows the PIN again: the page asks for no more than its card.
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        const said = (await answer.text()).replaceAll('4711', 'gone').replace(/"typed":\d+,?/, '');
+        await route.fulfill({ response: answer, body: said });
+    });
+    await page.clock.fastForward('15:01');
+    await expect(card.getByText('gone')).toBeVisible();
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(address).toHaveValue('10.0.0.78');
+    await expect(text).toHaveValue('Another half');
+});
+
+test('words typed into a card on a page of its own stay, too, in a browser without channels', async ({ page }) => {
+    await page.addInitScript(() => {
+        window.BroadcastChannel = class {
+            constructor() {
+                throw new DOMException('Not here.', 'SecurityError');
+            }
+        } as never;
+    });
+    const sent = await opened(page);
+    // The example's card has a field on its form alone.
+    const field = { part: 'field', value: '', field: { key: 'note', label: 'Note', type: 'text', required: false, disabled: false, help: null, options: [] } };
+    await page.route('**/admin/print-jobs/*/card', async (route) => {
+        const answer = await route.fetch();
+        if (route.request().isNavigationRequest()) {
+            return route.fulfill({ response: answer, body: (await answer.text()).replace('"parts":[', `"parts":[${JSON.stringify(field)},`) });
+        }
+        const said = await answer.json();
+        said.props.options.sections[0].card.parts = [field, { part: 'text', text: 'No more than this' }];
+        delete said.props.typed;
+        await route.fulfill({ response: answer, json: said });
+    });
+    await page.reload();
+    await expect(sent).toBeVisible();
+    await page.getByRole('textbox', { name: 'Note' }).fill('Half a note');
+    await page.clock.fastForward('15:01');
+    await expect(page.getByText('No more than this')).toBeVisible();
+    await expect(sent).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'Note' })).toHaveValue('Half a note');
+});
+
+test('what a card shows more after a press ends in time, too', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Attic'));
+    // The page is there from before the password was typed: it has no PIN, and heard of no time.
+    await withoutPin(page);
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByText('4711')).toBeVisible();
+    const count = await silent(page, '**/admin/printers/*/edit');
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
+/** Signs out in a tab of its own. */
+async function signOutElsewhere(context: BrowserContext) {
+    const other = await context.newPage();
+    await other.goto('/admin');
+    await other.getByRole('button', { name: /Howdy/ }).click();
+    await other.getByRole('button', { name: 'Log Out' }).click();
+    await expect(other).toHaveURL('/admin/login');
+
+    return other;
+}
+
+/** The form of a printer as it is shown to somebody who typed their password too long ago: without its PIN. */
+async function withoutPin(page: Page) {
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('4711', '****').replace(/"typed":\d+,?/, '') });
+    });
+    await page.reload();
+    await expect(page.getByRole('region', { name: 'Printer' }).getByText('****')).toBeVisible();
+}
+
+test('a press that is answered after a sign-out in another tab opens nothing', async ({ page, context }) => {
+    await signIn(page);
+    await addWithPin(page, named('Gate'));
+    await withoutPin(page);
+    const card = page.getByRole('region', { name: 'Printer' });
+    let arrives: () => void = () => {};
+    const out = new Promise<void>((resolve) => (arrives = resolve));
+    let isPressed = false;
+    await page.route('**/admin/printers/*/card', async (route) => {
+        const answer = await route.fetch();
+        isPressed = true;
+        await out;
+        await route.fulfill({ response: answer });
+    });
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect.poll(() => isPressed).toBe(true);
+    await signOutElsewhere(context);
+    await page.unroute('**/admin/printers/*/edit');
+    arrives();
+    await expect(page).toHaveURL('/admin/login');
+    await expect(page.getByText('4711')).toHaveCount(0);
+});
+
+test('a sign-out in another tab takes a form with words in it as well', async ({ page, context }) => {
+    await signIn(page);
+    const name = named('Porch');
+    await addWithPin(page, name);
+    const edit = page.url();
+    await page.getByLabel('Address').fill('10.0.0.77');
+    const other = await signOutElsewhere(context);
+    await expect(page).toHaveURL('/admin/login');
+    await expect(page.getByLabel(/^Address/)).toHaveCount(0);
+
+    // Somebody else has signed in by the time it asks. The words aren't theirs.
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page).toHaveURL(edit);
+    await page.getByLabel('Address').fill('10.0.0.78');
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        if (route.request().isNavigationRequest()) return route.fulfill({ response: answer });
+        const said = await answer.json();
+        await route.fulfill({ response: answer, json: { ...said, props: { ...said.props, admin: { ...said.props.admin, user: { name: 'Somebody else' } } } } });
+    });
+    const loaded = page.waitForRequest((request) => request.isNavigationRequest() && request.url() === edit);
+    await other.route('**/admin/logout', (route) => route.abort());
+    await other.goto('/admin');
+    await other.getByRole('button', { name: /Howdy/ }).click();
+    await other.getByRole('button', { name: 'Log Out' }).click();
+    await loaded;
+    await expect(page.getByLabel('Address')).toHaveValue('10.0.0.9');
+});
+
+test('what a press opened ends in time, also after the form was sent and refused', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Shed'));
+    await withoutPin(page);
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByText('4711')).toBeVisible();
+    await page.getByLabel('Address').fill('10.0.0.77');
+    await page.getByLabel('Your password').fill('not it');
+    await page.getByRole('button', { name: 'Update' }).click();
+    await expect(page.getByText("That isn't your password.")).toBeVisible();
+    await expect(card.getByText('4711')).toBeVisible();
+    await page.clock.fastForward('15:01');
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(card.getByText('****')).toBeVisible();
+    // What was typed is there still: a refused form has it too.
+    await expect(page.getByLabel('Address')).toHaveValue('10.0.0.77');
+});
+
+test('what a press opened marks no page but that one', async ({ page }) => {
+    await signIn(page);
+    await addWithPin(page, named('Gable'));
+    await withoutPin(page);
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByText('4711')).toBeVisible();
+    const marked = page.locator('html[data-shows-more]');
+    await expect(marked).toHaveCount(1);
+    // The profile is a form as well, for another record.
+    await page.getByRole('button', { name: /^Howdy/ }).click();
+    await page.getByRole('link', { name: 'Edit Profile' }).click();
+    await expect(page.getByRole('heading', { name: 'Profile', level: 1 })).toBeVisible();
+    await expect(marked).toHaveCount(0);
+});
+
+test('whoever is sent elsewhere when the time is over leaves no form behind, and neither does a screen that is another now', async ({ page }) => {
+    await signIn(page);
+    await addWithPin(page, named('Porch'));
+    // By the browser's own clock: one that is set forward in a page is set forward in the page it loads as well.
+    const soon = async (route: Route, more: (said: string) => string) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: more(await answer.text()).replace(/"typed":\d+/, '"typed":4') });
+    };
+    let loads = 0;
+    // An application's own page to sign in, to which its own guard sends people.
+    await page.route('**/admin/printers/*/edit', (route) => {
+        // Whoever is signed in is sent on from there.
+        if (!route.request().isNavigationRequest()) return route.continue({ url: new URL('/admin/login', page.url()).href });
+
+        return loads++ ? route.continue() : soon(route, (said) => said);
+    });
+    const address = page.getByLabel('Address');
+    await page.reload();
+    await address.fill('10.0.0.77');
+    await expect.poll(() => loads, { timeout: 15_000 }).toBe(2);
+    await expect(address).toHaveValue('10.0.0.9');
+
+    // All of a settings screen is one form. What was typed into the one before may belong to nothing in this.
+    let version = 1;
+    let asks = 0;
+    await page.route('**/admin/settings/reminders', (route) => {
+        if (route.request().isNavigationRequest()) loads++;
+        else asks++;
+
+        return soon(route, (said) => said.replace('"options":{', `"typed":0,"options":{"version":${version},`));
+    });
+    const field = page.locator('.form-table').getByRole('spinbutton').or(page.locator('.form-table').getByRole('textbox')).first();
+    loads = 0;
+    await page.goto('/admin/settings/reminders');
+    const was = await field.inputValue();
+    await field.fill('5');
+    await expect.poll(() => asks, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect(field).toHaveValue('5');
+    expect(loads).toBe(1);
+    version = 2;
+    await expect.poll(() => loads, { timeout: 15_000 }).toBe(2);
+    await expect(field).toHaveValue(was);
+});
+
+test('a press on its way when the time is over is told of', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Stair'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const text = card.getByLabel('What it says');
+    let held: (() => Promise<void>)[] = [];
+    await page.route('**/admin/printers/*/card', async (route) => {
+        const answer = await route.fetch();
+        held.push(() => route.fulfill({ response: answer }));
+    });
+    // With words in the card it is drawn again, and without any the page is loaded again.
+    for (const words of ['Half a page', '']) {
+        held = [];
+        if (words) await text.fill(words);
+        else await text.evaluate((box: HTMLTextAreaElement) => void (box.value = 'Printed'));
+        await page.clock.fastForward('14:50');
+        await card.getByRole('button', { name: 'Print' }).click();
+        await expect.poll(() => held.length).toBe(1);
+        await page.clock.fastForward('00:15');
+        // The page is empty until the press is answered, and one with words in it stands.
+        expect(await page.evaluate(() => document.body.childNodes.length > 0)).toBe(words !== '');
+        await held.pop()!();
+        await expect(card.getByText('What you pressed was done')).toBeVisible();
+        await page.reload();
+        await expect(card.getByText('4711')).toBeVisible();
+        await expect(card.getByText('What you pressed was done')).toHaveCount(0);
+    }
+});
+
+test('a page that is drawn again and shows more again ends a second time', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Well'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    // The password was typed again in another tab meanwhile, as far as this one can tell: the server shows the PIN.
+    await page.getByLabel('Address').fill('10.0.0.77');
+    let asked = 0;
+    page.on('request', (request) => void (request.url().endsWith('/edit') && asked++));
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => asked).toBe(1);
+    await expect(card.getByText('4711')).toBeVisible();
+    await page.route('**/admin/printers/*/edit', (route) => route.abort());
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => asked).toBe(2);
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await expect(page.getByLabel('Address')).toHaveValue('10.0.0.77');
+});
+
+test('whoever types into a card when the time is over goes on typing', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Nook'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const text = card.getByLabel('What it says');
+    const held: (() => Promise<void>)[] = [];
+    await page.route('**/admin/printers/*/edit', (route) => void held.push(() => route.continue()));
+    await text.fill('');
+    await page.keyboard.type('Half');
+    await page.clock.fastForward('15:01');
+    await expect.poll(() => held.length).toBe(1);
+    await expect(page.getByText('4711')).toHaveCount(0);
+    await page.keyboard.type(' a page');
+    await held.pop()!();
+    await expect(card.getByRole('heading', { name: 'The PIN' })).toBeVisible();
+    await page.keyboard.type(' and more');
+    await expect(text).toHaveValue('Half a page and more');
+});
+
+test('Enter held too long, or anything pressed twice, deletes nothing', async ({ page }) => {
+    await signIn(page);
+    await addWithPin(page, named('Cellar'));
+    let deletions = 0;
+    page.on('request', (request) => void (request.url().endsWith('/bulk') && deletions++));
+    const asked = page.getByRole('dialog', { name: 'Delete' });
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Delete' }).focus();
+    await page.keyboard.down('Enter');
+    for (let more = 0; more < 5; more++) await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    // Held on, it asks again and answers No again. It never says OK.
+    if (await asked.isVisible()) await page.keyboard.press('Escape');
+    await expect(asked).toHaveCount(0);
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Enter');
+    await expect(asked).toHaveCount(0);
+    expect(deletions).toBe(0);
+    // Nor does a double click whose second half comes down on the answer. The clock stands still for it.
+    const ok = asked.getByRole('button', { name: 'OK' });
+    await page.clock.install();
+    await page.clock.pauseAt(Date.now() + 60_000);
+    await page.getByRole('button', { name: 'Delete' }).click();
+    const { x, y, width, height } = (await ok.boundingBox())!;
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(asked).toBeVisible();
+    expect(deletions).toBe(0);
+    await page.clock.runFor(600);
+    await ok.click();
+    await expect.poll(() => deletions).toBe(1);
+});
+
+test('a sign-out is heard without storage and by a page on its way, and one that failed costs no words', async ({ page, context }) => {
+    await context.addInitScript(() => {
+        const { setItem } = Storage.prototype;
+        Storage.prototype.setItem = function (key: string, value: string) {
+            if (key.startsWith('admin-')) throw new DOMException('There is no room.', 'QuotaExceededError');
+            setItem.call(this, key, value);
+        };
+    });
+    await signIn(page);
+    await addWithPin(page, named('Yard'));
+    const address = page.getByLabel('Address');
+    const card = page.getByRole('region', { name: 'Printer' });
+    await address.fill('10.0.0.77');
+    const other = await context.newPage();
+    await other.goto('/admin');
+    const leave = async () => {
+        await other.getByRole('button', { name: /Howdy/ }).click();
+        await other.getByRole('button', { name: 'Log Out' }).click();
+    };
+
+    await other.route('**/admin/logout', (route) => route.abort());
+    const asked = page.waitForRequest(/\/edit$/);
+    await leave();
+    await asked;
+    await expect(card.getByText('4711')).toBeVisible();
+    await expect(address).toHaveValue('10.0.0.77');
+    await other.unroute('**/admin/logout');
+
+    // This one is asked for before the sign-out and answered after it.
+    await page.goto('/admin/printers');
+    let arrives: () => void = () => {};
+    const out = new Promise<void>((resolve) => (arrives = resolve));
+    let asks = 0;
+    await page.route('**/edit', async (route) => {
+        const answer = await route.fetch();
+        if (++asks === 1) await out;
+        await route.fulfill({ response: answer });
+    });
+    await page.goto('/admin/printers?paged=99', { waitUntil: 'load' });
+    await page.getByRole('link', { name: /^Edit Yard/ }).last().click({ noWaitAfter: true });
+    await expect.poll(() => asks).toBe(1);
+    await other.goto('/admin');
+    await leave();
+    await expect(other).toHaveURL('/admin/login');
+    arrives();
+    await expect(page).toHaveURL('/admin/login');
+    await expect(page.getByText('4711')).toHaveCount(0);
+});
+
+/** Has the page of a printed job say `letter()` in place of LETTER, and `name()` in place of its printer's name. */
+async function says(page: Page, letter: () => string, name?: () => string) {
+    // Longer than what can be typed on the card it is printed from.
+    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
+        const answer = await route.fetch();
+        const within = (text: string) => JSON.stringify(text).slice(1, -1);
+        const body = (await answer.text()).replaceAll('LETTER', () => within(letter()));
+        await route.fulfill({ response: answer, body: name ? body.replace(/Odd \d+/g, () => within(name())) : body });
+    });
+    await print(page, 'LETTER');
+}
+
+test('a text of any letters is drawn in seconds, and an ordinary one as it is', async ({ page }) => {
+    test.setTimeout(240_000);
+    await signIn(page);
+    let letter = '';
+    await says(page, () => letter);
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    const more = sent.getByRole('button', { name: 'Show more' });
+    const again = async (one: string) => {
+        letter = one;
+        await page.reload();
+    };
+
+    for (const one of [
+        '今天的会议改到下午三点。'.repeat(200),
+        'שלום Ada, הזמנה 1234 (שני פריטים) נשלחה ב-12.5. Your order (2 items) is on its way.\n'.repeat(33),
+        'a'.repeat(2_900),
+    ]) {
+        await again(one);
+        await expect(sent).toHaveText(one);
+        await expect(sent.locator('*')).toHaveCount(0);
+    }
+
+    for (const [nth, one] of [
+        // Words of some thousand letters, for one browser or another.
+        'a\ufe0f',
+        '\u0628\u064e',
+        '漢\ufe0f',
+        'a\ufe0f\ufeff',
+        '々\ufe0f',
+        // Words both ways.
+        '\u202ea\u202c',
+        '\u05e9 ,a ,1 .',
+        '\u05e9( a a ',
+        '\u05e9[a\u05e9(1] a ',
+        '\u2067a( \u2069',
+        '\u05e9a',
+        '\u2067a\u2066\u05e9',
+        // Letters that no font has, a few of them again and again.
+        '\ud83c\uddea\u0640',
+        '\u2028(\u20e3\u00a0\u094d',
+        '\u1039a.',
+        '\u0660+',
+        '\u2068"\ud83c\udffd',
+    ].entries()) {
+        const begun = Date.now();
+        await again(one.repeat(Math.ceil(100_000 / one.length)));
+        await expect(more).toBeVisible({ timeout: 20_000 });
+        await more.click();
+        await expect(sent.locator('.panel-piece')).toHaveCount(2);
+        expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(8_000);
+    }
+
+    // And as many different ones.
+    let different = '';
+    for (let code = 0x4e00; code < 0x4e00 + 7_000; code++) different += String.fromCharCode(code);
+    await again(different);
+    await expect(sent.locator('.panel-piece')).toHaveText(new RegExp(`^${different.slice(0, 2_900)}`));
+});
+
+test('a long text is shown piece by piece, and nothing of it is lost', async ({ page }) => {
+    await signIn(page);
+    let letter = '';
+    await says(page, () => letter);
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    const pieces = sent.locator('.panel-piece');
+    const more = sent.getByRole('button', { name: 'Show more' });
+    const all = async () => (await pieces.allTextContents()).join('');
+
+    // It ends behind a line, behind a word, and never between the two halves of a letter. The name of the printer is on the
+    // card as well, and counts.
+    for (const [one, ends] of [
+        [`${'word '.repeat(500)}\n${'more '.repeat(900)}`, /^(word ){500}\n$/],
+        ['words '.repeat(1_200), /^(words ){480,500}$/],
+        [`a${'\ud83d\ude00'.repeat(3_500)}`, /^a(\ud83d\ude00){1450,1499}$/],
+        [`${'\ud83d\ude00'.repeat(3_500)}`, /^(\ud83d\ude00){1450,1500}$/],
+        ['a'.repeat(7_000), /^a{2900,3000}$/],
+    ] as const) {
+        letter = one;
+        await page.reload();
+        await expect(pieces).toHaveCount(1);
+        expect(await all()).toMatch(ends);
+        await more.focus();
+        await page.keyboard.press('Enter');
+        await expect(pieces).toHaveCount(2);
+        await expect(more).toBeFocused();
+        // On a line of its own: within the first one's last line, the browser would lay out both again, and in the end all.
+        const [first, second] = await pieces.evaluateAll((all) => all.map((one) => one.getClientRects()[0]!));
+        expect(second!.left).toBe(first!.left);
+        expect(second!.top - first!.bottom).toBeGreaterThan(-1);
+        await page.keyboard.press('Enter');
+        await expect(more).toHaveCount(0);
+        expect(await all()).toBe(one);
+        // Whoever reads with the keyboard goes on where they were.
+        await expect(pieces.last()).toBeFocused();
+    }
+});
+
+test('all that a card says is counted together, and nothing on it is left out', async ({ page }) => {
+    await signIn(page);
+    let name = '';
+    await says(
+        page,
+        () => 'The page. '.repeat(100),
+        () => name,
+    );
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
+    await expect(sent).toHaveText('The page. '.repeat(100));
+    // A sender's name is on it before anybody presses anything.
+    name = 'x'.repeat(5_000);
+    await page.reload();
+    const card = page.locator('.panel-section');
+    await expect(card.locator('.panel-piece').first()).toHaveText('x'.repeat(3_000));
+    await expect(sent.locator('.panel-piece')).toHaveText('The page. '.repeat(20));
+    await expect(card.getByRole('button', { name: 'Show more' })).toHaveCount(2);
+    await sent.getByRole('button', { name: 'Show more' }).click();
+    await expect(sent).toHaveText('The page. '.repeat(100));
+});
+
+test('the answer to a press says why, whatever stands in the card', async ({ page }) => {
+    await signIn(page);
+    await addPrinter(page, named('Odd letters'));
+    let different = '';
+    for (let code = 0x4e00; code < 0x4e00 + 2_990; code++) different += String.fromCharCode(code);
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replace('"parts":[', `"parts":[${JSON.stringify({ part: 'text', text: different })},`) });
+    });
+    const why = 'The service is away (HTTP 503), and QUXZ: try it in five minutes, or $%&#;_^~|<> {again}.';
+    await page.route('**/admin/printers/*/card', (route) => route.fulfill({ status: 422, json: { errors: { _form: why } } }));
+    await page.reload();
+    const card = page.getByRole('region', { name: 'Printer' });
+    await expect(card.getByText(different.slice(0, 50))).toBeVisible();
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByText(why)).toBeVisible();
+});
+
+test('a question that a card asks does nothing once the card was drawn again', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await addWithPin(page, named('Ask'));
+    await page.route('**/admin/printers/*/edit', async (route) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('"label":"Print"', '"label":"Print","confirm":"Print it now?"') });
+    });
+    let pressed = 0;
+    page.on('request', (request) => void (request.url().endsWith('/card') && pressed++));
+    await page.reload();
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByLabel('What it says').fill('Half a page');
+    await card.getByRole('button', { name: 'Print' }).click();
+    const sure = page.getByRole('dialog', { name: 'Print it now?' });
+    await expect(sure).toBeVisible();
+    await page.clock.fastForward('15:01');
+    await expect(card.getByLabel('What it says')).toHaveValue('Half a page');
+    await sure.getByRole('button', { name: 'OK' }).click();
+    await expect(card.getByText("What you pressed wasn't done")).toBeVisible();
+    expect(pressed).toBe(0);
 });

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use laravel::container::Registrar;
@@ -112,6 +112,10 @@ pub struct Admin {
     sections: Added<dyn AnySection>,
     screens: Added<dyn AnyScreen>,
     mail_checks: MailChecks,
+    /// The names of the lines that mails stand in.
+    mail_lines: BTreeSet<&'static str>,
+    /// The admin's own `log` driver, as long as it is the one that is used.
+    log: Weak<()>,
 }
 
 /// What packages say of the mail drivers they registered, by the driver's name.
@@ -894,8 +898,9 @@ impl Admin {
         self.routes.clone()
     }
 
-    /// Says of the mail driver `driver`, which the package registered with the framework
-    /// (`app.mail().extend(driver, ..)`), whether mail given to it reaches people: what
+    /// Says of the mail driver `driver`, which the package or the application registered with the
+    /// framework (`app.mail().extend(driver, ..)`), in the place of one of its own too, whether mail
+    /// given to it reaches people: what
     /// [`mail::reaches_people`](crate::mail::reaches_people) then answers for an application that
     /// sends its mail through it.
     pub fn mail_driver(&mut self, driver: impl Into<String>, check: impl MailCheck) -> &mut Self {
@@ -905,9 +910,35 @@ impl Admin {
         self
     }
 
+    /// Names a line that mails stand in where a mailer has more of them than its server takes at once: see
+    /// [`mail::Line`](crate::mail::Line). Name each one that your package or application gives its mails. A mail in a
+    /// line that wasn't named here counts as one without a line, whoever wrote the name on it.
+    ///
+    /// ```ignore
+    /// app.admin().mail_line("shop.orders");
+    /// ```
+    pub fn mail_line(&mut self, name: &'static str) -> &mut Self {
+        self.mail_lines.insert(name);
+        self
+    }
+
+    /// The `name` of a line as the program has it, if it was named.
+    pub(crate) fn line_called(&self, name: &str) -> Option<&'static str> {
+        self.mail_lines.get(name).copied()
+    }
+
     /// What was registered for the mail driver `driver`.
     pub(crate) fn mail_check(&self, driver: &str) -> Option<Arc<dyn AnyCheck>> {
         self.mail_checks.0.get(&driver.to_lowercase())?.first().cloned()
+    }
+
+    pub(crate) fn log_stands(&mut self, driver: Weak<()>) {
+        self.log = driver;
+    }
+
+    /// Whether a mail given to the driver `log` is written into the log, and nothing else.
+    pub(crate) fn writes_the_log(&self) -> bool {
+        self.log.upgrade().is_some()
     }
 
     /// Registers a capability: a Spatie permission named `name`, which the Roles screen shows

@@ -4,9 +4,9 @@
 //! - A printer's fields depend on how it is connected ([`Field::when`]).
 //! - Only someone who manages users changes a printer, with their password each time
 //!   ([`Resource::managers_only`], [`Resource::asks`], [`Access::manage`]).
-//! - Under a printer's form a card prints a test page or mails its PIN ([`Resource::card`]).
-//! - What was printed is looked at and not changed ([`Resource::viewable`]), and a card under the
-//!   list forgets all of it.
+//! - Under a printer's form a card prints a test page, and shows or mails its PIN ([`Resource::card`]).
+//! - What was printed is looked at and not changed ([`Resource::viewable`]), by whoever typed their
+//!   password lately ([`confirm::is_typed`]), and a card under the list forgets all of it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -16,7 +16,7 @@ use laravel::prelude::*;
 use otwdesign_admin::mail::{MailCheck, Private, reaches_people};
 use otwdesign_admin::{
     Access, Action, Answer, Asks, BulkAction, Button, Card, Column, Field, Invalid, ListQuery, Listing, Notice, Press,
-    Resource, Row, Values, When,
+    Resource, Row, Values, When, confirm,
 };
 
 use crate::models::Account;
@@ -103,6 +103,11 @@ impl Resource for Printers {
                 .confirm("Delete the selected printers?")
                 .on_row(),
         ]
+    }
+
+    /// An office has them all on one page.
+    fn per_page(&self) -> u64 {
+        200
     }
 
     fn creatable(&self) -> bool {
@@ -243,6 +248,12 @@ impl Resource for Printers {
             return Ok(Some(card));
         }
         let card = card.heading("The PIN");
+        // It is on the page for whoever typed their password lately, and goes from it when that is over.
+        let card = if confirm::is_typed(request) {
+            card.row("PIN", &printer["pin"], None)
+        } else {
+            card
+        };
 
         Ok(Some(if reaches_people().await.is_people() {
             card.buttons([Button::new("pin", "Mail me the PIN")])
@@ -319,6 +330,7 @@ impl Resource for Jobs {
     /// Whoever reads the list doesn't empty it.
     fn capability(&self, action: Action<'_>) -> &str {
         match action {
+            Action::Bulk("show") => READ,
             Action::Bulk(_) => MANAGE,
             _ => READ,
         }
@@ -366,14 +378,21 @@ impl Resource for Jobs {
         let job = id.parse().ok().and_then(|id| kept().jobs.get(&id).cloned());
 
         Ok(job.map(|job| {
-            Card::new()
-                .row("Printer", &job.printer, None)
-                .html("The page", &job.page)
-                .lines("The page as it was sent", &job.page)
+            let card = Card::new().row("Printer", &job.printer, None);
+            // What people print is nobody's to read who finds this browser open.
+            if !confirm::is_typed(request) {
+                return card.buttons([Button::new("show", "Show the page")]);
+            }
+
+            card.lines("The page as it was sent", &job.page)
         }))
     }
 
     async fn press(&self, request: &Request, press: &Press) -> laravel::Result<Answer> {
+        // Their password was asked for before this, and the page knows what to do with that.
+        if press.action() == "show" && press.id().is_some() {
+            return Ok(Answer::afresh());
+        }
         if press.action() != "forget" || press.id().is_some() {
             laravel::abort!(404);
         }

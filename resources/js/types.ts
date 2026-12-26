@@ -145,4 +145,9 @@ export interface ListShown {
     mode?: 'grid' | 'list';
 }
 
-export type SharedProps = { admin: AdminShared; errors: Record<string, string> };
+export type SharedProps = {
+    admin: AdminShared;
+    errors: Record<string, string>;
+    /** For how many seconds a password counts that the page shows more for. See `typed.ts`. */
+    typed?: number;
+};

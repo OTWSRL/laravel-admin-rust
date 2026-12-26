@@ -21,7 +21,7 @@ use crate::http::{NOTICE, PAGE_TIME, settings};
 use crate::list::resource;
 use crate::resource::{Action, AnyResource, is_key};
 use crate::section::{
-    ACT_TAKES, Card, SHOW_TAKES, Told, acts_until, password, refused, standing, told, undrawn, values,
+    ACT_TAKES, Card, Leaves, SHOW_TAKES, Told, acts_until, password, refused, standing, told, undrawn, values,
 };
 use crate::user::AdminUser;
 
@@ -278,27 +278,39 @@ async fn press<U: AdminUser>(
     }
     let press = Press { id, action, values };
     access.answers_by(acts_until());
-    let pressed = laravel::task::timeout(ACT_TAKES.seconds(), resource.press(request, &press)).await?;
+    let (answered, typed) = confirm::saying(Box::pin(answered(resource, request, &press))).await;
+    let (status, answered) = answered?;
+
+    Ok(told(status, Told { typed, ..answered }))
+}
+
+/// What `press` comes to.
+async fn answered(resource: &dyn AnyResource, request: &Request, press: &Press) -> laravel::Result<(u16, Told)> {
+    let pressed = laravel::task::timeout(ACT_TAKES.seconds(), resource.press(request, press)).await?;
     let answer = match contained(pressed)? {
         Ok(answer) => answer,
-        Err(invalid) => return Ok(refused(&invalid)),
+        Err(invalid) => return Ok((422, Told::wrong(&invalid))),
     };
     if let Some(invalid) = &answer.invalid {
-        return Ok(refused(invalid));
+        return Ok((422, Told::wrong(invalid)));
     }
-    if answer.leaves {
+    let leave = match answer.leaves {
+        Leaves::Nowhere => None,
+        Leaves::ToTheList => Some(settings().url(resource.slug())),
+        // The card may be on the record's form or on its page. No address is that of the page itself.
+        Leaves::ToItself => Some(String::new()),
+    };
+    if leave.is_some() {
         if let Some(notice) = answer.notice {
             request.session()?.flash(NOTICE, notice);
         }
-        let leave = Some(settings().url(resource.slug()));
 
-        return Ok(told(
-            200,
-            Told {
-                leave,
-                ..Told::default()
-            },
-        ));
+        let there = Told {
+            leave,
+            ..Told::default()
+        };
+
+        return Ok((200, there));
     }
     let card = match answer.card {
         Some(card) => drawable(resource, card),
@@ -308,12 +320,11 @@ async fn press<U: AdminUser>(
             .map(Option::unwrap_or_default),
     };
 
-    Ok(told(
-        200,
-        Told {
-            notice: answer.notice,
-            card,
-            ..Told::default()
-        },
-    ))
+    let shown = Told {
+        notice: answer.notice,
+        card,
+        ..Told::default()
+    };
+
+    Ok((200, shown))
 }

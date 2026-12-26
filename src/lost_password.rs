@@ -7,9 +7,11 @@
 //!
 //! **Two counts, and neither shuts anybody out.** Links to one person wait longer and longer after
 //! each other ([`WAITS`]), so nobody can fill a mailbox, and no wait is as long as a link lives: it
-//! only ever holds back a link while an earlier one still works. That count is in the database,
-//! since losing it would do harm. The other is for a visitor's address ([`ASKS`]), in the cache
-//! with the counts of the sign-in page. There is none for all visitors together.
+//! only ever holds back a link while an earlier one still works. A mail that failed counts as well,
+//! since it may have arrived, but the wait after it has an end that suits somebody who has no link
+//! ([`UNSURE`]). That count is in the database, since losing it would do harm. The other is for a
+//! visitor's address ([`ASKS`]), in the cache with the counts of the sign-in page. There is none for
+//! all visitors together.
 
 use std::sync::{Arc, Once};
 
@@ -25,7 +27,7 @@ use tokio::sync::Semaphore;
 
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
-use crate::mail::{Private, Reach, reaches_people};
+use crate::mail::{Line, Private, Reach, leaves_site, reaches_people};
 use crate::registry::{Admin, Rooms};
 use crate::reset_link::{HOURS, Keys, end};
 use crate::resource::Notice;
@@ -43,6 +45,11 @@ const ASKS: u32 = 20;
 /// How long nobody is sent another link after the first, the second, the third… in a row, in
 /// seconds; the last of them again and again. Each is shorter than a link lives.
 const WAITS: [i64; 6] = [60, 5 * 60, 30 * 60, 2 * 60 * 60, 12 * 60 * 60, 20 * 60 * 60];
+/// How many links in a row it counts as at most, when it isn't known whether the last one arrived. The wait
+/// after it is two hours then, and grows no further: whoever has no link can ask for one again soon after the
+/// mail was mended, however often it was tried before. A mailer that delivers and then fails each time brings
+/// twelve mails a day by it, and no more.
+const UNSURE: i64 = 4;
 /// After how long without a link the row starts again, in seconds.
 const FORGOTTEN: i64 = 7 * 24 * 60 * 60;
 
@@ -60,9 +67,13 @@ const SENDS: usize = 16;
 /// How long the mail has to take one, in seconds.
 const SEND_TAKES: i64 = 60;
 
+/// A flood of another page's mails holds up neither the links nor the word that one was used.
+pub(crate) const LINE: &str = "admin.new-password";
+
 const SENT: &str = "If an account with that address can sign in here, an email with a link to set a new password is on its \
                     way. Give it a few minutes, and look in your spam folder too. If you asked before, use the link you \
-                    already have: it works for 24 hours, and a new one may not be sent yet.";
+                    already have: it works for 24 hours, and a new one may have to wait. If none comes, ask an \
+                    administrator of the site.";
 const NO_ADDRESS: &str = "Type your email address.";
 const NOT_ONE: &str = "That isn't an email address. Write it out in full, such as name@example.com.";
 const TOO_OFTEN: &str = "You asked for many links in a short time. Try again in a few minutes.";
@@ -94,7 +105,7 @@ impl Default for Lanes {
 /// admin's pages, so it needs no script, and the sign-in page's doesn't grow by it.
 pub(crate) async fn show(request: Request) -> laravel::Result<Response> {
     let said: Option<Notice> = request.session()?.get(SAID);
-    let closed = reaches_people().await == Reach::Nobody;
+    let closed = !leaves_site().await.may_arrive();
     let settings = settings();
 
     Ok(view(
@@ -142,7 +153,7 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     if !crate::form::looks_like_email(&typed) {
         return Ok(Err(NOT_ONE));
     }
-    if reaches_people().await == Reach::Nobody {
+    if !leaves_site().await.may_arrive() {
         // The page says it, with no form under it. No link is made that would end up in a log.
         return Ok(Err(NO_MAIL));
     }
@@ -250,8 +261,8 @@ pub(crate) async fn may_have_one<U: AdminUser>(users: &dyn Provider<U>, user: &U
 /// minutes. Whoever may do that may set the person's password as well, so nobody waits for it.
 const BY_MANAGERS: u32 = 5;
 const NO_SIGN_IN: &str = "This user can't sign in to the admin, so no link was sent.";
-const SENT_ENOUGH: &str = "This user was sent several links in the last hour, so no other was sent. Ask them to look in their \
-                           spam folder, or set a new password for them.";
+const SENT_ENOUGH: &str = "Several links for this user were asked for in the last hour, so no other was sent. Ask them to look \
+                           in their spam folder, or set a new password for them.";
 
 /// Has a link mailed to each of `people`, as the manager with the id `actor` asked. About one person
 /// it says why nothing was sent. About several it doesn't: each is looked at once the answer is on
@@ -346,23 +357,24 @@ pub(crate) async fn hand_over<U: AdminUser>(
     let to = user.admin_email();
     // At once and not through the application's queue. Somebody waits for it, and a queue keeps what
     // failed, with the words the mail service refused it in: those may quote the link.
-    match taken(mail::to(&to).send(letter(&to, &link, &from))).await {
-        Ok(()) => tracing::info!(user = %id, "Admin: a link to set a new password was mailed"),
-        Err(Unsent::Failed(error)) => {
-            tracing::error!(
-                user = %id,
-                error = without(&error, &[&link, &to]),
-                "Admin: the mail with a link to set a new password couldn't be sent"
-            );
-            // It is known not to have gone, so it doesn't count.
-            if let Some(claim) = claim {
-                claim.give_back().await?;
-            }
-        }
-        Err(Unsent::Unknown) => tracing::error!(
+    let Err(unsent) = taken(mail::to(&to).send(letter(&to, &link, &from))).await else {
+        tracing::info!(user = %id, "Admin: a link to set a new password was mailed");
+        return Ok(());
+    };
+    match unsent {
+        Unsent::Failed(error) => tracing::error!(
+            user = %id,
+            error = without(&error, &[&link, &to]),
+            "Admin: the mail with a link to set a new password failed; it may have gone all the same"
+        ),
+        Unsent::Unknown => tracing::error!(
             user = %id,
             "Admin: the mail with a link to set a new password wasn't taken in {SEND_TAKES} seconds; it may have gone"
         ),
+    }
+    // An error is no proof that nothing went, only that nobody said it did. So the turn is never given back.
+    if let Some(claim) = claim {
+        claim.mark_unsure().await?;
     }
 
     Ok(())
@@ -485,6 +497,7 @@ fn letter(to: &str, link: &str, from: &Asker) -> Message {
             data! { about => About { site, email: to.to_owned() }, asked, url, hours => HOURS },
         ))
         .with(Private)
+        .with(Line::of(LINE))
 }
 
 /// The mail that says it was done.
@@ -505,18 +518,18 @@ fn notice(to: &str) -> Message {
             "admin::mail.password-changed",
             data! { about => About { site, email: to.to_owned() }, lost },
         ))
+        .with(Line::of(LINE))
 }
 
 /// Says to a manager that no link can be sent, where the site's mail reaches nobody.
 pub(crate) const NO_MAIL_FOR_MANAGERS: &str = "This site can't send email at the moment, so no link was sent. Edit the user to \
                                                set a new password for them.";
 
-/// The turn somebody took for a link, and what their row said before.
+/// The turn somebody took for a link, and what their row says since.
 #[derive(Debug, Clone)]
 pub(crate) struct Claim {
     user: String,
-    before: Count,
-    now: Count,
+    count: Count,
 }
 
 /// How many links in a row a person was sent, when the last one, in milliseconds since 1970, and
@@ -549,6 +562,14 @@ impl Count {
             account: Some(account.to_owned()),
         })
     }
+
+    /// The same when it isn't known whether the last link arrived: see [`UNSURE`].
+    fn unsure(&self) -> Self {
+        Self {
+            sent: self.sent.min(UNSURE),
+            ..self.clone()
+        }
+    }
 }
 
 impl Claim {
@@ -566,28 +587,26 @@ impl Claim {
         let Some(now) = before.next(laravel::now().timestamp().as_millisecond(), account) else {
             return Ok(None);
         };
-        let claim = Self {
-            user: user.to_owned(),
-            before,
-            now,
-        };
         let taken = if there {
-            write(&claim.user, &claim.before, &claim.now).await?
+            write(user, &before, &now).await?
         } else {
             db::table(TABLE)
-                .insert_or_ignore(
-                    values! { user_id: user, sent: claim.now.sent, sent_at: claim.now.at, sent_for: account },
-                )
+                .insert_or_ignore(values! { user_id: user, sent: now.sent, sent_at: now.at, sent_for: account })
                 .await?
                 == 1
         };
 
-        Ok(taken.then_some(claim))
+        Ok(taken.then(|| Self {
+            user: user.to_owned(),
+            count: now,
+        }))
     }
 
-    /// Takes the turn back, for a link that didn't go out, unless somebody took one since.
-    async fn give_back(self) -> laravel::Result<()> {
-        write(&self.user, &self.now, &self.before).await?;
+    /// Says that nobody knows whether the link arrived: see [`UNSURE`]. Not over a turn somebody took since.
+    async fn mark_unsure(&self) -> laravel::Result<()> {
+        if self.count.sent > UNSURE {
+            write(&self.user, &self.count, &self.count.unsure()).await?;
+        }
 
         Ok(())
     }
@@ -615,11 +634,16 @@ mod tests {
 
     /// When links go out to somebody for whom one is asked every `every` seconds, for `during`.
     fn sent(every: i64, during: i64) -> Vec<i64> {
+        sent_by(every, during, |count| count)
+    }
+
+    /// The same where `after` is what a mail that was sent leaves of the count.
+    fn sent_by(every: i64, during: i64, after: impl Fn(Count) -> Count) -> Vec<i64> {
         let mut count = Count::default();
         let mut sent = Vec::new();
         for second in (0..during).step_by(usize::try_from(every).unwrap()) {
             if let Some(next) = count.next((DAY + second) * 1_000, "as it is") {
-                count = next;
+                count = after(next);
                 sent.push(second);
             }
         }
@@ -668,6 +692,15 @@ mod tests {
         // At every moment of it, a link that was sent still works.
         let links = sent(MINUTE, 30 * DAY);
         assert!(links.windows(2).all(|two| two[1] - two[0] < HOURS * HOUR));
+    }
+
+    #[test]
+    fn mails_that_may_have_arrived_wait_two_hours_at_most_and_are_twelve_a_day() {
+        let tried = sent_by(MINUTE, 3 * DAY, |count| count.unsure());
+        assert_eq!(tried[..5], [0, MINUTE, 6 * MINUTE, 36 * MINUTE, 2 * HOUR + 36 * MINUTE]);
+        assert!(tried[4..].windows(2).all(|two| two[1] - two[0] == 2 * HOUR));
+        assert_eq!(tried.iter().filter(|at| **at >= 2 * DAY).count(), 12);
+        assert_eq!(WAITS[usize::try_from(UNSURE).unwrap() - 1], 2 * HOUR);
     }
 
     #[test]

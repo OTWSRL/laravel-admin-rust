@@ -212,10 +212,6 @@ enum Part {
         label: String,
         text: String,
     },
-    Frame {
-        label: String,
-        html: String,
-    },
 }
 
 impl Card {
@@ -249,21 +245,6 @@ impl Card {
         self.with(Part::Lines {
             label: label.into(),
             text: text.into(),
-        })
-    }
-
-    /// Adds HTML from elsewhere as it would look, such as a mail the site sent. `label` is read out
-    /// for it.
-    ///
-    /// Give it any HTML: it is drawn in a frame of its own that knows nothing of the page. There no
-    /// script runs, no form is sent and no link leads anywhere, and nothing is fetched: a picture
-    /// shows only when it is in the text itself (`data:`). So whoever sent it doesn't learn that it
-    /// was looked at either.
-    #[must_use]
-    pub fn html(self, label: impl Into<String>, html: impl Into<String>) -> Self {
-        self.with(Part::Frame {
-            label: label.into(),
-            html: html.into(),
         })
     }
 
@@ -577,8 +558,18 @@ pub struct Answer {
     pub(crate) card: Option<Card>,
     pub(crate) invalid: Option<Invalid>,
     passed: bool,
+    pub(crate) leaves: Leaves,
+}
+
+/// Where the page goes after an action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Leaves {
+    #[default]
+    Nowhere,
     /// See [`Answer::to_list`].
-    pub(crate) leaves: bool,
+    ToTheList,
+    /// See [`Answer::afresh`].
+    ToItself,
 }
 
 impl Answer {
@@ -596,8 +587,19 @@ impl Answer {
     /// [`done`](Self::done).
     pub fn to_list(message: impl Into<String>) -> Self {
         Self {
-            leaves: true,
+            leaves: Leaves::ToTheList,
             ..Self::done(message)
+        }
+    }
+
+    /// The page is loaded afresh, and says for itself what it shows now: for a button that a
+    /// [resource's card](crate::Resource::card) has for whoever types their password to see more of it
+    /// ([`confirm::is_typed`](crate::confirm::is_typed)). On a section it draws the section again, as it is now.
+    #[must_use]
+    pub fn afresh() -> Self {
+        Self {
+            leaves: Leaves::ToItself,
+            ..Self::default()
         }
     }
 
@@ -819,20 +821,26 @@ pub(crate) struct Told {
     /// The page to go to in place of this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) leave: Option<String>,
+    /// For how many seconds the password counts that the card shows more for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) typed: Option<i64>,
 }
 
 pub(crate) fn told(status: u16, told: Told) -> Response {
     Json(told).into_response().with_status(status)
 }
 
-pub(crate) fn refused(invalid: &Invalid) -> Response {
-    told(
-        422,
-        Told {
+impl Told {
+    pub(crate) fn wrong(invalid: &Invalid) -> Self {
+        Self {
             errors: Some(invalid.0.clone()),
-            ..Told::default()
-        },
-    )
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn refused(invalid: &Invalid) -> Response {
+    told(422, Told::wrong(invalid))
 }
 
 /// What the browser sent for the fields, each a plain text of a bounded length.

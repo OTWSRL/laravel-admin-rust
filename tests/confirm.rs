@@ -11,7 +11,9 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::capability::{ADMINISTRATOR, EDITOR, SUBSCRIBER};
-use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Values};
+use otwdesign_admin::{
+    Action, Answer, Button, Card, Column, Field, Invalid, ListQuery, Listing, Press, RegistersAdmin, Resource, Values,
+};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
@@ -967,6 +969,126 @@ async fn a_typed_password_goes_on_counting_for_who_set_themselves_a_new_one(app:
         .with_cookies_from(&saved)
         .await
         .assert_redirect_to(CONFIRM);
+
+    Ok(())
+}
+
+/// A page that is there for everybody and shows more to whoever typed their password.
+struct Drawer;
+
+impl Resource for Drawer {
+    fn slug(&self) -> &str {
+        "drawer"
+    }
+
+    fn label(&self) -> &str {
+        "Drawer"
+    }
+
+    fn noun(&self) -> (&str, &str) {
+        ("letter", "letters")
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        otwdesign_admin::capability::ACCESS_ADMIN
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("text", "Text")]
+    }
+
+    async fn list(&self, request: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        let text = if otwdesign_admin::confirm::is_typed(request) {
+            "Dear Ada"
+        } else {
+            "…"
+        };
+
+        Ok(Listing {
+            rows: vec![otwdesign_admin::Row::new(1).cell("text", text)],
+            total: 1,
+        })
+    }
+
+    async fn card(&self, request: &Request, _: Option<&str>) -> laravel::Result<Option<Card>> {
+        let card = Card::new().buttons([Button::new("look", "Look")]);
+
+        Ok(Some(if otwdesign_admin::confirm::is_typed(request) {
+            card.text("Dear Ada")
+        } else {
+            card
+        }))
+    }
+
+    async fn press(&self, _: &Request, press: &Press) -> laravel::Result<Answer> {
+        Ok(match press.action() {
+            "nothing" => Answer::show(Card::new().text("Nothing")),
+            _ => Answer::done("Looked."),
+        })
+    }
+}
+
+fn with_a_drawer() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().resource(Drawer);
+        })
+        .create()
+}
+
+/// It is asked without a word: nobody is sent to type it, and a page that waits for it elsewhere keeps its place. The
+/// page says how long what it shows may stand.
+#[laravel::test(app = with_a_drawer)]
+async fn a_page_can_show_more_to_whoever_typed_their_password(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    let look = async || {
+        let page = inertia(&app, &session, "/admin/drawer").await;
+
+        (page["props"]["rows"].to_string(), page["props"]["typed"].as_i64())
+    };
+    let (rows, left) = look().await;
+    assert!(
+        rows.contains("Dear Ada") && (890..=900).contains(&left.unwrap()),
+        "{rows} {left:?}"
+    );
+    let other = inertia(&app, &session, "/admin").await;
+    assert!(other["props"].get("typed").is_none(), "{other}");
+    app.travel(10.minutes());
+    assert!((290..=300).contains(&look().await.1.unwrap()));
+
+    // Edit User waits for the password in one tab, and the drawer is looked at in another.
+    app.travel(10.minutes());
+    app.get("/admin/users/new")
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to(CONFIRM);
+    let (rows, left) = look().await;
+    assert!(!rows.contains("Dear Ada") && left.is_none(), "{rows} {left:?}");
+    // A card that is drawn again by a press is on a page that heard nothing yet.
+    let press = async |action: &str| -> Value {
+        let answer = app
+            .post("/admin/drawer/card")
+            .json(json!({ "action": action }))
+            .with_cookies_from(&session)
+            .await;
+
+        answer.json()
+    };
+    let held_back = press("look").await;
+    assert!(
+        held_back.get("typed").is_none() && !held_back.to_string().contains("Dear Ada"),
+        "{held_back}"
+    );
+    confirm(&app, &session, PASSWORD)
+        .await
+        .assert_redirect_to("/admin/users/new");
+    let shown = press("look").await;
+    assert!(shown.to_string().contains("Dear Ada"), "{shown}");
+    assert!((890..=900).contains(&shown["typed"].as_i64().unwrap()), "{shown}");
+    // One that shows no more than before says nothing.
+    let nothing = press("nothing").await;
+    assert!(nothing.get("typed").is_none(), "{nothing}");
 
     Ok(())
 }

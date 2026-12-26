@@ -1867,6 +1867,9 @@ pub trait Resource: Send + Sync + 'static {
 
     /// Fetches the page `query` asks for. `request` is the visit, for a list that depends on
     /// who is looking.
+    ///
+    /// A list whose searches are dear lets a few of them run at once and answers `abort!(429)` to
+    /// one more: the person reads that too much was asked at once.
     fn list(&self, request: &Request, query: &ListQuery) -> impl Future<Output = laravel::Result<Listing>> + Send;
 
     /// Runs the bulk action `action` on the rows `ids`, and says what happened.

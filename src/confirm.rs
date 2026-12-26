@@ -7,6 +7,8 @@
 //! ([`Resource::confirms_password`](crate::Resource::confirms_password)) shows its forms and
 //! takes its changes only from someone who typed their password a short while ago.
 
+use std::cell::Cell;
+
 use laravel::auth::Auth;
 use laravel::hash::Password;
 use laravel::inertia::{self, Page};
@@ -27,6 +29,10 @@ const CONFIRMED: &str = "admin.confirmed_at";
 
 /// The session key of the page to go back to once the password is typed.
 const BACK: &str = "admin.confirm.back";
+
+/// What a page is told that shows more for a typed password: for how many seconds that still counts. See
+/// `resources/js/typed.ts`.
+const TYPED: &str = "typed";
 
 /// How long a typed password counts, in seconds.
 pub(crate) const LASTS: i64 = 15 * 60;
@@ -191,6 +197,54 @@ pub fn required(request: &Request, back: &str) -> laravel::Result<Option<Redirec
     request.session()?.put(BACK, back);
 
     Ok(Some(Redirect::to(settings().url("confirm"))))
+}
+
+/// Whether the person typed their password a short while ago, for a page of the admin that is there for everybody
+/// and shows more to whoever did: a log that keeps its texts back, say. It asks for nothing and changes nothing. A
+/// button that asks for it is a [press](crate::Resource::press) with [`Asks::Lately`], answered with
+/// [`Answer::afresh`](crate::Answer::afresh).
+///
+/// A page that was told `true` is not left standing, and neither is a card that a press drew again. When the password
+/// counts no more, the browser loads the page again and forgets those it keeps for its Back button, so that neither
+/// shows what the server would hold back. Somebody who typed something into a form of the page, or into a field of a
+/// card, keeps it: only the cards and the list are drawn again. Ask here in what draws those, and not for a value of
+/// the form itself.
+///
+/// With `ADMIN_CONFIRM_PASSWORD=false` it is `true` for everybody, and nothing is loaded again.
+///
+/// ```ignore
+/// let shows_all = otwdesign_admin::confirm::is_typed(request);
+/// ```
+#[must_use]
+pub fn is_typed(request: &Request) -> bool {
+    if !settings().confirm_password {
+        return true;
+    }
+    let Some(kept) = typed_lately(request) else {
+        return false;
+    };
+    let lasts = (kept.at + LASTS - now()).max(0);
+    let _ = inertia::share(TYPED, lasts);
+    // The answer to a press is no page, and says it itself.
+    let _ = SAID.try_with(|said| said.set(Some(lasts)));
+
+    true
+}
+
+tokio::task_local! {
+    /// What [`is_typed`] said while a press was answered.
+    static SAID: Cell<Option<i64>>;
+}
+
+/// `answer`, and for how many seconds the password counts that it asked about, if it did.
+pub(crate) async fn saying<T>(answer: impl Future<Output = T>) -> (T, Option<i64>) {
+    let answer = async {
+        let answer = answer.await;
+
+        (answer, SAID.with(Cell::get))
+    };
+
+    SAID.scope(Cell::new(None), answer).await
 }
 
 /// `GET {admin}/confirm`: the page that asks for the password.

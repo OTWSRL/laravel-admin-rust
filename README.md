@@ -255,8 +255,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 396 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 122 kB and 11 kB.
+The admin's script is 399 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 123 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -282,8 +282,8 @@ browser it was set in or in any other: the page signs nobody in, and it opens no
 It needs three things of the application, and nothing is switched on for it:
 
 - **The table**: `cargo run -- migrate`.
-- **Mail that reaches people** ("The application's mail"). While it reaches nobody, the page says so to everybody and
-  no link is made, since a link in a log would let in whoever reads the log.
+- **Mail that reaches people** ("The application's mail"). While it reaches nobody, or somebody switched it off, the page
+  says so to everybody and no link is made, since a link in a log would let in whoever reads the log.
 - **`APP_URL`**, the address people reach the site at. The link leads there, and never to the address a request came
   to, which whoever sends the request can choose. In production, while `APP_URL` leads to `localhost` or can't be
   used, the log says so once.
@@ -317,7 +317,7 @@ framework's `PasswordReset<User>` event is dispatched. Somebody else who is sign
 
 | Limit | Kept in | What it is for | Who meets it |
 | --- | --- | --- | --- |
-| After a link to one person the next one waits 1 minute, then 5, 30, 2 hours, 12 hours, and 20 hours from then on | the admin's table | A stranger who knows an address can't fill the mailbox: six mails in the first day, then about one a day | Somebody who asks again meanwhile. The page tells them to use the link they have: no wait is as long as a link works. A new password or address starts the count again, and so does a week without a link |
+| After a link to one person the next one waits 1 minute, then 5, 30, 2 hours, 12 hours, and 20 hours from then on | the admin's table | A stranger who knows an address can't fill the mailbox: six mails in the first day, then about one a day | Somebody who asks again meanwhile. The page tells them to use the link they have: no wait is as long as a link works. While the mail is broken they have none, so after a mail that failed no wait is longer than two hours, and the page names an administrator of the site as the other way. A new password or address starts the count again, and so does a week without a link |
 | 20 asks at once for one visitor, then one every 3 minutes | the cache | One visitor can't ask for everybody | An office behind one address in which twenty people forgot their passwords at once. The page says to wait a few minutes. An IPv6 line is one visitor, as at sign-in. A visitor with a private address is a proxy nobody named (`trust_proxies`), and isn't counted; the log says so once |
 | 5 links at once that managers have sent to one person, then one every 12 minutes | the cache | Nobody fills a mailbox by accident | The manager, who is told, and can set a password instead |
 | 1,000 asks that wait to be looked at, in one copy of the application | its memory | A flood can't use up the memory | Everybody, for as long as the flood is that large: "Try again in a minute" |
@@ -327,8 +327,11 @@ that takes longer, because the database doesn't answer, is given up with an erro
 
 **How the mails go.** The one with the link goes at once, beside the answer to the request, and needs no queue worker: a
 queue would keep one that failed. One that the mail service refuses is in the log with the person's id, without the
-link or the address, and doesn't count, so the person can ask again. The one that says it is done holds no secret and
-goes through the application's queue.
+link or the address. It counts like one that went, since an error doesn't say that nothing arrived: a mail service can
+deliver a mail and lose its answer. Only the wait after it stays short, two hours at most, so whoever has no link gets
+one soon after the mail was mended. A mail service that fails each time it has delivered thus brings somebody twelve
+mails a day at most, instead of one. Meanwhile a manager can have a link sent, whom that count doesn't hold, or set a
+password. The mail that says it is done holds no secret and goes through the application's queue.
 
 **A manager has a link sent** with "Send password reset": under a row of the Users screen, for the ticked rows, and
 beside the button that saves a user. It asks for what setting the person's password asks for, `edit_users` and managing
@@ -1272,7 +1275,9 @@ if let Some(confirm) = otwdesign_admin::confirm::required(&request, "/admin/repo
 
 That call is for a page added with `routes`, behind the admin's door, and for no other: on a route of the
 application's own outside the admin (in its `web` group, say) it asks for the password every time, because what a
-typed password is held against is the account the admin's door let the request in as.
+typed password is held against is the account the admin's door let the request in as. It also writes down where to go
+back to. To know only whether the password was typed lately, on a page that is there either way, ask
+[`confirm::is_typed`](#a-card-with-buttons-and-a-record-that-is-looked-at), which writes nothing down.
 
 ## Adding to signing in, to Profile and to settings
 
@@ -1280,7 +1285,7 @@ Three places are open to any package, beside a menu item, a page and a list of r
 password, a section on Profile and Edit User, and a settings screen. For each the package gives data and answers, and
 the admin draws the page, asks for the password, checks who is asking, and holds the locks. No script, stylesheet or
 HTML of a package's is on any of the three, so the content security policy stays as it is. The file that draws them,
-`panels.js` (14 kB; 6 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
+`panels.js` (16 kB; 7 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
 packages add none has no route, no query and no byte of page data more.
 
 The example site has a user of each that is nobody's idea of what they are for: a watchword
@@ -2907,14 +2912,38 @@ sends the person to the list, which says so: for a button that takes the record 
 What the admin saw of the person was true when the request came, and a request can be long on its way. So make a change
 inside `Access::manage`, and ask `Access::now` once more right before something leaves the site.
 
+**A page can show more to whoever typed their password lately** and less to everybody else, without sending anybody away.
+`confirm::is_typed` says which of the two it is, and a button whose `press_asks` is `Asks::Lately` asks for the password:
+
+```rust
+let mut card = Card::new().row("Printer", &job.printer, None);
+if otwdesign_admin::confirm::is_typed(request) {
+    card = card.lines("The page as it was sent", &job.page);
+} else {
+    card = card.buttons([Button::new("show", "Show the page")]);
+}
+
+// And in `press`: the page is loaded again, and asks once more.
+(Some(_), "show") => Ok(Answer::afresh()),
+```
+
+A page that was told `true` isn't left standing. A quarter of an hour after the password it is emptied and loaded again,
+also when the server takes its time over it, and in the same moment in every tab when somebody signs out of the admin in one of
+them. A step back in that tab always asks the server. So whoever finds the browser open reads neither. That is said by the
+page itself: a page that never asks has no byte more for it.
+
+Where somebody has typed into the page's form and not saved it, only the form stays: the cards and the list are taken away
+and drawn again as the server has them then. What the form's own fields showed stands until the server has answered, so don't
+show more in a field.
+
 `viewable` gives a record a page of its own, at `{admin}/print-jobs/7/card`, that shows its card and has no form: for
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
 `editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.
 
-**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`: in a frame of its own, as
-it looks, with nothing of it running. No script, no form, no window and nothing of the page round it is open to it. It
-fetches nothing: not a picture, a style or a font, so no counter in it learns that it was opened, and only pictures
-that are part of the text (`data:`) are there. A link says where it leads when it is pointed at, and leads nowhere.
+**A text that somebody else wrote**, such as a mail that was sent, is shown with `Card::lines(label, text)`, as text. There is
+no way to show HTML from elsewhere. Of all that a card says 3,000 letters are drawn at first, and 200 of each text in any
+case. Behind a longer one stands "Show more", for the next 3,000 each time: some letters take a browser long to draw, and
+whoever wrote the text may have chosen them.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
 rest of the page stands and one line on it says that this part can't be shown. The example site's printers
@@ -2923,8 +2952,7 @@ rest of the page stands and one line on it says that this part can't be shown. T
 ## The application's mail
 
 The admin sends two mails of its own, both about a lost password. Whoever sends a sign-in code or a link that opens an
-account has two questions that no package can answer for all the others, and `otwdesign_admin::mail` is one place for
-both.
+account has questions that no package can answer for all the others, and `otwdesign_admin::mail` is one place for them.
 
 **Does this site's mail reach people?** A new application writes its mail into the log. A code sent there reaches nobody
 it is for, and whoever reads logs.
@@ -2941,15 +2969,41 @@ match mail::reaches_people().await {
 
 `reaches_people` reads it from the application's configuration, and `mailer_reaches_people("name")` does for one mailer:
 
-- the `log` mailer reaches nobody, nor does a name that stands for no mailer;
-- a failover reaches people when every one of its mailers does: one that ends in the log writes there what the others
-  couldn't send;
 - a mailer whose driver a package registered is asked of that package, which registers a `MailCheck` beside it:
-  `app.admin().mail_driver("post", Post)`. Without one it is taken to send, as every other mailer is.
+  `app.admin().mail_driver("post", Post)`. So does an application that puts a driver of its own in the place of one of
+  the framework's: `mail_driver("log", Ours)`. Any other driver without one is taken to send;
+- the `log` mailer reaches nobody. With a driver of somebody's own in its place and no `MailCheck` for it, it can't be
+  told, and a line in the log names what to register;
+- a failover reaches people when every one of its mailers does. Of any other it can't be told, nor of one that goes
+  round in a circle;
+- of a name that stands for no mailer, and of `resend` without a key, it can't be told either: somebody set something
+  up, and it doesn't work.
 
-Three answers, because "it can't be told" is not a no. A package that fails, panics or doesn't say within two seconds is
-`CantTell`, with the reason in the log. No mail is sent to find out, so `People` says nothing of a wrong key or an
-address that doesn't exist.
+Three answers, because "it can't be told" is not a no. `Nobody` is said for certain, of a site whose mail was never set
+up: a package may let somebody in without a code for it, since a new site couldn't begin otherwise. A mailer that was
+switched off, or whose key can't be read, stands still for the moment: its `MailCheck` fails, and that is `CantTell`. So
+is one that panics or doesn't say within two seconds, with the reason in the log. No mail is sent to find out, so
+`People` says nothing of a wrong key or an address that doesn't exist. **Nor of a missing feature:** where the mailer is
+`ses` and the application was built without the framework's `ses` feature, the answer is `People`, and each mail fails.
+
+**May a page promise a mail?** Not while somebody has switched the site's mail off. A page that says "an email is on its
+way", and a button that sends one, ask that before they say it:
+
+```rust
+if !otwdesign_admin::mail::leaves_site().await.may_arrive() {
+    return Ok(Answer::refused(Invalid::form("This site can't send email at the moment.")));
+}
+```
+
+It asks what `reaches_people` asks and costs the same, so ask one of the two, and `mailer_leaves_site("name")` is there
+for one mailer. Its answers are `MayArrive`, also when it can't be told; `SwitchedOff`, where no mail leaves the site now
+because somebody had it so; and `NeverSetUp`, which is `Nobody`. "Lost your password?" and "Send password reset" ask it.
+A `MailCheck` says the second by the error it fails with: `Err(SwitchedOff.into())`, from a mailer that takes what it is
+given and sends none of it. Without a package that says so, no mailer is switched off.
+
+**Never let somebody in for an answer of this one.** "Switched off" is said of a site whose people get their codes by
+mail, and one manager's session is enough to switch it. A step after the password asks `reaches_people`, which says of
+such a site that it can't be told.
 
 **May this mail be kept?** A package that keeps what is sent must not keep a code or a link that opens an account. The
 mark says so on the mail itself, and goes with it through the queue:
@@ -2959,8 +3013,38 @@ mail::to(address).send(Message::new().subject("Your code").text(code).with(otwde
 ```
 
 Whatever keeps mails asks `Private::marks(&email)`, and then keeps neither the content nor the subject. It changes
-nothing about how the mail is sent. The mark is the transport option `mail.private`, so a package that doesn't use the
+nothing about how the mail is sent. The `log` mailer writes what such a mail says into the application's log only on a
+site that has nothing else to send mail with, for whoever develops it. Where the log stands behind another mailer in a
+`failover`, or is what is left when that one was taken away, a line says who the mail was for and no more: nobody finds the
+link to somebody's new password there. The mail fails then, so the next mailer has its turn, and the queue tries again.
+The mark is the transport option `mail.private`, so a package that doesn't use the
 admin gives the same mark with a type of its own of that name.
+
+**Which mail can't wait?** A mail server takes a few mails at a time. `mail::Awaited` marks a mail that somebody waits for
+at a page and that nobody can have sent who hasn't shown who they are, such as the code after the right password:
+`.with(Private).with(Awaited)`. A mailer that has to choose lets it go before all others. Never put it on a mail that a
+stranger can have sent: a page that sends a link to whoever types an address could then hold up everybody's sign-in codes.
+It is the transport option `mail.awaited`.
+
+`mail::Line::of("shop.orders")` names the line a mail stands in. A mailer that has more mails than its server takes lets the
+lines take turns, so a page that somebody floods holds up its own mails and nobody else's. Say the name when the application
+starts, in a provider's `register` or in `with_services`, and put it on the mail:
+
+```rust
+app.admin().mail_line("shop.orders");
+
+mail::to(customer).queue(Message::new().subject("Your order").text(text).with(mail::Line::of("shop.orders"))).await?;
+```
+
+Give one to each page that sends mail for whoever asks, and to each mail that mustn't wait behind those. **All mails without
+one stand in one line, and so do those with a name that wasn't said at the start** (the log warns of the first): a flood of
+any of them leaves nothing for the others. A page that anybody may ask as often as they like still holds up its own: limit
+how often one visitor may, as the framework's `throttle` does. It is the transport option `mail.line`, and its value is the
+name; a mailer asks `Line::known_of(&email)`. The links to a new password stand in a line of their own.
+
+**Who has to hear of it?** Whoever changes something about the whole site is the last to tell the others, when it is
+somebody with one manager's session. `mail::managers::<User>()` gives everybody who manages users, for a mail to each of
+them. Ask for them inside the change: they are then written to by the addresses they had before it.
 
 ## How it is put together
 
@@ -2997,8 +3081,8 @@ them are about what a browser does, `e2e/places.spec.ts` with an answer that com
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
 field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
-`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, and `e2e/printing.spec.ts` with HTML from
-elsewhere in a frame. The whole script runs those seven in Firefox and WebKit as well (by hand, with each file's path:
+`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, and `e2e/printing.spec.ts` with pages that end
+and texts that hold a browser. The whole script runs those seven in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
