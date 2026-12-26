@@ -358,21 +358,22 @@ for _ in range(rounds):
     ada = login(PEOPLE[ADA][1])
     answers = {}
     # Gus's own change holds his row, as a button on his Profile does, and takes a second lock after it. Ada deletes
-    # Cara and Gus meanwhile. She must stand at his row with nothing done yet: had she deleted Cara first, whatever that
-    # took would be held while she waits, and one of them would be undone as a deadlock.
+    # Cara and Gus meanwhile, each in a change of its own. She must stand at his row with nothing of his done yet and
+    # nothing of Cara's held any more: one of them would be undone as a deadlock otherwise.
     holder = held(lock=f"select id from accounts where id = {GUS} for update")
     sender = threading.Thread(target=lambda: delete(ada, [CARA, GUS], answers, "delete"))
     sender.start()
     stood = once_waiting(unless=lambda: not sender.is_alive())
     try:
-        untouched = holder.run(f"select role_id from model_has_roles where model_id = {CARA} for update nowait") != []
+        untouched = holder.run(f"select role_id from model_has_roles where model_id = {GUS} for update nowait") != []
     except AssertionError:
         untouched = False
+    hers_is_over = not there(CARA)
     holder.let_go()
     sender.join()
-    wrong += not (stood and untouched) or answers["delete"] not in (302, 303) or there(CARA) or there(GUS)
+    wrong += not (stood and untouched and hers_is_over) or answers["delete"] not in (302, 303) or there(CARA) or there(GUS)
 put_back(CARA), put_back(GUS)
-check("Two people are deleted while one of them changes something of their own: nothing goes before both are held",
+check("Two people are deleted while one of them changes something of their own: the first is gone, and nothing of the second",
       wrong, rounds)
 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
@@ -875,9 +876,9 @@ for round_ in range(rounds):
     wrong += sorted(late) != [False, True] or late == kept or not waited
     # While both stand behind the lock, which somebody else holds, people save their own profiles as ever.
     lock, answers = held("select 1"), {}
-    savers = [threading.Thread(target=remind, args=(number,)) for number in (0, 1)]
-    for saver in savers:
-        saver.start()
+    sent = [threading.Thread(target=remind, args=(number,)) for number in (0, 1)]
+    for sender in sent:
+        sender.start()
     stood = once_waiting()
     time.sleep(0.5)
     name = f"Hana {round_}"
@@ -885,8 +886,8 @@ for round_ in range(rounds):
     wrong += not stood or waiting_for_a_lock() != 1 or set(answers) - {302, 303} != set()
     wrong += one(f"select name from accounts where id = {HANA}") != name
     lock.let_go()
-    for saver in savers:
-        saver.join()
+    for sender in sent:
+        sender.join()
 check("Two saves of one settings screen at once: one is kept, and the other is told; while both wait for a lock, "
       "somebody saves their own profile", wrong, rounds)
 set_role(GUS, None), set_role(HANA, None)
