@@ -156,9 +156,13 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
             })
             .await
             .expect_err("nobody can say that it was made");
-            // PostgreSQL ends the connection with a word of its own at its limit, and then it is known.
-            let is_known = connection == "postgres" && !is_made;
-            assert_eq!(answer.is::<NotKnown>(), !is_known, "{name}: {answer:#}");
+            // PostgreSQL ends the connection with a word of its own at its limit, and from 17 on that word says that
+            // the change is undone.
+            let is_known = !answer.is::<NotKnown>();
+            assert!(
+                !is_known || (connection == "postgres" && !is_made),
+                "{name}: {answer:#}"
+            );
             assert_eq!(answer.status().as_u16(), if is_known { 500 } else { 504 });
             assert!(begun.elapsed() < Duration::from_secs(9), "{:?}", begun.elapsed());
             // Whatever became of it, it holds nothing any more.
