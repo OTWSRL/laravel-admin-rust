@@ -1,6 +1,6 @@
-//! Tables that are there before the migration that makes them has run: what a run of `migrate` left that was cut short, on
-//! MySQL and MariaDB, or the application's own. Nothing of them is dropped, and what the migration says to do makes it good,
-//! run as it is printed: for the admin's own table and for a package's.
+//! Tables that are there before the migration that makes them has run: what a run of `migrate` left that was cut
+//! short, on MySQL and MariaDB, or the application's own. Nothing of them is dropped, and what the migration says to
+//! do makes it good, run as it is printed: for the admin's own table and for a package's.
 
 mod common;
 
@@ -111,39 +111,99 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
     .await
 }
 
-/// An application's own table of that name, with rows and without: it is as it was, and has the package's beside it once
-/// somebody did as the migration says.
+/// Types all that is printed between backquotes and isn't `migrate`, on one connection, and reads on after an error, as
+/// somebody at a database's own prompt does. Says whether everything went through.
+async fn types_all_of_it(says: &str) -> laravel::Result<bool> {
+    let mut went_through = true;
+    let database = db::default_connection()?;
+    let printed = says.split('`').skip(1).step_by(2).filter(|told| *told != "migrate");
+    for statement in printed.flat_map(|told| told.split_inclusive(';')) {
+        let statement = AssertSqlSafe(statement.trim().to_owned());
+        went_through &= database.query(statement).unprepared().await.is_ok();
+    }
+
+    Ok(went_through)
+}
+
+/// How many rows there are of the application's own, in whichever table they are.
+async fn halls() -> laravel::Result<Vec<(String, u64)>> {
+    let mut found = Vec::new();
+    for table in ["shelves", "shelves_own", "shelves_own_2"] {
+        let halls = db::table(table).filter(col("room").eq("Hall")).count().await;
+        found.extend(halls.ok().map(|halls| (table.to_owned(), halls)));
+    }
+
+    Ok(found)
+}
+
+async fn a_table_of_its_own(rows: u64) -> laravel::Result<()> {
+    drops(&["shelf_books", "shelves", "shelves_own", "shelves_own_2"]).await?;
+    db::transaction(async |tx| {
+        tx.schema()
+            .create("shelves", |table| {
+                table.id();
+                table.string("name").unique();
+                table.string("room").default("");
+            })
+            .await
+    })
+    .await?;
+    for _ in 0..rows {
+        db::table("shelves")
+            .insert(values! { name: "Mine", room: "Hall" })
+            .await?;
+    }
+
+    Ok(())
+}
+
+/// An application's own table of that name, with rows and without: it is as it was, and has the package's beside it
+/// once somebody did as the migration says.
 #[laravel::test]
 async fn a_table_of_the_applications_own_stays_as_it_is() -> laravel::Result<()> {
     let app = on_a_database_of_its_own("admin_tables_own").await?;
     app.scope(async || {
         for rows in [0, 1] {
-            drops(&["shelf_books", "shelves", "shelves_own"]).await?;
-            db::transaction(async |tx| {
-                tx.schema()
-                    .create("shelves", |table| {
-                        table.id();
-                        table.string("name").unique();
-                        table.string("room").default("");
-                    })
-                    .await
-            })
-            .await?;
-            for _ in 0..rows {
-                db::table("shelves")
-                    .insert(values! { name: "Mine", room: "Hall" })
-                    .await?;
-            }
+            a_table_of_its_own(rows).await?;
             let says = migrated().await.expect_err("it is there").to_string();
-            assert_eq!(db::table("shelves").filter(col("room").eq("Hall")).count().await?, rows);
+            assert_eq!(halls().await?, [("shelves".to_owned(), rows)]);
             assert!(!says.contains("cut short") || rows == 0, "{says}");
-            does_as_told(&says, "CREATE").await?;
+            let says = &says[says.find("for itself").expect(&says)..];
+            assert!(types_all_of_it(says).await?, "{says}");
             migrated().await?;
             assert_eq!(db::table("shelves").count().await?, 0);
-            assert_eq!(
-                db::table("shelves_own").filter(col("room").eq("Hall")).count().await?,
-                rows
-            );
+            assert_eq!(halls().await?, [("shelves_own".to_owned(), rows)]);
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// The name that is proposed is taken, before it is printed or after: by an earlier try, or by the application.
+/// Whoever types what is printed to its end, whatever the database says to it, has every row still.
+#[laravel::test]
+async fn no_row_is_lost_by_doing_what_a_migration_says() -> laravel::Result<()> {
+    let app = on_a_database_of_its_own("admin_tables_taken").await?;
+    app.scope(async || {
+        for is_taken_before in [true, false] {
+            a_table_of_its_own(1).await?;
+            if is_taken_before {
+                runs("CREATE TABLE shelves_own (note INTEGER)").await?;
+            }
+            let says = migrated().await.expect_err("it is there").to_string();
+            let own = if is_taken_before {
+                "shelves_own_2"
+            } else {
+                "shelves_own"
+            };
+            assert!(says.contains(own), "{says}");
+            if !is_taken_before {
+                runs("CREATE TABLE shelves_own (note INTEGER)").await?;
+            }
+            let went_through = types_all_of_it(&says).await?;
+            let there: u64 = halls().await?.iter().map(|(_, halls)| halls).sum();
+            assert_eq!((went_through, there), (is_taken_before, 1), "{says}");
         }
 
         Ok::<_, laravel::Error>(())
