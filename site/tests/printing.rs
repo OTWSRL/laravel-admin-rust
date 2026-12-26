@@ -76,12 +76,20 @@ async fn a_printer_is_set_up_tried_and_taken_away() -> laravel::Result<()> {
                 .and_then(|rest| rest.split('"').next())
                 .unwrap_or_else(|| panic!("no row in {list}"))
                 .to_owned();
-            let form = app
-                .get(format!("/admin/printers/{id}/edit"))
-                .with_cookies_from(&session)
-                .await
-                .text();
-            assert!(!form.contains("4711"), "the PIN is in no page");
+            let form = async || {
+                let page = app.get(format!("/admin/printers/{id}/edit"));
+
+                page.with_cookies_from(&session).await.text()
+            };
+            app.travel(16.minutes());
+            assert!(!form().await.contains("4711"), "the password was typed long ago");
+            app.travel(-(16.minutes()));
+            let form = form().await;
+            assert_eq!(
+                form.matches("4711").count(),
+                1,
+                "the PIN is in the card and in no field"
+            );
             assert_eq!(form.contains("Mail me the PIN"), reaches, "{mailer}");
             assert_eq!(form.contains("mail reaches nobody"), !reaches, "{mailer}");
 
