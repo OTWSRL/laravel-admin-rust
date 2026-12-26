@@ -363,7 +363,7 @@ and takes a user name as well. Its link works for a day too.
   someone who is not signed in was answered `413` whoever asked. It still is for a form. A request that asks for JSON
   gets the `401` it gets with a short body, and its body is not read either.
 
-A resource without a history is as it was: nothing new is asked of it.
+A resource without a history, or that says nothing of the site, is as it was: nothing new is asked of it.
 
 ## Upgrading from 0.1
 
@@ -2879,6 +2879,84 @@ asks for the password with each change, no field named, or one named twice.
 None of it costs the admin a query. A page and a change run the two every one runs, and what the resource reads. The
 first autosave of a new form asks the cache store once and writes to it once. A form of a resource without a history
 carries nothing of this.
+
+### Where a record is seen on the site, and its preview
+
+A resource whose records have a page on the site can say where. The admin then does what WordPress does: "View" on the
+list, a permalink under the title of the edit screen, a link in the message after a save, and "Preview" for what isn't
+public or isn't saved yet.
+
+```rust
+use otwdesign_admin::{AnyOnSite, OnSite, SiteAddress, Values};
+
+impl Resource for Signs {
+    fn on_site(&self) -> Option<&dyn AnyOnSite> {
+        Some(self)
+    }
+
+    // In `list`: a row that a visitor finds now is linked to, one that they don't is offered as a preview.
+    //     Row::new(id).cell("room", room).public_at("room-12")
+    //     Row::new(id).cell("room", room).previews()
+}
+
+impl OnSite for Signs {
+    // Said once, when the application starts: `SiteAddress::new("/signs/{slug}")`.
+    fn address(&self) -> &SiteAddress {
+        &self.address
+    }
+
+    // From what `find` answered: the slug a visitor finds the record by now, or `None`.
+    fn public_slug(&self, values: &Values) -> Option<String> {
+        (values["hangs"] == "1").then(|| slug(&values["room"]))
+    }
+
+    // These two for a preview.
+    fn previews(&self) -> bool {
+        true
+    }
+
+    async fn preview(&self, _: &Request, _: &str, values: &Values) -> laravel::Result<Response> {
+        Ok(page(values).into_response())        // the site's own route answers with `page` too
+    }
+}
+```
+
+`site/src/signs.rs` in this repository is a whole one, and Posts and Pages does the same for its entries.
+
+**The address** is a path where the site is on the host the admin is on, as a browser sees it: `/signs/{slug}`. It is a
+whole address, `https://www.example.com/signs/{slug}`, where the site is on another. `SiteAddress::new` takes it only as
+a browser writes it, and says otherwise what to write. The slug is put in on the server as one part of the path, with
+everything but letters, digits and `-._~` encoded, so whatever a row holds, the link stays on the site and under that
+path. A slug that no address leads to (an empty one, `..`) gives no link.
+
+**A preview is an address of the admin's**: `{admin}/signs/7/preview`. It answers with the site's own page, drawn by the
+function the site's own route draws it with. The site's address has no word that shows one, so its pages stay as they
+are, and as cheap, and no cache in front of them meets a draft.
+
+- **Who sees it** is asked at each request, as the edit screen asks it: signed in, the step after the password and the
+  application's own rules for the admin, the capability of `Action::Edit`, the password where the resource asks for it,
+  and then `find`. The address opens nothing: whoever is sent it signs in and is asked the same.
+- **The words of the form** are kept first, by the resource's autosave ("Earlier versions of a record", above), and the
+  tab is opened with the mark of it. That shows them to the person who typed them; anybody else is shown the record as it
+  is saved, and so are they once it has been saved. Where the words can't be kept, no page opens and the form says why.
+  What `History::texts` doesn't name is shown as last saved, and a line beside the button says which of the changed
+  fields those are. A resource without autosaves previews its records as they are saved.
+- **Nobody keeps it.** It is answered `no-store`, with `X-Robots-Tag: noindex, nofollow`, in no frame, and its address
+  isn't sent to other sites (a page that sets a referrer policy of its own in its markup decides that itself). Of the
+  page's headers only those that say what it is are left.
+- **The page runs as it does for a visitor.** The admin's content security policy is not on it; the page's own is. What the
+  site puts around its pages with a middleware (Inertia, a policy, a language) is named in `OnSite::middleware`, and runs
+  behind the questions above.
+- **On another host there is no preview**, and no word of one. The page would run beside the admin, on the admin's host,
+  with whatever scripts its text may hold, and a site on a host of its own was set apart from that. View still leads
+  there.
+
+`preview` is for looking: write nothing in it, and count a page's visitors in the route and not in the function both
+share. Links and pictures in the page that are written without a leading `/` lead elsewhere in a preview, since its
+address is another.
+
+The application's start fails where a resource previews its records and has no edit screen. None of it costs the admin a
+query: a preview runs the two every page runs, what `find` and the autosave read, and what the page reads.
 
 ## The application's mail
 
