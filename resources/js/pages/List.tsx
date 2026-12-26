@@ -91,6 +91,10 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     /** Whether the row leads anywhere, and the word for it. */
     const opens = (row: ListRow) => !row.locked && (resource.editable || resource.viewable);
     const open = resource.editable ? 'Edit' : 'View';
+    /** Where a visitor finds the row's record, when they do. */
+    const seen = (row: ListRow | undefined) =>
+        row?.at === undefined ? undefined : resource.site?.replace('{slug}', () => row.at!);
+    const titled = (row: ListRow) => (primary && cell(row, primary.key)) || row.id;
     const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
 
     const columns: Column<ListRow>[] = resource.columns.map((column) => {
@@ -291,6 +295,27 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                               </a>,
                           ]
                         : []),
+                    ...(seen(row) === undefined
+                        ? []
+                        : [
+                              <a key="view" href={seen(row)} rel="bookmark" aria-label={`View “${titled(row)}”`}>
+                                  {/* "View" is taken where it opens the row's own page of the admin. */}
+                                  {opens(row) && !resource.editable ? 'View on site' : 'View'}
+                              </a>,
+                          ]),
+                    ...(row.preview
+                        ? [
+                              // The site's own page, and no visit inside the admin.
+                              <a
+                                  key="preview"
+                                  href={`${base}/${encodeURIComponent(row.id)}/preview`}
+                                  aria-label={`Preview “${titled(row)}”`}
+                                  onClick={(event) => event.stopPropagation()}
+                              >
+                                  Preview
+                              </a>,
+                          ]
+                        : []),
                     ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row && !row.without?.includes(action.key))).map((action) => (
                         <button
                             key={action.key}
@@ -307,7 +332,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                         ? {
                               name: 'ids',
                               value: (row) => row.id,
-                              label: (row) => (primary && cell(row, primary.key)) || row.id,
+                              label: titled,
                           }
                         : undefined
                 }
@@ -347,7 +372,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                 </span>
             )}
             <hr className="wp-header-end" />
-            <AdminNotice />
+            <AdminNotice seen={(id) => seen(rows.find((row) => row.id === id))} noun={resource.noun[0]} />
             {asking}
             {resource.views.length > 0 && (
                 <Views

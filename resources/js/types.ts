@@ -21,7 +21,7 @@ export interface AdminShared {
     menu: MenuItem[];
     user: { name: string } | null;
     /** What the last action did, shown once at the top of the next screen. */
-    notice: { kind: 'success' | 'error'; message: string } | null;
+    notice: { kind: 'success' | 'error'; message: string; record?: string } | null;
 }
 
 /** A resource's list, as its screen receives it. */
@@ -48,6 +48,8 @@ export interface ListResource {
     grid?: boolean;
     /** Whether records are added by uploading files. */
     uploads?: boolean;
+    /** Where a row's record is seen on the site, with `{slug}` for what the row says. */
+    site?: string;
 }
 
 /** A file a record stands for: what a tile shows and a chooser hands back. */
@@ -109,6 +111,26 @@ export interface FormField {
 /** For which choices a field shows: see `When` in settings.rs. */
 export type When = { is: [string, string] } | { all: When[] } | { any: When[] };
 
+/** What there is beside a record: its earlier versions, and what is kept of its form while somebody types in it. */
+export interface Kept {
+    /** The keys of the fields whose words are kept. None when they aren't. */
+    keeps: string[];
+    /** How many earlier versions there are, when there are any. */
+    revisions?: number;
+    /** The mark of this person's own autosave, when it is newer than the record. */
+    autosave?: string;
+    /** Set when what there is could not be read. */
+    unread?: boolean;
+}
+
+/** Where the record of a form is seen on the site. */
+export interface OnSite {
+    /** Where a visitor finds it now, when they do. */
+    at?: string;
+    /** Whether the site's page can be looked at with what the form holds in it. */
+    previews?: boolean;
+}
+
 /** The form that adds a record. */
 export interface NewRecord {
     fields: FormField[];
@@ -128,6 +150,10 @@ export interface ListRow {
     without?: string[];
     /** The file the row stands for. */
     file?: Attachment;
+    /** What stands for `{slug}` in the address a visitor finds the record at, when they find it. */
+    at?: string;
+    /** Whether it has a preview, which no visitor finds. */
+    preview?: boolean;
 }
 
 /** How a list is shown now: the search, the sort, the view and the page. */

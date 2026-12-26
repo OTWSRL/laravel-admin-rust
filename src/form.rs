@@ -26,10 +26,12 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use crate::access::{Access, authorize};
 use crate::card;
 use crate::confirm;
+use crate::history;
 use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, PAGE_TIME, local, settings};
 use crate::library::Library;
 use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resource};
+use crate::on_site;
 use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
@@ -47,6 +49,9 @@ pub struct Save {
     pub(crate) seen: Option<String>,
     /// The person's own password, as a JSON string, for a resource that takes it each time.
     pub(crate) password: Option<String>,
+    /// The mark of what was kept of the form before it was saved, when anything was: see
+    /// [`History`](crate::History).
+    pub(crate) autosave: Option<String>,
 }
 
 /// The form's problem with the person's own password, for a resource that takes it with each
@@ -459,23 +464,23 @@ pub(crate) fn clean(
 }
 
 /// What [`clean_noting`] makes of a form.
-struct Cleaned {
+pub(crate) struct Cleaned {
     /// The values the resource is handed.
-    values: Values,
+    pub(crate) values: Values,
     /// The formatted texts handed on as the record holds them, for someone whose own HTML is
     /// filtered: what [`kept_as_stored`] answers from.
     ///
     /// [`kept_as_stored`]: crate::resource::kept_as_stored
-    kept: Vec<String>,
+    pub(crate) kept: Vec<String>,
     /// The formatted texts this save writes, each with its field's label: every one that says
     /// something and is not the record's own text sent back, whoever sent it. They are refused
     /// for a resource that doesn't check what its database stored ([`unchecked`]).
-    written: Vec<(String, String)>,
+    pub(crate) written: Vec<(String, String)>,
 }
 
 /// [`clean`], and beside the values which formatted texts were handed on as the record holds
 /// them and which ones this save writes.
-fn clean_noting(
+pub(crate) fn clean_noting(
     fields: &[Field],
     mut sent: BTreeMap<String, Option<String>>,
     adding: bool,
@@ -609,7 +614,7 @@ fn clean_noting(
 /// person: a formatted text is read back where it is written, or it is not saved.
 ///
 /// [`Resource::checks_what_it_stored`]: crate::Resource::checks_what_it_stored
-fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]) -> Option<Invalid> {
+pub(crate) fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]) -> Option<Invalid> {
     if written.is_empty() || resource.checks_what_it_stored() {
         return None;
     }
@@ -720,6 +725,17 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'
 /// form value, a space would come back as `+`, which is another id.
 pub(crate) fn edit_address(slug: &str, id: &str) -> String {
     settings().url(&format!("{}/edit", record_path(slug, id)))
+}
+
+/// What is said of a record that was saved. It names the record where the site shows such: the page links to it there.
+fn done(resource: &dyn AnyResource, id: &str, message: String) -> Notice {
+    let said = Notice::success(message);
+
+    if resource.on_site().is_some() {
+        said.about(id)
+    } else {
+        said
+    }
 }
 
 /// The path of the record `id` inside the admin.
@@ -886,7 +902,7 @@ async fn row_actions(
 /// Whether the person asking may save any HTML they write into a formatted text
 /// ([`Access::writes_any_html`], the one place that says). Asked only for a form that has such
 /// a field, and answered from what the request already knows of them.
-async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool> {
+pub(crate) async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool> {
     if !fields.iter().any(|field| field.kind == FieldKind::RichText) {
         return Ok(false);
     }
@@ -900,7 +916,11 @@ async fn unfiltered(request: &Request, fields: &[Field]) -> laravel::Result<bool
 /// A resource's fields, once their keys are known to be plain. A key is a name in the form's
 /// data and in the page's own objects, where `__proto__` or `constructor` would name something
 /// else.
-async fn fields_of(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+pub(crate) async fn fields_of(
+    resource: &dyn AnyResource,
+    request: &Request,
+    id: Option<&str>,
+) -> laravel::Result<Vec<Field>> {
     let fields = resource.fields(request, id).await?;
     if let Some(field) = fields.iter().find(|field| !is_key(&field.key)) {
         return Err(laravel::Error::msg(format!(
@@ -1115,6 +1135,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     let values = first_values(&fields);
     let library = library_for(&request, &fields).await?;
     let boxes = boxes_for(&fields);
+    let kept = history::told_of_a_new_one(&*resource, &access, &fields).await?;
     let mut props = props! {
         resource => About::of(&slug, &*resource),
         editor => editor_for(&fields),
@@ -1126,6 +1147,12 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     };
     if resource.asks() == Asks::EachTime {
         props.insert("password", true);
+    }
+    if let Some(history) = kept {
+        props.insert("history", history);
+        if let Some(site) = on_site::told(&*resource, None) {
+            props.insert("site", site);
+        }
     }
     if let Some(boxes) = boxes {
         props.insert("boxes", boxes);
@@ -1182,9 +1209,18 @@ struct NewId {
 /// What is wrong with a record that wasn't, as Laravel says it to a script: each field's problems by
 /// its key.
 #[derive(Serialize)]
-struct Problems {
+pub(crate) struct Problems {
     message: String,
     errors: BTreeMap<String, [String; 1]>,
+}
+
+impl From<Invalid> for Problems {
+    fn from(Invalid(problems): Invalid) -> Self {
+        Self {
+            message: problems.values().next().cloned().unwrap_or_default(),
+            errors: problems.into_iter().map(|(key, problem)| (key, [problem])).collect(),
+        }
+    }
 }
 
 /// Adds a record for a page's script, which stays where it is: [`Field::adds`]. The next page is
@@ -1203,12 +1239,9 @@ async fn add_for_a_script<U: AdminUser>(
 
     Ok(match add_record(auth, resource, request, first_values).await? {
         Ok(id) => laravel::http::Json(NewId { id }).into_response().with_status(201),
-        Err(Invalid(problems)) => laravel::http::Json(Problems {
-            message: problems.values().next().cloned().unwrap_or_default(),
-            errors: problems.into_iter().map(|(key, problem)| (key, [problem])).collect(),
-        })
-        .into_response()
-        .with_status(422),
+        Err(invalid) => laravel::http::Json(Problems::from(invalid))
+            .into_response()
+            .with_status(422),
     })
 }
 
@@ -1245,7 +1278,7 @@ pub async fn create<U: AdminUser>(
         Err(invalid) => return Ok(refuse(form, &invalid).into_response()),
     };
     let added = format!("{} added.", capitalised(resource.noun().0));
-    request.session()?.flash(NOTICE, Notice::success(added));
+    request.session()?.flash(NOTICE, done(&*resource, &id, added));
     // Back to the list for whoever may see it. Someone who may only add, or add and edit, goes
     // where they are let in, so the message has a page to show on.
     let access = authorize(&request, resource.capability(Action::Create)).await?;
@@ -1296,6 +1329,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
 
     let library = library_for(&request, &fields).await?;
     let boxes = boxes_for(&fields);
+    let kept = history::told(&*resource, &request, &id, &fields).await?;
     let mut props = props! {
         resource => About::of(&slug, &*resource),
         editor => editor_for(&fields),
@@ -1309,6 +1343,12 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     };
     if resource.asks() == Asks::EachTime {
         props.insert("password", true);
+    }
+    if let Some(history) = kept {
+        props.insert("history", history);
+    }
+    if let Some(site) = on_site::told(&*resource, Some(&found)) {
+        props.insert("site", site);
     }
     if let Some(card) = card::under(&*resource, &request, Some(&id)).await {
         props.insert("card", card);
@@ -1342,6 +1382,66 @@ pub(crate) fn changed_since(request: &Request, noun: &str, form: String) -> lara
     Ok(Redirect::to(form))
 }
 
+/// What became of a form that was put in a record's place.
+pub(crate) enum Put {
+    Done,
+    /// There is no such record, or it isn't this person's to edit.
+    Gone,
+    /// The record is no longer what the form showed. Nothing was saved.
+    Stale,
+    Refused(Invalid),
+}
+
+/// Saves `sent` to the record `id`, which holds `found` and has the form `fields`. It is the one way a record's
+/// values are changed from a form, whether they were typed there or come from an earlier version of the record.
+/// Whoever calls this has asked who is sending it, and has the record from [`AnyResource::find`].
+pub(crate) async fn put<U: AdminUser>(
+    auth: &Auth<U>,
+    resource: &dyn AnyResource,
+    request: &mut Request,
+    id: &str,
+    (fields, found): (&[Field], &Values),
+    sent: Save,
+) -> laravel::Result<Put> {
+    // A form drawn before someone else changed the record would save the record as it was.
+    let seen = sent.seen.filter(|seen| !seen.is_empty());
+    if seen
+        .as_ref()
+        .is_some_and(|seen| *seen != fingerprint(&shown(fields, found)))
+    {
+        return Ok(Put::Stale);
+    }
+    let unfiltered = unfiltered(request, fields).await?;
+    let Cleaned { values, kept, written } =
+        match clean_noting(fields, sent.values.unwrap_or_default(), false, Some(found), unfiltered) {
+            Ok(cleaned) => cleaned,
+            Err(invalid) => return Ok(Put::Refused(invalid)),
+        };
+    if let Some(invalid) = not_a_choice(resource, request, Some(id), fields, &values, Some(found)).await? {
+        return Ok(Put::Refused(invalid));
+    }
+    if let Some(invalid) = unchecked(resource, &written) {
+        return Ok(Put::Refused(invalid));
+    }
+    if let Some(invalid) = unproved(auth, resource, request, sent.password).await? {
+        return Ok(Put::Refused(invalid));
+    }
+    // Handed on, for a resource that looks again once it holds its own lock.
+    if let Some(seen) = seen {
+        request.extensions_mut().insert(Seen(seen));
+    }
+    if !kept.is_empty() {
+        request.extensions_mut().insert(KeptAsStored(kept));
+    }
+
+    Ok(match contained(resource.update(request, id, &values).await)? {
+        Ok(Some(Ok(()))) => Put::Done,
+        Ok(None) => Put::Gone,
+        Ok(Some(Err(invalid))) | Err(invalid) if invalid.is_stale() => Put::Stale,
+        Ok(Some(Err(invalid))) | Err(invalid) => Put::Refused(invalid),
+    })
+}
+
 /// `PUT {admin}/{resource}/{id}/edit`: saves a record, then shows its edit screen again.
 pub async fn update<U: AdminUser>(
     auth: Auth<U>,
@@ -1363,54 +1463,22 @@ pub async fn update<U: AdminUser>(
         laravel::abort!(404);
     };
     let form = edit_address(&slug, &id);
-    let Ok(sent) = request.parse::<Save>() else {
+    let Ok(mut sent) = request.parse::<Save>() else {
         return Ok(refuse(form, &misshapen()));
     };
     let noun = capitalised(resource.noun().0);
     let fields = fields_of(&*resource, &request, Some(&id)).await?;
-    // A form drawn before someone else changed the record would save the record as it was.
-    let seen = sent.seen.filter(|seen| !seen.is_empty());
-    if seen
-        .as_ref()
-        .is_some_and(|seen| *seen != fingerprint(&shown(&fields, &found)))
-    {
-        return changed_since(&request, &noun, form);
+    let autosaved = sent.autosave.take();
+    match put(&auth, &*resource, &mut request, &id, (&fields, &found), sent).await? {
+        Put::Done => {}
+        Put::Gone => laravel::abort!(404),
+        Put::Stale => return changed_since(&request, &noun, form),
+        Put::Refused(invalid) => return Ok(refuse(form, &invalid)),
     }
-    let unfiltered = unfiltered(&request, &fields).await?;
-    let Cleaned { values, kept, written } = match clean_noting(
-        &fields,
-        sent.values.unwrap_or_default(),
-        false,
-        Some(&found),
-        unfiltered,
-    ) {
-        Ok(cleaned) => cleaned,
-        Err(invalid) => return Ok(refuse(form, &invalid)),
-    };
-    if let Some(invalid) = not_a_choice(&*resource, &request, Some(&id), &fields, &values, Some(&found)).await? {
-        return Ok(refuse(form, &invalid));
-    }
-    if let Some(invalid) = unchecked(&*resource, &written) {
-        return Ok(refuse(form, &invalid));
-    }
-    if let Some(invalid) = unproved(&auth, &*resource, &request, sent.password).await? {
-        return Ok(refuse(form, &invalid));
-    }
-    // Handed on, for a resource that looks again once it holds its own lock.
-    if let Some(seen) = seen {
-        request.extensions_mut().insert(Seen(seen));
-    }
-    if !kept.is_empty() {
-        request.extensions_mut().insert(KeptAsStored(kept));
-    }
-    match contained(resource.update(&request, &id, &values).await)? {
-        Ok(Some(Ok(()))) => {}
-        Ok(None) => laravel::abort!(404),
-        Ok(Some(Err(invalid))) | Err(invalid) if invalid.is_stale() => return changed_since(&request, &noun, form),
-        Ok(Some(Err(invalid))) | Err(invalid) => return Ok(refuse(form, &invalid)),
-    }
+    // What was kept of this form until now is the record's.
+    history::ended(&*resource, &request, &id, autosaved.as_deref()).await;
     let updated = format!("{noun} updated.");
-    request.session()?.flash(NOTICE, Notice::success(updated));
+    request.session()?.flash(NOTICE, done(&*resource, &id, updated));
 
     Ok(Redirect::to(form))
 }
@@ -1450,7 +1518,7 @@ const TOO_LARGE: &str = "This upload is larger than the largest file taken here.
 
 /// What an upload is told at a screen that asks for the password again, when it was typed too
 /// long ago.
-const UNCONFIRMED: &str = "Type your password again first: reload the page and you are asked for it.";
+pub(crate) const UNCONFIRMED: &str = "Type your password again first: reload the page and you are asked for it.";
 
 /// What an upload is told when there is no place for it among the uploads on their way.
 const BUSY: &str = "Too many uploads are on their way at the moment. Wait a moment and send this one again.";
@@ -1791,7 +1859,7 @@ pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request
         Ok(Ok(row)) => answer(
             201,
             Taken {
-                row: Some(row),
+                row: Some(row.seen_at(None, false)),
                 error: None,
             },
         ),

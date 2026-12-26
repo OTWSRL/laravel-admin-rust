@@ -219,6 +219,9 @@ test('a screen with a title is laid out as WordPress lays out a post', async ({ 
     const row = page.locator('.wp-list-table tbody tr', { hasText: `Laid out ${run}` });
     await expect(row).toContainText('draft');
     await row.getByRole('link', { name: `Edit Laid out ${run}` }).click();
+    // Counted as soon as it is there, before anybody types.
+    await expect(visualOf(page)).toHaveText('Three words here');
+    await expect(page.locator('.tox-statusbar__wordcount')).toHaveText('3 words');
     await page.getByRole('tab', { name: 'Text' }).click();
     await expect(sourceOf(page)).toHaveValue('<p><strong>Three</strong> words here</p>');
     // Publish publishes, whatever the Status box still says, and what is published has one button: Update.

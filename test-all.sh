@@ -18,8 +18,8 @@
 # which knows less of it. The servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
 #
-# The browser tests run in Chromium, and the seven files named in playwright.config.ts (adding,
-# extensions, library, lost-password, places, pictures and printing) in Firefox and WebKit as well.
+# The browser tests run in Chromium, and the nine files named in playwright.config.ts (adding,
+# extensions, history, library, lost-password, on-site, places, pictures and printing) in Firefox and WebKit as well.
 # All three have to be installed: the script says how when one is not, and never runs without one.
 set -eu
 # A shell that sets this would send `cd` to another folder of the same name.
@@ -311,7 +311,7 @@ packed_crate
 
 fresh_install
 
-step "Browser tests on SQLite, seven files of them in Chromium, Firefox and WebKit"
+step "Browser tests on SQLite, nine files of them in Chromium, Firefox and WebKit"
 # The engines are asked for once: what they do with an upload, a page loaded as a document or the focus
 # does not depend on the database.
 if here; then E2E_ENGINES=all npx playwright test; fi

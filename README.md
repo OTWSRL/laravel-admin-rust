@@ -255,8 +255,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 399 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 123 kB and 11 kB.
+The admin's script is 412 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 127 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -359,6 +359,14 @@ token in the path, where a server's log has it, and is kept in the cache, so emp
 copy's own loses it. It mails whomever its provider finds, asked or not whether they may enter the admin. WordPress says
 whether an address has an account, sends as often as it is asked, puts the key in the address and moves it to a cookie,
 and takes a user name as well. Its link works for a day too.
+
+## Upgrading from 0.2
+
+- **A script that sends a long body after its session has ended is answered `401`.** A change with a body over 64 kB from
+  someone who is not signed in was answered `413` whoever asked. It still is for a form. A request that asks for JSON
+  gets the `401` it gets with a short body, and its body is not read either.
+
+A resource without a history, or that says nothing of the site, is as it was: nothing new is asked of it.
 
 ## Upgrading from 0.1
 
@@ -2949,6 +2957,177 @@ A card has five seconds and a press twenty. When a resource fails, panics or tak
 rest of the page stands and one line on it says that this part can't be shown. The example site's printers
 (`site/src/printing.rs`) have all of it.
 
+### Earlier versions of a record, and its form kept while somebody types
+
+A resource can keep what its records said before, and what somebody typed into a form and hasn't saved. The admin then
+does what WordPress does with either: the number of revisions with a link beside the form, a screen that shows two
+versions side by side and restores one, the form kept once a minute while there are unsaved words in it, and a line on
+a form that was left without saving. Where either is kept, and for how long, is the resource's.
+
+```rust
+use otwdesign_admin::{AnyHistory, Autosaved, History, Invalid, KeptBeside, Version, Versions, Which};
+
+impl Resource for Signs {
+    fn history(&self) -> Option<&dyn AnyHistory> {
+        Some(self)
+    }
+    // … a list with add and edit screens, as above.
+}
+
+impl History for Signs {
+    // The keys of the fields whose words are kept, not every field of the form.
+    fn texts(&self) -> Vec<&str> {
+        vec!["room", "words"]
+    }
+
+    // Whether the form is kept while somebody types.
+    fn autosaves(&self) -> bool {
+        true
+    }
+
+    // For the edit screen: how many versions there are, and this person's autosave where it is newer than the record.
+    async fn kept(&self, request: &Request, id: &str) -> laravel::Result<KeptBeside> {
+        Ok(KeptBeside::revisions(7).with_autosave(None))
+    }
+
+    // For the slider: at most `limit` versions, the newest first, each with who wrote it and when.
+    async fn versions(&self, request: &Request, id: &str, older_than: Option<&str>, limit: usize)
+        -> laravel::Result<Versions> { /* … */ }
+
+    // One of them with its words.
+    async fn version(&self, request: &Request, id: &str, which: Which<'_>)
+        -> laravel::Result<Option<Version>> { /* … */ }
+
+    // Keeps the words of a form nobody has saved: beside the record `id`, or as a new draft where there is no `id`.
+    async fn autosave(&self, request: &Request, id: Option<&str>, values: &Values)
+        -> laravel::Result<Option<Result<Autosaved, Invalid>>> { /* … */ }
+
+    // The person has saved: lets go of what was kept for them.
+    async fn forget_autosave(&self, request: &Request, id: &str, mark: &str) -> laravel::Result<()> { /* … */ }
+}
+```
+
+A version is made where the record is written: in the resource's own `update`, in the transaction that changes it. The
+admin has no part in that, so a save costs what the resource makes it cost. `site/src/signs.rs` in this repository is a
+whole one, kept in memory; [Posts and Pages](https://crates.io/crates/otwdesign-laravel-content) keeps its own in the
+database.
+
+What the admin sees to, for every resource:
+
+- **The rights.** Each address of a history asks for the capability of `Action::Edit`, and then for the record with the
+  resource's own `find`, as the edit screen does. Whoever may not open the form now reads no version, keeps nothing and
+  restores nothing.
+- **The right version.** A version says which record it is of, and an autosave whose it is. The admin holds that against
+  the address and the person. An answer about another record, or somebody else's autosave, is "not found" to them and a
+  line in the log.
+- **Restoring is a save.** The version's words go over the record's own values, and all of it goes through `update` as a
+  form's save does: the same rights, the same rules for each field, the same filter for formatted text, and "was changed
+  meanwhile" where the record is no longer what the screen showed. What a version doesn't hold (a status, a date) stays
+  as the record has it. A person whose form lacks one of the texts, or may not change it, restores nothing.
+- **An autosave saves nothing.** It is judged as a save is, except that no field has to be filled in, and only the texts
+  are handed on. The record is never written. A form that adds a record becomes a draft with the first autosave, and
+  the person goes on in that draft's form without noticing: this needs a person who may both add and edit, and a
+  resource that has drafts. One that has none answers `Invalid::form("…")`, and the page shows those words.
+- **Two of them at once.** A save says which autosave it ends, by its mark, so a second window's stays. One form
+  becomes one draft, also where the answer was lost on its way: the page gives each form a name, and the admin remembers
+  for a day, in the application's cache store, which draft it became.
+- **What goes wrong.** `kept` has five seconds; where it fails or takes longer, the form stands without it and says so.
+  When an autosave can't be made, a line beside the button says why (signed out, not allowed any more, gone, refused, or
+  no answer), what was typed stays in the form, and it is tried again a minute later. A resource that says it keeps
+  forms and has no `autosave` of its own answers with an error, which the page says too.
+
+The words of the versions are in no page. The compare screen asks for them as they are looked at, as text, and draws
+them as text: HTML in them is shown and never run. The comparing is done by the browser, in `revisions.js` (11 kB; 5 kB
+gzipped), which no other page fetches. What it goes through is bounded, however two texts are made: of the dozen pairs of
+500,000 characters in `e2e/diff.spec.ts` that are made to be slow, the slowest took it a third of a second on the Mac
+this was written on. Where two texts differ in more places than that allows, it shows one as taken out and the other as
+put in. The screen offers the newest hundred versions, and older ones a page at a time.
+
+The application's start fails, with the reason, where a history can't work: a resource that isn't editable, one that
+asks for the password with each change, no field named, or one named twice.
+
+None of it costs the admin a query. A page and a change run the two every one runs, and what the resource reads. The
+first autosave of a new form asks the cache store once and writes to it once. A form of a resource without a history
+carries nothing of this.
+
+### Where a record is seen on the site, and its preview
+
+A resource whose records have a page on the site can say where. The admin then does what WordPress does: "View" on the
+list, a permalink under the title of the edit screen, a link in the message after a save, and "Preview" for what isn't
+public or isn't saved yet.
+
+```rust
+use otwdesign_admin::{AnyOnSite, OnSite, SiteAddress, Values};
+
+impl Resource for Signs {
+    fn on_site(&self) -> Option<&dyn AnyOnSite> {
+        Some(self)
+    }
+
+    // In `list`: a row that a visitor finds now is linked to, one that they don't is offered as a preview.
+    //     Row::new(id).cell("room", room).public_at("room-12")
+    //     Row::new(id).cell("room", room).previews()
+}
+
+impl OnSite for Signs {
+    // Said once, when the application starts: `SiteAddress::new("/signs/{slug}")`.
+    fn address(&self) -> &SiteAddress {
+        &self.address
+    }
+
+    // From what `find` answered: the slug a visitor finds the record by now, or `None`.
+    fn public_slug(&self, values: &Values) -> Option<String> {
+        (values["hangs"] == "1").then(|| slug(&values["room"]))
+    }
+
+    // These two for a preview.
+    fn previews(&self) -> bool {
+        true
+    }
+
+    async fn preview(&self, _: &Request, _: &str, values: &Values) -> laravel::Result<Response> {
+        Ok(page(values).into_response())        // the site's own route answers with `page` too
+    }
+}
+```
+
+`site/src/signs.rs` in this repository is a whole one, and Posts and Pages does the same for its entries.
+
+**The address** is a path where the site is on the host the admin is on, as a browser sees it: `/signs/{slug}`. It is a
+whole address, `https://www.example.com/signs/{slug}`, where the site is on another. `SiteAddress::new` takes it only as
+a browser writes it, and says otherwise what to write. The slug is put in on the server as one part of the path, with
+everything but letters, digits and `-._~` encoded, so whatever a row holds, the link stays on the site and under that
+path. A slug that no address leads to (an empty one, `..`) gives no link.
+
+**A preview is an address of the admin's**: `{admin}/signs/7/preview`. It answers with the site's own page, drawn by the
+function the site's own route draws it with. The site's address has no word that shows one, so its pages stay as they
+are, and as cheap, and no cache in front of them meets a draft.
+
+- **Who sees it** is asked at each request, as the edit screen asks it: signed in, the step after the password and the
+  application's own rules for the admin, the capability of `Action::Edit`, the password where the resource asks for it,
+  and then `find`. The address opens nothing: whoever is sent it signs in and is asked the same.
+- **The words of the form** are kept first, by the resource's autosave ("Earlier versions of a record", above), and the
+  tab is opened with the mark of it. That shows them to the person who typed them; anybody else is shown the record as it
+  is saved, and so are they once it has been saved. Where the words can't be kept, no page opens and the form says why.
+  What `History::texts` doesn't name is shown as last saved, and a line beside the button says which of the changed
+  fields those are. A resource without autosaves previews its records as they are saved.
+- **Nobody keeps it.** It is answered `no-store`, with `X-Robots-Tag: noindex, nofollow`, in no frame, and its address
+  isn't sent to other sites (a page that sets a referrer policy of its own in its markup decides that itself). Of the
+  page's headers only those that say what it is are left.
+- **The page runs as it does for a visitor.** The admin's content security policy is not on it; the page's own is. What the
+  site puts around its pages with a middleware (Inertia, a policy, a language) is named in `OnSite::middleware`, and runs
+  behind the questions above.
+- **On another host there is no preview**, and no word of one. The page would run beside the admin, on the admin's host,
+  with whatever scripts its text may hold, and a site on a host of its own was set apart from that. View still leads
+  there.
+
+`preview` is for looking: write nothing in it, and count a page's visitors in the route and not in the function both
+share. Links and pictures in the page that are written without a leading `/` lead elsewhere in a preview, since its
+address is another.
+
+The application's start fails where a resource previews its records and has no edit screen. None of it costs the admin a
+query: a preview runs the two every page runs, what `find` and the autosave read, and what the page reads.
+
 ## The application's mail
 
 The admin sends two mails of its own, both about a lost password. Whoever sends a sign-in code or a link that opens an
@@ -3057,8 +3236,8 @@ them. Ask for them inside the change: they are then written to by the addresses 
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
-  tags), `panels.js` (the code page, sections, cards and settings screens) and `password.js` (the page behind the link
-  of a lost password), each of the last five built on its own so that no other page carries it, and the brand's
+  tags), `panels.js` (the code page, sections, cards and settings screens), `password.js` (the page behind the link
+  of a lost password) and `revisions.js` (the screen that compares two versions of a record), each of the last six built on its own so that no other page carries it, and the brand's
   pictures. All of it is committed, so an application builds the crate without Node; a change to `resources/` or
   `brand/` is committed with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.
@@ -3076,13 +3255,15 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
-server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Seven files of
+server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Nine files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
 field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
-`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, and `e2e/printing.spec.ts` with pages that end
-and texts that hold a browser. The whole script runs those seven in Firefox and WebKit as well (by hand, with each file's path:
+`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, `e2e/printing.spec.ts` with pages that end
+and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it, and
+`e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known. The whole script
+runs those nine in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.

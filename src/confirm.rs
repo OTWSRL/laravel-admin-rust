@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::access::{Access, password_mark};
 
-use crate::http::{TOO_MANY, inside_admin, password_try, settings};
+use crate::http::{TOO_MANY, elsewhere, inside_admin, onward, password_try, settings};
 use crate::resource::AnyResource;
 use crate::section::Asks;
 use crate::user::AdminUser;
@@ -336,5 +336,5 @@ pub async fn confirm<U: AdminUser>(
         .pull::<String>(BACK)
         .filter(|path| inside_admin(path, &settings));
 
-    Ok(crate::http::made(back.unwrap_or_else(|| settings.root())))
+    onward(back.unwrap_or_else(|| settings.root())).await.map(elsewhere)
 }

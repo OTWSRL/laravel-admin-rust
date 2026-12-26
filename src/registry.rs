@@ -111,6 +111,7 @@ pub struct Admin {
     steps: Steps,
     sections: Added<dyn AnySection>,
     screens: Added<dyn AnyScreen>,
+    previewed: Added<dyn AnyResource>,
     mail_checks: MailChecks,
     /// The names of the lines that mails stand in.
     mail_lines: BTreeSet<&'static str>,
@@ -794,6 +795,10 @@ impl Admin {
         if let Some(uploads) = resource.uploads() {
             self.largest.0.fetch_max(uploads.max_bytes, Ordering::Relaxed);
         }
+        // One whose name isn't plain is refused at the start, and would be read as a route's pattern here.
+        if is_slug(resource.slug()) && crate::on_site::previews(&*resource) {
+            self.previewed.add(Arc::clone(&resource));
+        }
         self.resources.push(resource);
 
         self.menu(label, slug).capability(needed)
@@ -886,6 +891,11 @@ impl Admin {
     /// The settings screens added so far and from here on.
     pub(crate) fn screens(&self) -> Added<dyn AnyScreen> {
         self.screens.clone()
+    }
+
+    /// The resources whose records are previewed, added so far and from here on.
+    pub(crate) fn previewed(&self) -> Added<dyn AnyResource> {
+        self.previewed.clone()
     }
 
     /// The largest upload any resource takes, as it stands once every resource is registered.
@@ -1273,6 +1283,16 @@ impl Admin {
                 ));
             }
         }
+        problems.extend(
+            self.resources
+                .iter()
+                .filter_map(|resource| crate::history::problem(&**resource)),
+        );
+        problems.extend(
+            self.resources
+                .iter()
+                .filter_map(|resource| crate::on_site::problem(&**resource)),
+        );
         for (driver, checks) in &self.mail_checks.0 {
             if checks.len() > 1 {
                 problems.push(format!(

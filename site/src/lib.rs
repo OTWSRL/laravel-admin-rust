@@ -14,6 +14,7 @@ pub mod printing;
 mod reminders;
 mod shelves;
 mod signatures;
+mod signs;
 mod tasks;
 mod watchword;
 

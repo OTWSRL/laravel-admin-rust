@@ -28,6 +28,7 @@ use crate::access::{Access, LoadAccess};
 use crate::capability::ACCESS_ADMIN;
 use crate::code::{self, Begun, Waiting};
 use crate::config::{AdminConfig, LostPassword};
+use crate::on_site::{self, Drawn};
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::sign_in::Steps;
@@ -672,6 +673,9 @@ fn inside(path: &str, settings: &AdminConfig) -> bool {
 /// the application does with the framework's own.
 pub(crate) struct Headers;
 
+/// What an answer tells the caches on its way.
+pub(crate) const KEPT_BY_NOBODY: &str = "no-store, private";
+
 impl Middleware for Headers {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let origin = request.origin();
@@ -682,18 +686,22 @@ impl Middleware for Headers {
         // and this answer's own where its page named more for it: see `Admin::policy_of`.
         // Whatever a layer inside has written under the header's name is replaced below.
         let policy = admin.policy_of(&mut response);
+        let sites_own = response.extensions_mut().remove::<Drawn>().is_some();
         let headers = response.headers_mut();
         for (name, value) in [
             // A page, or the data of one, names users and what they may do. No cache, shared or
             // the browser's own, keeps it for whoever comes next.
-            (header::CACHE_CONTROL, "no-store, private"),
+            (header::CACHE_CONTROL, KEPT_BY_NOBODY),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "same-origin"),
         ] {
             headers.insert(name, HeaderValue::from_static(value));
         }
-        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+        // The site's own page, drawn as a preview, runs under the policy it has as a visitor sees it.
+        if !sites_own {
+            headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+        }
         // Where an old page is told to reload, named by path alone: the framework writes the
         // full address, with whatever host the request claimed.
         let reload = headers
@@ -728,6 +736,16 @@ pub(crate) struct Made;
 /// `to` as the answer of a form that did what it was asked.
 pub(crate) fn made(to: String) -> Response {
     elsewhere(Redirect::to(to).into_response())
+}
+
+/// Sends somebody on to `path`, the admin's page they had asked for. Where that is a preview, it is a
+/// page of the site's: the open page of the admin's can't go on as that one, so it is loaded afresh.
+pub(crate) async fn onward(path: String) -> laravel::Result<Response> {
+    if on_site::is_a_preview(&path, &settings()).await? {
+        return leave(&path);
+    }
+
+    Ok(Redirect::to(path).into_response())
 }
 
 /// Marks an answer that leads somewhere else than the form's own page, and means to.
@@ -839,7 +857,9 @@ impl<U: AdminUser> Middleware for LongBodies<U> {
                 (user, _) => user.is_some(),
             };
             if !let_in {
-                laravel::abort!(413);
+                // A page that keeps what is typed into it goes on sending after a session has ended, and
+                // has to say so to whoever types there: its script is told what it is told of a short body.
+                laravel::abort!(if request.expects_json() { 401 } else { 413 });
             }
         }
 
@@ -938,7 +958,7 @@ struct SharedUser {
 }
 
 /// The admin's own Inertia setup: its root view, its bundle's version, and what every page gets.
-struct AdminInertia<U>(PhantomData<fn() -> U>);
+pub(crate) struct AdminInertia<U>(PhantomData<fn() -> U>);
 
 impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
@@ -1053,12 +1073,18 @@ impl Middleware for RequireAdmin {
                 None => guest(&request, &settings().sign_in()),
             };
         };
+        // Not there on the way to the site's own page, which the admin's script draws nothing of: no
+        // page of the admin's is in that document, and the next one that is asked for ends here.
+        let pages = request.inertia();
         if !access.can(ACCESS_ADMIN).await? {
-            inertia::clear_history()?;
+            forget_pages(pages.as_ref());
             // A visit made inside an open page would draw the refusal into that page's document,
             // which holds what the person saw while they were let in. The refusal is loaded as a
             // new document instead, and every step back from it asks the server again.
-            if request.header("x-inertia").is_some() && *request.method() == laravel::http::Method::GET {
+            if pages.is_some()
+                && request.header("x-inertia").is_some()
+                && *request.method() == laravel::http::Method::GET
+            {
                 return leave(request.path());
             }
             laravel::abort!(403);
@@ -1069,8 +1095,8 @@ impl Middleware for RequireAdmin {
         // A change was refused for want of a code, which this person needs by now. A page is sent to
         // where it is typed, and a script has its `401`.
         if access.wants_a_code() && !script {
-            inertia::clear_history()?;
-            return leave(&settings().url(code::PAGE));
+            forget_pages(pages.as_ref());
+            return leave_from(pages.as_ref(), &settings().url(code::PAGE));
         }
 
         Ok(response)
@@ -1083,7 +1109,8 @@ fn guest(request: &Request, page: &str) -> laravel::Result<Response> {
     if request.expects_json() {
         laravel::abort!(401);
     }
-    inertia::clear_history()?;
+    let pages = request.inertia();
+    forget_pages(pages.as_ref());
     let settings = settings();
     if *request.method() == laravel::http::Method::GET
         && inside_admin(request.path(), &settings)
@@ -1092,7 +1119,24 @@ fn guest(request: &Request, page: &str) -> laravel::Result<Response> {
         session.put(INTENDED, request.path());
     }
 
-    leave(page)
+    leave_from(pages.as_ref(), page)
+}
+
+/// Has the browser throw away the key to the admin's pages in its history. `pages` is the admin's own
+/// Inertia, where the request runs it.
+fn forget_pages(pages: Option<&Inertia>) {
+    if let Some(pages) = pages {
+        pages.clear_history();
+    }
+}
+
+/// [`leave`], from an address that may be served without the admin's Inertia: whoever asks there has a
+/// document of its own, and a plain redirect loads the next.
+fn leave_from(pages: Option<&Inertia>, address: &str) -> laravel::Result<Response> {
+    match pages {
+        Some(_) => leave(address),
+        None => Ok(Redirect::to(address).into_response()),
+    }
 }
 
 /// Sends the browser to `address` as a page loaded afresh. A visit made inside the open page
@@ -1476,7 +1520,7 @@ pub async fn login<U: AdminUser>(
         .pull::<String>(INTENDED)
         .filter(|path| inside_admin(path, &settings));
 
-    Ok(made(intended.unwrap_or_else(|| settings.root())))
+    onward(intended.unwrap_or_else(|| settings.root())).await.map(elsewhere)
 }
 
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.
