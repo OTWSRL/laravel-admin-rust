@@ -204,10 +204,6 @@ enum Part {
         label: String,
         text: String,
     },
-    Frame {
-        label: String,
-        html: String,
-    },
 }
 
 impl Card {
@@ -241,26 +237,6 @@ impl Card {
         self.with(Part::Lines {
             label: label.into(),
             text: text.into(),
-        })
-    }
-
-    /// Adds HTML from elsewhere, such as a mail the site sent, behind two buttons: "Show it as a page" and
-    /// "Show its HTML". `label` is read out for it.
-    ///
-    /// Give it any HTML. The page is a plain one, in a frame of its own that knows nothing of the page
-    /// round it: the words, as headings, paragraphs, lists and tables, bold and italic, and where a link
-    /// leads when it is pointed at. **Nothing else is drawn:** no colours, fonts, widths, borders or
-    /// pictures, for which their descriptions stand. So it isn't what whoever got it saw, and nothing in
-    /// it runs, is fetched, leads anywhere or holds the browser, whoever wrote it. The second button
-    /// shows the text of the HTML as it is, whole.
-    ///
-    /// What is too much to draw, more than 10,000 elements or thousands of rules, says so, and has the second
-    /// button.
-    #[must_use]
-    pub fn html(self, label: impl Into<String>, html: impl Into<String>) -> Self {
-        self.with(Part::Frame {
-            label: label.into(),
-            html: html.into(),
         })
     }
 

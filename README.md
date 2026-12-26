@@ -2799,24 +2799,11 @@ show more in a field.
 what is looked at and not changed, such as the lines of a log. It is for whoever may see the list. Where the resource is
 `editable` as well, whoever may edit goes from a row to the form, and everyone else to this page.
 
-**HTML from elsewhere**, such as a mail that was sent, is shown with `Card::html(label, html)`, whoever wrote it. It puts
-two buttons on the card:
-
-- **"Show it as a page"** draws a plain page in a frame of its own: the words, as headings, paragraphs, lists and tables,
-  bold and italic, code and quotes, and where a link leads when it is pointed at. That is all of it. There are no colours,
-  fonts, sizes, widths, borders or pictures: where a picture was stands its description. So it says what the HTML says and
-  isn't what somebody saw who got it. Styles, scripts, frames, templates and drawings (`svg`) are left out with all they
-  hold, and of every other element the words stay. A cell of a table may be up to nine columns wide and 99 rows high, and a
-  list counts as it says. The signs that turn the direction of a line are left out: each paragraph and cell has the direction
-  of its own first word.
-- **"Show its HTML"** shows the text of it as it is, with nothing left out.
-
-Nothing in it runs, is sent or is fetched, no link leads anywhere, and nobody learns that it was opened. More than 10,000
-elements are too much to draw, and so are more than 2,000 brackets of its styles or its text that hold more than a few
-plain words, 2,000 rows for the cells that are higher than one, and 6,000 different letters; the page says so then. In a
-word of more than 100 letters the line ends after each hundred, there and in every text on a card, and whoever copies such a word
-copies the line ends with it: a browser can take minutes to break it by itself. When there is a plain text of it too, put that on the card first, with
-`Card::lines`.
+**A text that somebody else wrote**, such as a mail that was sent, is shown with `Card::lines(label, text)`, as text. There is
+no way to show HTML from elsewhere. In a word of more than 100 letters the line ends after each hundred, there and in every
+text on a card, and so it does after 2,000 letters of a line in which words are read both from left to right and from right
+to left. Whoever copies such a text copies these line ends with it: a browser can take minutes to break it by itself. What
+has more than 6,000 different letters, or changes its direction more than 20,000 times, isn't shown, and the card says so.
 
 A card has five seconds and a press twenty. When a resource fails, panics or takes longer to say what is on a card, the
 rest of the page stands and one line on it says that this part can't be shown. The example site's printers
@@ -2953,8 +2940,8 @@ them are about what a browser does, `e2e/places.spec.ts` with an answer that com
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
 field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
-`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, and `e2e/printing.spec.ts` with HTML from
-elsewhere in a frame. The whole script runs those seven in Firefox and WebKit as well (by hand, with each file's path:
+`e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, and `e2e/printing.spec.ts` with pages that end
+and texts that hold a browser. The whole script runs those seven in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.

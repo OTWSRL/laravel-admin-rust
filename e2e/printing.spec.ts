@@ -1,6 +1,4 @@
-import { createServer } from 'node:net';
-import type { AddressInfo } from 'node:net';
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page, type Route } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 
 /**
@@ -132,18 +130,9 @@ test('a card under a form does its work, and a record that is looked at has a pa
 
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
-    await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
-    // Nothing of it is drawn before somebody asks for it.
-    await expect(page.locator('iframe')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Show it as a page' }).click();
-    await expect(page.frameLocator('iframe').getByRole('heading', { name: 'Hello from the desk' })).toBeVisible();
-    await expect(page.locator('iframe')).toBeFocused();
+    await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
+    // What somebody wrote is a text, whatever it is.
     await expect(page.getByRole('group', { name: 'The page as it was sent' })).toHaveText('<h1>Hello from the desk</h1>');
-    // Whoever doesn't trust the drawing reads what it was made from, in its place.
-    await page.getByRole('button', { name: 'Show its HTML' }).click();
-    await expect(page.getByRole('group', { name: 'The page as HTML' })).toHaveText('<h1>Hello from the desk</h1>');
-    await expect(page.getByRole('group', { name: 'The page as HTML' })).toBeFocused();
-    await expect(page.locator('iframe')).toHaveCount(0);
     await page.getByRole('link', { name: 'Back to Print Jobs' }).click();
 
     page.on('dialog', (dialog) => void dialog.accept());
@@ -153,228 +142,17 @@ test('a card under a form does its work, and a record that is looked at has a pa
     await expect(page.getByRole('button', { name: 'Forget every job' })).toHaveCount(0);
 });
 
-/** Something that listens, and counts who comes. */
-async function listener() {
-    const visits: string[] = [];
-    const server = createServer((socket) => {
-        visits.push('connected');
-        socket.on('data', (data) => visits.push(String(data).split('\r\n')[0]!));
-        socket.on('error', () => undefined);
-        socket.end('HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
-    });
-    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-
-    return { visits, at: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
-}
-
-const RED = 'data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==';
-
-/** Prints `html` as a test page of a printer of its own, and opens the job's page. */
-async function print(page: Page, html: string) {
+/** Prints `text` as a test page of a printer of its own, and opens the job's page. */
+async function print(page: Page, text: string) {
     await addPrinter(page, named('Odd'));
     const card = page.getByRole('region', { name: 'Printer' });
-    await card.getByLabel('What it says').fill(html);
+    await card.getByLabel('What it says').fill(text);
     await card.getByRole('button', { name: 'Print' }).click();
     await expect(card.getByRole('status')).toHaveText('Printed.');
     await page.goto('/admin/print-jobs');
     await page.getByRole('link', { name: /^View Job/ }).first().click();
-    await page.getByRole('button', { name: 'Show it as a page' }).click();
-
-    return page.frameLocator('iframe[title="The page"]');
+    await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
 }
-
-test('HTML from elsewhere is drawn as a plain page, and does nothing', async ({ page, context }) => {
-    const { visits, at, close } = await listener();
-    await signIn(page);
-
-    const loads = [
-        `<html><head><base href="${at}/base/"><meta http-equiv="refresh" content="0;url=${at}/refresh">`,
-        `<link rel="stylesheet" href="${at}/style.css"><link rel="preconnect" href="${at}">`,
-        `<style>@import url(${at}/import.css);h1{color:rgb(1,2,3);background:url(${at}/background)}</style></head>`,
-        `<body><h1>A page</h1><img alt="A red dot" src="${RED}"><img src="${at}/pixel" srcset="${at}/large 2x">`,
-        `<iframe src="${at}/frame"></iframe><object data="${at}/object"></object><video poster="${at}/poster"></video>`,
-        // The page round it may show the site's own pictures. This one may not: it would tell the site who reads what.
-        `<img src="/own-picture">`,
-    ].join('');
-    await page.route('**/own-picture', async (route) => {
-        visits.push(route.request().url());
-        await route.fulfill({ status: 204 });
-    });
-    const inside = await print(page, loads);
-    await expect(inside.getByRole('heading', { name: 'A page' })).toHaveCSS('color', 'rgb(0, 0, 0)');
-    // A picture is what is said in its place, also one the text brings along.
-    await expect(inside.getByText('A red dot')).toBeVisible();
-    await expect(inside.locator('img')).toHaveCount(0);
-
-    const acts = [
-        `<h1>Acts</h1><script>parent.document.title='taken';fetch('${at}/script')</script>`,
-        `<img src="x" onerror="top.location='${at}/onerror'"><form action="${at}/form"><button>Send</button></form>`,
-        `<a href="${at}/out">Out</a> <a target="_top" href="${at}/top">Top</a> <a href="/admin/notes">In</a>`,
-        `<svg width="50" height="20"><a xlink:href="${at}/drawn"><text y="15">Drawn</text></a></svg>`,
-        // Read once this is a style. Written down and read again it is a link, and a page that sends itself on.
-        `<form><math><mtext></form><form><mglyph><style></math><a href="${at}/hidden">Hidden</a>`,
-        `<meta http-equiv="refresh" content="0;url=${at}/later">`,
-    ].join('');
-    const acting = await print(page, acts);
-    await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
-    await expect(page).toHaveTitle(/^Print job/);
-    const title = await page.title();
-    await expect(acting.getByRole('button')).toHaveCount(0);
-    await expect(acting.locator('body')).toContainText('Send');
-    // A link says where it leads. No address is on it: a browser may look the name up as soon as the page is drawn,
-    // and connect when the link is pressed.
-    await expect(acting.getByText('Out', { exact: true })).toHaveAttribute('title', `${at}/out`);
-    expect(await acting.locator('html').evaluate((page) => page.outerHTML)).not.toMatch(/<[^>]*\s(href|src|style)=/i);
-    // A drawing isn't something a letter is written with.
-    await expect(acting.getByText('Drawn')).toHaveCount(0);
-    for (const name of ['Out', 'Top', 'In']) await acting.getByText(name, { exact: true }).click();
-    await page.waitForTimeout(1500);
-    await expect(acting.getByRole('heading', { name: 'Acts' })).toBeVisible();
-    expect(await page.title()).toBe(title);
-    await expect(page).toHaveURL(/\/admin\/print-jobs\/\d+\/card$/);
-    expect(context.pages()).toHaveLength(1);
-    expect(visits).toEqual([]);
-
-    // And the listener was there all the time.
-    await fetch(at);
-    expect(visits.length).toBeGreaterThan(0);
-    await page.evaluate(() => fetch('/own-picture'));
-    expect(visits.at(-1)).toMatch(/own-picture$/);
-    close();
-});
-
-test('no part of a page that nothing here can look into is drawn', async ({ page }) => {
-    const { visits, at, close } = await listener();
-    await signIn(page);
-    const link = `<a href="${at}/link">Read more</a>`;
-    const hint = `<link rel="preconnect" href="${at}">`;
-    // Each of these holds a link, or a hint to connect, that isn't in the page a script can read: in a part of the
-    // page of its own, in a page of its own, and in a drawing that writes the address when it is shown.
-    const hidden = [
-        '<h1>Offers</h1>',
-        `<div><template shadowrootmode="open">${hint}${link}</template></div>`,
-        `<table><tr><td><div><template shadowrootmode="closed">${hint}${link}</template></div></table>`,
-        `<iframe srcdoc='${hint}${link}'></iframe>`,
-        `<svg width="200" height="40"><a><text y="20">Read more</text><set attributeName="href" to="${at}/set"/></a></svg>`,
-        `<svg><foreignObject><div><template shadowrootmode="open">${hint}${link}</template></div></foreignObject></svg>`,
-        `<p>The end</p>`,
-    ].join('');
-    const drawn = await print(page, hidden);
-    await expect(drawn.getByText('The end')).toBeVisible();
-    // Playwright looks into the parts of a page that a script can't.
-    await expect(drawn.getByText('Read more')).toHaveCount(0);
-    await expect(drawn.locator('iframe, svg, template, link')).toHaveCount(0);
-    await page.waitForTimeout(1500);
-    expect(visits).toEqual([]);
-
-    await fetch(at);
-    expect(visits.length).toBeGreaterThan(0);
-    close();
-});
-
-test('a page that would hold the browser is not drawn, and the rest of its card is there', async ({ page }) => {
-    await signIn(page);
-    // A kilobyte, which a browser reads as twelve thousand elements: what is open when a paragraph ends is opened again
-    // in the next one.
-    const open = [...'abcdefghijklmnopqrstuvw'].map((one) => `<b ${one}><i ${one}><u ${one}><s ${one}>`).join('');
-    await addPrinter(page, named('Odd'));
-    const card = page.getByRole('region', { name: 'Printer' });
-    await card.getByLabel('What it says').fill(`<p>${open}${'<p>x'.repeat(130)}`);
-    await card.getByRole('button', { name: 'Print' }).click();
-    await expect(card.getByRole('status')).toHaveText('Printed.');
-    await page.goto('/admin/print-jobs');
-    await page.getByRole('link', { name: /^View Job/ }).first().click();
-    await expect(page.getByRole('group', { name: 'The page as it was sent' })).toBeVisible();
-    await page.getByRole('button', { name: 'Show it as a page' }).click();
-    await expect(page.getByText("This can't be shown as a page")).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator('iframe')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Show its HTML' }).click();
-    await expect(page.getByRole('group', { name: 'The page as HTML' })).toContainText('<b a><i a>');
-});
-
-test('a letter keeps its words, and nothing of its looks', async ({ page }) => {
-    const { visits, at, close } = await listener();
-    await signIn(page);
-    // As a word processor writes it, and with a picture for finer screens, which Firefox would fetch on its own.
-    const words = await print(
-        page,
-        [
-            `<title>Not a word of it</title><p>Meet me in <st1:city>Rome</st1:city> on <o:p>Monday</o:p>.</p>`,
-            `<hgroup><h1>Winter sale</h1></hgroup><p>All <output>paid</output></p><script>1</script>`,
-            `<img alt="Our shop" srcset="${at}/large 2x"><form><textarea>12 Via Roma</textarea></form>`,
-            `<details><summary>Terms</summary>all of them</details></template><p>The end</p>`,
-        ].join(''),
-    );
-    for (const text of ['Meet me in Rome on Monday.', 'All paid', 'Our shop', '12 Via Roma', 'all of them', 'The end'])
-        await expect(words.getByText(text)).toBeVisible();
-    await expect(words.getByRole('heading', { name: 'Winter sale' })).toBeVisible();
-    await expect(words.getByText('Not a word of it')).toHaveCount(0);
-
-    const styled = await print(
-        page,
-        [
-            `<style>.big{font-size:90px;color:#010203}*{display:none!important}</style><h1><font size="7">Big</font></h1>`,
-            `<p class="big" id="own" dir="rtl" style="color:#fff;background:url(${at}/own);width:50%">Bye</p>`,
-            `<table border="9" height="100%"><tr><th width="9000" colspan="2" rowspan="9">Both</th></tr>`,
-            `<tr><td colspan="1000">Total</td><td bgcolor="red">9.00</td></tr></table><ul><li>One</li></ul>`,
-        ].join(''),
-    );
-    await expect(styled.locator('body')).not.toContainText('font-size');
-    await expect(styled.getByText('Big')).toHaveCSS('font-size', '24px');
-    await expect(styled.getByText('Bye')).toHaveCSS('color', 'rgb(0, 0, 0)');
-    await expect(styled.getByText('Bye')).toHaveCSS('display', 'block');
-    await expect(styled.getByRole('listitem')).toBeVisible();
-    // What each element says of itself: one cell how many columns it is wide and how many rows high, and nothing else at all.
-    const said = await styled.locator('body').evaluate((body) =>
-        [...body.querySelectorAll('*')].flatMap((one) => [...one.attributes].map(({ name, value }) => `${one.localName} ${name}=${value}`)),
-    );
-    expect(said).toEqual(['th colspan=2', 'th rowspan=9']);
-    await page.waitForTimeout(500);
-    expect(visits).toEqual([]);
-    close();
-});
-
-test('no letter holds the browser', async ({ page }) => {
-    await signIn(page);
-    let letter = '';
-    // Longer than what can be typed on the card it is printed from.
-    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
-        const answer = await route.fetch();
-        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
-    });
-    // Many of a pair, and a pair in every cell, hold nobody.
-    letter = `<p>${'(555) 010-1234<br>'.repeat(3_000)}</p>`;
-    const drawn = await print(page, 'LETTER<b>Hello</b>');
-    await expect(drawn.getByText('Hello')).toBeVisible();
-    const again = async (one: string) => {
-        letter = one;
-        await page.reload();
-        await page.getByRole('button', { name: 'Show it as a page' }).click();
-    };
-    // Each of these held one browser or another for minutes, or ended its tab.
-    for (const one of [
-        '<table height=100%><tr><td height=100%>'.repeat(40),
-        `<table>${`<tr>${'<td colspan=1000 rowspan=65534>x'.repeat(20)}`.repeat(300)}</table>`,
-        `<style>div{display:inline-table}</style>${'<div>'.repeat(400)}`,
-        '<big><h1><div>'.repeat(70),
-    ]) {
-        await again(one);
-        await expect(drawn.getByText('Hello')).toBeVisible({ timeout: 10_000 });
-    }
-    for (const one of [
-        `<style>${'b{'.repeat(50_000)}</style>`,
-        // Four thousand elements as they are written, and a hundred thousand once no button is round the paragraphs.
-        `<p>${'<b><i><u><s><em><strong><code><tt>'.repeat(3)}${'<button><p>x</button>'.repeat(4_000)}`,
-        `<style>${':not('.repeat(20_000)}</style>`,
-        `<b style='--x:${'{)'.repeat(90_000)}'></b>`,
-        `<picture><source media='${'(/*)*/'.repeat(30_000)}'></picture>`,
-        `<svg><style>${'b&#123;'.repeat(27_000)}</style></svg>`,
-        `<picture><source media='${'(&lpar;)'.repeat(20_000)}'></picture>`,
-    ]) {
-        await again(one);
-        await expect(page.getByText("This can't be shown as a page")).toBeVisible({ timeout: 10_000 });
-    }
-});
 
 test('what a typed password opened is not left standing, on the page or behind Back', async ({ page }) => {
     await page.clock.install();
@@ -734,6 +512,66 @@ test('what a press opened ends in time, also after the form was sent and refused
     await expect(page.getByLabel('Address')).toHaveValue('10.0.0.77');
 });
 
+test('what a press opened marks no page but that one', async ({ page }) => {
+    await signIn(page);
+    await addWithPin(page, named('Gable'));
+    await withoutPin(page);
+    const card = page.getByRole('region', { name: 'Printer' });
+    await card.getByRole('button', { name: 'Print' }).click();
+    await expect(card.getByText('4711')).toBeVisible();
+    const marked = page.locator('html[data-shows-more]');
+    await expect(marked).toHaveCount(1);
+    // The profile is a form as well, for another record.
+    await page.getByRole('button', { name: /^Howdy/ }).click();
+    await page.getByRole('link', { name: 'Edit Profile' }).click();
+    await expect(page.getByRole('heading', { name: 'Profile', level: 1 })).toBeVisible();
+    await expect(marked).toHaveCount(0);
+});
+
+test('whoever is sent elsewhere when the time is over leaves no form behind, and neither does a screen that is another now', async ({ page }) => {
+    await signIn(page);
+    await addWithPin(page, named('Porch'));
+    // By the browser's own clock: one that is set forward in a page is set forward in the page it loads as well.
+    const soon = async (route: Route, more: (said: string) => string) => {
+        const answer = await route.fetch();
+        await route.fulfill({ response: answer, body: more(await answer.text()).replace(/"typed":\d+/, '"typed":4') });
+    };
+    let loads = 0;
+    // An application's own page to sign in, to which its own guard sends people.
+    await page.route('**/admin/printers/*/edit', (route) => {
+        // Whoever is signed in is sent on from there.
+        if (!route.request().isNavigationRequest()) return route.continue({ url: new URL('/admin/login', page.url()).href });
+
+        return loads++ ? route.continue() : soon(route, (said) => said);
+    });
+    const address = page.getByLabel('Address');
+    await page.reload();
+    await address.fill('10.0.0.77');
+    await expect.poll(() => loads, { timeout: 15_000 }).toBe(2);
+    await expect(address).toHaveValue('10.0.0.9');
+
+    // All of a settings screen is one form. What was typed into the one before may belong to nothing in this.
+    let version = 1;
+    let asks = 0;
+    await page.route('**/admin/settings/reminders', (route) => {
+        if (route.request().isNavigationRequest()) loads++;
+        else asks++;
+
+        return soon(route, (said) => said.replace('"options":{', `"typed":0,"options":{"version":${version},`));
+    });
+    const field = page.locator('.form-table').getByRole('spinbutton').or(page.locator('.form-table').getByRole('textbox')).first();
+    loads = 0;
+    await page.goto('/admin/settings/reminders');
+    const was = await field.inputValue();
+    await field.fill('5');
+    await expect.poll(() => asks, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect(field).toHaveValue('5');
+    expect(loads).toBe(1);
+    version = 2;
+    await expect.poll(() => loads, { timeout: 15_000 }).toBe(2);
+    await expect(field).toHaveValue(was);
+});
+
 test('a press on its way when the time is over is told of', async ({ page }) => {
     await page.clock.install();
     await signIn(page);
@@ -803,7 +641,7 @@ test('whoever types into a card when the time is over goes on typing', async ({ 
     await expect(text).toHaveValue('Half a page and more');
 });
 
-test('Enter held too long, or pressed twice, deletes nothing', async ({ page }) => {
+test('Enter held too long, or anything pressed twice, deletes nothing', async ({ page }) => {
     await signIn(page);
     await addWithPin(page, named('Cellar'));
     let deletions = 0;
@@ -821,10 +659,18 @@ test('Enter held too long, or pressed twice, deletes nothing', async ({ page }) 
     await page.keyboard.press('Enter');
     await expect(asked).toHaveCount(0);
     expect(deletions).toBe(0);
+    // Nor does a double click whose second half comes down on the answer. The clock stands still for it.
+    const ok = asked.getByRole('button', { name: 'OK' });
+    await page.clock.install();
+    await page.clock.pauseAt(Date.now() + 60_000);
     await page.getByRole('button', { name: 'Delete' }).click();
-    await asked.getByRole('button', { name: 'OK' }).click();
-    await expect(page).toHaveURL(/\/admin\/printers$/);
-    expect(deletions).toBe(1);
+    const { x, y, width, height } = (await ok.boundingBox())!;
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(asked).toBeVisible();
+    expect(deletions).toBe(0);
+    await page.clock.runFor(600);
+    await ok.click();
+    await expect.poll(() => deletions).toBe(1);
 });
 
 test('a sign-out is heard without storage and by a page on its way, and one that failed costs no words', async ({ page, context }) => {
@@ -876,65 +722,6 @@ test('a sign-out is heard without storage and by a page on its way, and one that
     await expect(page.getByText('4711')).toHaveCount(0);
 });
 
-test('a letter drawn as a page has the numbers, the cells and the links of its HTML', async ({ page }) => {
-    await signIn(page);
-    const frame = await print(
-        page,
-        '<base href="https://evil.example/"><ol start="4" type="a"><li>Four</li><li value="9">Nine</li></ol>' +
-            '<table><tr><td rowspan="12">Saturday</td><td>Room 1</td></tr><tr><td>120</td></tr></table>' +
-            '12<form>34</form>56<select><option>One</option><option>Two</option></select>' +
-            '<p><a href="/login">Sign in</a> <a href="https://a.example/x"><img src="x"></a> <a href="/b"><img src="x" alt="A door"></a> <a name="top"></a></p>',
-    );
-    await expect(frame.locator('ol')).toHaveAttribute('start', '4');
-    await expect(frame.locator('ol')).toHaveAttribute('type', 'a');
-    await expect(frame.locator('li').nth(1)).toHaveAttribute('value', '9');
-    await expect(frame.locator('td').first()).toHaveAttribute('rowspan', '12');
-    expect(await frame.locator('body').innerText()).toMatch(/12\s*\n34\s*\n56\s*\nOne\s*\nTwo/);
-    await expect(frame.getByText('Sign in')).toHaveAttribute('title', 'https://evil.example/login');
-    await expect(frame.getByText('(a link without words)')).toHaveCount(1);
-    await expect(frame.getByText('(a link without words)')).toHaveAttribute('title', 'https://a.example/x');
-    await expect(frame.getByText('A door')).toHaveAttribute('title', 'https://evil.example/b');
-});
-
-test('the words of a letter stand in the order they are read, and its cells end somewhere', async ({ page }) => {
-    await signIn(page);
-    const turned = await print(
-        page,
-        '<p>Pay \u202eelpmaxe.knab\u202c now <img alt="to \u2067shop\u2069" src="x"></p><map name="m"><area href="/x" alt="or \u202dcall"></map>',
-    );
-    await expect(turned.locator('p').first()).toHaveText(/^Pay elpmaxe\.knab now to shop$/);
-    await expect(turned.locator('a')).toHaveText('or call');
-    expect(await turned.locator('body').textContent()).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/);
-    const cells = (many: number) => `<table>${'<tr><td rowspan="99">Hello</td></tr>'.repeat(many)}</table>`;
-    await expect((await print(page, cells(20))).locator('td')).toHaveCount(20);
-    await print(page, cells(21));
-    await expect(page.getByText("This can't be shown as a page")).toBeVisible();
-});
-
-test('a drawn link says the host it leads to, whatever stands in front of it', async ({ page }) => {
-    await signIn(page);
-    const long = 'a'.repeat(2_100);
-    const letter =
-        `<base href=x><p><a href='https://bank.example${' '.repeat(2_100)}@evil.example/'>One</a> <a href=https://bank.example@evil.example/in>Two</a> ` +
-        `<a href=https://${long}:b@evil.example/>Three</a> <a href=https://${long}.example/>Four</a> <a href='${' '.repeat(2_100)}https://evil.example/'>Five</a> ` +
-        `<a href='${' '.repeat(2_100)}/moc.knab\u202e'>Six</a></p><map name=m><area href=https://evil.example/map alt=Seven></map><form action=https://evil.example/form>Eight</form>`;
-    // Longer than what can be typed on the card it is printed from.
-    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
-        const answer = await route.fetch();
-        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
-    });
-    const frame = await print(page, 'LETTER');
-    const leads = (words: string) => expect(frame.getByText(words, { exact: true }));
-    await leads('One').toHaveAttribute('title', 'https://evil.example/');
-    await leads('Two').toHaveAttribute('title', 'https://evil.example/in');
-    await leads('Three').toHaveAttribute('title', 'https://evil.example/');
-    await leads('Four').toHaveAttribute('title', /^\(nowhere/);
-    await leads('Five').toHaveAttribute('title', 'https://evil.example/');
-    await leads('Six').toHaveAttribute('title', '/moc.knab');
-    await leads('Seven').toHaveAttribute('title', 'https://evil.example/map');
-    await expect(page.frameLocator('iframe').locator('body')).toContainText('goes to https://evil.example/form');
-});
-
 test('a text of one long word is drawn in seconds, and an ordinary one as it is', async ({ page }) => {
     test.setTimeout(180_000);
     await signIn(page);
@@ -942,31 +729,30 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
     // Longer than what can be typed on the card it is printed from.
     await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
         const answer = await route.fetch();
-        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
+        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => JSON.stringify(letter).slice(1, -1)) });
     });
     await print(page, 'LETTER');
+    const sent = page.getByRole('group', { name: 'The page as it was sent' });
     const again = async (one: string) => {
         letter = one;
-        const begun = Date.now();
         await page.reload();
-        await page.getByRole('button', { name: 'Show it as a page' }).click();
-
-        return begun;
     };
-    const sent = page.getByRole('group', { name: 'The page as it was sent' });
 
-    // Neither a table without spaces nor a text without them in Chinese is broken anywhere.
-    const cells = `<table><tr>${'<td>Saturday</td>'.repeat(30)}</tr></table><p>${'今天的会议改到下午三点。'.repeat(20)}</p>`;
-    await again(cells);
-    await expect(page.frameLocator('iframe').locator('td')).toHaveCount(30);
-    await expect(page.frameLocator('iframe').locator('br')).toHaveCount(0);
-    await expect(sent).toHaveText(cells);
+    // Neither a text without spaces in Chinese is broken anywhere, nor an ordinary one with words both ways, numbers and
+    // brackets.
+    for (const one of [
+        '今天的会议改到下午三点。'.repeat(200),
+        'שלום Ada, הזמנה 1234 (שני פריטים) נשלחה ב-12.5. Your order (2 items) is on its way.\n'.repeat(40),
+    ]) {
+        await again(one);
+        await expect(sent).toHaveText(one);
+        await expect(sent.locator('br')).toHaveCount(0);
+    }
 
     for (const [nth, one] of [
         'a\ufe0f'.repeat(48_000),
         '\u0628\u064e'.repeat(48_000),
-        `<b>${'W</b><b>'.repeat(9_000)}</b>`,
-        `<i>${'\u202ea\u202c'.repeat(30_000)}</i>`,
+        '\u202ea\u202c'.repeat(30_000),
         '漢\ufe0f'.repeat(30_000),
         // Spaces that end no line, and signs of Chinese and Japanese that no line begins with.
         'a\ufe0f\ufeff'.repeat(25_000),
@@ -979,41 +765,21 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
         '\u2067a( \u2069'.repeat(9_900),
         '\u05e9( a'.repeat(30_000),
     ].entries()) {
-        const begun = await again(one);
+        const begun = Date.now();
+        await again(one);
         await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
-        await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
+        await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
         expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(15_000);
     }
 
-    // An ordinary letter with words both ways, numbers and brackets has no line ends of ours.
-    const both = 'שלום Ada, הזמנה 1234 (שני פריטים) נשלחה ב-12.5. Your order (2 items) is on its way.\n'.repeat(40);
-    await again(both);
-    await expect(sent).toHaveText(both);
-    await expect(sent.locator('br')).toHaveCount(0);
-
-    // Each link is read with the base, which is its host alone when it is long.
-    const links = page.frameLocator('iframe').locator('a');
-    for (const [base, leads] of [
-        [`https://b.example/${'漢'.repeat(60_000)}/`, 'https://b.example/a'],
-        [`https://${'b'.repeat(60_000)}.example/`, 'a'],
-        [`https://${'漢'.repeat(60_000)}.example/`, 'a'],
-    ]) {
-        await again(`<base href=${base}>${'<a href=a>a</a> '.repeat(7_000)}`);
-        await expect(links).toHaveCount(7_000, { timeout: 15_000 });
-        await expect(links.last()).toHaveAttribute('title', leads!);
-    }
-
-    // Each element a word stands in is split where the direction changes. Those of a line are drawn a few deep, links all.
-    await again(`<i>${'<b><i>'.repeat(40)}<a href=https://a.example/>${'\u05d0 a 1 '.repeat(6_000)}</a>`);
-    const link = page.frameLocator('iframe').locator('i a');
-    await expect(link).toHaveAttribute('title', 'https://a.example/', { timeout: 20_000 });
-    expect(await link.evaluate((one) => one.closest('body')!.querySelectorAll('i, b').length)).toBe(12);
+    // Among other letters a character of Chinese ends no word by itself.
+    await again('漢\ufe0f'.repeat(1_000));
+    await expect(sent.locator('br')).toHaveCount(19);
 
     // Each of so many different letters is looked for in all fonts.
     let different = '';
     for (let code = 0x4e00; code < 0x4e00 + 7_000; code++) different += String.fromCharCode(code);
     await again(different);
-    await expect(page.getByText("This can't be shown as a page")).toBeVisible();
     await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
 
     // All that a card says is counted together: a sender's name is on it before anybody presses anything.
@@ -1027,33 +793,6 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
     await page.reload();
     await expect(page.getByText(half.slice(0, 50)).first()).toBeVisible();
     await expect(page.getByText("This can't be shown: there is too much in it.")).toBeVisible();
-});
-
-test('a form, a button and a drawing in a letter say where they lead and that they are there', async ({ page }) => {
-    await signIn(page);
-    let letter = '';
-    await page.route(/\/admin\/print-jobs\/\d+\/card$/, async (route) => {
-        const answer = await route.fetch();
-        await route.fulfill({ response: answer, body: (await answer.text()).replaceAll('LETTER', () => letter) });
-    });
-    await print(page, 'LETTER');
-    const body = page.frameLocator('iframe').locator('body');
-    const evil = 'https://evil.example/pay';
-    for (const [one, says] of [
-        [`<form action='https://bank.example/pay'><button formaction='${evil}'>Pay</button></form>`, [`(goes to ${evil})`, 'Pay', 'goes to https://bank.example/pay']],
-        [`<form action='https://bank.example/pay'><input type=image alt=Pay formaction='${evil}'></form>`, [`Pay (goes to ${evil})`]],
-        [`<form action='https://bank.example/pay'><input type=submit value=Pay form=f></form><form id=f action='${evil}'></form>`, [`Pay (goes to ${evil})`]],
-        [`<table><form action='${evil}'><tr><td><input value='Your PIN'></form></table>`, [`goes to ${evil}`, 'Your PIN']],
-        [`<svg><base href='https://bank.example/'></svg><base href='https://evil.example/'><form action=pay>x</form>`, [`goes to ${evil}`, 'a drawing that isn’t shown']],
-        [`<math><base href='https://bank.example/'></math><base href='https://evil.example/'><form action=pay>x</form>`, [`goes to ${evil}`]],
-        [`<form action=pay><button type=button formaction='${evil}'>No</button></form>`, ['No']],
-    ] as const) {
-        letter = one;
-        await page.reload();
-        await page.getByRole('button', { name: 'Show it as a page' }).click();
-        for (const words of says) await expect(body, one).toContainText(words);
-    }
-    await expect(body).not.toContainText(evil);
 });
 
 test('the answer to a press says why, whatever stands in the card', async ({ page }) => {

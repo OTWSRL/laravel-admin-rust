@@ -384,8 +384,7 @@ impl Resource for Jobs {
                 return card.buttons([Button::new("show", "Show the page")]);
             }
 
-            card.html("The page", &job.page)
-                .lines("The page as it was sent", &job.page)
+            card.lines("The page as it was sent", &job.page)
         }))
     }
 
