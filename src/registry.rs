@@ -616,17 +616,20 @@ struct Connections {
     /// Those of them that looks may hold. One is never theirs: a look has half a minute, and whoever sends one after
     /// another would keep everybody from being changed or removed meanwhile.
     looks: Arc<Semaphore>,
-    /// Whether there are enough for the looks to be among all. In the smallest pools the one is for changes, and a look
-    /// goes on beside it.
-    has_looks: bool,
+    /// Whether the looks are among all. In a pool of three the one is for changes, and one look goes on beside it.
+    looks_are_among_all: bool,
 }
 
 /// Leave to hold one of them.
 pub(crate) type MayHold = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
+/// The smallest pool in which one look, which has half a minute, keeps neither a page nor a change nor the next look
+/// waiting.
+const ENOUGH: u32 = 5;
+
 impl Connections {
     /// All but two of `pool`, which every page and the sign-in have, and one in any case, without which nothing could
-    /// be changed.
+    /// be changed. So of three it is all but one, of two one, and the only one of a pool of one.
     fn of(pool: u32) -> Self {
         let all = usize::try_from(pool.saturating_sub(2))
             .unwrap_or(Semaphore::MAX_PERMITS)
@@ -635,8 +638,22 @@ impl Connections {
         Self {
             all: Arc::new(Semaphore::new(all)),
             looks: Arc::new(Semaphore::new((all - 1).max(1))),
-            has_looks: all > 1,
+            looks_are_among_all: pool != 3,
         }
+    }
+
+    /// The same, with a line in the log where that is few.
+    fn of_the_application(pool: u32) -> Self {
+        if pool < ENOUGH {
+            tracing::warn!(
+                pool,
+                "Admin: this copy of the application has few database connections (`DB_MAX_CONNECTIONS`). With fewer than \
+                 {ENOUGH} a slow search or a change that waits keeps other searches, changes and the list of users \
+                 waiting, and with fewer than three every page"
+            );
+        }
+
+        Self::of(pool)
     }
 }
 
@@ -656,7 +673,7 @@ impl Rooms {
         }
         let pool = db::default_connection()?.configuration().max_connections;
 
-        Ok(self.connections.get_or_init(|| Connections::of(pool)))
+        Ok(self.connections.get_or_init(|| Connections::of_the_application(pool)))
     }
 
     /// Waits for one of the connections there are for everything that may hold one for long: what is counted above,
@@ -673,7 +690,7 @@ impl Rooms {
     pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
         let look = Arc::clone(&connections.looks).acquire_owned().await?;
-        let one_of_all = if connections.has_looks {
+        let one_of_all = if connections.looks_are_among_all {
             Some(Arc::clone(&connections.all).acquire_owned().await?)
         } else {
             None

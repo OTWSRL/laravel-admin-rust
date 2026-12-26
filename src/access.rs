@@ -997,14 +997,14 @@ tokio::task_local! {
 /// It waits with no connection in hand, in the order the looks arrived, and one that has waited for ten seconds is a
 /// `503`. Once it has begun it goes on also where nobody waits for it any more: a client that leaves leaves its
 /// statement at the database, with the connection it is asked on, and the next look would be made beside it. So it is
-/// a task of its own, and takes what it needs with it. It has 30 seconds, for as long as the framework waits for an
-/// answer unless told otherwise; whoever still waits then gets a `504`. The database is told to stop as well: that
-/// takes a transaction for it, so on a server a look costs a few small statements more (four on PostgreSQL, six on
-/// MySQL and MariaDB), and it is asked where changes are made and not at a copy for reading. What it writes is not
-/// kept.
+/// a task of its own, and takes what it needs with it. It has 30 seconds; whoever still waits then gets a `504`, or the
+/// framework's own `503` where its limit for a request, 30 seconds as it comes, is over first. The database is told to
+/// stop as well: that takes a transaction for it, so on a server a look costs a few small statements more (four on
+/// PostgreSQL, six on MySQL and MariaDB), and it is asked where changes are made and not at a copy for reading.
 ///
-/// A look inside another has the place of that one. Read alone in it, outside any transaction, and nothing that waits
-/// for something else: whoever comes next waits for it too.
+/// A look inside another has the place of that one. Read alone in it, one statement after another and outside any
+/// transaction, and nothing that waits for something else: whoever comes next waits for it too. The README ("What reads
+/// much is looked at in turn") says what else is another in it than outside, and that SQLite does otherwise.
 ///
 /// ```ignore
 /// async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
@@ -1025,12 +1025,17 @@ pub async fn look_in_turn<T: Send + 'static>(
     };
     // On the heap, as a change is: what is around it holds it more than once.
     let look = Box::pin(look);
-    if LOOKING.try_with(|()| ()).is_ok() {
+    if is_looking() {
         return look.await;
     }
     let admin = laravel::resolve::<crate::Admin>().await?;
 
     looked(admin.rooms(), (access.user_id(), access.answer_by()), look).await
+}
+
+/// Whether this is asked in a look.
+pub(crate) fn is_looking() -> bool {
+    LOOKING.try_with(|()| ()).is_ok()
 }
 
 async fn looked<T: Send + 'static>(
@@ -1537,8 +1542,8 @@ mod tests {
         assert!(size < 20_000, "{size}");
     }
 
-    /// All that may take long holds no more connections than all but two, whichever kinds they are. In the smallest
-    /// pools one change can be made still, and one look goes on beside it.
+    /// All that may take long holds no more connections than all but two, whichever kinds they are. In a pool of three one
+    /// change can be made still, and one look goes on beside it. In a smaller one there is one for both.
     #[laravel::test]
     async fn what_takes_long_leaves_the_rest_two_connections() {
         /// A place of each kind for `person`, as far as there is one within a moment.
@@ -1573,7 +1578,7 @@ mod tests {
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .create();
         app.scope(async || {
-            for (pool, together) in [(1, 2), (2, 2), (3, 2), (4, 2), (10, 8), (40, 11)] {
+            for (pool, together) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (10, 8), (40, 11)] {
                 let rooms = crate::registry::Rooms::beside(pool);
                 assert_eq!(fills(&rooms).await, together, "of a pool of {pool}");
                 assert_eq!(fills(&rooms).await, together, "again, of a pool of {pool}");
@@ -1585,7 +1590,21 @@ mod tests {
                     looks.extend(look.into_iter().flatten());
                 }
                 assert!(!looks.is_empty(), "of a pool of {pool}");
-                let change = laravel::task::timeout(20.milliseconds(), a_managers_place(&rooms)).await;
+                let change = laravel::task::timeout(20.milliseconds(), a_managers_place(&rooms));
+                if pool > 2 {
+                    assert!(change.await.is_ok_and(|change| change.is_ok()), "of a pool of {pool}");
+                    continue;
+                }
+                // There it waits for the look, and not for the next.
+                let change = async { change.await.is_ok() };
+                assert!(!change.await, "of a pool of {pool}");
+                let (_, change) = tokio::join!(
+                    async {
+                        laravel::task::sleep(5.milliseconds()).await;
+                        looks.clear();
+                    },
+                    laravel::task::timeout(20.milliseconds(), a_managers_place(&rooms))
+                );
                 assert!(change.is_ok_and(|change| change.is_ok()), "of a pool of {pool}");
             }
         })

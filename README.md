@@ -943,11 +943,15 @@ their source and documentation, and wasn't waited for.)
 
 Users who are deleted together are deleted one after another, each as a change of
 their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
-and so may what goes on after it, so only a few are let in: three changes to users and roles, two saves of people's
+so only a few are let in: three changes to users and roles, two saves of people's
 own profiles and one of a settings screen at once, and two that only go on. All of these, the looks through whole tables below and
 the two that find whose address was typed at "Lost your password?" together hold no more connections than the pool has but two
 (`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps, and looks always leave one of
-those to a change. In a pool of three or fewer there is one for changes and one for looks. A change to users or roles takes one of its three places only for someone who manages users and roles,
+those to a change. **The admin is made for a
+pool of five or more**, and the log says so where it has fewer. In one of four a slow search keeps other searches and the list of
+users waiting, which are a `503` after ten seconds. In one of three there is one connection for changes and one for looks. In one
+of two or one these share one, and with a pool of one every page waits for them too.
+A change to users or roles takes one of its three places only for someone who manages users and roles,
 which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
 Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
 settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
@@ -997,10 +1001,21 @@ async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Li
 One person's looks go one after another, and three go on at once in all, whichever screens they are of. Whoever waits holds no
 connection, and is answered `503` after ten seconds. A look that has begun goes on in a task of its own, also when its
 client has left: the database is at it still, on the connection it has. So it takes what it needs with it. It has thirty
-seconds. Then whoever still waits gets a `504`, and the database server is told to stop too, for the next one would be made
+seconds. Then whoever still waits gets a `504`, or the framework's own `503` where its limit for a request, thirty seconds as it
+comes, is over first. The database server is told to stop too, for the next one would be made
 beside it. That takes a transaction of its own, which is taken back whatever was found: a look costs four small statements more
-on PostgreSQL and six on MySQL and MariaDB, half of which come after the answer, is asked where changes are made and not at a
-copy for reading, and what it writes isn't kept. One look may be made inside another.
+on PostgreSQL and six on MySQL and MariaDB, half of which come after the answer, and is asked where changes are made and not at a
+copy for reading. One look may be made inside another. So this is another in it than outside, on a server:
+
+- It asks one thing after another. Two at once, each in a task of its own, are an error that says why.
+- What it writes isn't kept, and what it gives `db::after_commit` isn't run. Neither is said: write before it or after it.
+- `change_within` and its kin are refused in it, with an error.
+- On PostgreSQL nothing can be asked any more once a statement has failed, so an error that is caught there is the look's error
+  all the same.
+
+SQLite has no server to tell, and its look is in no transaction: there two may be asked at once, a failed statement may be caught, and
+**what is written is kept and `db::after_commit` runs**. Only `change_within` is refused as on the others. An application that is
+developed on SQLite finds the rest of these where it is deployed, so run its tests on that server too.
 
 A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
 is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and

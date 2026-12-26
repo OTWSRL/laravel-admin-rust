@@ -74,6 +74,20 @@ impl std::error::Error for NotKnown {}
 #[derive(Debug)]
 pub(crate) struct TookTooLong(i64);
 
+/// The same of a look.
+#[derive(Debug)]
+struct LookedTooLong(u16);
+
+impl std::fmt::Display for LookedTooLong {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.0;
+
+        write!(formatter, "the search was not through in the time it has, {seconds} s")
+    }
+}
+
+impl std::error::Error for LookedTooLong {}
+
 impl std::fmt::Display for TookTooLong {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let seconds = self.0;
@@ -501,14 +515,27 @@ pub(crate) async fn one_look<T>(
     look: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
     let seconds = allowed.seconds_left(seconds)?;
-    if db::default_connection()?.driver() == Driver::Sqlite {
-        return at_most(seconds.into(), look).await;
-    }
-    let limits = (seconds, seconds.into());
-    let (mut under_way, seen) = within_limits(allowed, limits, Stage::Over, async |_, _| look.await).await?;
-    drop(under_way.undone());
+    let seen = if db::default_connection()?.driver() == Driver::Sqlite {
+        at_most(seconds.into(), look).await
+    } else {
+        let limits = (seconds, seconds.into());
+        match within_limits(allowed, limits, Stage::Over, async |_, _| look.await).await {
+            Ok((mut under_way, seen)) => {
+                drop(under_way.undone());
 
-    seen
+                seen
+            }
+            Err(error) => Err(error),
+        }
+    };
+
+    seen.map_err(|error| {
+        if error.is::<TookTooLong>() {
+            laravel::Error::new(504, LookedTooLong(seconds))
+        } else {
+            error
+        }
+    })
 }
 
 /// Does `work` in a transaction of its own that has `seconds`, and hands over both: it is neither kept nor undone yet.
@@ -780,8 +807,8 @@ pub(crate) fn heard<T>(
 ///
 /// # Errors
 ///
-/// Fails with a `504` that says that nothing was changed when it takes longer; inside another transaction or another
-/// change; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too, when the
+/// Fails with a `504` that says that nothing was changed when it takes longer; inside another transaction, another
+/// change or a look; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too, when the
 /// database didn't say whether the change is kept: it may have been made.
 pub async fn change_within<T: Send + 'static>(
     seconds: u16,
@@ -842,12 +869,12 @@ pub async fn made_within<T>(
 }
 
 /// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for
-/// its.
+/// its. A look is taken back whatever is done in it, and on SQLite, where it isn't, it says the same.
 fn in_no_other() -> laravel::Result<()> {
-    if db::in_transaction()? {
+    if crate::access::is_looking() || db::in_transaction()? {
         return Err(laravel::Error::msg(
-            "a change with a time of its own can't be made inside another transaction or another change: make it before that \
-             one or after it",
+            "a change with a time of its own can't be made inside another transaction, another change or a look: make it \
+             before that one or after it",
         ));
     }
 
@@ -979,7 +1006,9 @@ mod tests {
             for _ in 0..3 {
                 let look = async { database.query(computes).select_one_as::<(i64,)>().await };
                 let given_up = one_look(&Allowed::default(), 1, look).await;
-                assert_eq!(given_up.unwrap_err().status().as_u16(), 504);
+                let error = given_up.unwrap_err();
+                assert_eq!(error.status().as_u16(), 504);
+                assert_eq!(error.to_string(), "the search was not through in the time it has, 1 s");
             }
             assert!(begun.elapsed() < whole(9), "{:?}", begun.elapsed());
             let by = Instant::now() + whole(5);

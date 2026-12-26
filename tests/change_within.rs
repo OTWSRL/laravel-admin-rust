@@ -12,7 +12,8 @@ use common::*;
 use laravel::db::{self, AssertSqlSafe, col, values};
 use laravel::prelude::*;
 use laravel::task::{TimedOut, sleep, spawn, timeout};
-use otwdesign_admin::{change_within, transaction_within};
+use laravel::testing::MakesHttpRequests;
+use otwdesign_admin::{RegistersAdmin, change_within, look_in_turn, transaction_within};
 use tokio::sync::oneshot;
 
 const TABLE: &str = "rows_of_change_within";
@@ -231,7 +232,7 @@ async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Resul
             let refused = |which: &str, answer: laravel::Result<()>| {
                 let said = answer.unwrap_err().to_string();
                 assert!(
-                    said.contains("inside another transaction or another change"),
+                    said.contains("inside another transaction, another change or a look"),
                     "{which}: {said}"
                 );
             };
@@ -253,6 +254,44 @@ async fn a_change_with_a_time_of_its_own_is_made_in_no_other() -> laravel::Resul
             Ok(())
         })
         .await
+}
+
+/// A look on a server is taken back whatever is done in it, and on SQLite it isn't. So that nobody writes a change into one
+/// where they develop, and finds out where they deploy, none is made in it on either.
+#[laravel::test]
+async fn a_change_with_a_time_of_its_own_is_made_in_no_look() -> laravel::Result<()> {
+    let app = bare()
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.get("/looks/up", async |request: Request| {
+                    look_in_turn(&request, async {
+                        let said = [
+                            change_within(5, async { Ok(()) }).await,
+                            transaction_within(5, async |_| Ok(())).await,
+                        ];
+
+                        Ok(said.map(|said| said.unwrap_err().to_string()).join("\n"))
+                    })
+                    .await
+                });
+            });
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let answer = app.get("/admin/looks/up").with_cookies_from(&session).await;
+        answer.assert_ok();
+        assert_eq!(
+            answer.text().matches("another change or a look").count(),
+            2,
+            "{}",
+            answer.text()
+        );
+
+        Ok(())
+    })
+    .await
 }
 
 /// A test of an application's is one transaction, and each change in it is a part of that. One that ends, made or not,
@@ -372,7 +411,7 @@ async fn drops() -> laravel::Result<()> {
 }
 
 /// PostgreSQL ends a statement by itself where nobody is at the other end any more, but not before version 14 and not
-/// on Windows. With this it is one of those, whichever it is.
+/// on every system. With this it is one of those, whichever it is.
 async fn looks_at_nobody() -> laravel::Result<()> {
     if database().0 == "postgres" {
         let _: Option<String> = db::default_connection()?
