@@ -372,9 +372,14 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         route.get("/{resource}/{id}/revisions/{version}", history::version);
                         route
                             .post("/{resource}/{id}/revisions/{version}/restore", history::restore::<U>)
+                            .middleware(page())
                             .middleware(http::SMALL_FORM);
-                        route.post("/{resource}/{id}/autosave", history::autosave);
-                        route.post("/{resource}/autosave", history::autosave_new);
+                        route
+                            .post("/{resource}/{id}/autosave", history::autosave)
+                            .middleware(page());
+                        route
+                            .post("/{resource}/autosave", history::autosave_new)
+                            .middleware(page());
                         // A page under the admin that isn't there is answered through the admin's
                         // middleware too, not by the framework's bare `404`.
                         route.fallback(http::unknown);

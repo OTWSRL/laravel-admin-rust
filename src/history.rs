@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::pin::Pin;
+use std::time::Duration;
 
 use laravel::auth::Auth;
 use laravel::http::Json;
@@ -19,6 +20,7 @@ use laravel::inertia::{self, props};
 use laravel::prelude::*;
 use laravel::time::{ToSpan, ZonedDateTime};
 use serde::Serialize;
+use tokio::time::timeout_at;
 
 use crate::access::{Access, authorize};
 use crate::confirm;
@@ -27,7 +29,7 @@ use crate::form::{
     misshapen, put, record_path, unchecked, unfiltered,
 };
 use crate::html::blank;
-use crate::http::{NOTICE, local, settings};
+use crate::http::{NOTICE, PAGE_TIME, local, settings};
 use crate::list::{as_a_document, resource};
 use crate::resource::{
     Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, Notice, Place, Values, fingerprint, is_key, shown,
@@ -559,17 +561,33 @@ fn plain_mark(mark: &str) -> bool {
     !mark.is_empty() && mark.len() <= MAX_MARK && mark.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// How long what follows a change may take.
+const FOLLOWS: Duration = Duration::from_secs(3);
+
+/// Does what follows a change that is made, and gives it up in time for whoever asked: they are told that it is made,
+/// also where the table or the store that this needs doesn't answer.
+async fn afterwards<T>(access: &Access, follows: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+    timeout_at(access.waits_until(FOLLOWS), follows)
+        .await
+        .map_err(|_| laravel::Error::msg("it was not through in the time there is for it"))?
+}
+
 /// Lets go of what was kept of a form that has now been saved. The record is saved by now, so a failure
 /// here is a line in the log and nothing to the person: an autosave that is left is older than the
 /// record, and is said to nobody.
-pub(crate) async fn ended(resource: &dyn AnyResource, request: &Request, id: &str, mark: Option<&str>) {
+pub(crate) async fn ended(
+    resource: &dyn AnyResource,
+    access: &Access,
+    request: &Request,
+    (id, mark): (&str, Option<&str>),
+) {
     let (Some(history), Some(mark)) = (resource.history(), mark.filter(|mark| plain_mark(mark))) else {
         return;
     };
     if !history.autosaves() {
         return;
     }
-    if let Err(error) = standing(|| history.forget_autosave(request, id, mark)).await {
+    if let Err(error) = afterwards(access, standing(|| history.forget_autosave(request, id, mark))).await {
         tracing::error!(
             resource = resource.slug(),
             error = format!("{error:#}"),
@@ -889,6 +907,7 @@ pub async fn restore<U: AdminUser>(
 ) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     let (history, access) = gate(&*resource, &request, &id).await?;
+    access.answers_within(PAGE_TIME);
     let back = screen_of(&slug, &id, Some(&version));
     if let Some(confirm) = confirm::needed(&*resource, &request, &screen_of(&slug, &id, None)).await? {
         return Ok(confirm.into_response());
@@ -957,7 +976,7 @@ pub async fn restore<U: AdminUser>(
     }
     let when = said(version.at.as_ref());
     let what = if version.whose.is_some() {
-        ended(&*resource, &request, &id, Some(&version.mark)).await;
+        ended(&*resource, &access, &request, (&id, Some(&version.mark))).await;
         "autosave"
     } else {
         "revision"
@@ -1083,7 +1102,8 @@ async fn keep_beside(
 /// `POST {admin}/{resource}/{id}/autosave`: keeps what was typed into a record's form, for whoever typed it.
 pub async fn autosave(Params((slug, id)): Params<(String, String)>, mut request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
-    let (history, _) = gate(&*resource, &request, &id).await?;
+    let (history, access) = gate(&*resource, &request, &id).await?;
+    access.answers_within(PAGE_TIME);
     if !history.autosaves() {
         laravel::abort!(404);
     }
@@ -1118,6 +1138,7 @@ pub struct NewForm {
 pub async fn autosave_new(Params(slug): Params<String>, mut request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     let access = authorize(&request, resource.capability(Action::Create)).await?;
+    access.answers_within(PAGE_TIME);
     let Some(history) = resource.history().filter(|history| {
         history.autosaves() && resource.creatable() && resource.editable() && resource.uploads().is_none()
     }) else {
@@ -1147,7 +1168,7 @@ pub async fn autosave_new(Params(slug): Params<String>, mut request: Request) ->
     // The draft is there by now, whatever the cache store says: without its name a lost answer would
     // cost a second draft, and an error here would cost one for certain.
     if let Ok(Answer { id: Some(id), .. }) = &kept
-        && let Err(error) = laravel::cache::put(&known, id, KNOWN_FOR.hours()).await
+        && let Err(error) = afterwards(&access, laravel::cache::put(&known, id, KNOWN_FOR.hours())).await
     {
         tracing::warn!(
             resource = resource.slug(),

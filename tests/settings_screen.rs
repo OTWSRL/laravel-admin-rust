@@ -94,9 +94,7 @@ impl SettingsScreen for Letters {
         };
         let slow = self.state().slow;
         if let Some(slow) = slow {
-            tokio::time::pause();
-            tokio::time::advance(slow).await;
-            tokio::time::resume();
+            goes_by(slow).await;
         }
         if let Some(id) = demote {
             Account::find(id).await?.unwrap().sync_roles([to]).await?;

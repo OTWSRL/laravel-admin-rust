@@ -603,8 +603,9 @@ impl Access {
     /// let made = made_within(access.seconds_left(8)?, async |_| store(&printer).await).await?;
     /// ```
     ///
-    /// It is known for a save, a bulk action and an add on the admin's own screens. At an address of a package's own,
-    /// whose limit nothing tells the admin, the answer is `seconds`.
+    /// It is known for a save, a bulk action and an add on the admin's own screens, for a version that is restored and
+    /// for a form that is kept while somebody types. At an address of a package's own, whose limit nothing tells the
+    /// admin, the answer is `seconds`.
     ///
     /// # Errors
     ///
@@ -617,6 +618,11 @@ impl Access {
     pub(crate) fn answers_by(&self, moment: Instant) {
         let mut answer_by = self.0.answer_by.lock().unwrap_or_else(PoisonError::into_inner);
         *answer_by = Some(answer_by.map_or(moment, |sooner| sooner.min(moment)));
+    }
+
+    /// Until when whoever asked waits for something that follows their change and takes `at_most`: a second in any case.
+    pub(crate) fn waits_until(&self, at_most: Duration) -> Instant {
+        waits_until(self.answer_by(), at_most)
     }
 
     fn answer_by(&self) -> Option<Instant> {
@@ -696,6 +702,14 @@ fn seconds_left(answer_by: Option<Instant>, seconds: u16) -> laravel::Result<u16
     }
 
     Ok(seconds.min(left))
+}
+
+/// Until when whoever is answered at `answer_by` waits for something that takes `at_most`: a second in any case.
+fn waits_until(answer_by: Option<Instant>, at_most: Duration) -> Instant {
+    let now = Instant::now();
+    let by = now + at_most;
+
+    answer_by.map_or(by, |answer_by| by.min(answer_by.max(now + Duration::from_secs(1))))
 }
 
 /// By when a request that came in at `since` and has `time` for its answer is answered: the framework gives it
@@ -844,11 +858,7 @@ impl Allowed {
 
     /// Until when whoever asked waits for something that takes `at_most`: a second in any case.
     pub(crate) fn answer_by(&self, at_most: Duration) -> Instant {
-        let now = Instant::now();
-        let by = now + at_most;
-
-        self.answer_by
-            .map_or(by, |answer_by| by.min(answer_by.max(now + Duration::from_secs(1))))
+        waits_until(self.answer_by, at_most)
     }
 
     /// The key of the person who asked for it.
