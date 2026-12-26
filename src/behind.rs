@@ -514,8 +514,31 @@ pub(crate) async fn one_look<T>(
     seconds: u16,
     look: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
+    let has_a_server = db::default_connection()?.driver() != Driver::Sqlite;
+
+    looked(allowed, seconds, has_a_server, look).await
+}
+
+/// The same for a look beside the requests, which none of them waits for. In a test of an application's it is in no
+/// transaction: the server would be told nothing, and the test has one connection, for this and for itself.
+pub(crate) async fn one_look_beside<T>(
+    seconds: u16,
+    look: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    let database = db::default_connection()?;
+    let is_told = database.driver() != Driver::Sqlite && is_whole(&database);
+
+    looked(&Allowed::default(), seconds, is_told, look).await
+}
+
+async fn looked<T>(
+    allowed: &Allowed,
+    seconds: u16,
+    in_a_transaction: bool,
+    look: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
     let seconds = allowed.seconds_left(seconds)?;
-    let seen = if db::default_connection()?.driver() == Driver::Sqlite {
+    let seen = if !in_a_transaction {
         at_most(seconds.into(), look).await
     } else {
         let limits = (seconds, seconds.into());
@@ -538,6 +561,12 @@ pub(crate) async fn one_look<T>(
     })
 }
 
+/// Whether a transaction that begins now is one, and no part of another. The framework doesn't say that a test's is
+/// around everything a test does, but for the environment it runs those tests in.
+fn is_whole(database: &Connection) -> bool {
+    !database.in_transaction() && laravel::config().app.env != Environment::Testing
+}
+
 /// Does `work` in a transaction of its own that has `seconds`, and hands over both: it is neither kept nor undone yet.
 async fn within_limits<T>(
     allowed: &Allowed,
@@ -548,9 +577,7 @@ async fn within_limits<T>(
     let database = db::default_connection()?;
     let seconds = i64::from(allowed.seconds_left(seconds)?);
     let end = Instant::now() + whole(seconds);
-    // The framework doesn't say that a test's transaction is around everything a test does, but for the environment it
-    // runs those tests in.
-    let is_whole = !database.in_transaction() && laravel::config().app.env != Environment::Testing;
+    let is_whole = is_whole(&database);
     let mut under_way = UnderWay {
         allowed: allowed.clone(),
         tx: Some(until(end, seconds, database.begin()).await?),

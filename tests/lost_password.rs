@@ -294,11 +294,11 @@ async fn each_page_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
             app.get(page).await.assert_ok();
             assert_eq!(ran().await, (0, 0), "{page}");
         }
-        // Beside: the address, the account, what it may, the session's own question, the count, and
-        // the turn that is taken.
+        // Beside: the address, the account, what it may and the session's own question; and in a transaction of its own
+        // the count and the turn that is taken.
         ask(&app, "ada@example.test").await;
         let secret = post.letter().await.secret();
-        assert_eq!(ran().await, (0, 6), "asking");
+        assert_eq!(ran().await, (0, 8), "asking");
         ask(&app, "nobody@example.test").await;
         assert_eq!(ran().await, (0, 2), "asking with nobody's address");
         // The account, what it may, and the session's own question.
@@ -1039,6 +1039,96 @@ async fn asks_that_pile_up_have_an_end() -> laravel::Result<()> {
             }
         }
         panic!("nobody can ask any more");
+    })
+    .await
+}
+
+async fn runs(sql: &str) -> laravel::Result<()> {
+    db::default_connection()?
+        .query(db::AssertSqlSafe(sql.to_owned()))
+        .unprepared()
+        .await
+        .map(drop)
+}
+
+/// How many statements wait for a table at the server.
+async fn wait_for_a_table() -> laravel::Result<i64> {
+    let waits = if database().0 == "postgres" {
+        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
+    } else {
+        "select count(*) from information_schema.processlist where db = database() and state like 'Waiting for%lock'"
+    };
+
+    Ok(db::default_connection()?.query(waits).scalar().await?.unwrap_or(0))
+}
+
+/// An application as it is served, on a database of its own, with one account.
+async fn served(name: &str, post: &Post) -> laravel::Result<Application> {
+    on_a_database_of_its_own(name).await?;
+    let (connection, url) = database();
+    let (server, _) = url.rsplit_once('/').expect("the address names a database");
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("APP_ENV", "staging")
+        .with_env("DB_CONNECTION", &connection)
+        .with_env("DATABASE_URL", format!("{server}/{name}"))
+        .with_migrations(migrations())
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        });
+    let app = with_post(app, post).create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+
+        account("Ada", true).await
+    })
+    .await?;
+
+    Ok(app)
+}
+
+/// A backup or a change of its columns may hold a table for minutes. Whoever asks for links meanwhile, and any stranger
+/// may, has two looked for at a time, and none of them goes on at the server once it is given up here.
+#[laravel::test]
+async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served("admin_lost_held", &post).await?;
+    app.scope(async || {
+        // The first look has ten seconds, and the turn that is taken after it five.
+        for (table, goes_on_for) in [("accounts", 23), ("admin_password_links", 13)] {
+            let mut holds = db::begin().await?;
+            holds
+                .scope(async |_| {
+                    if database().0 == "postgres" {
+                        runs(&format!("lock table {table} in access exclusive mode")).await
+                    } else {
+                        runs(&format!("lock tables {table} write")).await
+                    }
+                })
+                .await?;
+            for _ in 0..12 {
+                assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
+            }
+            laravel::task::sleep(1.seconds()).await;
+            assert_eq!(wait_for_a_table().await?, 2, "two are looked at: {table}");
+            laravel::task::sleep((goes_on_for - 1).seconds()).await;
+            let wait = wait_for_a_table().await?;
+            assert!(wait <= 2, "{wait} wait at the server: {table}");
+            if database().0 != "postgres" {
+                holds.scope(async |_| runs("unlock tables").await).await?;
+            }
+            holds.rollback().await?;
+        }
+        // Those that were not given up are looked at, and one of them has a link.
+        post.letter().await;
+
+        Ok(())
     })
     .await
 }

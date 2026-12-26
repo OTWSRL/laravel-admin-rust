@@ -25,6 +25,7 @@ use laravel_http::auth::Provider;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
+use crate::behind::{one_look_beside, transaction_within};
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
 use crate::mail::{Line, Private, Reach, leaves_site, reaches_people};
@@ -58,7 +59,12 @@ const FORGOTTEN: i64 = 7 * 24 * 60 * 60;
 const LOOKS: usize = 2;
 /// How long one look-up may take, in seconds. An application's own way to find its users may ask
 /// something that never answers, and two of those would hold every other up.
-const LOOK_TAKES: i64 = 10;
+const LOOK_TAKES: u16 = 10;
+/// How long it waits for one of the connections there are for looks, in seconds. Nobody waits for the answer, and each
+/// of the searches that may have them all has half a minute.
+const LOOK_WAITS: i64 = 120;
+/// How long the person's turn for a link may take, in seconds.
+const TURN_TAKES: u16 = 5;
 /// How many asks may wait for that. Each is an address and nothing else.
 const WAITING: usize = 1_000;
 /// How many of these mails are handed over at once, each for as long as the mail service takes: a slow
@@ -182,7 +188,7 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     let users = provider::<U>().await?;
     let started = laravel::task::background(async move {
         let turn = Arc::clone(&lanes.looks).acquire_owned().await;
-        let taken = found_out(&rooms, take::<U>(&*users, &typed)).await;
+        let taken = with_a_connection(&rooms, take::<U>(&*users, &typed)).await;
         drop((turn, place));
         if let Some((user, claim)) = taken? {
             hand_over(&lanes, &user, Asker::Visitor(from), Some(claim)).await?;
@@ -194,30 +200,42 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     Ok(started.map_err(|_| TOO_MANY))
 }
 
-/// Does `look` with one of the connections there are for looks, all within [`LOOK_TAKES`]. Whoever asked is told the same
-/// whatever becomes of it, so the log is the only one to say that none was free.
-async fn found_out<T>(rooms: &Rooms, look: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    let look = async {
-        let _connection = rooms.a_connection_to_look().await?;
-
-        look.await
+/// Does `work` with one of the connections there are for looks. Whoever asked is told the same whatever becomes of it, so
+/// the log is the only one to say that none was free.
+async fn with_a_connection<T>(rooms: &Rooms, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+    let Ok(connection) = laravel::task::timeout(LOOK_WAITS.seconds(), rooms.a_connection_to_look()).await else {
+        return Err(laravel::Error::msg(format!(
+            "a link to set a password was asked for, and none is sent: searches had every database connection there is for \
+             finding out whose address it is, for {LOOK_WAITS} seconds"
+        )));
     };
+    let _connection = connection?;
 
-    laravel::task::timeout(LOOK_TAKES.seconds(), look).await.map_err(|_| {
-        laravel::Error::msg(format!(
-            "a link to set a password was asked for, and whose address it is wasn't found out in {LOOK_TAKES} seconds"
-        ))
-    })?
+    work.await
 }
 
 /// Finds whose address `typed` is and takes their turn for a link, when they may have one.
+///
+/// Each ends at the server too when its time is over: any stranger can ask, and what goes on there with nobody waiting
+/// for it would be one more session for each that does.
 async fn take<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Result<Option<(U, Claim)>> {
-    let login = stored_spelling::<U>(typed).await?;
-    let Some(user) = users.find_for_login(&login).await? else {
+    let looked = one_look_beside(LOOK_TAKES, async {
+        let login = stored_spelling::<U>(typed).await?;
+        let Some(user) = users.find_for_login(&login).await? else {
+            return Ok(None);
+        };
+        let may = may_have_one(users, &user).await?;
+
+        Ok(Some((user, may)))
+    });
+    let looked = looked.await.map_err(|error| {
+        error.context("a link to set a password was asked for, and whose address it is wasn't found out")
+    });
+    let Some((user, may)) = looked? else {
         return Ok(None);
     };
     let id = user.auth_id().to_string();
-    if !may_have_one(users, &user).await? {
+    if !may {
         // For whoever looks into it. Any stranger can ask, so it is written once an hour.
         if rate_limit::attempt(&format!("admin-lost-password:none:{id}"), Limit::per_hour(1))
             .await?
@@ -575,8 +593,17 @@ impl Count {
 impl Claim {
     /// Takes the turn of the person with the key `user`, whose account is `account` now. `None` when
     /// a link was sent a short while ago. Of several that ask at one moment, at any copies of the
-    /// application, one gets it: each writes only over what it read. No lock, and no transaction.
+    /// application, one gets it: each writes only over what it read.
     async fn take(user: &str, account: &str) -> laravel::Result<Option<Self>> {
+        let taken = transaction_within(TURN_TAKES, async |_| Self::taken(user, account).await).await;
+
+        match taken {
+            Err(error) if is_anothers(&error) => Ok(None),
+            taken => taken,
+        }
+    }
+
+    async fn taken(user: &str, account: &str) -> laravel::Result<Option<Self>> {
         let kept: Option<(i64, i64, Option<String>)> = row(user)
             .select(("sent", "sent_at", "sent_for"))
             .use_write_connection()
@@ -604,12 +631,32 @@ impl Claim {
 
     /// Says that nobody knows whether the link arrived: see [`UNSURE`]. Not over a turn somebody took since.
     async fn mark_unsure(&self) -> laravel::Result<()> {
-        if self.count.sent > UNSURE {
-            write(&self.user, &self.count, &self.count.unsure()).await?;
+        if self.count.sent <= UNSURE {
+            return Ok(());
         }
+        let (now, unsure) = (&self.count, self.count.unsure());
+        let written = transaction_within(TURN_TAKES, async |_| write(&self.user, now, &unsure).await).await;
 
-        Ok(())
+        match written {
+            Err(error) if is_anothers(&error) => Ok(()),
+            written => written.map(drop),
+        }
     }
+}
+
+/// Whether the database refused a turn because another took it since it was read. Some say so with an error, where
+/// others write nothing.
+fn is_anothers(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<db::DatabaseError>()
+        .and_then(db::DatabaseError::as_server_error)
+        .is_some_and(|server| {
+            server.mysql_errno == Some(1020)
+                || matches!(
+                    server.kind,
+                    db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure
+                )
+        })
 }
 
 /// Writes `new` where the row still says `old`, and whether it did.
@@ -651,18 +698,26 @@ mod tests {
         sent
     }
 
-    /// With every connection there is for looks taken for good, whoever asked is told that a link is on its way. The log
-    /// says that it isn't, and the next has its turn.
+    /// Searches that have every connection there is for looks have half a minute each. Whoever asked is told that a link
+    /// is on its way, and it is, once one of them is through. When none is for good the log says that there is no link.
     #[tokio::test(start_paused = true)]
-    async fn an_address_that_no_connection_is_free_for_is_given_up_with_a_line() {
+    async fn an_address_waits_for_the_searches_before_it_and_not_for_ever() {
         let rooms = Rooms::beside(3);
         let taken = rooms.a_connection_to_look().await;
-        let found = found_out(&rooms, async { Ok(()) });
-        let within = tokio::time::timeout(Duration::from_secs(60), found).await;
+        let found = with_a_connection(&rooms, async { Ok(()) });
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(taken);
+        };
+        assert!(tokio::join!(found, ends).0.is_ok(), "the searches were through");
+
+        let taken = rooms.a_connection_to_look().await;
+        let found = with_a_connection(&rooms, async { Ok(()) });
+        let within = tokio::time::timeout(Duration::from_secs(600), found).await;
         let error = within.expect("it has a limit").expect_err("no connection is free");
-        assert!(error.to_string().contains("wasn't found out in 10 seconds"), "{error}");
+        assert!(error.to_string().contains("none is sent"), "{error}");
         drop(taken);
-        assert!(found_out(&rooms, async { Ok(()) }).await.is_ok());
+        assert!(with_a_connection(&rooms, async { Ok(()) }).await.is_ok());
     }
 
     #[test]
