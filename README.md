@@ -922,6 +922,19 @@ application may answer nobody. A database server lets go of what the change hold
 after nine seconds where the change has the lock on users and roles. On every database a change that comes back too late
 isn't made. SQLite has no server: there such a call holds the only writer until it returns.
 
+**What reads much is looked at in turn.** A search that no index answers, over a table that grows, takes the database's time and a
+connection for as long as it reads, and a few of them at once keep everybody else from signing in. Put such a read in
+`otwdesign_admin::look_in_turn(request, ..)`, as the list of users has it:
+
+```rust
+async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+    look_in_turn(request, self.listed(query)).await
+}
+```
+
+One person's looks go one after another, and three go on at once in all, whichever screens they are of. Whoever waits holds no
+connection, and is answered `503` after ten seconds. One look may be made inside another.
+
 A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
 is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
 MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and so does one that another copy of

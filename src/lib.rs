@@ -54,7 +54,7 @@ use laravel::http::middleware::{LimitUploads, Timeout};
 use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use spatie_permission::Role;
 
-pub use access::{Access, authorize};
+pub use access::{Access, authorize, look_in_turn};
 pub use behind::{Made, NotKnown, change_within, made_within, made_within_on, transaction_within};
 pub use capability::Capability;
 pub use card::Press;

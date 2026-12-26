@@ -883,8 +883,13 @@ async fn a_place_of_ones_own(
     room: &Arc<Semaphore>,
     person: &str,
 ) -> laravel::Result<Held> {
-    let waited = laravel::task::timeout(OWN_WAIT.seconds(), async {
-        let turn = rooms.turns.take(person).await;
+    waited_for(&rooms.turns, room, person, OWN_WAIT).await
+}
+
+/// `person`'s turn among `turns`, and then one of the places in `room`, waited for `seconds` in all.
+async fn waited_for(turns: &Turns, room: &Arc<Semaphore>, person: &str, seconds: i64) -> laravel::Result<Held> {
+    let waited = laravel::task::timeout(seconds.seconds(), async {
+        let turn = turns.take(person).await;
         let place = Arc::clone(room).acquire_owned().await;
 
         (turn, place)
@@ -898,6 +903,50 @@ async fn a_place_of_ones_own(
         _place: place,
         _turn: Some(turn),
     })
+}
+
+/// How long a look waits for its turn and for a place, in seconds, before it is answered `503`.
+const LOOK_WAIT: i64 = 10;
+
+tokio::task_local! {
+    /// Set while a look has its place: one inside it has it too.
+    static LOOKING: ();
+}
+
+/// Does `look`, a read that goes through a whole table, once it is its turn: one at a time for each person, and three
+/// at once for everybody. It is for the list or the search of a table that may be large and that no index answers: the
+/// database works on each for as long as it takes, and a few dozen of them at once, which one person can send, would
+/// have every connection the application has, and nobody could sign in meanwhile.
+///
+/// It waits with no connection in hand, in the order the looks arrived, and one that has waited for ten seconds is a
+/// `503`. A look inside another has the place of that one. Read alone in it, and nothing that waits for something else: whoever
+/// comes next waits for it too.
+///
+/// ```ignore
+/// async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+///     otwdesign_admin::look_in_turn(request, async { self.found(query).await }).await
+/// }
+/// ```
+///
+/// # Errors
+///
+/// Fails with a `403` for a guest and on a route outside the admin, with a `503` where no place was free in time, and
+/// with the look's own error.
+pub async fn look_in_turn<T>(request: &Request, look: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+    let Some(access) = Access::of(request) else {
+        laravel::abort!(403);
+    };
+    if LOOKING.try_with(|()| ()).is_ok() {
+        return look.await;
+    }
+    let admin = laravel::resolve::<crate::Admin>().await?;
+    let _place = a_place_to_look(admin.rooms(), access.user_id()).await?;
+
+    LOOKING.scope((), look).await
+}
+
+async fn a_place_to_look(rooms: &crate::registry::Rooms, person: &str) -> laravel::Result<Held> {
+    waited_for(&rooms.looking, &rooms.looks, person, LOOK_WAIT).await
 }
 
 /// How long a save of someone's own profile, or of settings, waits for its turn and for a place, in seconds,
@@ -1349,6 +1398,28 @@ mod tests {
         assert_eq!(refused.status().as_u16(), 503);
         drop(taken);
         assert!(a_managers_place(&rooms).is_ok(), "a place given back is there again");
+    }
+
+    #[laravel::test]
+    async fn three_look_at_once_and_one_person_once() {
+        let rooms = crate::registry::Rooms::default();
+        let in_a_moment = async |person: &'static str| {
+            laravel::task::timeout(50.milliseconds(), a_place_to_look(&rooms, person))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        let first = in_a_moment("7").await.expect("nobody was before it");
+        assert!(in_a_moment("7").await.is_none(), "the same person's next look waits");
+        let others = [in_a_moment("8").await, in_a_moment("9").await];
+        assert!(others.iter().all(Option::is_some), "two others look beside it");
+        assert!(in_a_moment("10").await.is_none(), "a fourth waits");
+        // Neither keeps the person from saving anything.
+        assert!(own_in_a_moment(&rooms, "7").await.is_some());
+        drop(first);
+        assert!(in_a_moment("7").await.is_some());
+        drop(others);
+        assert_eq!((rooms.looks.available_permits(), rooms.looking.lines()), (3, 0));
     }
 
     #[laravel::test]

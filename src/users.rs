@@ -8,7 +8,7 @@ use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, Room, manager_now, password_mark, registrar, to_the_end};
+use crate::access::{Access, Room, look_in_turn, manager_now, password_mark, registrar, to_the_end};
 use crate::behind::{one_after_another, one_change};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
@@ -393,6 +393,64 @@ async fn send_links<U: AdminUser>(access: Access, keys: Vec<U::Key>) -> laravel:
     })
 }
 
+impl<U: AdminUser> Users<U> {
+    async fn listed(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let Some(access) = Access::of(request) else {
+            laravel::abort!(403);
+        };
+        let mut users = U::admin_users();
+        if let Some(view) = &query.view {
+            let registrar = registrar().await?;
+            let guard = registrar.config().default_guard.clone();
+            let scope = Scope {
+                guard: &guard,
+                team: None,
+            };
+            users = registrar
+                .query_role(&scope, &[view.as_str().into()], false, users)
+                .await?;
+        }
+        if let Some(condition) = query.search.as_deref().and_then(U::admin_search) {
+            users = users.filter(condition);
+        }
+        let total = users.count().await?;
+        let sorted = query.sort.as_ref().and_then(|sort| {
+            let (column, ..) = COLUMNS.into_iter().find(|(_, key, _)| *key == sort.column)?;
+            U::admin_order(column, sort.descending)
+        });
+        if let Some(order) = sorted {
+            users = users.order_by(order);
+        }
+        // The key settles the order of equal rows, so a row is on one page and one page only.
+        let page = users.order_by(U::META.key.asc()).for_page(query.page, query.per_page);
+        let rows = people(page)
+            .await?
+            .into_iter()
+            .map(|person| {
+                let mut shown: Vec<String> = person.roles.iter().map(|role| role_label(role).to_owned()).collect();
+                // What a user holds apart from their role is said here, where it would
+                // otherwise show nowhere.
+                match person.direct.len() {
+                    0 => {}
+                    1 => shown.push("+1 capability given directly".to_owned()),
+                    more => shown.push(format!("+{more} capabilities given directly")),
+                }
+                let row = Row::new(U::META.key.get(&person.user))
+                    .cell("name", person.user.admin_name())
+                    .cell("email", person.user.admin_email())
+                    .cell("role", shown.join(", "));
+                if person.id() == access.user_id() {
+                    row.without(SEND_RESET)
+                } else {
+                    row
+                }
+            })
+            .collect();
+
+        Ok(Listing { rows, total })
+    }
+}
+
 impl<U: AdminUser> Resource for Users<U> {
     fn slug(&self) -> &str {
         "users"
@@ -536,59 +594,8 @@ impl<U: AdminUser> Resource for Users<U> {
     }
 
     async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
-        let Some(access) = Access::of(request) else {
-            laravel::abort!(403);
-        };
-        let mut users = U::admin_users();
-        if let Some(view) = &query.view {
-            let registrar = registrar().await?;
-            let guard = registrar.config().default_guard.clone();
-            let scope = Scope {
-                guard: &guard,
-                team: None,
-            };
-            users = registrar
-                .query_role(&scope, &[view.as_str().into()], false, users)
-                .await?;
-        }
-        if let Some(condition) = query.search.as_deref().and_then(U::admin_search) {
-            users = users.filter(condition);
-        }
-        let total = users.count().await?;
-        let sorted = query.sort.as_ref().and_then(|sort| {
-            let (column, ..) = COLUMNS.into_iter().find(|(_, key, _)| *key == sort.column)?;
-            U::admin_order(column, sort.descending)
-        });
-        if let Some(order) = sorted {
-            users = users.order_by(order);
-        }
-        // The key settles the order of equal rows, so a row is on one page and one page only.
-        let page = users.order_by(U::META.key.asc()).for_page(query.page, query.per_page);
-        let rows = people(page)
-            .await?
-            .into_iter()
-            .map(|person| {
-                let mut shown: Vec<String> = person.roles.iter().map(|role| role_label(role).to_owned()).collect();
-                // What a user holds apart from their role is said here, where it would
-                // otherwise show nowhere.
-                match person.direct.len() {
-                    0 => {}
-                    1 => shown.push("+1 capability given directly".to_owned()),
-                    more => shown.push(format!("+{more} capabilities given directly")),
-                }
-                let row = Row::new(U::META.key.get(&person.user))
-                    .cell("name", person.user.admin_name())
-                    .cell("email", person.user.admin_email())
-                    .cell("role", shown.join(", "));
-                if person.id() == access.user_id() {
-                    row.without(SEND_RESET)
-                } else {
-                    row
-                }
-            })
-            .collect();
-
-        Ok(Listing { rows, total })
+        // No index answers a search for a part of a name, nor an order by one.
+        look_in_turn(request, self.listed(request, query)).await
     }
 
     /// Deletes the ticked users, for a manager: never themselves, and never the last

@@ -600,6 +600,10 @@ pub(crate) struct Rooms {
     pub(crate) turns: crate::access::Turns,
     /// Links to set a new password: the ones asked for, and the mails on their way.
     pub(crate) lanes: crate::lost_password::Lanes,
+    /// Looks through whole tables, such as a search of a list ([`look_in_turn`](crate::look_in_turn)).
+    pub(crate) looks: Arc<Semaphore>,
+    /// Whose turn it is among one person's looks.
+    pub(crate) looking: crate::access::Turns,
 }
 
 impl Default for Rooms {
@@ -611,6 +615,8 @@ impl Default for Rooms {
             afterwards: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::default(),
             lanes: crate::lost_password::Lanes::default(),
+            looks: Arc::new(Semaphore::new(3)),
+            looking: crate::access::Turns::default(),
         }
     }
 }
