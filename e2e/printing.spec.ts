@@ -737,6 +737,21 @@ test('a letter drawn as a page has the numbers, the cells and the links of its H
     await expect(frame.getByText('A door')).toHaveAttribute('title', 'https://evil.example/b');
 });
 
+test('the words of a letter stand in the order they are read, and its cells end somewhere', async ({ page }) => {
+    await signIn(page);
+    const turned = await print(
+        page,
+        '<p>Pay \u202eelpmaxe.knab\u202c now <img alt="to \u2067shop\u2069" src="x"></p><map name="m"><area href="/x" alt="or \u202dcall"></map>',
+    );
+    await expect(turned.locator('p').first()).toHaveText(/^Pay elpmaxe\.knab now to shop$/);
+    await expect(turned.locator('a')).toHaveText('or call');
+    expect(await turned.locator('body').textContent()).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/);
+    const cells = (many: number) => `<table>${'<tr><td rowspan="99">Hello</td></tr>'.repeat(many)}</table>`;
+    await expect((await print(page, cells(20))).locator('td')).toHaveCount(20);
+    await print(page, cells(21));
+    await expect(page.getByText("This can't be shown as a page")).toBeVisible();
+});
+
 test('a drawn link says the host it leads to, whatever stands in front of it', async ({ page }) => {
     await signIn(page);
     const long = 'a'.repeat(2_100);
@@ -797,14 +812,23 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
         // Spaces that end no line, and signs of Chinese and Japanese that no line begins with.
         'a\ufe0f\ufeff'.repeat(25_000),
         '々\ufe0f'.repeat(30_000),
-        // A base that each link is read with.
-        `<base href=https://${'b'.repeat(60_000)}.example/>${'<a href=/a>a</a> '.repeat(7_000)}`,
-        `<base href=https://b.example/${'b'.repeat(60_000)}/>${'<a href=a>a</a> '.repeat(7_000)}`,
     ].entries()) {
         const begun = await again(one);
         await expect(sent.or(page.getByText("This can't be shown")).first()).toBeVisible({ timeout: 20_000 });
         await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
         expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(15_000);
+    }
+
+    // Each link is read with the base, which is its host alone when it is long.
+    const links = page.frameLocator('iframe').locator('a');
+    for (const [base, leads] of [
+        [`https://b.example/${'漢'.repeat(60_000)}/`, 'https://b.example/a'],
+        [`https://${'b'.repeat(60_000)}.example/`, 'a'],
+        [`https://${'漢'.repeat(60_000)}.example/`, 'a'],
+    ]) {
+        await again(`<base href=${base}>${'<a href=a>a</a> '.repeat(7_000)}`);
+        await expect(links).toHaveCount(7_000, { timeout: 15_000 });
+        await expect(links.last()).toHaveAttribute('title', leads!);
     }
 
     // Each element a word stands in is split where the direction changes. Those of a line are drawn a few deep, links all.

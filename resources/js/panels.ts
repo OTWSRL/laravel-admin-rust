@@ -627,28 +627,21 @@ const HEAD =
 /**
  * Reads `html` as the frame would, for no page. A few kilobytes can be read as a million elements, which holds a
  * browser for minutes, and nothing stops it once it has them all. So it is read piece by piece, and `null` is what was
- * too much. What it calls its base is taken out of it at once: a browser joins each link to it that comes after, and
- * may take its time with a long one.
+ * too much.
  */
-function read(html: string): { page: Document; base: string } | null {
+function read(html: string): Document | null {
     const page = document.implementation.createHTMLDocument();
     const all = page.getElementsByTagName('*');
-    const bases = page.getElementsByTagName('base');
-    let base: string | null = null;
     const until = performance.now() + PATIENCE;
     page.open();
     page.write(HEAD);
     for (let at = 0; at < html.length; at += PIECE) {
         page.write(html.slice(at, at + PIECE));
-        for (const one of [...bases]) {
-            base ??= one.getAttribute('href');
-            one.remove();
-        }
         if (all.length > MOST_ELEMENTS || performance.now() > until) return null;
     }
     page.close();
 
-    return { page, base: base ?? '' };
+    return page;
 }
 
 /** An address as a browser reads it, if it is one. */
@@ -694,11 +687,10 @@ function leadsTo(href: string, base: string | undefined): string {
  */
 function toDraw(html: string): string | null {
     if (html.replace(PAIR, '').split(BRACKET).length > MOST_BRACKETS) return null;
-    const letter = read(html);
-    if (!letter) return null;
-    const given = letter.page;
+    const given = read(html);
+    if (!given) return null;
     const { body } = document.implementation.createHTMLDocument();
-    const base = baseOf(letter.base);
+    const base = baseOf(given.querySelector('base[href]')?.getAttribute('href') ?? '');
     const { begin, pieces } = shortener();
     let line: Element = body;
     let reached = 0;
