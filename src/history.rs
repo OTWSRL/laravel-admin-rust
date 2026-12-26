@@ -797,6 +797,37 @@ async fn version_of(
         .filter(|version| is_asked_for(resource, access, id, which, version)))
 }
 
+/// What this person typed into the form of the record `id` and hasn't saved, for a preview: the words they
+/// kept under `mark`, or the ones they have kept since where those are newer than the record. `None` where there are
+/// none such: they saved, and the record says it.
+///
+/// Whoever calls this has asked whether they may edit the record.
+pub(crate) async fn typed(
+    resource: &dyn AnyResource,
+    access: &Access,
+    request: &Request,
+    id: &str,
+    mark: &str,
+) -> laravel::Result<Option<Values>> {
+    let Some(history) = resource.history().filter(|history| history.autosaves()) else {
+        return Ok(None);
+    };
+    let Some(kept) = version_of(resource, history, access, request, (id, AUTOSAVE)).await? else {
+        return Ok(None);
+    };
+    if kept.mark != mark && history.kept(request, id).await?.autosave.as_ref() != Some(&kept.mark) {
+        return Ok(None);
+    }
+    let texts = history.texts();
+
+    Ok(Some(
+        kept.values
+            .into_iter()
+            .filter(|(key, _)| texts.contains(&key.as_str()))
+            .collect(),
+    ))
+}
+
 /// Of `values`, the words of the fields `texts`, and nothing for one that isn't there.
 fn words(texts: &[Field], values: &Values) -> Words {
     let values = shown(texts, values);

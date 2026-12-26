@@ -47,14 +47,24 @@ function visitInside(root: string, event: MouseEvent<HTMLElement>) {
     router.visit(url.href);
 }
 
-/** What the last action did, where WordPress shows its notices: under the screen's heading. */
-export function AdminNotice() {
+/**
+ * What the last action did, where WordPress shows its notices: under the screen's heading. `seen` says where on the
+ * site the record it is about is found, on a screen that knows, and `noun` what one is called.
+ */
+export function AdminNotice({ seen, noun }: { seen?(record: string): string | undefined; noun?: string }) {
     const { notice } = usePage<SharedProps>().props.admin;
     if (!notice) return null;
+    const at = notice.record === undefined ? undefined : seen?.(notice.record);
 
     return (
         <Notice type={notice.kind} role={notice.kind === 'error' ? 'alert' : 'status'}>
             {notice.message}
+            {at !== undefined && (
+                <>
+                    {' '}
+                    <a href={at}>View {noun}</a>
+                </>
+            )}
         </Notice>
     );
 }

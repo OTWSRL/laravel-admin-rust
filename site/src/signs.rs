@@ -1,15 +1,18 @@
 //! Door signs: a list with a plain form, kept in memory, whose records have a history and whose form is
-//! kept while somebody types in it. It has nothing to do with posts: what the admin does for an entry of
-//! the content package it does for a sign, by the same few calls.
+//! kept while somebody types in it. Each that hangs has a page of its own on the site. It has nothing to do
+//! with posts: what the admin does for an entry of the content package it does for a sign, by the same few
+//! calls.
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use laravel::http::{IntoMiddleware, Middleware, MiddlewareGroup, Next};
 use laravel::prelude::*;
 use laravel::time::ZonedDateTime;
+use laravel::view::Html;
 use otwdesign_admin::{
-    Access, Action, AnyHistory, Autosaved, Column, Field, History, Invalid, KeptBeside, ListQuery, Listing, Resource,
-    Row, Values, Version, Versions, Which,
+    Access, Action, AnyHistory, AnyOnSite, Autosaved, Column, Field, History, Invalid, KeptBeside, ListQuery, Listing,
+    OnSite, Resource, Row, SiteAddress, Values, Version, Versions, Which,
 };
 
 use crate::models::Account;
@@ -92,7 +95,28 @@ async fn asker(request: &Request) -> laravel::Result<(String, String)> {
     Ok((access.user_id().to_owned(), account.name))
 }
 
-pub struct Signs;
+pub struct Signs {
+    /// Where the site shows them.
+    pub address: SiteAddress,
+}
+
+/// What a sign is found by on the site while it hangs: its room, and its number, since two rooms may have
+/// one name.
+fn slug(index: usize, values: &Values) -> Option<String> {
+    if values["hangs"].is_empty() {
+        return None;
+    }
+    let room = values["room"].to_lowercase();
+    let mut parts: Vec<&str> = room.split(|c: char| !c.is_alphanumeric()).collect();
+    let number = index.to_string();
+    parts.push(&number);
+    parts.retain(|part| !part.is_empty());
+
+    Some(parts.join("-"))
+}
+
+/// The key `find` hands the slug over under. It is no field of the form.
+const SLUG: &str = "slug";
 
 impl Resource for Signs {
     fn slug(&self) -> &str {
@@ -147,9 +171,13 @@ impl Resource for Signs {
                 } else {
                     "Yes"
                 };
-                Row::new(index)
+                let row = Row::new(index)
                     .cell("room", &sign.now.values["room"])
-                    .cell("hangs", hangs)
+                    .cell("hangs", hangs);
+                match slug(index, &sign.now.values) {
+                    Some(slug) => row.public_at(slug),
+                    None => row.previews(),
+                }
             })
             .collect();
 
@@ -160,7 +188,16 @@ impl Resource for Signs {
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
-        Ok(place(id).and_then(|index| signs().get(index).map(|sign| sign.now.values.clone())))
+        let signs = signs();
+        let Some((index, sign)) = place(id).and_then(|index| Some((index, signs.get(index)?))) else {
+            return Ok(None);
+        };
+        let mut values = sign.now.values.clone();
+        if let Some(slug) = slug(index, &values) {
+            values.insert(SLUG.to_owned(), slug);
+        }
+
+        Ok(Some(values))
     }
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
@@ -200,6 +237,77 @@ impl Resource for Signs {
 
     fn history(&self) -> Option<&dyn AnyHistory> {
         Some(self)
+    }
+
+    fn on_site(&self) -> Option<&dyn AnyOnSite> {
+        Some(self)
+    }
+}
+
+impl OnSite for Signs {
+    fn address(&self) -> &SiteAddress {
+        &self.address
+    }
+
+    fn public_slug(&self, values: &Values) -> Option<String> {
+        values.get(SLUG).cloned()
+    }
+
+    fn previews(&self) -> bool {
+        true
+    }
+
+    fn middleware(&self) -> MiddlewareGroup {
+        Plain.into_group()
+    }
+
+    async fn preview(&self, _: &Request, _: &str, values: &Values) -> laravel::Result<Response> {
+        Ok(page(values).into_response())
+    }
+}
+
+/// `GET /signs/{slug}`: a sign that hangs.
+pub async fn show(Params(asked): Params<String>) -> laravel::Result<Html> {
+    let signs = signs();
+    let found = signs
+        .iter()
+        .enumerate()
+        .find(|(index, sign)| slug(*index, &sign.now.values).as_ref() == Some(&asked));
+    let Some((_, sign)) = found else {
+        laravel::abort!(404);
+    };
+
+    Ok(page(&sign.now.values))
+}
+
+/// A sign's page, for a visitor and for a preview. Its notes are formatted text, which the admin filters.
+fn page(values: &Values) -> Html {
+    let text = |key: &str| {
+        values[key]
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\n', "<br>")
+    };
+
+    Html::raw(format!(
+        "<!doctype html><html lang=\"en\"><title>{room}</title><h1>{room}</h1><p>{}</p>{}</html>",
+        text("words"),
+        values["notes"],
+        room = text("room"),
+    ))
+}
+
+/// What every page of a sign is served behind, a preview too: a policy under which it runs no script.
+#[derive(Clone, Copy)]
+pub struct Plain;
+
+impl Middleware for Plain {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        Ok(next
+            .run(request)
+            .await
+            .with_header("content-security-policy", "default-src 'none'"))
     }
 }
 

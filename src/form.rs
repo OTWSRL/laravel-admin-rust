@@ -31,6 +31,7 @@ use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, local, settings};
 use crate::library::Library;
 use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resource};
+use crate::on_site;
 use crate::registry::{Admin, Largest};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
@@ -726,6 +727,17 @@ pub(crate) fn edit_address(slug: &str, id: &str) -> String {
     settings().url(&format!("{}/edit", record_path(slug, id)))
 }
 
+/// What is said of a record that was saved. It names the record where the site shows such: the page links to it there.
+fn done(resource: &dyn AnyResource, id: &str, message: String) -> Notice {
+    let said = Notice::success(message);
+
+    if resource.on_site().is_some() {
+        said.about(id)
+    } else {
+        said
+    }
+}
+
 /// The path of the record `id` inside the admin.
 pub(crate) fn record_path(slug: &str, id: &str) -> String {
     format!("{slug}/{}", utf8_percent_encode(id, SEGMENT))
@@ -1138,6 +1150,9 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     }
     if let Some(history) = kept {
         props.insert("history", history);
+        if let Some(site) = on_site::told(&*resource, None) {
+            props.insert("site", site);
+        }
     }
     if let Some(boxes) = boxes {
         props.insert("boxes", boxes);
@@ -1262,7 +1277,7 @@ pub async fn create<U: AdminUser>(
         Err(invalid) => return Ok(refuse(form, &invalid).into_response()),
     };
     let added = format!("{} added.", capitalised(resource.noun().0));
-    request.session()?.flash(NOTICE, Notice::success(added));
+    request.session()?.flash(NOTICE, done(&*resource, &id, added));
     // Back to the list for whoever may see it. Someone who may only add, or add and edit, goes
     // where they are let in, so the message has a page to show on.
     let access = authorize(&request, resource.capability(Action::Create)).await?;
@@ -1330,6 +1345,9 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     }
     if let Some(history) = kept {
         props.insert("history", history);
+    }
+    if let Some(site) = on_site::told(&*resource, Some(&found)) {
+        props.insert("site", site);
     }
     if let Some(card) = card::under(&*resource, &request, Some(&id)).await {
         props.insert("card", card);
@@ -1458,7 +1476,7 @@ pub async fn update<U: AdminUser>(
     // What was kept of this form until now is the record's.
     history::ended(&*resource, &request, &id, autosaved.as_deref()).await;
     let updated = format!("{noun} updated.");
-    request.session()?.flash(NOTICE, Notice::success(updated));
+    request.session()?.flash(NOTICE, done(&*resource, &id, updated));
 
     Ok(Redirect::to(form))
 }
@@ -1838,7 +1856,7 @@ pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request
         Ok(Ok(row)) => answer(
             201,
             Taken {
-                row: Some(row),
+                row: Some(row.seen_at(None, false)),
                 error: None,
             },
         ),

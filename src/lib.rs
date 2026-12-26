@@ -31,6 +31,7 @@ mod list;
 mod lost_password;
 pub mod mail;
 mod new_password;
+mod on_site;
 mod packages;
 pub mod profile;
 mod registry;
@@ -65,6 +66,7 @@ pub use history::{AnyHistory, Autosaved, History, KeptBeside, Version, Versions,
 pub use html::{ends_inside_a_tag, filter_html};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use library::Library;
+pub use on_site::{AnyOnSite, OnSite, SiteAddress};
 pub use packages::Packages;
 pub use registry::{Admin, MenuItem, RegistersAdmin, Unfit, UploadPlace};
 pub use resource::{
@@ -207,6 +209,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             access::LoadAccess::leaving(steps.clone()),
         );
         let pages = app.admin().pages();
+        let previewed = app.admin().previewed();
         let largest = app.admin().largest_upload();
         // With a sign-in page of the application's own, the admin has none: there is one way in.
         let own_sign_in = settings.login.is_none();
@@ -228,6 +231,22 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 .group(|route| {
                     route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
                 });
+            // The site's own page, drawn as a preview, behind all that the admin's pages are behind but
+            // what draws those: a site that draws its pages with Inertia brings its own.
+            if !previewed.is_empty() {
+                route
+                    .prefix(&root)
+                    .middleware(stack.clone())
+                    .without_middleware::<http::AdminInertia<U>>()
+                    .without_middleware::<http::History>()
+                    .middleware(form)
+                    .middleware(http::RequireAdmin)
+                    .group(|route| {
+                        for resource in previewed.all() {
+                            on_site::route(route, &resource);
+                        }
+                    });
+            }
             route
                 .prefix(&root)
                 .middleware(stack.clone())

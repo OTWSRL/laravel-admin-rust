@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::card::Press;
 use crate::history::AnyHistory;
+use crate::on_site::{AnyOnSite, SiteAddress};
 use crate::section::{Answer, Asks, Card};
 use crate::settings::When;
 
@@ -409,6 +410,11 @@ pub struct Row {
     file: Option<Attachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     without: Vec<String>,
+    /// The slug a visitor finds the record by now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preview: bool,
 }
 
 impl Row {
@@ -420,6 +426,8 @@ impl Row {
             locked: false,
             file: None,
             without: Vec::new(),
+            at: None,
+            preview: false,
         }
     }
 
@@ -460,6 +468,37 @@ impl Row {
         self
     }
 
+    /// Says that a visitor finds the record at this moment, by this slug: the row then has a "View"
+    /// that leads to its page, for a resource that says [where its records are
+    /// seen](Resource::on_site). It is said as [`OnSite::public_slug`](crate::OnSite::public_slug)
+    /// says it for the record's form, and stands on a [locked](Self::locked) row too.
+    #[must_use]
+    pub fn public_at(mut self, slug: impl Into<String>) -> Self {
+        self.at = Some(slug.into());
+        self
+    }
+
+    /// Offers a preview of the record: for one that no visitor finds yet. It stands where the resource
+    /// [previews its records](crate::OnSite::previews) and this person may open the row.
+    #[must_use]
+    pub const fn previews(mut self) -> Self {
+        self.preview = true;
+        self
+    }
+
+    /// The row with what a page can do with of where its record is seen: the slug as it stands in an
+    /// address of `site`, and the preview where there are any.
+    pub(crate) fn seen_at(mut self, site: Option<&SiteAddress>, previews: bool) -> Self {
+        self.at = self.at.and_then(|slug| site?.piece(&slug));
+        self.preview = self.preview && previews && !self.locked;
+        self
+    }
+
+    /// Whether the row says where its record is seen.
+    pub(crate) const fn is_public(&self) -> bool {
+        self.at.is_some()
+    }
+
     /// The row with the cells of `columns` and no others. A page's data can be read by whoever
     /// is sent the page, so a cell no column shows is not sent with it.
     pub(crate) fn showing(mut self, columns: &[Column]) -> Self {
@@ -483,6 +522,9 @@ pub struct Listing {
 pub struct Notice {
     kind: NoticeKind,
     message: String,
+    /// The record it is about, for the page to link to where that is seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,6 +540,7 @@ impl Notice {
         Self {
             kind: NoticeKind::Success,
             message: message.into(),
+            record: None,
         }
     }
 
@@ -506,7 +549,14 @@ impl Notice {
         Self {
             kind: NoticeKind::Error,
             message: message.into(),
+            record: None,
         }
+    }
+
+    /// Names the record the message is about.
+    pub(crate) fn about(mut self, id: &str) -> Self {
+        self.record = Some(id.to_owned());
+        self
     }
 
     pub(crate) const fn is_error(&self) -> bool {
@@ -1946,6 +1996,16 @@ pub trait Resource: Send + Sync + 'static {
     fn history(&self) -> Option<&dyn AnyHistory> {
         None
     }
+
+    /// Where the site shows the resource's records, for a resource whose records have a page there:
+    /// `Some(self)`, with an [`OnSite`](crate::OnSite) written beside this. The edit screen and the
+    /// message after a save then link to that page, and a resource that hands the page over has a
+    /// Preview button.
+    ///
+    /// `None` while the site hasn't said where: then there is no link and no word of one.
+    fn on_site(&self) -> Option<&dyn AnyOnSite> {
+        None
+    }
 }
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send + 'a>>;
@@ -1998,6 +2058,7 @@ pub(crate) trait AnyResource: Send + Sync {
         values: &'a Values,
     ) -> Pending<'a, Option<Result<(), Invalid>>>;
     fn history(&self) -> Option<&dyn AnyHistory>;
+    fn on_site(&self) -> Option<&dyn AnyOnSite>;
 }
 
 impl<R: Resource> AnyResource for R {
@@ -2150,6 +2211,10 @@ impl<R: Resource> AnyResource for R {
 
     fn history(&self) -> Option<&dyn AnyHistory> {
         Resource::history(self)
+    }
+
+    fn on_site(&self) -> Option<&dyn AnyOnSite> {
+        Resource::on_site(self)
     }
 }
 

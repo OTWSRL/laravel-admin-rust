@@ -16,6 +16,7 @@ use crate::capability::LIST_PACKAGES;
 use crate::card;
 use crate::form::{beside_list, edit_address, refuse, stands_beside, unproved};
 use crate::http::{NOTICE, leave, plain_path, settings};
+use crate::on_site::{self, SiteAddress};
 use crate::registry::Admin;
 use crate::resource::{
     Action, AnyResource, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View, is_key,
@@ -200,6 +201,9 @@ struct About<'a> {
     /// Whether records are added by uploading files: the "Add" button then leads to that screen.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     uploads: bool,
+    /// Where a row's record is seen, with `{slug}` for what the row says, when any row says it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<String>,
 }
 
 /// How the list is shown now, for the page to build its links from.
@@ -254,14 +258,6 @@ pub async fn index(
         return Ok(Redirect::to(address(&slug, &query, table)).into_response());
     }
 
-    // A row is sent with the cells of the list's columns and no others.
-    let columns = resource.columns();
-    let rows: Vec<Row> = listing
-        .rows
-        .into_iter()
-        .take(MAX_PER_PAGE as usize)
-        .map(|row| row.showing(&columns))
-        .collect();
     // The page offers only what this person may do. Each of those routes checks for itself.
     let manages = !resource.managers_only() || access.manages().await?;
     let mut bulk_actions = Vec::new();
@@ -281,6 +277,19 @@ pub async fn index(
     let creatable = (resource.creatable() && may_add && adding.is_none()) || uploads;
     let editable = manages && resource.editable() && access.can(resource.capability(Action::Edit)).await?;
     let viewable = !editable && resource.viewable();
+    // A row is sent with the cells of the list's columns and no others.
+    let columns = resource.columns();
+    let site = resource.on_site().map(|site| site.address());
+    let previews = editable && on_site::previews(&*resource);
+    let rows: Vec<Row> = listing
+        .rows
+        .into_iter()
+        .take(MAX_PER_PAGE as usize)
+        .map(|row| row.showing(&columns).seen_at(site, previews))
+        .collect();
+    let site = site
+        .filter(|_| rows.iter().any(Row::is_public))
+        .map(SiteAddress::pattern);
     let grid = resource.grid();
     let about = About {
         slug: &slug,
@@ -297,6 +306,7 @@ pub async fn index(
         filters,
         grid,
         uploads,
+        site,
     };
     let shown = Shown {
         s: query.search.clone().unwrap_or_default(),
@@ -534,7 +544,12 @@ pub async fn pick(
     let pages = listing.total.div_ceil(query.per_page).max(1);
 
     Ok(laravel::http::Json(Picked {
-        rows: listing.rows.into_iter().take(MAX_PER_PAGE as usize).collect(),
+        rows: listing
+            .rows
+            .into_iter()
+            .take(MAX_PER_PAGE as usize)
+            .map(|row| row.seen_at(None, false))
+            .collect(),
         filters,
         page: query.page.min(pages),
         pages,

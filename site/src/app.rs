@@ -2,7 +2,7 @@ use laravel::config::mail::MailerConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::middleware::LimitBody;
 use laravel::{Application, model};
-use otwdesign_admin::RegistersAdmin;
+use otwdesign_admin::{RegistersAdmin, SiteAddress};
 
 use crate::admin::Accounts;
 use crate::bookmarks::{self, Bookmarks};
@@ -15,7 +15,7 @@ use crate::printing::{self, Drawer, Jobs, Printers};
 use crate::reminders::{self, Reminders};
 use crate::shelves::Shelves;
 use crate::signatures::Signatures;
-use crate::signs::Signs;
+use crate::signs::{self, Signs};
 use crate::tasks::Tasks;
 use crate::watchword::Watchword;
 
@@ -78,8 +78,9 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().resource(Shelves).icon("archive").order(85);
             // What the bookmarks' box of genres is made of, and adds to.
             app.admin().resource(Genres).icon("category").order(86);
-            // Records with a history, whose form is kept while somebody types.
-            app.admin().resource(Signs).icon("megaphone").order(86);
+            // Records with a history, whose form is kept while somebody types, and a page on the site.
+            let address = SiteAddress::new(SIGNS).expect("an address of the site");
+            app.admin().resource(Signs { address }).icon("megaphone").order(86);
             // The names the bookmarks' box of tags suggests.
             app.admin().routes(|route| {
                 route.get("/bookmarks/names", bookmarks::names);
@@ -108,6 +109,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/", async || "The site's own home page.");
+                route.get(SIGNS, signs::show).middleware(signs::Plain);
                 route.get("/kept/{index}", files::kept);
                 // The same files under a folder the library names nowhere: see `files::address_of`.
                 route.get("/stray/{index}", files::kept);
@@ -118,6 +120,9 @@ pub fn configure() -> ApplicationBuilder {
             });
         })
 }
+
+/// Where a door sign is seen.
+const SIGNS: &str = "/signs/{slug}";
 
 /// A logo of the example site's own: a green square.
 const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect width="120" height="60" fill="#0a7d5c"/></svg>"##;

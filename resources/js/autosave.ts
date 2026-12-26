@@ -9,7 +9,7 @@ const WAITS = 10_000;
 
 type Values = Record<string, string>;
 
-/** What the page says of the last autosave. */
+/** What the page says of the last autosave, or of the last preview. */
 export interface Said {
     text: string;
     wrong: boolean;
@@ -84,7 +84,10 @@ export function useAutosave({
     known.current ??= JSON.stringify(words(values, keeps));
     const mark = useRef(told?.autosave ?? null);
     const timer = useRef<number | undefined>(undefined);
-    const flight = useRef<{ done: Promise<void>; control: AbortController } | null>(null);
+    /** The mark of what this page itself has kept and hasn't saved since: the words the form holds. */
+    const mine = useRef<string | null>(null);
+    /** What is on its way, which answers whether it was kept. */
+    const flight = useRef<{ done: Promise<boolean>; control: AbortController } | null>(null);
     /** While the form itself is being saved, and once the page is gone, nothing is kept. */
     const resting = useRef(false);
     const form = useRef<string | null>(null);
@@ -95,6 +98,7 @@ export function useAutosave({
             timer.current = window.setTimeout(keep, EVERY);
     };
     const keep = () => {
+        window.clearTimeout(timer.current);
         timer.current = undefined;
         if (resting.current || flight.current || !differs()) return;
         const { id, values, keeps } = latest.current;
@@ -103,7 +107,11 @@ export function useAutosave({
         if (id === null && Object.values(sent).every(silent)) return;
         const control = new AbortController();
         const done = send(id, sent, control.signal)
-            .then(setSaid, () => setSaid({ text: FAILED, wrong: true }))
+            .catch(() => ({ text: FAILED, wrong: true }))
+            .then((said) => {
+                setSaid(said);
+                return !said?.wrong;
+            })
             .finally(() => {
                 flight.current = null;
                 arm();
@@ -127,7 +135,7 @@ export function useAutosave({
         const kept = (await answer.json()) as { id?: string; mark?: string };
         if (id === null && kept.id !== undefined) await latest.current.became(kept.id);
         known.current = JSON.stringify(sent);
-        mark.current = kept.mark ?? null;
+        mark.current = mine.current = kept.mark ?? null;
         // Words that are the record's own again are kept nowhere, and there is nothing to say of them.
         if (id !== null && kept.mark === undefined) return null;
         const now = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -148,10 +156,29 @@ export function useAutosave({
 
     return {
         said,
+        /** Whether there is a word in the form that is kept. */
+        typed: () => !Object.values(words(latest.current.values, latest.current.keeps)).every(silent),
         /** The mark of what was kept of this form, for the save that ends it. */
         mark: () => mark.current,
         /** Whether something is on its way that a save has to wait for. */
         flying: () => flight.current !== null,
+        /**
+         * Keeps the words at once, for a preview of them. Answers whose words they are now: those of the record
+         * `id`, or of what is kept beside it under `mark`. `null` where they are on this page alone: they could not be
+         * kept, or there are none.
+         */
+        async now(): Promise<{ id: string; mark: string | null } | null> {
+            const late = new Promise<false>((give) => window.setTimeout(() => give(false), WAITS));
+            // What is on its way holds the words of a moment ago.
+            if (flight.current) await Promise.race([flight.current.done, late]);
+            if (differs()) {
+                keep();
+                if (!flight.current || !(await Promise.race([flight.current.done, late]))) return null;
+            }
+            const { id } = latest.current;
+
+            return id === null ? null : { id, mark: mine.current };
+        },
         /** Stops keeping, and answers once nothing is on its way any more. */
         async rest() {
             resting.current = true;
@@ -166,7 +193,7 @@ export function useAutosave({
         goOn(saved: boolean) {
             resting.current = false;
             if (saved) {
-                mark.current = null;
+                mark.current = mine.current = null;
                 known.current = JSON.stringify(words(latest.current.values, latest.current.keeps));
                 setSaid(null);
             }

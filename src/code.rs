@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq;
 use crate::access::{Access, everyone, password_mark};
 use crate::capability::ACCESS_ADMIN;
 use crate::form::refuse;
-use crate::http::{INTENDED, client, elsewhere, inside_admin, leave, local, made, may_enter, settings, unavailable};
+use crate::http::{INTENDED, client, elsewhere, inside_admin, leave, local, may_enter, onward, settings, unavailable};
 use crate::registry::Admin;
 use crate::resource::{Invalid, Notice, checksum, is_key};
 use crate::sign_in::{AnyStep, Checked, Person, Sending, Visit, Way, Ways};
@@ -625,7 +625,7 @@ async fn step() -> laravel::Result<std::sync::Arc<dyn AnyStep>> {
 }
 
 /// Where someone goes who has nothing to do on the code page.
-fn onward(session: &Session) -> String {
+fn asked_for(session: &Session) -> String {
     let settings = settings();
 
     session
@@ -679,7 +679,7 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
     let (user, held) = match who::<U>(&request, session).await? {
         Who::Held(_, user) => (user, true),
         Who::SignedIn(user) => (user, false),
-        Who::LetIn => return Ok(Redirect::to(onward(session)).into_response()),
+        Who::LetIn => return onward(asked_for(session)).await,
         Who::Nobody { ran_out } => return start_again(ran_out),
     };
     let person = Person::of(&user).await?;
@@ -694,7 +694,7 @@ pub async fn show<U: AdminUser>(request: Request) -> laravel::Result<Response> {
             return start_again(true);
         }
         asked_nothing(session, &person, &user);
-        return Ok(Redirect::to(onward(session)).into_response());
+        return onward(asked_for(session)).await;
     }
     let settings = settings();
     let way = session.get::<String>(WAY).filter(|way| ways.find(way).is_some());
@@ -743,7 +743,7 @@ pub async fn send<U: AdminUser>(request: Request) -> laravel::Result<Response> {
     let (user, held) = match who::<U>(&request, session).await? {
         Who::Held(_, user) => (user, true),
         Who::SignedIn(user) => (user, false),
-        Who::LetIn => return Ok(made(onward(session))),
+        Who::LetIn => return onward(asked_for(session)).await.map(elsewhere),
         Who::Nobody { ran_out } => return start_again(ran_out),
     };
     let asked = request.parse::<Code>()?.way.unwrap_or_default();
@@ -775,7 +775,7 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     let (user, held) = match who::<U>(&request, session).await? {
         Who::Held(held, user) => (user, Some(held)),
         Who::SignedIn(user) => (user, None),
-        Who::LetIn => return Ok(made(onward(session))),
+        Who::LetIn => return onward(asked_for(session)).await.map(elsewhere),
         Who::Nobody { ran_out } => return start_again(ran_out),
     };
     let form = request.parse::<Code>()?;
@@ -852,7 +852,9 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
         answered(&*step, &person, "to remember a browser", WAYS_TAKE, asked).await;
     }
 
-    Ok(made(onward(session)).with_cookie(own_cookie(&browser_cookie(&user), value).max_age(BROWSER_KEPT.days())))
+    let cookie = own_cookie(&browser_cookie(&user), value).max_age(BROWSER_KEPT.days());
+
+    Ok(elsewhere(onward(asked_for(session)).await?).with_cookie(cookie))
 }
 
 /// A session the step asked nothing of, on its way through a request. What was so when the session

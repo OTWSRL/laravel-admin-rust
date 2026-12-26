@@ -1,9 +1,10 @@
 import { Head, router, useForm, usePage } from '@inertiajs/react';
-import { Block, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
+import { Block, cx, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useAutosave, type Said } from '../autosave';
 import { AdminNotice } from '../layout';
-import type { FormField, Kept, Library, ListResource, NewRecord, SharedProps } from '../types';
+import { usePreview } from '../preview';
+import type { FormField, Kept, Library, ListResource, NewRecord, OnSite, SharedProps } from '../types';
 import { holds } from '../when';
 
 interface Props extends NewRecord {
@@ -32,6 +33,8 @@ interface Props extends NewRecord {
     card?: { src: string };
     /** What there is beside this record, for a resource that keeps its earlier versions. */
     history?: Kept;
+    /** Where this record is seen on the site, for a resource whose records have a page there. */
+    site?: OnSite;
 }
 
 interface ControlProps {
@@ -449,7 +452,7 @@ async function screenOf(address: string, component: string, version: string | nu
             'X-Inertia-Version': version ?? '',
             'X-Inertia-Partial-Component': component,
             'X-Inertia-Partial-Data':
-                'resource,fields,values,id,seen,actions,history,editor,unfiltered,library,boxes,password,card,sections',
+                'resource,fields,values,id,seen,actions,history,site,editor,unfiltered,library,boxes,password,card,sections',
         },
     });
     const page = answer.ok ? ((await answer.json()) as { component?: string; props?: Partial<Props> }) : {};
@@ -511,6 +514,19 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             // Drawn as the draft's by now, or in a moment.
             for (let tries = 0; tries < 40 && current.current === null; tries++) await new Promise((next) => setTimeout(next, 50));
         },
+    });
+    const preview = usePreview({
+        base,
+        id,
+        now: autosave.now,
+        empty: () => id === null && !autosave.typed(),
+        // Its status is no part of what a page shows, and a password no part of what anybody is told.
+        stale: () =>
+            fields
+                .filter((field) => !field.disabled && !field.status && field.type !== 'password')
+                .filter((field) => !props.history?.keeps.includes(field.key))
+                .filter((field) => (own(form.data.values, field.key) ?? '') !== (own(values, field.key) ?? ''))
+                .map((field) => field.label),
     });
     // While a save waits for an autosave that is on its way.
     const [held, setHeld] = useState(false);
@@ -680,7 +696,30 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             </a>
         </>
     ) : null;
-    const kept = (props.history?.keeps.length ?? 0) > 0 && <Autosaved said={autosave.said} />;
+    const { at, previews } = props.site ?? {};
+    const kept = (
+        <>
+            {(props.history?.keeps.length ?? 0) > 0 && <Autosaved said={autosave.said} />}
+            {previews && <Autosaved said={preview.told} of="preview" />}
+        </>
+    );
+    const look = previews ? (
+        <button
+            type="button"
+            className="preview button"
+            disabled={saving || preview.busy}
+            aria-busy={preview.busy || undefined}
+            onClick={() => void preview.open()}
+        >
+            {at === undefined ? 'Preview' : 'Preview Changes'}
+            <span className="screen-reader-text"> (opens in a new tab)</span>
+        </button>
+    ) : null;
+    const permalink = at === undefined ? null : (
+        <>
+            <strong>Permalink:</strong> <a href={at}>{new URL(at, window.location.href).href}</a>
+        </>
+    );
 
     return (
         <div className="wrap">
@@ -692,7 +731,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                 </a>
             )}
             <hr className="wp-header-end" />
-            <AdminNotice />
+            <AdminNotice seen={(record) => (record === id ? at : undefined)} noun={resource.noun[0]} />
             {newer && (
                 <Notice type="warning">
                     <p>
@@ -713,6 +752,8 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                         beside={beside}
                         revisions={revisions}
                         kept={kept}
+                        preview={look}
+                        permalink={permalink}
                         saving={saving}
                         stored={id === null ? null : values}
                         press={(values) => {
@@ -721,6 +762,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                     />
                 ) : (
                     <>
+                        {permalink && <p>{permalink}</p>}
                         <FormTable>
                             {fields.map((field) => {
                                 const { control, problem, helpId } = part(field);
@@ -741,6 +783,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                         </FormTable>
                         {revisions && <p>{revisions}</p>}
                         <SubmitButton disabled={saving}>{save}</SubmitButton>
+                        {look}
                         {beside}
                         {kept}
                     </>
@@ -750,10 +793,10 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
     );
 }
 
-/** What became of the last autosave, read out when it changes. Not a second `status` beside the screen's own notice. */
-function Autosaved({ said }: { said: Said | null }) {
+/** What became of the last autosave, or of a preview, read out when it changes. Not a second `status` beside the screen's own notice. */
+function Autosaved({ said, of = 'autosave' }: { said: Said | null; of?: 'autosave' | 'preview' }) {
     return (
-        <p className={said?.wrong ? 'autosave-message field-error' : 'autosave-message'} aria-live="polite">
+        <p className={cx(`${of}-message`, said?.wrong && 'field-error')} aria-live="polite">
             {said?.text}
         </p>
     );
@@ -799,6 +842,8 @@ function PostScreen({
     beside,
     revisions,
     kept,
+    preview,
+    permalink,
     saving,
     stored,
     press,
@@ -813,8 +858,12 @@ function PostScreen({
     beside: ReactNode;
     /** How many earlier versions there are, and the way to them. */
     revisions: ReactNode;
-    /** What became of the last autosave. */
+    /** What became of the last autosave and of the last preview. */
     kept: ReactNode;
+    /** The button that shows the site's page with what the form holds in it, where there is one. */
+    preview: ReactNode;
+    /** Where a visitor finds the record now, when they do. */
+    permalink: ReactNode;
     saving: boolean;
     /** The record's values as the form was drawn, or null when one is being added. */
     stored: Record<string, string> | null;
@@ -865,6 +914,11 @@ function PostScreen({
                         </div>
                         {top.problem}
                         <Help field={heading} id={top.helpId} />
+                        {permalink && (
+                            <div className="inside">
+                                <div className="edit-slug-box">{permalink}</div>
+                            </div>
+                        )}
                         {under.map((field) => {
                             const { control, problem, helpId } = part(field);
                             return (
@@ -903,13 +957,16 @@ function PostScreen({
                             </div>
                             <div className="inside">
                                 <div className={index === 0 ? 'submitbox' : undefined}>
-                                    {index === 0 && buttons.beside && (
+                                    {index === 0 && (buttons.beside || preview) && (
                                         <div id="minor-publishing-actions">
-                                            <div id="save-action">
-                                                <button type="submit" className="button" disabled={saving}>
-                                                    {buttons.beside}
-                                                </button>
-                                            </div>
+                                            {buttons.beside && (
+                                                <div id="save-action">
+                                                    <button type="submit" className="button" disabled={saving}>
+                                                        {buttons.beside}
+                                                    </button>
+                                                </div>
+                                            )}
+                                            {preview && <div id="preview-action">{preview}</div>}
                                             <div className="clear" />
                                         </div>
                                     )}
