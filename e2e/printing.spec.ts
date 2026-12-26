@@ -309,6 +309,7 @@ test('a letter keeps its words, and nothing of its looks', async ({ page }) => {
             `<tr><td colspan="1000">Total</td><td bgcolor="red">9.00</td></tr></table><ul><li>One</li></ul>`,
         ].join(''),
     );
+    await expect(styled.locator('body')).not.toContainText('font-size');
     await expect(styled.getByText('Big')).toHaveCSS('font-size', '24px');
     await expect(styled.getByText('Bye')).toHaveCSS('color', 'rgb(0, 0, 0)');
     await expect(styled.getByText('Bye')).toHaveCSS('display', 'block');
@@ -352,6 +353,8 @@ test('no letter holds the browser', async ({ page }) => {
     }
     for (const one of [
         `<style>${'b{'.repeat(50_000)}</style>`,
+        // Four thousand elements as they are written, and a hundred thousand once no button is round the paragraphs.
+        `<p>${'<b><i><u><s><em><strong><code><tt>'.repeat(3)}${'<button><p>x</button>'.repeat(4_000)}`,
         `<style>${':not('.repeat(20_000)}</style>`,
         `<b style='--x:${'{)'.repeat(90_000)}'></b>`,
         `<picture><source media='${'(/*)*/'.repeat(30_000)}'></picture>`,
@@ -384,8 +387,9 @@ test('what a typed password opened is not left standing, on the page or behind B
     expect(asked).toEqual([]);
 
     // Then it kept nothing, and the server is asked whether it may still be shown.
+    // The clock goes on without a timer, as it does while the machine sleeps.
     await dashboard();
-    await page.clock.fastForward('15:01');
+    await page.clock.setSystemTime(Date.now() + 16 * 60 * 1_000);
     await page.goBack();
     await expect(sent).toBeVisible();
     expect(asked).toContain(job);
