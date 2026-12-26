@@ -129,7 +129,7 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
 /// as somebody at the database's own prompt does it.
 async fn gives_way(says: &str, table: &str) -> laravel::Result<()> {
     assert!(
-        says.contains("If the application has a table of that name for itself"),
+        says.contains("If the application has a table or a view of that name for itself"),
         "{says}"
     );
     let (schema, name) = table.rsplit_once('.').unwrap_or(("", table));
@@ -229,7 +229,49 @@ async fn a_table_of_the_applications_own_stays_as_it_is() -> laravel::Result<()>
                 assert_eq!(db::table(table.to_owned()).count().await?, 0);
                 let halls = db::table(own).filter(col("room").eq("Hall")).count().await?;
                 assert_eq!(halls, rows, "{says}");
+                // The next name may give its indexes the names of this one's.
+                drops(&[table, own]).await?;
             }
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// A view that the application gave the name of a table which a migration makes: that is said before the first one is
+/// made, and it is as it was.
+#[laravel::test]
+async fn a_view_that_is_in_the_way_is_told_of_before_anything_is_made() -> laravel::Result<()> {
+    let app = on_a_database_of_its_own("admin_tables_view").await?;
+    app.scope(async || {
+        runs("CREATE VIEW shelf_books AS SELECT 7 AS n").await?;
+        let says = migrated().await.expect_err("the name is taken").to_string();
+        assert!(says.contains("(shelf_books)"), "{says}");
+        assert!(says.contains("a table or a view of that name"), "{says}");
+        assert!(!says.contains("drop"), "a view is what no run left: {says}");
+        assert_eq!(are_there().await?, [""; 0], "nothing was made");
+        let kept: Option<i64> = db::table("shelf_books").value("n").await?;
+        assert_eq!(kept, Some(7));
+
+        let says = if database().0 == "sqlite" {
+            "DROP VIEW shelf_books"
+        } else if database().0 == "postgres" {
+            "ALTER VIEW shelf_books RENAME TO own_books"
+        } else {
+            "RENAME TABLE shelf_books TO own_books"
+        };
+        runs(says).await?;
+        migrated().await?;
+        assert_eq!(are_there().await?, SHELVES);
+
+        // Beside a table that a run left, it isn't one of those to drop.
+        drops(&["shelf_books"]).await?;
+        runs("CREATE VIEW shelf_books AS SELECT 7 AS n").await?;
+        let says = migrated().await.expect_err("both names are taken").to_string();
+        assert!(says.contains("(shelves, shelf_books)"), "{says}");
+        if ["mysql", "mariadb"].contains(&database().0.as_str()) {
+            assert_eq!(named(&says, "drop them, in this order: "), ["shelves"], "{says}");
         }
 
         Ok::<_, laravel::Error>(())
