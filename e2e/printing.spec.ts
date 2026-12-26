@@ -449,6 +449,33 @@ test('whoever sets the clock back has no more time for it', async ({ page }) => 
     expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
 });
 
+test('a browser that has no room forgets it all the same, and so does a page that it kept whole', async ({ page }) => {
+    await page.addInitScript(() => {
+        const { setItem } = Storage.prototype;
+        // What Inertia itself keeps has to be there: it shows no page without it.
+        Storage.prototype.setItem = function (key: string, value: string) {
+            if (key.startsWith('admin-')) throw new DOMException('There is no room.', 'QuotaExceededError');
+            setItem.call(this, key, value);
+        };
+    });
+    const sent = await opened(page);
+    let count = await silent(page, '**/admin/print-jobs/*/card');
+    await page.clock.fastForward('14:50');
+    await expect(sent).toBeVisible();
+    await page.clock.fastForward('00:20');
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+
+    await page.unroute('**/admin/print-jobs/*/card');
+    await page.reload();
+    await expect(sent).toBeVisible();
+    count = await silent(page, '**/admin/print-jobs/*/card');
+    // Playwright starts its browsers without this, so the page is told what they would tell it.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    await expect.poll(() => count.asked).toBe(1);
+    expect(await page.evaluate(() => document.body.childNodes.length)).toBe(0);
+});
+
 test('signing out in one tab ends what a typed password opened in the others', async ({ page, context }) => {
     const sent = await opened(page);
     // One tab stands on the page, and one has it behind Back.
@@ -593,6 +620,12 @@ test('a text of one long word is drawn in seconds, and an ordinary one as it is'
         await expect(page.getByRole('heading', { name: 'Print job', level: 1 })).toBeVisible();
         expect(Date.now() - begun, `letter ${nth}`).toBeLessThan(15_000);
     }
+
+    // Each element a word stands in is split where the direction changes. Those of a line are drawn a few deep, links all.
+    await again(`<i>${'<b><i>'.repeat(40)}<a href=https://a.example/>${'\u05d0 a 1 '.repeat(20_000)}</a>`);
+    const link = page.frameLocator('iframe').locator('i a');
+    await expect(link).toHaveAttribute('title', 'https://a.example/', { timeout: 20_000 });
+    expect(await link.evaluate((one) => one.closest('body')!.querySelectorAll('i, b').length)).toBe(12);
 
     // Each of so many different letters is looked for in all fonts.
     let different = '';

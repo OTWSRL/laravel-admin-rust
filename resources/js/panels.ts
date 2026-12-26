@@ -572,6 +572,8 @@ const WHOLE = new Set('iframe math noembed noframes script style svg template ti
 /** How many elements are drawn, how deep one stands in others, and how long reading may take, in milliseconds. */
 const MOST_ELEMENTS = 10_000;
 const MOST_DEEP = 150;
+/** How deep in elements of a line: each splits wherever the direction of the words changes. A link is always one. */
+const MOST_IN_LINE = 12;
 const PATIENCE = 2_000;
 
 /**
@@ -650,15 +652,15 @@ function toDraw(html: string): string | null {
     const { begin, pieces } = shortener();
     let line: Element = body;
     let reached = 0;
-    /** Where what an element holds is drawn, how deep that is, and what the line belongs to that it stands in. */
-    const places = new Map<Node, readonly [into: Element, deep: number, line: Element]>([[given, [body, 0, body]]]);
+    /** Where what an element holds is drawn, how deep that is, also in a line, and what the line belongs to that it stands in. */
+    const places = new Map<Node, readonly [into: Element, deep: number, among: number, line: Element]>([[given, [body, 0, 0, body]]]);
     const walk = document.createTreeWalker(given, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (one) =>
         WHOLE.has((one as Element).localName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
     );
     while (walk.nextNode()) {
         const one = walk.currentNode as Element | Text;
         const place = places.get(one.parentNode!)!;
-        const [into, deep, its] = place;
+        const [into, deep, among, its] = place;
         const name = one instanceof Text ? '' : one.localName;
         if (one instanceof Text || name === 'img') {
             // Another cell or paragraph than the last words: a line begins.
@@ -666,7 +668,7 @@ function toDraw(html: string): string | null {
             line = its;
             const text = one instanceof Text ? one.data : (one.getAttribute('alt') ?? '');
             into.append(...pieces(text.replace(TURNS, '')));
-        } else if (!(WRITTEN.has(name) || ON_LINES.has(name)) || deep === MOST_DEEP) {
+        } else if (!(WRITTEN.has(name) || ON_LINES.has(name)) || deep === MOST_DEEP || (among >= MOST_IN_LINE && name !== 'a' && IN_LINE.has(name))) {
             places.set(one, place);
         } else {
             const made = body.ownerDocument.createElement(ON_LINES.has(name) ? 'div' : name);
@@ -680,7 +682,7 @@ function toDraw(html: string): string | null {
             if (href) made.title = leadsTo(href, base);
             into.append(made);
             if (name === 'br' || name === 'hr') begin();
-            places.set(one, [made, deep + 1, IN_LINE.has(name) ? its : made]);
+            places.set(one, IN_LINE.has(name) ? [made, deep + 1, among + 1, its] : [made, deep + 1, among, made]);
         }
     }
     for (const link of body.querySelectorAll('a[title]')) if (!/\S/.test(link.textContent)) link.append('(a link without words)');

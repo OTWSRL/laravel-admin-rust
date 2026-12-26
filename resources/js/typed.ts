@@ -19,6 +19,16 @@ const OUT = 'admin-signed-out';
 /** How often it is looked at, in milliseconds. */
 const EVERY = 5_000;
 
+/** A browser may keep nothing, or be full. Then a tab knows its time for as long as its page stands. */
+function attempt<T>(what: () => T): T | null {
+    try {
+        return what();
+    } catch {
+        return null;
+    }
+}
+const kept = () => attempt(() => sessionStorage.getItem(UNTIL));
+
 let ticking = 0;
 /** The same by the time this page has stood: whoever sets the machine's clock back doesn't move it. It may stand still
  * while the machine sleeps, and the clock doesn't. */
@@ -74,9 +84,9 @@ function drawAgain(before: string) {
 function end(isSomebodyGone: boolean) {
     clearInterval(ticking);
     ticking = 0;
+    if (ends === Infinity) return;
     ends = Infinity;
-    if (sessionStorage.getItem(UNTIL) === null) return;
-    sessionStorage.removeItem(UNTIL);
+    attempt(() => sessionStorage.removeItem(UNTIL));
     router.clearHistory();
     if (!shows) return;
     if (hasWords && !isSomebodyGone) drawAgain(forms(shows));
@@ -84,12 +94,11 @@ function end(isSomebodyGone: boolean) {
 }
 
 function look() {
-    const until = Number(sessionStorage.getItem(UNTIL));
-    if (Date.now() >= until || performance.now() >= ends) end(false);
+    if (Date.now() >= Number(kept() ?? Infinity) || performance.now() >= ends) end(false);
 }
 
 /** To be called when somebody has signed out. */
-export const signedOut = () => localStorage.setItem(OUT, String(Date.now()));
+export const signedOut = () => attempt(() => localStorage.setItem(OUT, String(Date.now())));
 
 function shown({ detail: { page } }: { detail: { page: { component: string; props: object } } }) {
     const props = page.props as Data;
@@ -103,13 +112,13 @@ function shown({ detail: { page } }: { detail: { page: { component: string; prop
     const left = typed * 1_000;
     const until = Date.now() + left;
     ends = Math.min(ends, performance.now() + left);
-    if (!(Number(sessionStorage.getItem(UNTIL) ?? until) < until)) sessionStorage.setItem(UNTIL, String(until));
+    if (!(Number(kept() ?? until) < until)) attempt(() => sessionStorage.setItem(UNTIL, String(until)));
     ticking ||= window.setInterval(look, EVERY);
 }
 
 /** Is called before the pages are drawn, and before anything else listens to a step back. */
 export function forgetWhatNeedsAPassword() {
-    const until = sessionStorage.getItem(UNTIL);
+    const until = kept();
     if (until !== null) {
         // What this place in the history remembers may be such a page.
         window.history.replaceState(null, '');
@@ -121,13 +130,17 @@ export function forgetWhatNeedsAPassword() {
         'popstate',
         (event) => {
             // A step to another part of the same page has nothing with it.
-            if (event.state === null || sessionStorage.getItem(UNTIL) === null) return;
+            if (event.state === null || ends === Infinity) return;
             event.stopImmediatePropagation();
             window.location.reload();
         },
         true,
     );
     document.addEventListener('visibilitychange', look);
+    // A page that some browsers kept whole while another site was looked at. It heard nothing meanwhile.
+    window.addEventListener('pageshow', ({ persisted }) => {
+        if (persisted && ends !== Infinity) wipe();
+    });
     window.addEventListener('storage', ({ key }) => {
         if (key === OUT) end(true);
     });
