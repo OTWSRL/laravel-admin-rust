@@ -8,6 +8,11 @@
 # as it is packed. It is the check before a push; the whole
 # script is the check before a release.
 #
+# ./test-all.sh --part rust and ./test-all.sh --part browsers are the whole in two parts, for where
+# a run may take only so long: each by itself, on its own copy of the servers, because both empty
+# the same two databases. It is the whole only when both have passed on one commit, which is what
+# the last line of each names. `parts_of` below says which step is in which.
+#
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB. The three servers come from tests/databases.yml and have to be running: this
 # script says how to start them, and never starts, stops or removes them itself.
@@ -22,20 +27,72 @@ unset CDPATH
 # exported for it earlier, the address it once read included, plays no part.
 unset E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")"
+# Each of them is run with --part, and together they are the whole.
+PARTS='rust browsers'
+usage() {
+    echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
+    exit 2
+}
 quick=
+part=
 case "${1:-}" in
     '') ;;
     --quick) quick=1 ;;
-    *)
-        echo "usage: ./test-all.sh [--quick]" >&2
-        exit 2
+    --part)
+        [ "$#" -eq 2 ] || usage
+        for known in $PARTS; do
+            if [ "$2" = "$known" ]; then part=$2; fi
+        done
+        [ -n "$part" ] || usage
         ;;
+    *) usage ;;
 esac
 # The application this script starts, once it has started one. Nothing a shell exported under
 # this name is ever stopped by the script.
 site=
 
-step() { printf '\n== %s\n' "$1"; }
+# The parts a step is run in, by its name. A step that isn't here would be missed by every part, so
+# it stops the script, whichever way it is run: tests/parts.sh.
+parts_of() {
+    case "$1" in
+        "The start script takes a server's name and no address" | \
+            "The lock file holds one version of the framework" | \
+            "Frontend: install, types, build" | \
+            "Databases: PostgreSQL, MySQL and MariaDB") echo "$PARTS" ;;
+        "Rust: format, lint" | \
+            "Rust tests on "* | \
+            "Links to a new password at the same moment, on "* | \
+            "The crate as it is packed" | \
+            "The crate under another brand" | \
+            "A new application, installed as the README says") echo rust ;;
+        "Browsers: Chromium, Firefox and WebKit" | \
+            "Browser tests on "* | \
+            "Two administrators at once on "*) echo browsers ;;
+    esac
+}
+in_a_part() {
+    if [ -z "$(parts_of "$1")" ]; then
+        echo "The step \"$1\" is in no part, so ./test-all.sh --part would never run it. Say in parts_of, in test-all.sh, which part runs it." >&2
+        exit 1
+    fi
+}
+# Begins a step. What it runs stands behind `here`, which says whether the step is run this time.
+step() {
+    in_a_part "$1"
+    now=
+    for its in $(parts_of "$1"); do
+        if [ "${part:-$its}" = "$its" ]; then now=1; fi
+    done
+    if [ -n "$now" ]; then printf '\n== %s\n' "$1"; fi
+}
+here() { [ -n "$now" ]; }
+
+# Asked of every step before the first, and not of the last one after most of an hour.
+sed -n 's/^ *step "\(.*\)"$/\1/p' test-all.sh | while IFS= read -r name; do in_a_part "$name"; done
+
+# What is tested, for a part's word: the commit it began on.
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then commit="$commit and what isn't committed"; fi
 
 # name | the tests' and the browser tests' databases | a command that runs one SQL statement
 SERVERS='postgres|postgres://postgres@127.0.0.1:54339|docker exec admin-tests-postgres-1 psql -U postgres -At -d admin_e2e -c
@@ -73,6 +130,7 @@ case "$said" in
         ;;
 esac
 ./tests/listener.sh
+./tests/parts.sh
 
 step "The lock file holds one version of the framework"
 # Before anything is built: two of them fail deep inside the framework, with errors that name neither.
@@ -96,12 +154,15 @@ fi
 node tools/third-party.mjs --check
 
 step "Rust: format, lint"
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+if here; then
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+fi
 
 # The crate as it would be published.
 packed_crate() {
     step "The crate as it is packed"
+    here || return 0
     packed=$(cargo package --list --allow-dirty)
     # Only what git keeps is published. The crate ships some folders whole, and a file a tool left in
     # one of them would go out with the rest. Cargo writes the first three itself.
@@ -127,6 +188,7 @@ LIST
 
 other_brand() {
     step "The crate under another brand"
+    here || return 0
     ./tools/brand-check.sh
 }
 
@@ -134,6 +196,7 @@ other_brand() {
 # what the newest versions are, so it is part of the whole script and not of the quick one.
 fresh_install() {
     step "A new application, installed as the README says"
+    here || return 0
     ./tools/fresh-install.sh
 }
 
@@ -152,7 +215,7 @@ step "Browsers: Chromium, Firefox and WebKit"
 # Asked before the long part: what a browser does with an answer that comes while it sends a file,
 # and with a page that is answered with a load of itself as a document, differs by engine, so a
 # run with one of them left out has not run those tests.
-node e2e/engines.mjs
+if here; then node e2e/engines.mjs; fi
 
 step "Databases: PostgreSQL, MySQL and MariaDB"
 if ! docker info >/dev/null 2>&1; then
@@ -217,15 +280,15 @@ if ! port_is_free; then
 fi
 
 step "Rust tests on SQLite"
-cargo test --workspace
+if here; then cargo test --workspace; fi
 step "Links to a new password at the same moment, on SQLite"
-./tests/links.sh sqlite
+if here; then ./tests/links.sh sqlite; fi
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url _ <&3; do
     step "Rust tests on $name"
-    ADMIN_TEST_DATABASE_URL="$url/admin_tests" cargo test --workspace
+    if here; then ADMIN_TEST_DATABASE_URL="$url/admin_tests" cargo test --workspace; fi
     step "Links to a new password at the same moment, on $name"
-    ./tests/links.sh "$name"
+    if here; then ./tests/links.sh "$name"; fi
 done 3<<LIST
 $SERVERS
 LIST
@@ -239,13 +302,14 @@ fresh_install
 step "Browser tests on SQLite, seven files of them in Chromium, Firefox and WebKit"
 # The engines are asked for once: what they do with an upload, a page loaded as a document or the focus
 # does not depend on the database.
-E2E_ENGINES=all npx playwright test
+if here; then E2E_ENGINES=all npx playwright test; fi
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 while IFS='|' read -r name url sql <&3; do
     step "Browser tests on $name"
-    E2E_DATABASE="$name" npx playwright test
+    if here; then E2E_DATABASE="$name" npx playwright test; fi
 
     step "Two administrators at once on $name"
+    here || continue
     if ! port_is_free; then
         echo "Something is listening on port $PORT, and it isn't this script's application." >&2
         exit 1
@@ -296,4 +360,8 @@ done 3<<LIST
 $SERVERS
 LIST
 
-printf '\nAll checks passed.\n'
+if [ -n "$part" ]; then
+    printf '\nPart %s of test-all.sh passed, on commit %s.\n' "$part" "$commit"
+else
+    printf '\nAll checks passed.\n'
+fi
