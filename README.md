@@ -2877,7 +2877,10 @@ mail::to(address).send(Message::new().subject("Your code").text(code).with(otwde
 ```
 
 Whatever keeps mails asks `Private::marks(&email)`, and then keeps neither the content nor the subject. It changes
-nothing about how the mail is sent. The mark is the transport option `mail.private`, so a package that doesn't use the
+nothing about how the mail is sent. The `log` mailer writes what such a mail says into the application's log only on a
+site that has nothing else to send mail with, for whoever develops it. Where the log stands behind another mailer in a
+`failover`, or is what is left when that one was taken away, a line says who the mail was for and no more: nobody finds the
+link to somebody's new password there. The mark is the transport option `mail.private`, so a package that doesn't use the
 admin gives the same mark with a type of its own of that name.
 
 **Which mail can't wait?** A mail server takes a few mails at a time. `mail::Awaited` marks a mail that somebody waits for

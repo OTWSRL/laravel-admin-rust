@@ -540,6 +540,77 @@ async fn a_mail_for_the_log_is_logged_as_the_framework_does() -> laravel::Result
     Ok(())
 }
 
+/// A link to a new password is for one person. On a new site its developer reads it in the log, and where something else
+/// was to send it nobody does.
+#[laravel::test]
+async fn what_a_private_mail_says_is_in_the_log_of_a_site_that_has_nothing_else_alone() -> laravel::Result<()> {
+    struct Shut;
+
+    impl mail::Transport for Shut {
+        async fn send(&self, _: &mail::Email) -> laravel::Result<mail::SentMessage> {
+            Err(laravel::Error::msg("the post office is shut"))
+        }
+    }
+
+    for (default, is_written) in [
+        ("log", true),
+        ("notes", true),
+        ("shut-and-the-log", false),
+        ("shut", false),
+    ] {
+        let app = bare()
+            .with_config(move |config, _| {
+                use laravel::config::mail::MailerConfig;
+
+                let mail = &mut config.mail;
+                mail.add_mailer("notes", MailerConfig::custom("log"));
+                mail.add_mailer("shut", MailerConfig::custom("shut"));
+                mail.add_mailer("shut-and-the-log", MailerConfig::failover(["shut", "log"]));
+                mail.default = default.into();
+            })
+            .with_services(|app| {
+                app.mail().extend("shut", async |_, _| Ok(Shut));
+            })
+            .create();
+        let lines = MailLines::default();
+        let kept = tracing::subscriber::set_default(lines.clone());
+        app.scope(async || {
+            // By its name too, on a site that sends by another.
+            let through = async |message: Message| match default {
+                "shut" => mail::mailer("log").to("ada@example.test").send(message).await,
+                _ => mail::to("ada@example.test").send(message).await,
+            };
+            let link = || {
+                Message::new()
+                    .subject("Your code: k3j9")
+                    .text("Open k3j9")
+                    .html("<a href=\"k3j9\">Open</a>")
+            };
+            through(link().with(Private)).await?;
+            through(link().with(Awaited)).await?;
+            let said = std::mem::take(&mut *lines.0.lock().unwrap_or_else(PoisonError::into_inner));
+            assert_eq!(said.join(" ").contains("k3j9"), is_written, "{default}: {said:?}");
+            assert_eq!(
+                said.join(" ").matches("ada@example.test").count(),
+                2,
+                "{default}: {said:?}"
+            );
+            through(link()).await?;
+            let said = lines.0.lock().unwrap_or_else(PoisonError::into_inner).join(" ");
+            assert!(
+                said.contains("Open k3j9"),
+                "{default}: one that isn't marked is written: {said}"
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        drop(kept);
+    }
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn resend_without_a_key_can_not_tell() {
     for (key, reach) in [("", Reach::CantTell), (" ", Reach::CantTell), ("re_1", Reach::People)] {

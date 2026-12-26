@@ -215,11 +215,28 @@ impl Line {
 /// Nothing public says whether an application or a package registered a driver of its own under the name,
 /// and one that did sends mail while its mailer is still called `log` in the configuration. "Nobody" said of
 /// that one would let people in without a code.
+///
+/// One thing it does otherwise. What a [private](Private) mail says is written only on a site that has the log for its
+/// mail and nothing else, as a new one does: its developer reads the codes and links there. Where a mailer was set up,
+/// the log stands behind it in a failover, or is what is left when it was taken away. A link to a new password would
+/// lie there for whoever reads the log.
 struct IntoTheLog;
 
 impl Transport for IntoTheLog {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         let all = |addresses: &[Address]| addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        let is_for_one = Private::marks(email) || Awaited::marks(email);
+        if is_for_one && reaches_people().await != Reach::Nobody {
+            tracing::warn!(
+                target: "laravel::mail",
+                id = email.id(),
+                to = all(email.to()),
+                "A private mail came to the log mailer and reached nobody. What it says isn't written here, since this \
+                 site was set up to send mail",
+            );
+
+            return Ok(SentMessage::default());
+        }
         tracing::info!(
             target: "laravel::mail",
             id = email.id(),
