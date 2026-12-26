@@ -629,16 +629,10 @@ async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), No
     let place = under_way.allowed.clone();
     let silent = Arc::new(OnceLock::new());
     let while_silent = Arc::clone(&silent);
-    let is_over = tx.observe();
+    // An error of it that comes when nobody waits any more is said there.
+    let (_waits, commit) = heard(tx.commit());
     let committed = spawn(async move {
-        let _while_silent = while_silent;
-        let mut commit = std::pin::pin!(tx.commit());
-        tokio::select! {
-            biased;
-            done = &mut commit => return done,
-            // The framework gives the connection back before the application is told of the commit.
-            _ = is_over.wait() => place.has_no_connection(),
-        }
+        let _held = (place, while_silent);
 
         commit.await
     });
@@ -1107,8 +1101,8 @@ mod tests {
     }
 
     /// What the application does after a change can't be ended from here, however long it takes: so its place isn't
-    /// given back either, and there are never more of them than places. It has no connection for that, and others may
-    /// have one meanwhile.
+    /// given back either, nor its leave to hold a connection, for it may hold one of its own. There are never more of
+    /// them than either.
     #[laravel::test]
     async fn what_goes_on_after_a_change_keeps_its_place_to_its_end() -> laravel::Result<()> {
         let there = Application::configure()
@@ -1121,11 +1115,7 @@ mod tests {
                 let (allowed, [places, connections]) = Allowed::in_the_only_place();
                 let (lets_go, waits) = tokio::sync::oneshot::channel::<()>();
                 let made = one_change_in(&allowed, (20, HELD), async |_, _| {
-                    let is_kept = Arc::clone(&connections);
-                    assert_eq!(is_kept.available_permits(), 0, "the change has one");
                     db::after_commit(move || async move {
-                        laravel::task::sleep(Duration::from_millis(100)).await;
-                        assert_eq!(is_kept.available_permits(), 1, "nothing of it has one any more");
                         let _ = waits.await;
 
                         Ok(())
@@ -1139,10 +1129,17 @@ mod tests {
                 drop(allowed);
                 laravel::task::sleep(std::time::Duration::from_secs(3)).await;
                 assert_eq!(places.available_permits(), 0, "it goes on, and its place is free");
+                assert_eq!(
+                    connections.available_permits(),
+                    0,
+                    "it may hold one, and nobody counts it"
+                );
 
                 let _ = lets_go.send(());
-                let free = timeout(whole(2), places.acquire()).await;
-                assert!(free.is_ok(), "it is through, and its place is held");
+                for held in [places, connections] {
+                    let free = timeout(whole(2), held.acquire()).await;
+                    assert!(free.is_ok(), "it is through, and its place is held");
+                }
 
                 Ok(())
             })

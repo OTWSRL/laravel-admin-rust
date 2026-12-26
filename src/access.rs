@@ -831,7 +831,7 @@ impl Allowed {
         let held = Held {
             place: one(&there_are[0]),
             turn: None,
-            connection: Some((one(&there_are[1]), None)),
+            _connection: vec![one(&there_are[1])],
         };
 
         (Self::with(held, &rooms, None, "7"), there_are)
@@ -859,20 +859,6 @@ impl Allowed {
     /// Whether what the application does after a change made with this goes on still, with nobody waiting for it.
     pub(crate) fn has_gone_on(&self) -> bool {
         self.has_gone_on.load(Ordering::Acquire)
-    }
-
-    /// For a change that is kept, once its connection is back in the pool. What the application does after it is no
-    /// part of what holds one for long, and may never end.
-    pub(crate) fn has_no_connection(&self) {
-        if let Some(place) = &self.place {
-            let was = place
-                .held
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .connection
-                .take();
-            drop(was);
-        }
     }
 
     /// For a change that is made, while what the application does after it goes on: that moves to one of the few
@@ -938,7 +924,7 @@ async fn a_managers_place(rooms: &crate::registry::Rooms) -> laravel::Result<Hel
     Ok(Held {
         place,
         turn: None,
-        connection: Some(connection?),
+        _connection: connection?,
     })
 }
 
@@ -950,7 +936,7 @@ async fn a_place_of_ones_own(
     room: &Arc<Semaphore>,
     person: &str,
 ) -> laravel::Result<Held> {
-    waited_for((&rooms.turns, room), rooms.a_connection(), person, OWN_WAIT).await
+    waited_for((&rooms.turns, room), rooms.a_connection_of_ones_own(), person, OWN_WAIT).await
 }
 
 /// `person`'s turn among `turns`, one of the places in `room` and then a `connection`, waited for `seconds` in all.
@@ -974,7 +960,7 @@ async fn waited_for(
     Ok(Held {
         place,
         turn: Some(turn),
-        connection: Some(connection?),
+        _connection: connection?,
     })
 }
 
@@ -1069,7 +1055,7 @@ struct Held {
     place: OwnedSemaphorePermit,
     turn: Option<Turn>,
     /// Of those there are for all of them together: see [`Rooms::a_connection`](crate::registry::Rooms::a_connection).
-    connection: Option<crate::registry::MayHold>,
+    _connection: crate::registry::MayHold,
 }
 
 /// Which kind of change is asking for a place, and for whom.
@@ -1542,8 +1528,9 @@ mod tests {
         assert!(size < 20_000, "{size}");
     }
 
-    /// All that may take long holds no more connections than all but two, whichever kinds they are. In a pool of three one
-    /// change can be made still, and one look goes on beside it. In a smaller one there is one for both.
+    /// All that may take long holds no more connections than all but two, whichever kinds they are and whether or not the
+    /// application is at something after them. In a pool of three one change can be made still, and one look goes on
+    /// beside it. In a smaller one there is one for both.
     #[laravel::test]
     async fn what_takes_long_leaves_the_rest_two_connections() {
         /// A place of each kind for `person`, as far as there is one within a moment.
@@ -1565,7 +1552,7 @@ mod tests {
                 for (at, place) in of_each_kind(rooms, person).await.into_iter().enumerate() {
                     let allowed = Allowed::with(place, rooms, None, person);
                     // What goes on after a change gives the change's place back, and not its connection.
-                    if at == 0 {
+                    if at < 3 {
                         allowed.goes_on();
                     }
                     held.push(allowed);
@@ -1606,6 +1593,44 @@ mod tests {
                     laravel::task::timeout(20.milliseconds(), a_managers_place(&rooms))
                 );
                 assert!(change.is_ok_and(|change| change.is_ok()), "of a pool of {pool}");
+            }
+        })
+        .await;
+    }
+
+    /// What the application does after changes may never end, and may hold a connection of its own. However many of them
+    /// go on so, everybody can look still, and whoever saves only their own profile keeps nobody from being removed.
+    #[laravel::test]
+    async fn what_never_ends_after_changes_keeps_nobody_from_looking() {
+        async fn in_a_moment(place: impl Future<Output = laravel::Result<Held>>) -> Option<Held> {
+            laravel::task::timeout(20.milliseconds(), place)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        app.scope(async || {
+            // How many go on so until none is let in: of one person's own saves, and of managers' changes after them.
+            for (pool, own, managers) in [(3, 1, 0), (4, 1, 0), (5, 1, 1), (6, 2, 1), (10, 3, 3)] {
+                let rooms = crate::registry::Rooms::beside(pool);
+                let mut go_on = Vec::new();
+                while let Some(place) = in_a_moment(a_place_of_ones_own(&rooms, &rooms.own, "7")).await {
+                    let allowed = Allowed::with(place, &rooms, None, "7");
+                    allowed.goes_on();
+                    go_on.push(allowed);
+                }
+                assert_eq!(go_on.len(), own, "of a pool of {pool}");
+                while let Some(place) = in_a_moment(a_managers_place(&rooms)).await {
+                    let allowed = Allowed::with(place, &rooms, None, "1");
+                    allowed.goes_on();
+                    go_on.push(allowed);
+                }
+                assert_eq!(go_on.len() - own, managers, "of a pool of {pool}");
+                let look = in_a_moment(a_place_to_look(&rooms, "7")).await;
+                assert!(look.is_some(), "of a pool of {pool}");
             }
         })
         .await;

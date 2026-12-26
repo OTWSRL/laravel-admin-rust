@@ -614,19 +614,36 @@ pub(crate) struct Rooms {
     connections: Arc<OnceLock<Connections>>,
 }
 
-/// How many of the application's connections what takes long may hold at once.
+/// How many of the application's connections what takes long may hold at once: `all`, and of those not quite as many of
+/// one kind, so that none keeps every other out for as long as it lasts.
 #[derive(Debug)]
 struct Connections {
     all: Arc<Semaphore>,
-    /// Those of them that looks may hold. One is never theirs: a look has half a minute, and whoever sends one after
-    /// another would keep everybody from being changed or removed meanwhile.
+    /// Looks: a look has half a minute, and whoever sends one after another would keep everybody from being changed or
+    /// removed meanwhile.
     looks: Arc<Semaphore>,
+    /// Changes, with what the application does after them. That may never end, and nobody could look at a list or ask for
+    /// a new password until the application is started again.
+    changes: Arc<Semaphore>,
+    /// Of the changes, those that aren't to users and roles. Anybody makes one, of their own profile, and could keep
+    /// those out who would take that away from them.
+    others: Arc<Semaphore>,
     /// Whether the looks are among all. In a pool of three the one is for changes, and one look goes on beside it.
     looks_are_among_all: bool,
 }
 
 /// Leave to hold one of them.
-pub(crate) type MayHold = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+pub(crate) type MayHold = Vec<OwnedSemaphorePermit>;
+
+/// Each of `counts` in turn.
+async fn one_of_each(counts: &[&Arc<Semaphore>]) -> laravel::Result<MayHold> {
+    let mut had = Vec::with_capacity(counts.len());
+    for &count in counts {
+        had.push(Arc::clone(count).acquire_owned().await?);
+    }
+
+    Ok(had)
+}
 
 /// The smallest pool in which one look, which has half a minute, keeps neither a page nor a change nor the next look
 /// waiting.
@@ -640,9 +657,13 @@ impl Connections {
             .unwrap_or(Semaphore::MAX_PERMITS)
             .clamp(1, Semaphore::MAX_PERMITS);
 
+        let all_but = |others: usize| Arc::new(Semaphore::new(all.saturating_sub(others).max(1)));
+
         Self {
-            all: Arc::new(Semaphore::new(all)),
-            looks: Arc::new(Semaphore::new((all - 1).max(1))),
+            all: all_but(0),
+            looks: all_but(1),
+            changes: all_but(1),
+            others: all_but(2),
             looks_are_among_all: pool != 3,
         }
     }
@@ -685,23 +706,28 @@ impl Rooms {
     /// and the looks for whose address one is ([`Lanes`](crate::lost_password::Lanes)). Each kind has a count of its
     /// own, so that none takes all, and together they may be more than the application has. So this many hold one at
     /// once.
+    ///
+    /// This is for a change to users or roles. A change has it until what the application does after it is through as
+    /// well: that may ask for a connection of its own, and nobody can tell from outside whether it has one.
     pub(crate) async fn a_connection(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
 
-        Ok((Arc::clone(&connections.all).acquire_owned().await?, None))
+        one_of_each(&[&connections.changes, &connections.all]).await
+    }
+
+    /// The same for any other change.
+    pub(crate) async fn a_connection_of_ones_own(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+
+        one_of_each(&[&connections.others, &connections.changes, &connections.all]).await
     }
 
     /// The same for a look.
     pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
-        let look = Arc::clone(&connections.looks).acquire_owned().await?;
-        let one_of_all = if connections.looks_are_among_all {
-            Some(Arc::clone(&connections.all).acquire_owned().await?)
-        } else {
-            None
-        };
+        let counts = [&connections.looks, &connections.all];
 
-        Ok((look, one_of_all))
+        one_of_each(&counts[..if connections.looks_are_among_all { 2 } else { 1 }]).await
     }
 }
 

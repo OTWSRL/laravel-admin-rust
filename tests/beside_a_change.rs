@@ -49,6 +49,9 @@ async fn tells_a_service(event: Event<Updated<Account>>) -> laravel::Result<()> 
     if event.model.name.starts_with("Told") {
         ANSWERED.acquire().await?.forget();
     }
+    if event.model.name == "Told late" {
+        return Err(laravel::Error::msg("the service took nothing"));
+    }
 
     Ok(())
 }
@@ -175,6 +178,14 @@ async fn what_the_application_does_beside_a_change_neither_hides_nor_holds_it() 
         ANSWERED.add_permits(1);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(save("One more").await, 302);
+
+        // That one fails when nobody waits for it any more is in the log as well.
+        ANSWERED.add_permits(4);
+        assert_eq!(save("Told late").await, 302);
+        logged_elsewhere();
+        ANSWERED.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(logged_elsewhere(), 1);
 
         Ok(())
     })

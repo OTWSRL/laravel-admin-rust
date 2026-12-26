@@ -920,11 +920,12 @@ that says that a transaction is open in another task. Leave the admin's routes o
 `504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
 What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
-when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, so it keeps
-its place among the few changes that are let in. The change's connection is back in the pool by then, so everything else, the
-list of users and a search included, goes on. A listener that never ends so takes a place until the application is started
-again, and with all of them taken the changes they are for are answered `503`: what takes long, or can hang, belongs in a job,
-or has a time limit of its own. (A connection that such a listener asks for itself is one of the pool's that nobody counts.)
+when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, and nobody can tell from
+outside whether it holds a connection of its own. So it keeps its place among the few changes that are let in and is counted with a
+connection, to its end. Everybody can go on signing in, opening pages and lists and searching, however many of these there are. Changes are
+answered `503` once there are too many: with a pool of ten after three of one person's own profile, or five to users and roles, and
+with a pool of five after one or two. (A listener that holds two connections at once holds one that isn't counted.) One that never
+ends counts until the application is started again: what takes long, or can hang, belongs in a job, or has a time limit of its own.
 
 **A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
 own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
@@ -959,11 +960,12 @@ their own, so one of whom it fails keeps nobody else from it. Each change on its
 so only a few are let in: three changes to users and roles, two saves of people's
 own profiles and one of a settings screen at once, and two that only go on. All of these, the looks through whole tables below and
 the two that find whose address was typed at "Lost your password?" together hold no more connections than the pool has but two
-(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps, and looks always leave one of
-those to a change. **The admin is made for a
-pool of five or more**, and the log says so where it has fewer. In one of four a slow search keeps other searches and the list of
-users waiting, which are a `503` after ten seconds. In one of three there is one connection for changes and one for looks. In one
-of two or one these share one, and with a pool of one every page waits for them too.
+(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps. One of those is always a look's, one a
+change's, and of the changes' one is never for people's own profiles or settings, so that somebody can always be removed. **The
+admin is made for a pool of five or more**, and the log says so where it has fewer. In one of three or four there is one connection for changes and one
+for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
+of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
+every page waits for them too.
 A change to users or roles takes one of its three places only for someone who manages users and roles,
 which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
 Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
