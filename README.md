@@ -883,15 +883,16 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
   such a statement go on to its limit.
 - **On MySQL a single statement that writes and computes for long holds the lock until it is through.** That server has a limit for
   what only reads, and none for this one. It takes such a statement in what the application or a package does as somebody is
-  changed or deleted: `update … set total = slow_function(..)`, say, or one that goes through millions of rows. Whoever waits
-  for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
+  changed or deleted: `update … set total = slow_function(..)`, say, one that goes through millions of rows, or a stored procedure
+  that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
   nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
   Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
   leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
-- PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no version has one for
-  a commit that waits for a synchronous standby. Such a change is made, holds its rows until the standby answers, as every
-  other write there does, and is answered as one nobody knows of.
+- PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no server has one of the
+  kind for a commit that waits until another server has it too: a synchronous standby, semi-synchronous replication (which gives up
+  by itself, after ten seconds as it comes), a cluster. Such a change is made, holds its rows until the other answers, as every
+  other write there does, and is answered as one nobody knows of. (PostgreSQL's standby was tried; the others are read in the documentation.)
 - ProxySQL lets all of this through but the limit for a transaction that does nothing, and has one of its own, of four
   hours: set its `mysql-max_transaction_idle_time` to `7000`.
 - In a test of an application's (the environment `testing`) a change is a part of the test's own transaction, so the server
