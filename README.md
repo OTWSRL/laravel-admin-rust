@@ -943,12 +943,14 @@ connection for as long as it reads, and a few of them at once keep everybody els
 
 ```rust
 async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
-    look_in_turn(request, self.listed(query)).await
+    look_in_turn(request, listed(query.clone())).await
 }
 ```
 
 One person's looks go one after another, and three go on at once in all, whichever screens they are of. Whoever waits holds no
-connection, and is answered `503` after ten seconds. One look may be made inside another.
+connection, and is answered `503` after ten seconds. A look that has begun goes to its end in a task of its own, also when its
+client has left: the database is at it still, on the connection it has. So it takes what it needs with it. One look may be made
+inside another.
 
 A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
 is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
