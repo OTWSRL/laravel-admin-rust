@@ -305,8 +305,8 @@ async fn each_page_runs_a_fixed_number_of_statements() -> laravel::Result<()> {
         set(&app, &secret, ANOTHER).await.assert_ok();
         post.letter().await;
         // The same, and in a transaction that nothing breaks off: the account held, what it may, the
-        // password, and the account as it is then. A database server is asked first which connection the change has.
-        assert_eq!(ran().await, (3, 6 + usize::from(on_a_server())), "setting");
+        // password, and the account as it is then. A database server is told how long the change has.
+        assert_eq!(ran().await, (3, 6 + to_tell_the_server()), "setting");
 
         Ok(())
     })
@@ -1355,7 +1355,7 @@ async fn what_the_application_does_beside_it_neither_hides_nor_holds_it() -> lar
         let secret = link_for(&app, &post, "never@example.test").await.secret();
         for _ in 0..2 {
             let answer = laravel::task::timeout(20.seconds(), set(&app, &secret, ANOTHER)).await?;
-            assert_eq!(answer.status().as_u16(), 504);
+            assert_eq!(answer.status().as_u16(), 504, "{}", answer.text());
         }
         assert!(signs_in(&app, "never@example.test", PASSWORD).await);
         post.none().await;

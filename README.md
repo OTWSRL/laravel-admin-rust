@@ -866,9 +866,14 @@ and a change waits for a lock someone else holds, for twelve seconds in all: whi
 user's row (an application's slow transaction, a migration), such changes wait behind it. A change that has the lock
 has eight seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
 is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log
-says so. The database server holds a limit too. It is told as the change begins, so what the change held is free three
-seconds after its limit at the latest, which is sooner than others give up waiting for it. That is so also where this
-process can't see to it: it was killed, it was told to stop, a call blocks its thread, or the network is silent. (That
+says so. The database server holds a limit too. It is told as the change begins, so the lock is free three
+seconds after the change's limit at the latest, which is sooner than others give up waiting for it. (A person's save of their
+own profile, and a new password by a link, take their own row and not that lock: they have the twelve seconds in all, and the
+server one more.) That is so also where this
+process can't see to it: it was killed, it was told to stop, a call blocks its thread, or the network is silent. One case
+is slower: MySQL and MariaDB hold each statement to a limit and not the whole change, so when the process is killed while a
+statement waits for a row, that wait goes on until thirteen seconds after it began, and whoever waited for the change since
+then may be refused. (The limit
 is one statement more in each such change on PostgreSQL, and three on MySQL and MariaDB, which are asked which
 connection it is, told, and told again what they had before. They need no right that the application's own user hasn't. On MySQL and
 MariaDB a statement that is given up is ended from a connection opened for that as well, which a proxy in front of

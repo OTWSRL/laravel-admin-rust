@@ -208,7 +208,8 @@ impl Limits {
     }
 }
 
-/// The settings of a PostgreSQL transaction that end it.
+/// How long the server itself lets a change go on, in seconds. PostgreSQL holds the whole transaction to it, MySQL
+/// and MariaDB each statement.
 struct Ends {
     /// How long it may do nothing: a call that blocks its thread, a network that is silent.
     idle: i64,
@@ -217,10 +218,11 @@ struct Ends {
 }
 
 impl Ends {
-    /// A second later than the change itself, which then ends as every other does.
-    fn of(seconds: i64) -> Self {
+    /// A second later than the change itself, which then ends as every other does: it has `seconds`, and may do
+    /// something else than ask the database for `held` of them.
+    fn of(seconds: i64, held: i64) -> Self {
         Self {
-            idle: seconds.min(HELD) + 1,
+            idle: seconds.min(held) + 1,
             all: seconds + 1,
         }
     }
@@ -462,7 +464,8 @@ fn says_given_up(error: &laravel::Error) -> bool {
 }
 
 /// Makes a change as one transaction, for `seconds` at most, the wait for what others hold included, and for as long
-/// as whoever asked can still be answered.
+/// as whoever asked can still be answered. Of these it holds what others wait for `held` at most, which `change` sees to
+/// itself where that is less.
 ///
 /// What the application does once it is kept (`db::after_commit`, a listener that waits for the commit) can't
 /// take it back. When that fails the change is made all the same: the error is reported, and whoever asked
@@ -471,7 +474,7 @@ fn says_given_up(error: &laravel::Error) -> bool {
 async fn one_change_in<T>(
     database: &Connection,
     allowed: &Allowed,
-    seconds: u16,
+    (seconds, held): (u16, i64),
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
     let seconds = i64::from(allowed.seconds_left(seconds)?);
@@ -480,7 +483,7 @@ async fn one_change_in<T>(
     let (mut server, mut is_given_up) = (Server::None, false);
     let came_to = tx
         .scope(async |tx| {
-            server = until(end, Server::told(database, &Ends::of(seconds))).await?;
+            server = until(end, Server::told(database, &Ends::of(seconds, held))).await?;
             // A package that takes "too late" for a mistake of its own may panic over it.
             let made = standing(|| Box::pin(until(end, change(tx)))).await;
             let forgot = server.forgets(database).await;
@@ -579,7 +582,13 @@ pub(crate) async fn one_change<T>(
     allowed: &Allowed,
     change: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    one_change_in(&db::default_connection()?, allowed, IN_ALL, async |_| change().await).await
+    one_change_in(
+        &db::default_connection()?,
+        allowed,
+        (IN_ALL, IN_ALL.into()),
+        async |_| change().await,
+    )
+    .await
 }
 
 /// The same behind the lock that every change to users and roles takes, held for [`HELD`] seconds at most.
@@ -587,7 +596,7 @@ pub(crate) async fn one_after_another<T>(
     allowed: &Allowed,
     change: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    one_change(allowed, async || {
+    one_change_in(&db::default_connection()?, allowed, (IN_ALL, HELD), async |_| {
         crate::access::lock_management().await?;
 
         at_most(HELD, change()).await
@@ -631,9 +640,11 @@ pub async fn change_within<T: Send + 'static>(
     let database = in_no_other(db::default_connection()?)?;
 
     spawn(async move {
-        one_change_in(&database, &Allowed::default(), seconds, async |_| change.await)
-            .await?
-            .known_to_be()
+        one_change_in(&database, &Allowed::default(), (seconds, seconds.into()), async |_| {
+            change.await
+        })
+        .await?
+        .known_to_be()
     })
     .await?
 }
@@ -701,7 +712,7 @@ pub async fn made_within_on<T>(
 ) -> laravel::Result<Made<T>> {
     let database = in_no_other(connection.clone())?;
 
-    one_change_in(&database, &Allowed::default(), seconds, change).await
+    one_change_in(&database, &Allowed::default(), (seconds, seconds.into()), change).await
 }
 
 /// `database`, when it is in no transaction. A limit inside another one would end that one's connection, and what waits
@@ -790,10 +801,10 @@ mod tests {
             ] {
                 database.query(AssertSqlSafe(had.written())).unprepared().await?;
                 let allowed = Allowed::default();
-                let during = one_change_in(database, &allowed, 20, async |_| {
+                let during = one_change_in(database, &allowed, (20, HELD), async |_| {
                     session_and_limits(database).await.map(|(_, limits)| limits)
                 });
-                let ends = Ends::of(20);
+                let ends = Ends::of(20, HELD);
                 assert_eq!(during.await?.known_to_be()?, had.within(&ends));
                 assert_eq!(session_and_limits(database).await?.1, had);
             }
@@ -801,6 +812,18 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    /// A change that may wait for a mail service for ten seconds isn't ended by the server after nine.
+    #[test]
+    fn a_server_is_never_sooner_than_the_change_itself() {
+        let ends = |seconds, held| {
+            let Ends { idle, all } = Ends::of(seconds, held);
+            [idle, all]
+        };
+        assert_eq!(ends(12, 12), [13, 13]);
+        assert_eq!(ends(12, HELD), [9, 13]);
+        assert_eq!(ends(2, HELD), [3, 3]);
     }
 
     #[test]

@@ -278,6 +278,16 @@ pub fn on_a_server() -> bool {
     database().0 != "sqlite"
 }
 
+/// How many statements a change costs a database server for the time it has: one on PostgreSQL, and on MySQL and MariaDB
+/// which session it is and what that has, the time, and what it had.
+pub fn to_tell_the_server() -> usize {
+    match database().0.as_str() {
+        "sqlite" => 0,
+        "postgres" => 1,
+        _ => 3,
+    }
+}
+
 /// A host with a database and nothing else. The caller names its users and adds the admin.
 pub fn base() -> ApplicationBuilder {
     let (connection, url) = database();
