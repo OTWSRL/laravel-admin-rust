@@ -875,7 +875,8 @@ for round_ in range(rounds):
     kept = ["Settings saved." in notice for notice in notices]
     wrong += sorted(late) != [False, True] or late == kept or not waited
     # While both stand behind the lock, which somebody else holds, people save their own profiles as ever.
-    lock, answers = held("select 1"), {}
+    seen = [shown(session, "/admin/settings/reminders")["options"]["seen"] for session in savers]
+    lock = held("select 1")
     sent = [threading.Thread(target=remind, args=(number,)) for number in (0, 1)]
     for sender in sent:
         sender.start()
