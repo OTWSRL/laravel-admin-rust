@@ -923,9 +923,9 @@ after nine seconds where the change has the lock on users and roles. On every da
 isn't made. SQLite has no server: there such a call holds the only writer until it returns.
 
 A migration of your own begins with `otwdesign_admin::begin_again(tx, &["shelves", "shelf_books"]).await?`, the tables it
-is about to make. MySQL and MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and the
-next one would stop at the first. Tables without a row are dropped and made again; where one has a row nothing is dropped,
-and `migrate` says so.
+is about to make. Where one of them is there already the migration fails, nothing is dropped, and `migrate` says what to do. MySQL and
+MariaDB keep each table as it is made, so a run that was cut short leaves some of them, and so does one that another copy of
+the application is in the middle of; and on every database the table may be the application's own.
 
 The count of tries is named by the address as the users table stores it, read with the database's own way of
 comparing text. That is one account's name on every database the framework's own user provider is used with. An
