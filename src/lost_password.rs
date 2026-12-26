@@ -27,7 +27,7 @@ use tokio::sync::Semaphore;
 
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
-use crate::mail::{Private, Reach, leaves_site, reaches_people};
+use crate::mail::{Line, Private, Reach, leaves_site, reaches_people};
 use crate::registry::Admin;
 use crate::reset_link::{HOURS, Keys, end};
 use crate::resource::Notice;
@@ -66,6 +66,9 @@ const WAITING: usize = 1_000;
 const SENDS: usize = 16;
 /// How long the mail has to take one, in seconds.
 const SEND_TAKES: i64 = 60;
+
+/// A flood of another page's mails holds up neither the links nor the word that one was used.
+const LINE: Line = Line::of("admin.new-password");
 
 const SENT: &str = "If an account with that address can sign in here, an email with a link to set a new password is on its \
                     way. Give it a few minutes, and look in your spam folder too. If you asked before, use the link you \
@@ -482,6 +485,7 @@ fn letter(to: &str, link: &str, from: &Asker) -> Message {
             data! { about => About { site, email: to.to_owned() }, asked, url, hours => HOURS },
         ))
         .with(Private)
+        .with(LINE)
 }
 
 /// The mail that says it was done.
@@ -502,6 +506,7 @@ fn notice(to: &str) -> Message {
             "admin::mail.password-changed",
             data! { about => About { site, email: to.to_owned() }, lost },
         ))
+        .with(LINE)
 }
 
 /// Says to a manager that no link can be sent, where the site's mail reaches nobody.

@@ -12,7 +12,7 @@ use laravel::mail::{self, Email, Message, SentMessage, Transport, TransportOptio
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::{
-    Awaited, Leaving, MailCheck, Private, Reach, SwitchedOff, check_of, leaves_site, mailer_leaves_site,
+    Awaited, Leaving, Line, MailCheck, Private, Reach, SwitchedOff, check_of, leaves_site, mailer_leaves_site,
     mailer_reaches_people, reaches_people,
 };
 use otwdesign_admin::{Checked, Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
@@ -683,6 +683,13 @@ mod elsewhere {
     impl TransportOption for Waiting {
         const NAME: &'static str = "mail.awaited";
     }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Row<T>(pub T);
+
+    impl<T: Serialize + serde::de::DeserializeOwned + Send + Sync + 'static> TransportOption for Row<T> {
+        const NAME: &'static str = "mail.line";
+    }
 }
 
 #[laravel::test]
@@ -731,6 +738,40 @@ async fn a_mail_that_somebody_waits_for_is_known_by_its_own_mark() -> laravel::R
             .map(|one| (Private::marks(one), Awaited::marks(one)))
             .collect();
         assert_eq!(marked, [(true, false), (false, true), (true, true), (false, true)]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_mail_says_which_line_it_stands_in() -> laravel::Result<()> {
+    let (app, pigeon) = host("pigeon", &[("pigeon", None)]);
+    let app = app
+        .with_config(|config, _| config.mail.queue_connection = Some("sync".into()))
+        .create();
+    app.scope(async || {
+        let message = || Message::new().subject("Your order").text("Three pigeons");
+        let to = || mail::to("ada@example.test");
+        to().send(message()).await?;
+        to().send(message().with(Line::of("shop.orders"))).await?;
+        to().queue(message().with(Private).with(Line::of("shop.links"))).await?;
+        // Another package's own type of the name, and one that says something else by it.
+        to().send(message().with(elsewhere::Row("shop.news".to_owned())))
+            .await?;
+        to().send(message().with(elsewhere::Row(5))).await?;
+        let lines: Vec<_> = pigeon.given().iter().map(Line::named_by).collect();
+        let named = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            lines,
+            [
+                None,
+                named("shop.orders"),
+                named("shop.links"),
+                named("shop.news"),
+                None
+            ]
+        );
 
         Ok(())
     })

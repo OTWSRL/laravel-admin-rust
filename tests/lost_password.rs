@@ -65,6 +65,8 @@ async fn a_link_sets_a_new_password_once_and_signs_nobody_in() -> laravel::Resul
         let secret = letter.secret();
         assert_eq!(letter.address(), format!("{SITE}{NEW}#{secret}"));
         assert!(letter.private, "a log of the site's mails may not keep the link");
+        let line = Some("admin.new-password".to_owned());
+        assert_eq!(letter.line, line, "a flood of another page's mails doesn't hold it up");
         assert_eq!(letter.subject, "[OTW Admin] Password reset");
         for body in [&letter.text, &letter.html] {
             for told in [

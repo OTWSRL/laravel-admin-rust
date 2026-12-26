@@ -11,7 +11,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
-use otwdesign_admin::mail::{MailCheck, Private, SwitchedOff};
+use otwdesign_admin::mail::{Line, MailCheck, Private, SwitchedOff};
 use serde_json::{Value, json};
 
 pub const LOST: &str = "/admin/login/lost-password";
@@ -60,6 +60,8 @@ pub struct Letter {
     pub text: String,
     pub html: String,
     pub private: bool,
+    /// The line it stands in where a mailer has too many.
+    pub line: Option<String>,
 }
 
 impl Letter {
@@ -131,6 +133,7 @@ impl Transport for Post {
             text: email.text().unwrap_or_default().to_owned(),
             html: email.html().unwrap_or_default().to_owned(),
             private: Private::marks(email),
+            line: Line::named_by(email),
         };
         match mood {
             Mood::Well | Mood::TakesAndFails => {}

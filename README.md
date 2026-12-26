@@ -2886,6 +2886,12 @@ at a page and that nobody can have sent who hasn't shown who they are, such as t
 stranger can have sent: a page that sends a link to whoever types an address could then hold up everybody's sign-in codes.
 It is the transport option `mail.awaited`.
 
+`mail::Line::of("shop.orders")` names the line a mail stands in. A mailer that has more mails than its server takes lets the
+lines take turns, so a page that somebody floods holds up its own mails and nobody else's. Give one to each page that sends
+mail for whoever asks, and to each mail that mustn't wait behind those. A page that anybody may ask as often as they like
+still holds up its own: limit how often one visitor may, as the framework's `throttle` does. It is the transport option
+`mail.line`, and its value is the name. The links to a new password stand in a line of their own.
+
 **Who has to hear of it?** Whoever changes something about the whole site is the last to tell the others, when it is
 somebody with one manager's session. `mail::managers::<User>()` gives everybody who manages users, for a mail to each of
 them. Ask for them inside the change: they are then written to by the addresses they had before it.

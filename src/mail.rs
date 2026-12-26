@@ -12,7 +12,8 @@
 //! - **May this mail be kept?** A package that keeps what is sent, a log of mails say, must not
 //!   keep a code or a link that opens an account. [`Private`] says so on the mail itself.
 //! - **Which mail can't wait?** A mailer that has more mails than its server takes at once has to choose.
-//!   [`Awaited`] marks the ones somebody waits for who has given their password.
+//!   [`Awaited`] marks the ones somebody waits for who has given their password, and [`Line`] keeps the mails of
+//!   one page from standing in the way of another's.
 //! - **Who has to hear of it?** When something changed that is about the whole site, the one who
 //!   changed it is the last to tell: it may be somebody with their session. [`managers`] are the
 //!   people to write to.
@@ -27,6 +28,7 @@
 //! };
 //! ```
 
+use std::borrow::Cow;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -165,6 +167,45 @@ impl Awaited {
     #[must_use]
     pub fn marks(email: &laravel::mail::Email) -> bool {
         !matches!(email.option::<Self>(), Ok(None))
+    }
+}
+
+/// Names the line a mail stands in where a mailer has more of them than its server takes at once.
+///
+/// A page that sends mail for whoever asks, such as one with a form to write to the shop, or one that sends a link to
+/// the address somebody types, can be asked a thousand times a minute. A mailer that knows this mark lets the lines
+/// take turns, so a page that is flooded holds up its own mails and nobody else's. Give each such page a line of its
+/// own, and one to each mail that mustn't wait behind them:
+///
+/// ```ignore
+/// let mail = Message::new().subject("Your order").text(text).with(Line::of("shop.orders"));
+/// ```
+///
+/// A line is as good as its page: whoever may ask it as often as they like fills it for everybody who stands in it. So
+/// limit how often one visitor may ask, as the framework's `throttle` does.
+///
+/// What counts is the name `mail.line` and the text it holds, as with the other marks. This package's own links to a
+/// new password stand in the line `admin.new-password`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line(Cow<'static, str>);
+
+impl TransportOption for Line {
+    const NAME: &'static str = "mail.line";
+}
+
+impl Line {
+    /// The line `name`. It stands in the program, so nobody who fills in a form makes one more.
+    #[must_use]
+    pub const fn of(name: &'static str) -> Self {
+        Self(Cow::Borrowed(name))
+    }
+
+    /// The name of the line `email` stands in, if it says one that can be read.
+    #[must_use]
+    pub fn named_by(email: &laravel::mail::Email) -> Option<String> {
+        let line = email.option::<Self>().ok()??;
+
+        Some(line.0.into_owned())
     }
 }
 
