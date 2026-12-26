@@ -160,6 +160,11 @@ async fn a_small_pool_is_said_once() -> laravel::Result<()> {
         .await?;
         let lines = warned("few database connections");
         assert_eq!(lines.len(), said, "a pool of {pool}: {lines:?}");
+        // Of two, one is always for the pages.
+        assert!(
+            lines.iter().all(|line| line.contains("with a single one every page")),
+            "{lines:?}"
+        );
     }
 
     Ok(())

@@ -675,7 +675,7 @@ impl Connections {
                 pool,
                 "Admin: this copy of the application has few database connections (`DB_MAX_CONNECTIONS`). With fewer than \
                  {ENOUGH} a slow search or a change that waits keeps other searches, changes and the list of users \
-                 waiting, and with fewer than three every page"
+                 waiting, and with a single one every page"
             );
         }
 
