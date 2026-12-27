@@ -212,9 +212,17 @@ impl Person {
         Ok(people)
     }
 
-    /// Whether they are in the application's users table still. A package that writes a row about
-    /// somebody asks this behind a lock that its own listener for their deletion takes as well: a row
-    /// written after that would stay for ever. One statement, asked of the database that is written to.
+    /// Whether they are in the application's users table still. A package that writes a row about somebody asks this
+    /// first in the transaction it writes it in: the account is held until that is through, and can't be deleted
+    /// meanwhile. One statement, asked of the database that is written to.
+    ///
+    /// Ask it before you take any lock that other people need. The application may delete somebody in a transaction
+    /// that goes on for a while, and this waits for it: with such a lock taken before, everybody would.
+    ///
+    /// The listener that removes the rows is registered with `listen_at_dispatch`, which runs inside the transaction
+    /// that deletes them, and once more with `listen`, for when that is through. MySQL and MariaDB show a transaction the
+    /// rows there were when it first read anything, and not those that were written since. Hold nothing in the first
+    /// that others need: it is held for as long as the application takes.
     ///
     /// # Errors
     ///
@@ -315,7 +323,12 @@ async fn is_a_user<U: AdminUser>(id: String) -> laravel::Result<bool> {
         None => db::table(U::META.table),
     };
 
-    users.filter(U::META.key.eq(key)).use_write_connection().exists().await
+    let there = users
+        .filter(U::META.key.eq(key))
+        .use_write_connection()
+        .lock_for_update();
+
+    Ok(there.value::<i64>(U::META.key.name()).await?.is_some())
 }
 
 /// Who it is, by their id alone: a log line that quotes a person says no address.

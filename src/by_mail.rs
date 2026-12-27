@@ -27,8 +27,8 @@ use laravel::db::{self, Builder, col, values};
 use laravel::event::Event;
 use laravel::model::Deleted;
 
-use crate::access::{Allowed, everyone, password_mark};
-use crate::behind::one_change;
+use crate::access::{everyone, password_mark};
+use crate::behind::transaction_within;
 use crate::registry::Admin;
 use crate::reset_link::Keys;
 use crate::sign_in::Person;
@@ -36,6 +36,8 @@ use crate::user::AdminUser;
 
 /// The admin's own table. It also counts the links that were sent: see `lost_password`.
 pub(crate) const TABLE: &str = "admin_password_links";
+/// How long it may take to note a sign-in, in seconds, the wait for the account's row included. Nobody waits for it.
+const NOTED_WITHIN: u16 = 12;
 
 /// The person's row, by their key as text.
 pub(crate) fn row(user: &str) -> Builder {
@@ -102,7 +104,7 @@ pub(crate) fn signed_in<U: AdminUser>(person: &Person, user: &U) {
         if !is_so(&id).await? {
             return Ok(());
         }
-        one_change(&Allowed::default(), async || {
+        transaction_within(NOTED_WITHIN, async |_| {
             // The account is held first, as wherever both are written. Another password by now is
             // not the one that was signed in with: a link that was used this moment stays noted.
             let Some(key) = crate::users::key::<U>(&id) else {
@@ -117,8 +119,7 @@ pub(crate) fn signed_in<U: AdminUser>(person: &Person, user: &U) {
 
             Ok(())
         })
-        .await?
-        .known_to_be()
+        .await
     });
     if let Err(error) = noted {
         tracing::warn!(user = %person.id(), %error, "Admin sign-in: it couldn't be noted that a password that came by mail was used, so the next sign-in is asked as if it wasn't");
@@ -140,9 +141,31 @@ pub(crate) async fn was_reset<U: AdminUser>(event: Event<PasswordReset<U>>) -> l
     note(&event.user).await
 }
 
-/// A user who is deleted leaves nothing here. It runs inside the transaction that deletes them.
+/// A user who is deleted leaves nothing here. It runs inside the transaction that deletes them, and [`goes_after`] once
+/// that is through.
+///
+/// That transaction is the application's, and may go on for as long as it likes. MySQL and MariaDB lock the place where a
+/// row belongs that they don't find, and the row of whoever asks for a link for the first time may belong there. So the
+/// row is looked for with nothing locked, and deleted by its key.
 pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
-    row(&event.model.auth_id().to_string()).delete().await?;
+    goes(&event.model.auth_id().to_string()).await
+}
+
+/// What was written since that transaction first looked at the database goes too: on MySQL and MariaDB it wasn't seen there.
+pub(crate) async fn goes_after<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
+    let user = event.model.auth_id().to_string();
+    if let Err(error) = goes(&user).await {
+        // Nothing fails for it: what the application does after the deletion is still to come.
+        tracing::warn!(%user, %error, "Admin: a row about the links of somebody who was deleted may be left");
+    }
+
+    Ok(())
+}
+
+async fn goes(user: &str) -> laravel::Result<()> {
+    if let Some(id) = row(user).use_write_connection().value::<i64>("id").await? {
+        db::table(TABLE).filter(col("id").eq(id)).delete().await?;
+    }
 
     Ok(())
 }

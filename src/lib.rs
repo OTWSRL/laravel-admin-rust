@@ -181,6 +181,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         app.migrations().add(migrations());
         app.events()
             .listen_at_dispatch(by_mail::goes_with::<U>)
+            .listen(by_mail::goes_after::<U>)
             .listen(by_mail::was_reset::<U>);
         // The one command that has to know the application's user type.
         app.commands().add::<first_admin::FirstAdmin<U>>();
