@@ -1734,6 +1734,9 @@ mod tests {
                         while let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_to_look()).await {
                             own.push(leave.expect("nobody closes a count"));
                         }
+                        while let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_for_an_address()).await {
+                            own.push(leave.expect("nobody closes a count"));
+                        }
                     }
                 }
                 let had = packages.len() + own.len();

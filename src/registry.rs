@@ -779,7 +779,7 @@ impl Rooms {
         let connections = self.connections()?;
 
         if !connections.addresses_are_among_all {
-            return one_of_each(&[&connections.looks]).await;
+            return one_of_each(&[&connections.looks, &connections.together]).await;
         }
 
         self.a_connection_to_look().await

@@ -743,7 +743,9 @@ that no line follows means that those browsers are signed in still. When the dat
 nothing is tried later, and the log has the error at once. **Where the sessions are in the database and it can't be
 asked**, the session can't be ended either. Within ten seconds this browser is told to forget it, the same page is shown and the
 log has an error. The session is then valid until it expires for whoever has a copy of its cookie. Another sign-out ends the
-other browsers, and a new password ends all of it.
+other browsers, and a new password ends all of it. An application's own page that signs people out with
+the framework's `auth.logout()` has none of this: it waits for as long as the account is held, with a connection in its hands.
+Have its button send the form to the admin's address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
 
 A listener hears the framework's `CurrentDeviceLoggedOut` when the session ends without the token, and `LoggedOut` with it.
 In the same way the first "Remember Me" of an

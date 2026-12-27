@@ -129,9 +129,9 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: S
 /// answer shows nothing of the admin's to whoever has just left it. It takes a short body from
 /// everybody, and no other.
 ///
-/// [`Leaving`] stands in front of all of it, with the means to draw a page of its own.
+/// [`ForgetsAnyway`] stands in front of all of it, with the means to draw a page of its own.
 pub(crate) fn leaving<U: AdminUser>(door: &Door) -> MiddlewareGroup {
-    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(Leaving);
+    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(ForgetsAnyway);
 
     pages::<U>(
         in_a_session(front, door)
@@ -1580,9 +1580,9 @@ const LEAVES_WITHIN: i64 = 10;
 ///
 /// That session is valid until it expires, for whoever has its cookie, and the log says so. The browser's own
 /// word that the form is this site's stands in for the session's token, which can't be read either.
-struct Leaving;
+struct ForgetsAnyway;
 
-impl Middleware for Leaving {
+impl Middleware for ForgetsAnyway {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let is_ours = crate::form::is_sent_from_here(&request);
         let inertia = request.inertia();

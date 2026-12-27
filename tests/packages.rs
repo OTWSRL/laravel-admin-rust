@@ -42,6 +42,7 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "futures-util",
             "hmac",
             "http-body-util",
+            "laravel-rust-core",
             "laravel-rust-http",
             "percent-encoding",
             "serde",
