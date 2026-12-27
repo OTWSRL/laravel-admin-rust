@@ -365,7 +365,7 @@ async fn a_cache_that_is_held_costs_one_connection() -> laravel::Result<()> {
             "lock tables cache write"
         };
         import.scope(async |_| runs(table).await).await?;
-        let lines = warned("the cache couldn't be asked who signed out").len();
+        warned("what came before this is another test's");
         for _ in 0..3 {
             let come = join_all((0..2 * CONNECTIONS).map(|_| is_let_in(&app, &cookie)));
             let (came, took, page) = beside(&app, come).await;
@@ -379,7 +379,7 @@ async fn a_cache_that_is_held_costs_one_connection() -> laravel::Result<()> {
             );
         }
         assert_eq!(wait_for_a_table().await?, 1, "one of thirty is asked for still");
-        assert_eq!(warned("the cache couldn't be asked who signed out").len(), lines + 1);
+        assert_eq!(warned("the cache couldn't be asked who signed out").len(), 1);
         if !on_postgres {
             import.scope(async |_| runs("unlock tables").await).await?;
         }
