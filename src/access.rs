@@ -1659,6 +1659,8 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use spatie_permission::PermissionConfig;
 
     use super::*;
@@ -1912,20 +1914,20 @@ mod tests {
         .await;
     }
 
-    /// What packages change for people: so many of one person's at once, and of everybody's all but two of the pool, or
-    /// all but one in a small one. One person has half of them at the most, where there is more than one.
+    /// What packages change for people: so many of one person's at once, and of everybody's all but three of the pool, or
+    /// all but one in a small one. One person has about half of them at the most, where there is more than one.
     /// Whoever leaves while they wait leaves no line behind.
     #[laravel::test]
-    async fn packages_changes_go_a_few_at_a_time_and_leave_the_pages_two_connections() {
+    async fn packages_changes_go_a_few_at_a_time() {
         for (pool, of_one, of_all) in [
             (1, 1, 1),
             (2, 1, 1),
             (3, 1, 2),
             (4, 1, 3),
             (5, 2, 4),
-            (6, 2, 4),
-            (8, 3, 6),
-            (10, 3, 8),
+            (6, 2, 3),
+            (8, 3, 5),
+            (10, 3, 7),
         ] {
             let rooms = crate::registry::Rooms::beside(pool);
             let mut had = Vec::new();
@@ -1989,41 +1991,43 @@ mod tests {
         }
     }
 
-    /// However many saves of packages' and of people's own wait for something, somebody can be removed meanwhile: in a pool
-    /// of six or more they leave a change of that kind its connection.
+    /// However many saves of packages', saves of people's own and looks go on, in whichever order they came: in a pool of six
+    /// or more somebody can be removed meanwhile. Whatever the saves of packages wait for, a look finds a connection too.
     #[laravel::test]
-    async fn saves_that_wait_leave_a_change_of_people_its_connection() {
+    async fn whatever_goes_on_leaves_a_change_of_people_its_connection() {
+        let soon = 20.milliseconds();
         for pool in 6..=12 {
-            for packages_first in [true, false] {
+            for order in ["pol", "plo", "opl", "olp", "lpo", "lop"] {
                 let rooms = crate::registry::Rooms::beside(pool);
-                let soon = 20.milliseconds();
-                let (mut packages, mut own) = (Vec::new(), Vec::new());
-                for of_packages in [packages_first, !packages_first] {
+                let mut had = Vec::new();
+                for kind in order.chars() {
+                    let before = had.len();
                     for person in 0..5 {
                         let person = person.to_string();
-                        while of_packages
-                            && let Ok(leave) = laravel::task::timeout(soon, rooms.a_turn_to_save(&person)).await
+                        while let Ok(leave) = laravel::task::timeout(soon, async {
+                            match kind {
+                                'p' => rooms
+                                    .a_turn_to_save(&person)
+                                    .await
+                                    .map(|leave| Box::new(leave) as Box<dyn Any>),
+                                'o' => rooms.a_connection_of_ones_own().await.map(|leave| Box::new(leave) as _),
+                                _ => rooms.a_connection_to_look().await.map(|leave| Box::new(leave) as _),
+                            }
+                        })
+                        .await
                         {
-                            packages.push(leave.expect("nobody closes a count"));
+                            had.push(leave.expect("nobody closes a count"));
                         }
                     }
-                    while !of_packages
-                        && let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_of_ones_own()).await
-                    {
-                        own.push(leave.expect("nobody closes a count"));
-                    }
+                    let goes_on = before == 0 || (order == "plo" && kind == 'l');
+                    assert!(
+                        had.len() > before || !goes_on,
+                        "nothing of {kind:?} goes on in a pool of {pool}, {order}"
+                    );
                 }
                 assert!(
-                    !packages.is_empty(),
-                    "nobody saves in a pool of {pool}, {packages_first}"
-                );
-                assert!(
-                    packages_first || !own.is_empty(),
-                    "nobody saves their own in a pool of {pool}"
-                );
-                assert!(
                     laravel::task::timeout(soon, rooms.a_connection()).await.is_ok(),
-                    "nobody can be removed in a pool of {pool}, {packages_first}"
+                    "nobody can be removed in a pool of {pool}, {order}"
                 );
             }
         }

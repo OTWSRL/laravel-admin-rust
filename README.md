@@ -1062,8 +1062,8 @@ eight). What packages change for a request has a count of its own (`access.made_
 one connection to the pages from a pool of three on: whatever holds an account and a post at once, a page opens. In a pool of
 five or more one of those is always a look's, one a change's, and of the changes' one is only for users, roles and a password
 by a link, so that somebody can be removed while people's own saves hang. With six or more that is so whatever the saves of
-packages wait for: a save of one's own profile or of settings counts among those, and is refused after five seconds while as
-many as there may be hang. With fewer, packages' saves that wait can take all of them. **The admin is made for a pool of five
+packages wait for, and beside as many of those as there may be, one more connection is for a look or a save of one's own
+profile or of settings, whichever comes first. With fewer, packages' saves that wait can take all of them. **The admin is made for a pool of five
 or more**, and the log says so where it has fewer. In one of three or four there is one connection for changes of any kind and
 one for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
 of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
@@ -1100,13 +1100,15 @@ need is made in one that ends there too:
 These four aren't counted with a connection (see above). A listener of another change may make one of the first three.
 
 **Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
-its connections but two, which the pages have, or but one in a small pool, and one person has three of them at the most and
-no more than half:
+its connections but three: one is for the pages, one for a change to users and roles, and one for a look or for what people
+save of their own. In a pool of five or less there is one for each but one. One person has three of them at the most and about
+half:
 
 | `DB_MAX_CONNECTIONS` | Changes for requests at once | Of these one person's |
 | --- | --- | --- |
-| 10, as it comes | 8 | 3 |
-| 5 or 6 | 4 | 2 |
+| 10, as it comes | 7 | 3 |
+| 6 | 3 | 2 |
+| 5 | 4 | 2 |
 | 4 | 3 | 1 |
 | 3 | 2 | 1 |
 | 1 or 2 | 1 | 1 |

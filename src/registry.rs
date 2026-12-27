@@ -638,12 +638,13 @@ struct Connections {
     /// Changes that packages make for a request, until each is kept or undone. A count of their own: what follows one
     /// isn't in it, so one that hangs keeps nobody from saving.
     of_packages: Arc<Semaphore>,
-    /// Whether what people save of their own is among those, so that together they leave one to a change of people. In a
-    /// smaller pool they leave none anyway, and what the application does after such a save, which may never end, would
-    /// keep everybody from saving.
-    own_are_of_packages: bool,
-    /// How many of those are one person's: no more than half, where there is more than one.
+    /// How many of those are one person's: about half, where there is more than one.
     of_one_person: usize,
+    /// All of these but changes of people, which so have a connection whatever the others wait for. In a small pool there
+    /// is none to spare for that, and this and the next have no end.
+    but_of_people: Arc<Semaphore>,
+    /// Looks and what people save of their own: they leave one of `all` to a change of people.
+    looks_and_own: Arc<Semaphore>,
     /// All of these together, the admin's own and the packages'. Each count leaves something of the pool to the pages, and
     /// the two at the same moment would leave them nothing. With one or two connections there is nothing to leave.
     together: Arc<Semaphore>,
@@ -684,9 +685,17 @@ impl Connections {
         let all = but(2);
 
         let all_but = |others: usize| Arc::new(Semaphore::new(all.saturating_sub(others).max(1)));
-        // Of a small pool all but one, so that a few changes that wait for a row leave a turn for the others there too.
-        let of_packages = but(if pool > ENOUGH { 2 } else { 1 });
+        // One to the pages, one to a change of people and one to a look. Of a small pool all but one, so that a few changes
+        // that wait for a row leave a turn for the others there too.
+        let of_packages = but(if pool > ENOUGH { 3 } else { 1 });
         let together = if pool > 2 { but(1) } else { Semaphore::MAX_PERMITS };
+        let in_a_larger = |many: usize| {
+            Arc::new(Semaphore::new(if pool > ENOUGH {
+                many
+            } else {
+                Semaphore::MAX_PERMITS
+            }))
+        };
 
         Self {
             all: all_but(0),
@@ -696,8 +705,14 @@ impl Connections {
             looks_are_among_all: pool != 3,
             addresses_are_among_all: pool > 3,
             of_packages: Arc::new(Semaphore::new(of_packages)),
-            own_are_of_packages: pool > ENOUGH,
-            of_one_person: (of_packages / 2).clamp(1, 3),
+            of_one_person: if pool > ENOUGH {
+                of_packages.div_ceil(2)
+            } else {
+                of_packages / 2
+            }
+            .clamp(1, 3),
+            but_of_people: in_a_larger(but(2)),
+            looks_and_own: in_a_larger(all.saturating_sub(1)),
             together: Arc::new(Semaphore::new(together)),
         }
     }
@@ -756,11 +771,17 @@ impl Rooms {
     pub(crate) async fn a_connection_of_ones_own(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
         let (others, changes, all) = (&connections.others, &connections.changes, &connections.all);
-        if !connections.own_are_of_packages {
-            return one_of_each(&[others, changes, all, &connections.together]).await;
-        }
+        let (looks_and_own, but_of_people) = (&connections.looks_and_own, &connections.but_of_people);
 
-        one_of_each(&[others, changes, all, &connections.of_packages, &connections.together]).await
+        one_of_each(&[
+            others,
+            changes,
+            looks_and_own,
+            all,
+            but_of_people,
+            &connections.together,
+        ])
+        .await
     }
 
     /// Waits for `person`'s turn among the changes that packages make for them, and then for one of the connections there
@@ -770,7 +791,12 @@ impl Rooms {
         let turn = self.saves.take_one_of(connections.of_one_person, person).await?;
 
         Ok(MaySave {
-            _connection: one_of_each(&[&connections.of_packages, &connections.together]).await?,
+            _connection: one_of_each(&[
+                &connections.of_packages,
+                &connections.but_of_people,
+                &connections.together,
+            ])
+            .await?,
             _turn: turn,
         })
     }
@@ -790,11 +816,12 @@ impl Rooms {
     pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
         let (looks, all, together) = (&connections.looks, &connections.all, &connections.together);
+        let (looks_and_own, but_of_people) = (&connections.looks_and_own, &connections.but_of_people);
         if !connections.looks_are_among_all {
             return one_of_each(&[looks, together]).await;
         }
 
-        one_of_each(&[looks, all, together]).await
+        one_of_each(&[looks, looks_and_own, all, but_of_people, together]).await
     }
 }
 
