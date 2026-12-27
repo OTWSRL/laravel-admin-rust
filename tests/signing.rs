@@ -127,6 +127,9 @@ async fn beside<T>(app: &Application, these: impl Future<Output = T>) -> (T, Dur
 
 const SOON: Duration = Duration::from_millis(1_500);
 
+/// How long a sign-out asks for an account that something holds.
+const ASKED_FOR: Duration = Duration::from_millis(500);
+
 async fn runs(what: &'static str) -> laravel::Result<()> {
     db::default_connection()?.query(what).unprepared().await.map(drop)
 }
@@ -200,6 +203,30 @@ async fn signing_out_waits_for_nothing_that_holds_the_account() -> laravel::Resu
         assert!(!is_let_in(&app, &elsewhere).await);
 
         Ok(())
+    })
+    .await
+}
+
+/// Nobody remembers somebody who never ticked "Remember Me", so there is nothing to write on their account: they sign out as ever
+/// while something holds it.
+#[laravel::test]
+async fn whoever_no_browser_remembers_signs_out_of_a_held_account() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = served("signing_out_unremembered").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let here = enter(&app, "Ada").await;
+        let import = holds(&ada).await?;
+        let began = Instant::now();
+        let answer = app.post("/admin/logout").with_cookies_from(&here).await;
+        let took = began.elapsed();
+        answer.assert_redirect_to("/admin/login");
+        assert!(took < ASKED_FOR, "it took {took:?}");
+        assert!(!is_in(&app, &here).await);
+
+        import.commit().await
     })
     .await
 }
@@ -365,7 +392,7 @@ async fn a_sign_out_goes_on_without_whoever_asked_for_it() -> laravel::Result<()
     let app = served("signing_left").await?;
     app.scope(async || {
         let ada = account("Ada", true).await?;
-        let here = enter(&app, "Ada").await;
+        let here = remembered(&app, &ada).await;
         let import = holds(&ada).await?;
         let asks = app.post("/admin/logout").with_cookies_from(&here);
         let answer = tokio::time::timeout(Duration::from_millis(100), asks.into_future()).await;

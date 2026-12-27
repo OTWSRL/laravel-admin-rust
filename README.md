@@ -736,7 +736,8 @@ a user's other sessions end when their password changes, and when their stored h
 **When signing out can't write that token**, since something else holds the account, such as an import of the application's in
 one long transaction, nobody waits for it. The session ends and this browser's cookies go all the same, and a page tells them
 that other browsers remember them still, and that signing in and out again in a few minutes ends that. So it is when the
-database doesn't say within five seconds whose session it is. Nothing is tried later, and the log has a warning.
+database doesn't say within five seconds whose session it is. Nothing is tried later, and the log has a warning. The account
+of somebody who never ticked "Remember Me" has no token, and nothing is written on it.
 
 Another tab of this browser may have a request on its way at that moment, with the cookie of "Remember Me", which is good
 until the token is written. In the admin it is a guest's all the same: the sign-out notes that cookie in the application's

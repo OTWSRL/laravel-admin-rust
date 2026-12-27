@@ -181,6 +181,12 @@ pub(crate) async fn leave<U: AdminUser>(auth: &Auth<U>, session: &Session) -> la
 /// the application's does, and how long it takes, comes after that.
 async fn sign_out<U: AdminUser>(session: &Session, user: U) -> laravel::Result<bool> {
     session.invalidate()?;
+    if user.remember_token().is_none_or(str::is_empty) {
+        // Nobody ever ticked "Remember Me" for this account, so no browser has anything to forget.
+        emit_later(LoggedOut { user });
+
+        return Ok(true);
+    }
     let (users, person) = (provider::<U>().await?, Person::of(&user).await?);
     let written = soon(|| {
         let (users, person, user) = (users.clone(), person.clone(), user.clone());
@@ -228,11 +234,21 @@ const CACHE_TAKES: i64 = 1;
 /// isn't all there to change anything.
 pub(crate) async fn keep_out(request: &Request) {
     let config = laravel::config();
-    for name in [REMEMBER_ME, config.session.cookie.as_str()] {
-        if let Some(cookie) = request.cookie(name) {
-            in_time(cache::put(&kept_out(&cookie), true, ON_THEIR_WAY.minutes())).await;
+    let both = [REMEMBER_ME, config.session.cookie.as_str()];
+    let noted = async {
+        for cookie in both.iter().filter_map(|name| request.cookie(name)) {
+            note(&cookie).await?;
         }
-    }
+
+        Ok(())
+    };
+    in_time(noted).await;
+}
+
+async fn note(cookie: &str) -> laravel::Result<()> {
+    cache::put(&kept_out(cookie), true, ON_THEIR_WAY.minutes())
+        .await
+        .map(drop)
 }
 
 /// Notes that the session is over that this request came in on, where the framework gives no way to ask for one: a request
@@ -244,7 +260,7 @@ pub(crate) fn note_the_end(request: &Request) {
     }
     if let Some(session) = request.cookie(&config.session.cookie) {
         laravel::task::spawn(async move {
-            in_time(cache::put(&kept_out(&session), true, ON_THEIR_WAY.minutes())).await;
+            in_time(note(&session)).await;
         });
     }
 }
@@ -278,19 +294,19 @@ pub(crate) fn opened_a_session(request: &Request) -> bool {
 }
 
 async fn in_time<T>(asked: impl Future<Output = laravel::Result<T>>) -> Option<T> {
-    match laravel::task::timeout(CACHE_TAKES.seconds(), asked).await {
-        Ok(Ok(said)) => Some(said),
-        Ok(Err(error)) => {
-            laravel::report(error);
+    let asked = laravel::task::timeout(CACHE_TAKES.seconds(), asked).await;
+    let error = match asked {
+        Ok(Ok(said)) => return Some(said),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(
+        error,
+        "Admin sign-out: the cache couldn't be asked who signed out, or told. Another tab of theirs that was loading may be \
+         signed in again"
+    );
 
-            None
-        }
-        Err(error) => {
-            laravel::report(error);
-
-            None
-        }
-    }
+    None
 }
 
 fn kept_out(cookie: &str) -> String {
