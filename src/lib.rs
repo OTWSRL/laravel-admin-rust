@@ -12,6 +12,7 @@
 //! own routes and frontend alone.
 
 mod access;
+mod account;
 mod behind;
 mod brand;
 pub mod by_mail;
@@ -204,15 +205,11 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             first_lines(app.config(), &settings, &counts),
             steps.clone(),
         );
-        let stack = http::stack::<U>(&self.middleware, &door, access::LoadAccess::new(steps.clone()));
+        let stack = http::stack::<U>(&self.middleware, &door, steps.clone());
         // Signing out is answered in front of what the application gave the admin to ask of
         // everyone: someone its rule turns away, with a second factor not yet given or an
         // account that is suspended, must still be able to end the session it turns away.
-        let leaving = http::stack::<U>(
-            &MiddlewareGroup::new(),
-            &door,
-            access::LoadAccess::leaving(steps.clone()),
-        );
+        let leaving = http::leaving::<U>(&door);
         let pages = app.admin().pages();
         let previewed = app.admin().previewed();
         let largest = app.admin().largest_upload();
@@ -234,7 +231,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 .middleware(leaving.clone())
                 .middleware(form)
                 .group(|route| {
-                    route.post("/logout", http::logout::<U>).middleware(http::SMALL_FORM);
+                    route.post("/logout", http::logout::<U>);
                 });
             // The site's own page, drawn as a preview, behind all that the admin's pages are behind but
             // what draws those: a site that draws its pages with Inertia brings its own.

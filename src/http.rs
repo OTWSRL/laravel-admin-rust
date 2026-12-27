@@ -13,7 +13,7 @@ use laravel::db::{self, Builder};
 use laravel::hash::Password;
 use laravel::http::header::{self, HeaderValue};
 use laravel::http::middleware::{LimitBody, LimitUploads, PreventRequestForgery};
-use laravel::http::{Middleware, MiddlewareGroup, Next};
+use laravel::http::{Middleware, MiddlewareGroup, Next, StatusCode};
 use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
@@ -25,6 +25,7 @@ use laravel::view::Html;
 use tokio::sync::watch;
 
 use crate::access::{Access, LoadAccess};
+use crate::account;
 use crate::capability::ACCESS_ADMIN;
 use crate::code::{self, Begun, Waiting};
 use crate::config::{AdminConfig, LostPassword};
@@ -108,38 +109,57 @@ pub(crate) fn look(settings: &AdminConfig) -> String {
 /// `extra` is the application's own middleware for the admin, from
 /// [`AdminServiceProvider::middleware`](crate::AdminServiceProvider::middleware). It runs once
 /// the session is there and before the admin reads who is signed in, so it can refuse a request
-/// or send it elsewhere: a second factor, an address list, a check for suspended accounts. The
-/// route that signs out is given a stack with none of it.
+/// or send it elsewhere: a second factor, an address list, a check for suspended accounts.
 ///
-/// `door` stands in front of everything but the headers: see [`Door`]. `load` reads who is
-/// signed in, and whether their session has passed the step after the password.
-pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, load: LoadAccess<U>) -> MiddlewareGroup {
-    let stack = MiddlewareGroup::new()
-        .with(Headers)
+/// `door` stands in front of everything but the headers: see [`Door`]. `steps` is asked whether a
+/// session has passed the step after the password.
+pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: Steps) -> MiddlewareGroup {
+    let mut stack = in_a_session(MiddlewareGroup::new().with(Headers), door)
+        // In front of the forgery check, which reads a request's body to look for a token in it.
+        .with(LongBodies::<U>(steps.clone(), PhantomData))
+        .with(PreventRequestForgery::default());
+    stack.append(extra.clone());
+
+    // Read once, here, so the pages' shared values and every check below see one answer.
+    pages::<U>(stack.with(LoadAccess::<U>::new(steps)).with(Refusals))
+}
+
+/// What the route that signs out runs behind: nothing of the application's, and nothing that reads who
+/// is signed in or what they may do. A session ends also where the database can't say that, and the
+/// answer shows nothing of the admin's to whoever has just left it. It takes a short body from
+/// everybody, and no other.
+///
+/// [`Leaving`] stands in front of all of it, with the means to draw a page of its own.
+pub(crate) fn leaving<U: AdminUser>(door: &Door) -> MiddlewareGroup {
+    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(Leaving);
+
+    pages::<U>(
+        in_a_session(front, door)
+            .with(SMALL_FORM)
+            .with(PreventRequestForgery::default()),
+    )
+}
+
+fn pages<U: AdminUser>(stack: MiddlewareGroup) -> MiddlewareGroup {
+    stack
+        .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
+        .with(History)
+}
+
+fn in_a_session(front: MiddlewareGroup, door: &Door) -> MiddlewareGroup {
+    front
         .with(door.clone())
         .with(OneSpelling)
         // In front of the session: a form with files sent where none is taken is refused from
         // its headers, and nothing is stored for whoever sent it. A route that takes files
         // takes this one off itself.
-        .with(crate::form::NoFormsWithFiles);
-    let mut stack = stack
+        .with(crate::form::NoFormsWithFiles)
         .with(EncryptCookies::default())
         .with(StartSession)
         // In front of the two below. The forgery check would read a whole form with files in it
         // to look for its token. It is asked at the routes that take files; nothing else gets
         // this far with such a form.
         .with(crate::form::FormsWithFilesProveOrigin)
-        // In front of the forgery check, which reads a request's body to look for a token in it.
-        .with(LongBodies::<U>(load.steps(), PhantomData))
-        .with(PreventRequestForgery::default());
-    stack.append(extra.clone());
-
-    stack
-        // Read once, here, so the pages' shared values and every check below see one answer.
-        .with(load)
-        .with(Refusals)
-        .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
-        .with(History)
 }
 
 /// The first thing a request to the admin meets after the headers. No cookie is read, no session
@@ -288,8 +308,7 @@ fn switched_off() -> Response {
 }
 
 pub(crate) fn unavailable(said: &'static str) -> Response {
-    said.into_response()
-        .with_status(laravel::http::StatusCode::SERVICE_UNAVAILABLE)
+    said.into_response().with_status(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// The time in seconds, by the application's own clock.
@@ -656,9 +675,7 @@ impl Middleware for OneSpelling {
             return Ok(Redirect::to(onward).into_response());
         }
 
-        Ok("Not Found"
-            .into_response()
-            .with_status(laravel::http::StatusCode::NOT_FOUND))
+        Ok("Not Found".into_response().with_status(StatusCode::NOT_FOUND))
     }
 }
 
@@ -1469,7 +1486,7 @@ pub async fn login<U: AdminUser>(
         remember: form.remember,
     })
     .await;
-    let user = match auth.validate(&login, &form.password).await? {
+    let user = match account::validated::<U>(&login, &form.password).await? {
         Some(user) if may_enter(&user).await => user,
         user => {
             match &user {
@@ -1509,7 +1526,7 @@ pub async fn login<U: AdminUser>(
             Begun::Refused(why) => return Err(refused::<U>(why)),
         }
     }
-    auth.login(&user).remember(form.remember).await?;
+    account::sign_in(&auth, &user, form.remember).await?;
     rate_limit::clear(&key).await?;
     if let Some(person) = &asked_about {
         code::asked_nothing(&session, person, &user);
@@ -1527,16 +1544,73 @@ pub async fn login<U: AdminUser>(
 }
 
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.
-pub async fn logout<U: AdminUser>(auth: Auth<U>, inertia: Inertia) -> laravel::Result<Response> {
-    if let Some(user) = auth.user().await? {
-        tracing::info!(user = %user.auth_id().to_string(), "Admin sign-out");
+///
+/// Whoever is signed out here and may not be elsewhere is told so: nobody can tell them later.
+pub async fn logout<U: AdminUser>(auth: Auth<U>, session: Session, inertia: Inertia) -> laravel::Result<Response> {
+    if !account::leave(&auth, &session).await? {
+        return Ok(only_here(&inertia));
     }
-    auth.logout().await?;
     // Pages are encrypted in the browser's history; this throws their key away.
     inertia.clear_history();
 
     leave(&settings().sign_in())
 }
+
+fn only_here(inertia: &Inertia) -> Response {
+    let error = serde_json::json!({ "status": 503, "message": ONLY_HERE });
+    let page = inertia.clear_history().render("Error", props! { error => error });
+    // The framework takes the cookie away only when it knows whose session it was.
+    let mut answer = (StatusCode::SERVICE_UNAVAILABLE, page)
+        .into_response()
+        .without_cookie(code::REMEMBER_ME);
+    answer.extensions_mut().insert(SaidWhatIsLeft);
+
+    answer
+}
+
+/// On the answer of a sign-out that ended the session, and says what it couldn't end.
+#[derive(Debug, Clone, Copy)]
+struct SaidWhatIsLeft;
+
+/// How long whoever signs out waits to hear what came of it, in seconds.
+const LEAVES_WITHIN: i64 = 10;
+
+/// Makes the browser forget whoever signs out of it also where their session can't be read or ended: the
+/// sessions are in a database that can't be asked, or one that gives no answer.
+///
+/// That session is valid until it expires, for whoever has its cookie, and the log says so. The browser's own
+/// word that the form is this site's stands in for the session's token, which can't be read either.
+struct Leaving;
+
+impl Middleware for Leaving {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let is_ours = crate::form::is_sent_from_here(&request);
+        let inertia = request.inertia();
+        let answer = match laravel::task::timeout(LEAVES_WITHIN.seconds(), next.run(request)).await {
+            Ok(answer) if !answer.status().is_server_error() => return Ok(answer),
+            Ok(answer) if answer.extensions().get::<SaidWhatIsLeft>().is_some() => return Ok(answer),
+            Ok(answer) => answer,
+            Err(error) => {
+                laravel::report(error);
+
+                unavailable(NOT_NOW)
+            }
+        };
+        let Some(inertia) = inertia.filter(|_| is_ours) else {
+            return Ok(answer);
+        };
+        tracing::error!(
+            "Admin sign-out: the session couldn't be ended. This browser was told to forget it, and it is valid until it \
+             expires for whoever has its cookie. Other browsers that remember a sign-in of theirs stay signed in"
+        );
+
+        Ok(only_here(&inertia).without_cookie(laravel::config().session.cookie.as_str()))
+    }
+}
+
+/// It is so whatever comes after it: the write that is still to come, or none.
+const ONLY_HERE: &str = "You are signed out in this browser. Other browsers that remember you may still be signed in: your \
+                         account couldn't be written to just now. Sign in and out again in a few minutes to end those too.";
 
 /// `GET {admin}`: the dashboard.
 pub async fn dashboard() -> Page {

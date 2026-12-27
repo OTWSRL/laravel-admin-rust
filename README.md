@@ -730,8 +730,26 @@ the same. A copy of the cookie made before signing out then stays signed in, and
 minutes it also counts as having typed the password that the Users and Roles screens ask for: until those run
 out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the
 session it is done from;
-a user's other sessions end when their password changes, and when the framework makes their stored hash again
-(see "Sign-in"). The framework starts a session for every visitor, so a
+a user's other sessions end when their password changes, and when their stored hash is made again
+(see "Sign-in"). It ends every browser that remembers a sign-in of theirs as well, with a new token on the account.
+
+**When signing out can't write that token**, since something else holds the account, such as an import of the application's in
+one long transaction, or since the database is away, nobody waits for it. The session ends and this browser forgets them all the
+same, and a page tells them that other browsers may still be signed in, and to sign in and out again in a few minutes. Until
+the token is written a browser that remembers them is let in. The application goes on trying for an hour, and writes it some
+seconds after the account is free. The log has a warning when the token is still to be written, a line when it is, and an error
+when it never was: after that hour, or when the application stopped first. One that is killed writes no more lines, so a warning
+that no line follows means that those browsers are signed in still. When the database couldn't even say whose session it was,
+nothing is tried later, and the log has the error at once. **Where the sessions are in the database and it can't be
+asked**, the session can't be ended either. Within ten seconds this browser is told to forget it, the same page is shown and the
+log has an error. The session is then valid until it expires for whoever has a copy of its cookie. Another sign-out ends the
+other browsers, and a new password ends all of it.
+
+A listener hears the framework's `CurrentDeviceLoggedOut` when the session ends without the token, and `LoggedOut` with it.
+In the same way the first "Remember Me" of an
+account isn't kept while something holds that, and whoever ticked it is signed in for the session.
+
+The framework starts a session for every visitor, so a
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
 
 **The application's own rules.** The admin's routes sit outside the `web` group, so nothing the application adds
@@ -1015,7 +1033,8 @@ keeps nobody else from it. Each change on its way holds one database connection,
 to users and roles, two saves of people's own profiles, two new passwords by a link and one of a settings screen at
 once. All of these, the looks through whole tables below and the two that find whose address was typed at "Lost your
 password?" together hold no more connections than the pool has but two (`DB_MAX_CONNECTIONS`, ten as it comes: so
-eight), which the rest of the application keeps, and what packages change with a time of their own. In a pool of five or
+eight). What packages change for a request has a count of its own (`access.made_within`, below), and all of it together leaves
+one connection to the pages from a pool of three on: whatever holds an account and a post at once, a page opens. In a pool of five or
 more one of those is always a look's, one a change's, and of the changes' one is only for users, roles and a password by
 a link, so that somebody can be removed while people's own saves hang. **The admin is made for a pool of five or more**,
 and the log says so where it has fewer. In one of three or four there is one connection for changes of any kind and one
@@ -1072,6 +1091,7 @@ later, and of ten of one person's eight to ten.
 What is left with a small pool: with one or two connections there is one turn in all, so a change that waits for a row which
 something else holds keeps every other such change waiting until it is given up. The pages go on beside it with two, and wait
 with one. With more connections it takes as many changes as there are turns, of two people at least and of three with ten.
+In a pool of five or less so many keep the admin's own changes, its searches and the list of users waiting too.
 
 A turn is over when the change is kept or undone. What the application does after it has none and keeps nobody from saving. A
 change that this request makes while another one of its own is under way needs no turn, since it would wait for itself.
@@ -1527,7 +1547,9 @@ it through the model. When a manager gives somebody else an address on the Users
 as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps rows about
 people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it first there. A
 transaction that changes the account itself, or deletes it, asks `person.is_there_to_change()` instead, which holds it
-alone: two that hold it together and then change it end each other. Neither waits for anybody: an application may take its
+alone: two that hold it together and then change it end each other. It asks that before anything else about them: after
+`is_there()`, or after a row that refers to the account, two such transactions refuse each other each time they try.
+Neither waits for anybody: an application may take its
 time over a transaction that changes or deletes somebody, and until then it fails with `otwdesign_admin::Held`. Let go of
 your transaction then, and make it again after a moment (its documentation has the lines). A step that couldn't look at a
 code for that answers `Checked::Refused` with words for the person: after an error the admin keeps the try. A listener that

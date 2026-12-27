@@ -15,12 +15,18 @@ const TITLES: Record<number, string> = {
 export default function Error({ error }: Props) {
     const { name, root, user } = usePage<SharedProps>().props.admin;
     const title = Object.prototype.hasOwnProperty.call(TITLES, error.status) ? TITLES[error.status] : 'Something went wrong.';
+    // What can't be had for a while says why, and what to do. Without words of its own it is only the status's name.
+    const says = error.status === 503 && error.message !== 'Service Unavailable';
     const box = (
         <div className="cms-die">
             <Head title={`${error.status} · ${name}`} />
             <h1>{title}</h1>
-            {error.status >= 500 && (
-                <p>If you were saving or deleting something, look whether that was done before you send it again.</p>
+            {says ? (
+                <p>{error.message}</p>
+            ) : (
+                error.status >= 500 && (
+                    <p>If you were saving or deleting something, look whether that was done before you send it again.</p>
+                )
             )}
             {error.status === 403 && !user ? (
                 <p>

@@ -608,6 +608,8 @@ pub(crate) struct Rooms {
     /// Whose turn it is among one person's changes that packages make for them
     /// ([`Access::made_within`](crate::Access::made_within)).
     pub(crate) saves: crate::access::Turns,
+    /// Whose sign-outs aren't written on their accounts yet.
+    pub(crate) owed: crate::account::Owed,
     /// Looks through whole tables, such as a search of a list ([`look_in_turn`](crate::look_in_turn)).
     pub(crate) looks: Arc<Semaphore>,
     /// Whose turn it is among one person's looks.
@@ -640,6 +642,9 @@ struct Connections {
     of_packages: Arc<Semaphore>,
     /// How many of those are one person's: no more than half, where there is more than one.
     of_one_person: usize,
+    /// All of these together, the admin's own and the packages'. Each count leaves something of the pool to the pages, and
+    /// the two at the same moment would leave them nothing. With one or two connections there is nothing to leave.
+    together: Arc<Semaphore>,
 }
 
 /// Leave to hold one of them.
@@ -647,7 +652,7 @@ pub(crate) type MayHold = Vec<OwnedSemaphorePermit>;
 
 /// Leave to make a change of a package's for a request.
 pub(crate) struct MaySave {
-    _connection: OwnedSemaphorePermit,
+    _connection: MayHold,
     _turn: Option<crate::access::Turn>,
 }
 
@@ -679,6 +684,7 @@ impl Connections {
         let all_but = |others: usize| Arc::new(Semaphore::new(all.saturating_sub(others).max(1)));
         // Of a small pool all but one, so that a few changes that wait for a row leave a turn for the others there too.
         let of_packages = but(if pool > ENOUGH { 2 } else { 1 });
+        let together = if pool > 2 { but(1) } else { Semaphore::MAX_PERMITS };
 
         Self {
             all: all_but(0),
@@ -689,6 +695,7 @@ impl Connections {
             addresses_are_among_all: pool > 3,
             of_packages: Arc::new(Semaphore::new(of_packages)),
             of_one_person: (of_packages / 2).clamp(1, 3),
+            together: Arc::new(Semaphore::new(together)),
         }
     }
 
@@ -729,8 +736,9 @@ impl Rooms {
     /// Waits for one of the connections there are for everything of the admin's own that may hold one for long: what is
     /// counted above, and the looks for whose address one is ([`Lanes`](crate::lost_password::Lanes)). Each kind has a
     /// count of its own, so that none takes all, and together they may be more than the application has. So this many hold
-    /// one at once. What packages change by themselves isn't counted: most of what follows such a change holds no
-    /// connection, and with a count every save would wait for one that hangs.
+    /// one at once. What packages change for a request has a count of its own until it is made
+    /// ([`a_turn_to_save`](Self::a_turn_to_save)), and both together leave the pages one. What follows such a change isn't
+    /// counted: most of it holds no connection, and every save would wait for one that hangs.
     ///
     /// This is for a change to users or roles, and for a new password by a link. A change has it until what the
     /// application does after it is through as well: that may ask for a connection of its own, and nobody can tell from
@@ -738,14 +746,20 @@ impl Rooms {
     pub(crate) async fn a_connection(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
 
-        one_of_each(&[&connections.changes, &connections.all]).await
+        one_of_each(&[&connections.changes, &connections.all, &connections.together]).await
     }
 
     /// The same for any other change.
     pub(crate) async fn a_connection_of_ones_own(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
 
-        one_of_each(&[&connections.others, &connections.changes, &connections.all]).await
+        one_of_each(&[
+            &connections.others,
+            &connections.changes,
+            &connections.all,
+            &connections.together,
+        ])
+        .await
     }
 
     /// Waits for `person`'s turn among the changes that packages make for them, and then for one of the connections there
@@ -755,7 +769,7 @@ impl Rooms {
         let turn = self.saves.take_one_of(connections.of_one_person, person).await;
 
         Ok(MaySave {
-            _connection: Arc::clone(&connections.of_packages).acquire_owned().await?,
+            _connection: one_of_each(&[&connections.of_packages, &connections.together]).await?,
             _turn: turn,
         })
     }
@@ -764,21 +778,22 @@ impl Rooms {
     pub(crate) async fn a_connection_for_an_address(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
 
-        self.one_to_look(connections.addresses_are_among_all).await
+        if !connections.addresses_are_among_all {
+            return one_of_each(&[&connections.looks]).await;
+        }
+
+        self.a_connection_to_look().await
     }
 
     /// The same for a look.
     pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
+        let (looks, all, together) = (&connections.looks, &connections.all, &connections.together);
+        if !connections.looks_are_among_all {
+            return one_of_each(&[looks, together]).await;
+        }
 
-        self.one_to_look(connections.looks_are_among_all).await
-    }
-
-    async fn one_to_look(&self, among_all: bool) -> laravel::Result<MayHold> {
-        let connections = self.connections()?;
-        let counts = [&connections.looks, &connections.all];
-
-        one_of_each(&counts[..if among_all { 2 } else { 1 }]).await
+        one_of_each(&[looks, all, together]).await
     }
 }
 
@@ -794,6 +809,7 @@ impl Default for Rooms {
             saves: crate::access::Turns::default(),
             looks: Arc::new(Semaphore::new(3)),
             looking: crate::access::Turns::default(),
+            owed: crate::account::Owed::default(),
             connections: Arc::default(),
         }
     }

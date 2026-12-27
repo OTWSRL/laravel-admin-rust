@@ -5,7 +5,7 @@
 #   ./tests/links.sh sqlite|postgres|mysql|mariadb
 #
 # It prepares the example site (e2e/serve.sh prepare), starts two copies of it on 127.0.0.1:8765
-# and 8766, runs tests/links.py against both, and stops the two it started. Everything it makes is
+# and 8766, runs tests/links.py and tests/leaves.py against both, and stops the two it started. Everything it makes is
 # in e2e/.run and in the database admin_e2e, which it empties.
 set -eu
 unset CDPATH
@@ -60,5 +60,11 @@ python3 -I tests/links.py "$database" || status=$?
 if grep -hE ' ERROR ' target/links-8765.log target/links-8766.log; then
     echo "The copies logged the errors above on $database." >&2
     status=1
+fi
+# This one ends the copies, and what they log then is what it looks for. SQLite has one writer at a time: while
+# something writes, nobody's session is written either.
+if [ "$database" != sqlite ]; then
+    # shellcheck disable=SC2086
+    python3 -I tests/leaves.py "$database" $pids || status=1
 fi
 exit "$status"

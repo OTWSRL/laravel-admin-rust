@@ -256,6 +256,10 @@ impl Person {
     /// until that is through. Two that ask at the same moment go one after the other, the second when it tries again as
     /// above. Whatever else holds the account is in its way, a row that refers to it and isn't kept yet too.
     ///
+    /// Ask this before the transaction does anything about them: not after [`is_there`](Self::is_there), and not after it
+    /// wrote a row that refers to the account. Either holds the account with others, and two that did and then ask for it
+    /// alone are in each other's way every time they try.
+    ///
     /// # Errors
     ///
     /// Fails with [`Held`], a `503`, while something else holds the account, and with the database.

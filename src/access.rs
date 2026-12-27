@@ -1374,8 +1374,6 @@ pub async fn authorize(request: &Request, capability: &str) -> laravel::Result<A
 /// request carries instead is [`Waiting`], which says where to send it.
 pub(crate) struct LoadAccess<U> {
     steps: Steps,
-    /// Whether the step may be asked about a session that hasn't been through it.
-    asks: bool,
     user: PhantomData<fn() -> U>,
 }
 
@@ -1383,22 +1381,8 @@ impl<U> LoadAccess<U> {
     pub(crate) const fn new(steps: Steps) -> Self {
         Self {
             steps,
-            asks: true,
             user: PhantomData,
         }
-    }
-
-    /// The same for the route that signs out: whoever wants to leave is asked for nothing.
-    pub(crate) const fn leaving(steps: Steps) -> Self {
-        Self {
-            steps,
-            asks: false,
-            user: PhantomData,
-        }
-    }
-
-    pub(crate) fn steps(&self) -> Steps {
-        self.steps.clone()
     }
 }
 
@@ -1412,7 +1396,7 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         let step = self.steps.first();
         // Someone who may not enter is told so, and is asked for no code first.
         let (stand, cookie) = match &step {
-            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&**step, &request, &user, self.asks).await?,
+            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&**step, &request, &user).await?,
             _ => (Stand::Passed, None),
         };
         match stand {
@@ -1723,6 +1707,49 @@ mod tests {
             }
             had.clear();
             assert_eq!(rooms.saves.lines(), 0, "no line is kept for nobody");
+        }
+    }
+
+    /// The two counts are of one pool. Whoever fills both, in whichever order, leaves the pages a connection. In a pool of
+    /// six or more neither takes the last from the other.
+    #[laravel::test]
+    async fn packages_changes_and_the_admins_own_together_leave_the_pages_a_connection() {
+        for pool in 3..=12 {
+            for packages_first in [true, false] {
+                let rooms = crate::registry::Rooms::beside(pool);
+                let soon = 20.milliseconds();
+                let (mut packages, mut own) = (Vec::new(), Vec::new());
+                for round in if packages_first { [0, 1] } else { [1, 0] } {
+                    if round == 0 {
+                        for person in 0..5 {
+                            let person = person.to_string();
+                            while let Ok(leave) = laravel::task::timeout(soon, rooms.a_turn_to_save(&person)).await {
+                                packages.push(leave.expect("nobody closes a count"));
+                            }
+                        }
+                    } else {
+                        while let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection()).await {
+                            own.push(leave.expect("nobody closes a count"));
+                        }
+                        while let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_to_look()).await {
+                            own.push(leave.expect("nobody closes a count"));
+                        }
+                    }
+                }
+                let had = packages.len() + own.len();
+                assert_eq!(
+                    had,
+                    usize::try_from(pool).unwrap() - 1,
+                    "of a pool of {pool}, {packages_first}"
+                );
+                if pool > 5 {
+                    assert!(!packages.is_empty(), "no package's change goes on in a pool of {pool}");
+                    assert!(
+                        !own.is_empty(),
+                        "nothing of the admin's own goes on in a pool of {pool}"
+                    );
+                }
+            }
         }
     }
 

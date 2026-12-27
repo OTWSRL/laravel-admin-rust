@@ -1777,6 +1777,19 @@ fn proves_origin(request: &Request) -> laravel::Result<bool> {
     Ok(sent.is_some_and(|sent| is_token(&sent, &session.token())))
 }
 
+/// Whether a browser says that it sends the request from one of this site's own pages, where no session can be
+/// asked for its token. Over plain HTTP under a name it says so in `Origin` alone.
+pub(crate) fn is_sent_from_here(request: &Request) -> bool {
+    if request.headers().contains_key("sec-fetch-site") {
+        return proves_origin(request).unwrap_or(false);
+    }
+
+    request
+        .header("origin")
+        .and_then(|origin| origin.split_once("://"))
+        .is_some_and(|(_, from)| Some(from) == request.header("host"))
+}
+
 /// Whether `sent` is the session's token. They are compared whole, without telling where they
 /// first differ, and a session that has no token has none to match.
 fn is_token(sent: &str, sessions: &str) -> bool {
@@ -1912,6 +1925,44 @@ mod tests {
             Ok(_) => Vec::new(),
             Err(invalid) => invalid.0.into_keys().collect(),
         }
+    }
+
+    #[test]
+    fn a_browser_says_where_a_form_is_sent_from() {
+        let sent = |headers: &[(&'static str, &'static str)]| {
+            let mut request = laravel_http::axum::http::Request::new(laravel_http::axum::body::Body::empty());
+            for (name, value) in headers {
+                request
+                    .headers_mut()
+                    .append(*name, header::HeaderValue::from_static(value));
+            }
+
+            is_sent_from_here(&Request::from_http(request))
+        };
+        let host = ("host", "example.test:8000");
+
+        assert!(sent(&[host, ("sec-fetch-site", "same-origin")]));
+        assert!(sent(&[host, ("origin", "http://example.test:8000")]));
+        for from in [
+            "http://other.test",
+            "http://example.test",
+            "http://example.test:8000.other.test",
+            "null",
+            "",
+        ] {
+            assert!(!sent(&[host, ("origin", from)]), "{from}");
+        }
+        assert!(!sent(&[host]));
+        assert!(!sent(&[]));
+        // What the browser says of the site counts before anything else, and it says it once.
+        let own = ("origin", "http://example.test:8000");
+        assert!(!sent(&[host, own, ("sec-fetch-site", "cross-site")]));
+        assert!(!sent(&[
+            host,
+            own,
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-site", "cross-site")
+        ]));
     }
 
     #[test]

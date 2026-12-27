@@ -54,6 +54,9 @@ laravel = { package = "laravel-rust", version = "0.5", default-features = false,
     "inertia",
     "minijinja",
 ] }
+# The part of the framework that hashes passwords, named here for one function: `hash::check_login`, which takes as long
+# for an account that isn't there as for one that is. The framework signs in with it and doesn't hand it on.
+laravel_core = { package = "laravel-rust-core", version = "=0.5.0", default-features = false }
 # The part of the framework that holds its request-forgery check, named here for one function:
 # `cookie::decrypt_value`, which reads the token a page sends in `X-XSRF-TOKEN` exactly as that
 # check reads it. The framework does not hand it on under its own name.

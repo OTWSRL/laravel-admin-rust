@@ -16,6 +16,7 @@ use laravel_http::auth::Provider;
 use serde_json::json;
 
 use crate::access::{Room, answers_until, everyone, to_the_end};
+use crate::account;
 use crate::behind::one_change;
 use crate::by_mail;
 use crate::http::{AT_SIGN_IN, PAGE_TIME, client, emit, look, may_enter, settings};
@@ -173,7 +174,8 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
     // sign-in page of the application's own, which can't be told what to say, it does too.
     match auth.user().await? {
         Some(other) if other.auth_id().to_string() != person => return Ok(Json(json!({ "to": null })).into_response()),
-        Some(_) => auth.logout().await?,
+        // No other browser remembers them by now, whatever this comes to: each did with the password before.
+        Some(them) => drop(account::sign_out(&auth, &them).await?),
         None => {}
     }
     let settings = settings();

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::access::{Access, everyone, password_mark};
+use crate::account;
 use crate::capability::ACCESS_ADMIN;
 use crate::form::refuse;
 use crate::http::{INTENDED, client, elsewhere, inside_admin, leave, local, may_enter, onward, settings, unavailable};
@@ -59,7 +60,7 @@ const CHECK_TAKES: i64 = 10;
 const SEND_TAKES: i64 = 20;
 
 /// The framework's cookie that remembers a sign-in.
-const REMEMBER_ME: &str = "remember_web";
+pub(crate) const REMEMBER_ME: &str = "remember_web";
 /// The admin's own, beside it: that the remembered sign-in passed the step.
 const REMEMBERED: &str = "admin_passed";
 /// The random value a browser is known by once a person typed a right code in it, by the person's id:
@@ -212,8 +213,7 @@ pub(crate) enum Waiting {
 }
 
 /// Where the session of `request` stands as `user`, who may enter the admin, and the cookie to
-/// answer with when there is one to give. `asks` is whether the step may be asked: signing out
-/// asks nobody.
+/// answer with when there is one to give.
 ///
 /// It runs no statement of its own for a session that passed. A session that was not opened
 /// through the step has nothing here, however it was opened, so the step is asked about it.
@@ -221,7 +221,6 @@ pub(crate) async fn stand<U: AdminUser>(
     step: &dyn AnyStep,
     request: &Request,
     user: &U,
-    asks: bool,
 ) -> laravel::Result<(Stand, Option<Cookie>)> {
     let session = request.session()?;
     match kept(session, user) {
@@ -245,9 +244,6 @@ pub(crate) async fn stand<U: AdminUser>(
         }) if lately(at, ASKED_AGAIN) => return Ok((Stand::AskedNothing, None)),
         Some(Passed { how: How::Asked, .. }) => return Ok((Stand::Waits, None)),
         _ => {}
-    }
-    if !asks {
-        return Ok((Stand::Waits, None));
     }
     let person = Person::of(user).await?;
     if let Some(proven) = pass(request, user)
@@ -832,9 +828,9 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     laravel::cache::forget(&taken).await?;
     if let Some(held) = held {
         session.forget(HELD);
-        auth.login(&user).remember(held.remember).await?;
+        let remembered = account::sign_in(&auth, &user, held.remember).await?;
         crate::confirm::typed_at(session, &user, held.at);
-        put(session, &user, if held.remember { How::Remember } else { How::Code });
+        put(session, &user, if remembered { How::Remember } else { How::Code });
         tracing::info!(client = %request.ip(), user = person.id(), "Admin sign-in");
     } else {
         // The session may do more from here on: whoever knew its id before doesn't.
@@ -948,7 +944,7 @@ pub async fn has_passed_sign_in_step<U: AdminUser>(request: &Request, user: &U) 
         Some(How::Nothing) => session.forget(PASSED),
         _ => {}
     }
-    let stands = stand(&*step, request, user, true).await?.0;
+    let stands = stand(&*step, request, user).await?.0;
     if matches!(stands, Stand::Waits) {
         // The admin's own cookie isn't sent to this page, so the admin asks again, with it.
         session.forget(PASSED);
