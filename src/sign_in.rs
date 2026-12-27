@@ -88,6 +88,10 @@ pub trait SignInStep: Send + Sync + 'static {
     /// application's cache store and starts again when that is emptied, and it never grows. So a step whose codes can be
     /// guessed in time, as six digits can, keeps a count of its own as well, makes the wait longer
     /// while no right code comes, and says so with [`Checked::Refused`].
+    ///
+    /// An error keeps the try, since nobody knows what was found. So a code that couldn't be looked at because
+    /// something else has the person's account ([`Held`]) is [`Checked::Refused`] as well: whoever types the right one
+    /// again and again until that is through would be shut out for it.
     fn check(
         &self,
         person: &Person,

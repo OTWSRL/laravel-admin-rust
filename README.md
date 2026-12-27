@@ -1494,8 +1494,10 @@ person as the step sees them, and `person.is_there()` says whether they still ha
 rows about people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it
 first there. It waits for nobody: an application may take its time over a transaction that changes or deletes somebody, and
 until then it fails with `otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment (its
-documentation has the lines). A listener that removes the rows is registered twice, with `listen_at_dispatch` and with
-`listen`: inside its transaction MySQL and MariaDB don't show it what was written since that began.
+documentation has the lines). A step that couldn't look at a code for that answers `Checked::Refused` with words for the
+person: after an error the admin keeps the try. A listener that removes the rows is registered twice, with
+`listen_at_dispatch` and with `listen`: inside its transaction MySQL and MariaDB don't show it what was written since that
+began.
 `Person::holding::<User>(&roles, after, many)` is the people of some roles, a page at a time, for a package whose settings
 name roles.
 
