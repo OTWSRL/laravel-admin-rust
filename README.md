@@ -736,10 +736,23 @@ a user's other sessions end when their password changes, and when their stored h
 **When signing out can't write that token**, since something else holds the account, such as an import of the application's in
 one long transaction, nobody waits for it. The session ends and this browser's cookies go all the same, and a page tells them
 that other browsers remember them still, and that signing in and out again in a few minutes ends that. So it is when the
-database doesn't say within five seconds whose session it is. Nothing is tried later, and the log has a warning. Another tab
-of this browser may have a request on its way at that moment, with the cookie of "Remember Me", which is good until the token
-is written. In the admin it is a guest's all the same, for ten minutes. A page of the site's own, outside the admin, signs the
-browser in again by it, and the page they are told on says so.
+database doesn't say within five seconds whose session it is. Nothing is tried later, and the log has a warning.
+
+Another tab of this browser may have a request on its way at that moment, with the cookie of "Remember Me", which is good
+until the token is written. In the admin it is a guest's all the same: the sign-out notes that cookie in the application's
+cache for ten minutes. Whoever signs in again gets another cookie, unless it is within the second of the sign-in before. Each
+copy of the application has to see the note, so it takes a cache that they share, as `database` or `redis` is. Where each has
+its own (`memory`, or `file` on a disk of its own), and where the cache gives no answer within a second, the tab signs the
+browser in again, and nobody is kept out for that. A page of the site's own, outside the admin, signs the browser in again by
+that cookie in any case, and the page they are told on says so.
+
+**A change that is on its way when its sender signs out** isn't made. A form can be left half sent, and finished after the
+sign-out with other words. So where a request has been on its way for half a second or longer, the admin asks whether its
+session is there still before it begins the change. That goes for the admin's own screens and for every change of a package's
+with `access.made_within`. An ordinary save is through sooner and asks nothing more. With `database` and `file` sessions the
+session itself is asked for. With `redis`, `memory` and a driver of the application's own, where that can't be done, the
+admin's sign-out notes it in the cache, as above, and the account's token says it, which changes with a sign-out in any
+browser of theirs: a slow save from another one is refused then too, and is sent again.
 
 **Where the sessions can't be asked**, since their database or their Redis is away or says nothing for ten seconds, the
 session can't be ended in time. This browser is told to forget it all the same, so that whoever sits down there next isn't

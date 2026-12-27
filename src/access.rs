@@ -62,9 +62,9 @@ struct Inner {
     asked: Mutex<BTreeMap<String, bool>>,
     /// Every role with what it holds, read the first time this request asks.
     roles: Mutex<Option<Arc<Vec<Known>>>>,
-    /// The session the request came in on. `None` for an access that was read for a user and
-    /// not for a request.
-    session: Option<String>,
+    /// What the request came in on. `None` for an access that was read for a user and not for a
+    /// request.
+    signed_in: Option<SignedIn>,
     /// The roles of the user this request's form is about, beside the one the form shows: noted
     /// when the user is read, for the form's own words. They live as long as the request does.
     beside: Mutex<Vec<String>>,
@@ -77,6 +77,8 @@ struct Inner {
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
+    /// Reads the account's token of "Remember Me" again in the same way: [`token_now`].
+    token: fn(String) -> Pending<'static, Option<u64>>,
     /// Set for a session the step after the password asked nothing of: a change asks it again.
     asked_nothing: Option<AskedNothing>,
 }
@@ -249,21 +251,22 @@ impl Access {
             grants,
             asked: Mutex::default(),
             roles: Mutex::default(),
-            session: None,
+            signed_in: None,
             beside: Mutex::default(),
             about: Mutex::default(),
             since: Instant::now(),
             answer_by: Mutex::default(),
             manager: manager_again::<U>,
+            token: token_now::<U>,
             asked_nothing: None,
         })))
     }
 
-    /// This access, for a request that came in on the session `session`.
-    fn on_session(mut self, session: Option<String>, asked_nothing: Option<AskedNothing>) -> Self {
+    /// This access, for a request that came in on `signed_in`.
+    fn on(mut self, signed_in: Option<SignedIn>, asked_nothing: Option<AskedNothing>) -> Self {
         // Nobody else holds it yet: it was read a moment ago.
         if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner.session = session;
+            inner.signed_in = signed_in;
             inner.asked_nothing = asked_nothing;
         }
 
@@ -325,15 +328,22 @@ impl Access {
     ///
     /// Whether the session is still stored is asked for the framework's `database` and `file`
     /// session drivers, by reading where the framework's settings say that driver keeps a
-    /// session. The framework gives no way to ask a session store itself, so with `redis`,
-    /// `memory`, `cookie` or a driver of the application's own, a session that was ended while
-    /// the request was on its way is not noticed here.
+    /// session. The framework gives no way to ask a session store itself. So with `redis`,
+    /// `memory` or a driver of the application's own, a session is taken for ended when the
+    /// admin's sign-out ended it, which it notes in the cache for ten minutes, and when the
+    /// account's token of "Remember Me" is another by now, which every sign-out of the person's
+    /// changes, also one in another browser. The same goes for a session that this request opened
+    /// by the cookie of "Remember Me".
     ///
     /// What is asked is whether the session the request came in on is still stored: its row or
     /// its file. It is not asked whether that session is still signed in as this person. The
     /// admin's sign-out and the framework's take the session away, and that is noticed. A
     /// sign-out of the application's own that keeps the session and forgets the user in it is
     /// not: an application with such a sign-out ends the session there as well.
+    ///
+    /// A change of the admin's own, and one that is made with [`made_within`](Self::made_within), needs no such look for the
+    /// session's sake. When its request has been on its way for half a second or longer, the same is asked before the change is
+    /// begun. It may have been left half sent, and finished after the sign-out.
     ///
     /// # Errors
     ///
@@ -354,12 +364,12 @@ impl Access {
         if password_mark(&actor) != self.0.password {
             laravel::abort!(403);
         }
-        if let Some(session) = &self.0.session
-            && !still_stored(session).await?
+        if let Some(signed_in) = &self.0.signed_in
+            && !signed_in.holds(async || Ok(Some(token_mark(&actor)))).await?
         {
             laravel::abort!(403);
         }
-        let now = Self::for_user(&actor).await?.on_session(self.0.session.clone(), None);
+        let now = Self::for_user(&actor).await?.on(self.0.signed_in.clone(), None);
         if !now.can(crate::capability::ACCESS_ADMIN).await? {
             laravel::abort!(403);
         }
@@ -661,10 +671,12 @@ impl Access {
         seconds: u16,
         change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
     ) -> laravel::Result<crate::Made<T>> {
+        let turn = self.a_turn(rooms).await?;
+        self.is_signed_in_still().await?;
         let allowed = Allowed {
             answer_by: self.answer_by(),
             whose: Some(Arc::from(self.user_id())),
-            turn: Arc::new(Mutex::new(Some(self.a_turn(rooms).await?))),
+            turn: Arc::new(Mutex::new(Some(turn))),
             ..Allowed::default()
         };
 
@@ -681,6 +693,24 @@ impl Access {
             change(tx).await
         })
         .await
+    }
+
+    /// Fails with a `403` when whoever sent this request signed out while it was on its way. A request can be begun and
+    /// left half sent, and its words chosen after the sign-out.
+    ///
+    /// Asked before each change of a request that has been on its way for a while. The ordinary one is through before
+    /// that, and asks nothing.
+    async fn is_signed_in_still(&self) -> laravel::Result<()> {
+        if let Some(signed_in) = &self.0.signed_in
+            && signed_in.came_in.elapsed() >= AT_ONCE
+            && !signed_in
+                .holds(async || (self.0.token)(self.0.id.clone()).await)
+                .await?
+        {
+            laravel::abort!(403);
+        }
+
+        Ok(())
     }
 
     /// Waits for the turn of a change of a package's, for as long as whoever asked does.
@@ -729,36 +759,93 @@ impl Access {
     }
 }
 
+/// What a request was let in on, as it was when it came in.
+#[derive(Debug, Clone)]
+struct SignedIn {
+    /// The cookie that let it in: the session's id, or the one of "Remember Me".
+    by: String,
+    /// Whether it was the second. The session is new then, and nothing has stored it yet.
+    is_new: bool,
+    /// What the account's token for that cookie was, as a number that changes with it. Signing out changes it.
+    token: u64,
+    came_in: Instant,
+}
+
+/// How long a request is on its way without a question whether its sender signed out meanwhile.
+const AT_ONCE: Duration = Duration::from_millis(500);
+
+impl SignedIn {
+    fn of<U: AdminUser>(request: &Request, user: &U) -> Option<Self> {
+        let session = request.session().ok()?.id();
+        let is_new = account::opened_a_session(request);
+
+        Some(Self {
+            by: if is_new {
+                request.cookie(REMEMBER_ME).unwrap_or_default()
+            } else {
+                session
+            },
+            is_new,
+            token: token_mark(user),
+            came_in: request.extension().map_or_else(Instant::now, |CameIn(at)| *at),
+        })
+    }
+
+    /// Whether it is still so, where `token` gives what the account's is now. A session is asked for where the framework
+    /// keeps it, when that can be asked. Of any other, and of one that isn't stored yet, the token says it, and what a
+    /// sign-out noted.
+    async fn holds(&self, token: impl AsyncFnOnce() -> laravel::Result<Option<u64>>) -> laravel::Result<bool> {
+        if !self.is_new && account::sessions_can_be_asked_for() {
+            return still_stored(&self.by).await;
+        }
+
+        Ok(token().await? == Some(self.token) && !account::is_out(&self.by).await)
+    }
+}
+
+/// When a request came in, before its session was read and all of its body was there.
+#[derive(Debug, Clone, Copy)]
+struct CameIn(Instant);
+
+/// Notes that. It stands in front of the session.
+pub(crate) struct NoteWhen;
+
+impl Middleware for NoteWhen {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        request.extensions_mut().insert(CameIn(Instant::now()));
+
+        Ok(next.run(request).await)
+    }
+}
+
 /// Whether the session `id` is still where the framework's own store for it keeps sessions:
-/// its row in the session table for the `database` driver, its file for the `file` driver.
-/// Signing out, and a new password, take a session from there. For any other driver the answer
-/// is yes, unasked: see [`Access::now`].
+/// its row in the session table for the `database` driver, its file for the `file` driver, and it is
+/// asked for no other ([`account::sessions_can_be_asked_for`]). Signing out, and a new password, take a
+/// session from there.
 ///
 /// The store itself can't be asked: the framework keeps it to itself. So this reads what the
 /// framework's settings name, the way its built-in stores do, and asks only whether the
 /// session is there, not how long it has been idle.
 async fn still_stored(id: &str) -> laravel::Result<bool> {
-    use laravel::config::session::Driver;
-
     let config = laravel::config();
-    match &config.session.driver {
-        Driver::Database | Driver::File if !names_a_session(id) => Ok(false),
-        Driver::Database => {
-            let connection = match &config.session.connection {
-                Some(name) => db::connection(name)?,
-                None => db::default_connection()?,
-            };
-            // Asked where the store writes, since a copy for reading may not know yet.
-            connection
-                .table(config.session.table.as_str())
-                .filter(col("id").eq(id.to_owned()))
-                .use_write_connection()
-                .exists()
-                .await
-        }
-        Driver::File => Ok(config.app.base_path.join(&config.session.files).join(id).is_file()),
-        _ => Ok(true),
+    if !names_a_session(id) {
+        return Ok(false);
     }
+    if matches!(config.session.driver, laravel::config::session::Driver::File) {
+        return Ok(config.app.base_path.join(&config.session.files).join(id).is_file());
+    }
+    let connection = match &config.session.connection {
+        Some(name) => db::connection(name)?,
+        None => db::default_connection()?,
+    };
+
+    // Asked where the store writes, since a copy for reading may not know yet.
+    connection
+        .table(config.session.table.as_str())
+        .filter(col("id").eq(id.to_owned()))
+        .use_write_connection()
+        .exists()
+        .await
 }
 
 /// Whether `id` can be a session's id: the framework makes one of forty letters and digits,
@@ -830,9 +917,9 @@ where
 {
     let admin = laravel::resolve::<crate::registry::Admin>().await?;
     let rooms = admin.rooms();
-    let whose = match &room {
-        Room::Managers(access) | Room::Own(access) | Room::Settings(access) => access.user_id(),
-        Room::ByLink { user, .. } => user,
+    let (whose, asks) = match &room {
+        Room::Managers(access) | Room::Own(access) | Room::Settings(access) => (access.user_id(), Some(access.clone())),
+        Room::ByLink { user, .. } => (user.as_str(), None),
     };
     let whose: String = whose.to_owned();
     let (answer_by, held) = match room {
@@ -859,6 +946,9 @@ where
             (access.answer_by(), held)
         }
     };
+    if let Some(access) = asks {
+        access.is_signed_in_still().await?;
+    }
     let allowed = Allowed::with(held, answer_by, &whose);
     // What is held goes with the change, and is given back when that has ended, not when
     // the request that asked for it has.
@@ -1366,12 +1456,33 @@ impl Drop for Standing {
 /// account again compares, so a request that was already on its way when the password was reset
 /// doesn't act for an account its session no longer belongs to.
 pub(crate) fn password_mark<U: AdminUser>(user: &U) -> u64 {
+    mark(user.auth_password().map(|hash| hash.as_str()))
+}
+
+/// The same of the token by which "Remember Me" lets a browser in. Signing out changes it.
+fn token_mark<U: AdminUser>(user: &U) -> u64 {
+    mark(user.remember_token())
+}
+
+fn mark(of: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    user.auth_password().map(|hash| hash.as_str()).hash(&mut hasher);
+    of.hash(&mut hasher);
 
     hasher.finish()
+}
+
+/// [`token_mark`] of the account with this id as it is now, for an access that doesn't name the type of its user.
+fn token_now<U: AdminUser>(id: String) -> Pending<'static, Option<u64>> {
+    Box::pin(async move {
+        let Some(key) = crate::users::key::<U>(&id) else {
+            return Ok(None);
+        };
+        let own = everyone::<U>()?.filter(U::META.key.eq(key)).use_write_connection();
+
+        Ok(own.first::<U>().await?.as_ref().map(token_mark))
+    })
 }
 
 /// Takes the lock that every change to users and roles holds until it is done: the
@@ -1507,7 +1618,7 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
             return Ok(next.run(request).await);
         };
         // A guest to everything behind this, which goes by the access they don't get.
-        if account::is_kept_out(&request).await? {
+        if account::is_kept_out(&request).await {
             request.session()?.invalidate()?;
 
             return Ok(next.run(request).await.without_cookie(REMEMBER_ME));
@@ -1521,12 +1632,12 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         };
         match stand {
             Stand::Passed | Stand::AskedNothing => {
-                let session = request.session().ok().map(Session::id);
+                let signed_in = SignedIn::of(&request, &user);
                 let asked = step
                     .filter(|_| matches!(stand, Stand::AskedNothing))
                     .map(|step| AskedNothing::here(step, &request, &user))
                     .transpose()?;
-                request.extensions_mut().insert(access.on_session(session, asked));
+                request.extensions_mut().insert(access.on(signed_in, asked));
             }
             Stand::Waits => {
                 request.extensions_mut().insert(Waiting::ForACode);
@@ -2078,12 +2189,13 @@ mod tests {
             grants: Grants::Asked,
             asked: Mutex::default(),
             roles: Mutex::default(),
-            session: None,
+            signed_in: None,
             beside: Mutex::default(),
             about: Mutex::default(),
             since: Instant::now(),
             answer_by: Mutex::new(answer_by),
             manager: |_| Box::pin(async { Err(laravel::Error::msg("nobody asks this")) }),
+            token: |_| Box::pin(async { Err(laravel::Error::msg("nobody asks this")) }),
             asked_nothing: None,
         }))
     }

@@ -45,9 +45,23 @@ async fn served_as(
     has: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
 ) -> laravel::Result<Application> {
     on_a_database_of_its_own(name).await?;
+    let app = a_copy(name, sessions, has);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    Ok(app)
+}
+
+/// One copy of the application that is on the database `name`.
+fn a_copy(name: &str, sessions: &str, has: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder) -> Application {
     let (connection, url) = database();
     let (server, _) = url.rsplit_once('/').expect("the address names a database");
-    let app = has(Application::configure())
+
+    has(Application::configure())
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_ENV", "staging")
         .with_env("SESSION_DRIVER", sessions)
@@ -61,15 +75,7 @@ async fn served_as(
         .with_providers(|providers| {
             providers.add(otwdesign_admin::service_provider::<Account>());
         })
-        .create();
-    app.scope(async || {
-        app.command("migrate --force").await.assert_exit_code(0);
-
-        Ok::<_, laravel::Error>(())
-    })
-    .await?;
-
-    Ok(app)
+        .create()
 }
 
 /// Signs in with "Remember Me".
@@ -240,6 +246,61 @@ async fn another_tab_doesnt_sign_a_browser_in_that_signed_out() -> laravel::Resu
         import.commit().await
     })
     .await
+}
+
+/// The tab's request goes to another copy of the application. It knows of the sign-out where the copies share a cache. Where each
+/// has its own, and where the cache is away, nobody is kept out who would be let in without it.
+#[laravel::test]
+async fn every_copy_knows_who_signed_out_where_they_share_a_cache() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    for (cache, is_shared) in [("database", true), ("memory", false)] {
+        let name = format!("signing_copies_{cache}");
+        // They read each other's cookies: 32 bytes, all of them `A`.
+        let key = format!("base64:{}=", "QUFB".repeat(10) + "QUE");
+        let with = |app: ApplicationBuilder| app.with_envs([("CACHE_STORE", cache), ("APP_KEY", key.as_str())]);
+        let app = served_as(&name, "database", with).await?;
+        let other = a_copy(&name, "database", with);
+        let (here, elsewhere, ada) = app
+            .scope(async || {
+                let ada = account("Ada", true).await?;
+                let elsewhere = remembered(&app, &ada).await;
+                sleep(1_100.milliseconds()).await;
+                let here = remembered(&app, &ada).await;
+                let import = holds(&ada).await?;
+                let told = app.post("/admin/logout").with_cookies_from(&here).await;
+                assert_told(&told, STILL_REMEMBERED);
+                import.commit().await?;
+
+                Ok::<_, laravel::Error>((here, elsewhere, ada))
+            })
+            .await?;
+        other
+            .scope(async || {
+                let tab = other.get("/admin").with_cookies_from(&here).await;
+                assert_eq!(tab.status() == 200, !is_shared, "{cache}: {}", tab.status());
+
+                // The cache goes away: whoever is remembered comes in as without the note, and signs out.
+                let elsewhere = elsewhere.cookie("remember_web").expect("it is remembered");
+                if is_shared {
+                    runs("alter table cache rename to cache_away").await?;
+                }
+                let page = other.get("/admin").cookie("remember_web", &elsewhere).await;
+                assert_eq!(page.status(), 200, "{cache}: {:?}", page.header("location"));
+                let import = holds(&ada).await?;
+                let in_again = other.get("/admin").cookie("remember_web", &elsewhere).await;
+                let told = other.post("/admin/logout").with_cookies_from(&in_again).await;
+                assert_told(&told, STILL_REMEMBERED);
+                import.commit().await?;
+
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+    }
+
+    Ok(())
 }
 
 /// What listens to a sign-out does then: nothing, fail at the database, or never end.

@@ -24,7 +24,7 @@ use laravel::view::Html;
 
 use tokio::sync::watch;
 
-use crate::access::{Access, LoadAccess};
+use crate::access::{Access, LoadAccess, NoteWhen};
 use crate::account;
 use crate::capability::ACCESS_ADMIN;
 use crate::code::{self, Begun, Waiting};
@@ -164,6 +164,7 @@ fn in_a_session(front: MiddlewareGroup, door: &Door) -> MiddlewareGroup {
         // its headers, and nothing is stored for whoever sent it. A route that takes files
         // takes this one off itself.
         .with(crate::form::NoFormsWithFiles)
+        .with(NoteWhen)
         .with(EncryptCookies::default())
         .with(StartSession)
         // In front of the two below. The forgery check would read a whole form with files in it
@@ -1577,6 +1578,7 @@ pub async fn logout<U: AdminUser>(
     request: Request,
 ) -> laravel::Result<Response> {
     let answer = if account::leave(&auth, &session).await? {
+        account::note_the_end(&request);
         // Pages are encrypted in the browser's history; this throws their key away.
         inertia.clear_history();
 

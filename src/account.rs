@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use laravel::auth::Auth;
 use laravel::auth::events::{CredentialsValidated, CurrentDeviceLoggedOut, LoggedOut};
 use laravel::cache;
+use laravel::config::session::Driver;
 use laravel::hash::{self, MAX_PASSWORD_BYTES, Password};
 use laravel::http::Request;
 use laravel::session::Session;
@@ -218,29 +219,78 @@ async fn sign_out<U: AdminUser>(session: &Session, user: U) -> laravel::Result<b
 /// How long a browser that signed out may have requests on their way still, in minutes.
 const ON_THEIR_WAY: i64 = 10;
 
-/// Has another tab of this browser's, whose request is on its way, not sign it in again. While the account can't be written
-/// to, the cookie of "Remember Me" that the tab sent is good still.
+/// How long the cache has to say what follows, or to take it, in seconds. When it doesn't, all is as without it: nobody who
+/// may come in is kept out for that.
+const CACHE_TAKES: i64 = 1;
+
+/// Notes that this browser signed out, where its account couldn't be written to. The cookie of "Remember Me" that another
+/// tab of it sent is good still, and that request isn't to sign it in again; nor is one that came in on the session and
+/// isn't all there to change anything.
 pub(crate) async fn keep_out(request: &Request) {
-    let Some(cookie) = request.cookie(REMEMBER_ME) else {
-        return;
-    };
-    if let Err(error) = cache::put(&kept_out(&cookie), true, ON_THEIR_WAY.minutes()).await {
-        laravel::report(error);
+    let config = laravel::config();
+    for name in [REMEMBER_ME, config.session.cookie.as_str()] {
+        if let Some(cookie) = request.cookie(name) {
+            in_time(cache::put(&kept_out(&cookie), true, ON_THEIR_WAY.minutes())).await;
+        }
     }
+}
+
+/// Notes that the session is over that this request came in on, where the framework gives no way to ask for one: a request
+/// that came in on it may not be all there yet, and is to change nothing. Nobody waits for it.
+pub(crate) fn note_the_end(request: &Request) {
+    let config = laravel::config();
+    if sessions_can_be_asked_for() {
+        return;
+    }
+    if let Some(session) = request.cookie(&config.session.cookie) {
+        laravel::task::spawn(async move {
+            in_time(cache::put(&kept_out(&session), true, ON_THEIR_WAY.minutes())).await;
+        });
+    }
+}
+
+/// Whether it can be asked if a session is there: its row for the framework's `database` driver, its file for `file`.
+pub(crate) fn sessions_can_be_asked_for() -> bool {
+    matches!(laravel::config().session.driver, Driver::Database | Driver::File)
 }
 
 /// Whether this request signed its browser in by the cookie of one that signed out. The cache is asked when a session was
 /// opened by such a cookie, and at no other request.
-pub(crate) async fn is_kept_out(request: &Request) -> laravel::Result<bool> {
-    let Some(cookie) = request.cookie(REMEMBER_ME) else {
-        return Ok(false);
-    };
-    let had = request.cookie(&laravel::config().session.cookie);
-    if had.is_some_and(|had| request.session().is_ok_and(|session| session.id() == had)) {
-        return Ok(false);
+pub(crate) async fn is_kept_out(request: &Request) -> bool {
+    match request.cookie(REMEMBER_ME) {
+        Some(cookie) if opened_a_session(request) => is_out(&cookie).await,
+        _ => false,
     }
+}
 
-    cache::has(&kept_out(&cookie)).await
+/// Whether [`keep_out`] noted `cookie`, the one of "Remember Me" or a session's id.
+pub(crate) async fn is_out(cookie: &str) -> bool {
+    in_time(cache::has(&kept_out(cookie))).await.unwrap_or(false)
+}
+
+/// Whether the session is one that this request opened, by the cookie of "Remember Me".
+pub(crate) fn opened_a_session(request: &Request) -> bool {
+    let had = request.cookie(&laravel::config().session.cookie);
+
+    request
+        .session()
+        .is_ok_and(|session| had.is_none_or(|had| had != session.id()))
+}
+
+async fn in_time<T>(asked: impl Future<Output = laravel::Result<T>>) -> Option<T> {
+    match laravel::task::timeout(CACHE_TAKES.seconds(), asked).await {
+        Ok(Ok(said)) => Some(said),
+        Ok(Err(error)) => {
+            laravel::report(error);
+
+            None
+        }
+        Err(error) => {
+            laravel::report(error);
+
+            None
+        }
+    }
 }
 
 fn kept_out(cookie: &str) -> String {
