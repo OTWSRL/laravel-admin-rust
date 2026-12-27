@@ -415,6 +415,8 @@ struct Open {
     /// The address of somebody who has no account yet: it is made as they are first looked for, as from a directory of
     /// the people of a house.
     comes_first: Option<&'static str>,
+    /// How long it takes to find somebody.
+    takes: std::time::Duration,
 }
 
 impl UserProvider for Open {
@@ -431,6 +433,7 @@ impl UserProvider for Open {
             *self.hangs.lock().unwrap() += 1;
             std::future::pending::<()>().await;
         }
+        tokio::time::sleep(self.takes).await;
         let mut found = Account::query().filter(Account::email.eq(login)).first().await?;
         if found.is_none() && self.comes_first == Some(login) {
             let name = login.split('@').next().unwrap_or_default().to_owned();
@@ -1073,8 +1076,18 @@ async fn wait_for_a_table() -> laravel::Result<i64> {
 
 /// An application as it is served, on a database of its own, with one account.
 async fn served(name: &str, post: &Post) -> laravel::Result<Application> {
+    served_with(name, post, "CACHE_STORE", "memory").await
+}
+
+/// The same with its cache in the database.
+async fn served_with_a_cache(name: &str, post: &Post) -> laravel::Result<Application> {
+    served_with(name, post, "CACHE_STORE", "database").await
+}
+
+async fn served_with(name: &str, post: &Post, key: &str, value: &str) -> laravel::Result<Application> {
     served_as(name, |app| {
         with_post(app, post)
+            .with_env(key, value)
             .with_auth(|auth, _| {
                 auth.session::<laravel::model::Users<Account>>();
             })
@@ -1117,10 +1130,20 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
         return Ok(());
     }
     let post = Post::default();
-    let app = served("admin_lost_held", &post).await?;
+    let app = served_with_a_cache("admin_lost_held", &post).await?;
     app.scope(async || {
-        // The first look has ten seconds, and the turn that is taken after it five.
-        for (table, goes_on_for) in [("accounts", 23), ("admin_password_links", 13)] {
+        // He holds no role, so he can't sign in, which the log says once in an hour: the cache counts it.
+        account("Ben", false).await?;
+        // The first request finds out whether the cache keeps what it is given.
+        ask(&app, "nobody@example.test").await;
+        // A look has ten seconds, and what is noted after it five. Whether somebody may sign in is a look of the admin's own
+        // as well.
+        for (table, email, goes_on_for) in [
+            ("accounts", "ada@example.test", 23),
+            ("model_has_roles", "ada@example.test", 23),
+            ("cache", "ben@example.test", 13),
+            ("admin_password_links", "ada@example.test", 13),
+        ] {
             let mut holds = db::begin().await?;
             holds
                 .scope(async |_| {
@@ -1132,7 +1155,7 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
                 })
                 .await?;
             for _ in 0..12 {
-                assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
+                assert!(said(&ask(&app, email).await).starts_with("If an account"));
             }
             laravel::task::sleep(1.seconds()).await;
             assert_eq!(wait_for_a_table().await?, 2, "two are looked at: {table}");
@@ -1160,17 +1183,7 @@ async fn what_is_noted_of_refused_mails_leaves_connections() -> laravel::Result<
         return Ok(());
     }
     let post = Post::default();
-    let app = served_as("admin_lost_refused", |app| {
-        with_post(app, &post)
-            .with_env("DB_MAX_CONNECTIONS", "5")
-            .with_auth(|auth, _| {
-                auth.session::<laravel::model::Users<Account>>();
-            })
-            .with_providers(|providers| {
-                providers.add(otwdesign_admin::service_provider::<Account>());
-            })
-    })
-    .await?;
+    let app = served_with("admin_lost_refused", &post, "DB_MAX_CONNECTIONS", "5").await?;
     app.scope(async || {
         let names: Vec<_> = (0..12).map(|nth| format!("n{nth}@example.test")).collect();
         for nth in 0..12 {
@@ -1257,17 +1270,7 @@ async fn who_waits_for_the_cache_keeps_nobody_from_a_link() -> laravel::Result<(
         return Ok(());
     }
     let post = Post::default();
-    let app = served_as("admin_lost_cache", |app| {
-        with_post(app, &post)
-            .with_env("CACHE_STORE", "database")
-            .with_auth(|auth, _| {
-                auth.session::<laravel::model::Users<Account>>();
-            })
-            .with_providers(|providers| {
-                providers.add(otwdesign_admin::service_provider::<Account>());
-            })
-    })
-    .await?;
+    let app = served_with_a_cache("admin_lost_cache", &post).await?;
     app.scope(async || {
         for name in ["Ben", "Cy"] {
             // They hold no role, so they can't sign in, which the log says once in an hour.
@@ -1296,6 +1299,40 @@ async fn who_waits_for_the_cache_keeps_nobody_from_a_link() -> laravel::Result<(
             holds.scope(async |_| runs("unlock tables").await).await?;
         }
         holds.rollback().await
+    })
+    .await
+}
+
+/// Finding somebody took most of the time there is for that, and their turn for a link takes a while too. It has a time of
+/// its own: were it given up just as it is kept, no link would come, and none for whoever asks again.
+#[laravel::test]
+async fn a_turn_has_its_own_time_however_long_the_look_took() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let open = Open {
+        takes: std::time::Duration::from_secs(7),
+        ..Open::default()
+    };
+    let app = served_as("admin_lost_slow_turn", |app| finds_by(&open, with_post(app, &post))).await?;
+    app.scope(async || {
+        let trigger = "create trigger takes_long before insert on admin_password_links for each row";
+        if database().0 == "postgres" {
+            runs(
+                "create function takes_long() returns trigger language plpgsql as $$ begin perform pg_sleep(4); return \
+                 new; end $$",
+            )
+            .await?;
+            runs(&format!("{trigger} execute procedure takes_long()")).await?;
+        } else {
+            runs(&format!("{trigger} begin do sleep(4); end")).await?;
+        }
+        ask(&app, "ada@example.test").await;
+        laravel::task::sleep(8.seconds()).await;
+        assert_eq!(post.letter().await.to, "ada@example.test");
+
+        Ok(())
     })
     .await
 }

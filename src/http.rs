@@ -1319,12 +1319,15 @@ async fn within_its_lines(client: &str) -> bool {
 /// Whether the account may enter the admin. When that can't be read the answer is no, and the
 /// reason goes to the log: an error here would tell whoever typed the password that it was right.
 pub(crate) async fn may_enter<U: AdminUser>(user: &U) -> bool {
-    let asked = async { Access::for_user(user).await?.can(ACCESS_ADMIN).await };
-
-    asked.await.unwrap_or_else(|error| {
+    enters(user).await.unwrap_or_else(|error| {
         tracing::error!(user = %user.auth_id().to_string(), %error, "Admin sign-in: the account's capabilities can't be read");
         false
     })
+}
+
+/// The same, with what kept it from being read.
+pub(crate) async fn enters<U: AdminUser>(user: &U) -> laravel::Result<bool> {
+    Access::for_user(user).await?.can(ACCESS_ADMIN).await
 }
 
 /// The id of the account with this address, for the log, or `unknown`.

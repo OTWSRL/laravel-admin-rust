@@ -27,7 +27,7 @@ use tokio::sync::Semaphore;
 
 use crate::behind::{one_change_for, one_look_beside};
 use crate::by_mail::{TABLE, row};
-use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
+use crate::http::{client, enters, look, may_enter, public, settings, stored_spelling, within};
 use crate::mail::{Line, Private, Reach, leaves_site, reaches_people};
 use crate::registry::{Admin, Rooms};
 use crate::reset_link::{HOURS, Keys, end};
@@ -57,9 +57,8 @@ const FORGOTTEN: i64 = 7 * 24 * 60 * 60;
 /// How many addresses are looked up at once, so that asking for links keeps few of the
 /// application's database connections busy.
 const LOOKS: usize = 2;
-/// How long one look-up may take with all that follows from it, in seconds: until it is somebody's turn for a link, or
-/// known that it isn't. An application's own way to find its users may ask something that never answers, and so may the
-/// cache: two of those would hold every other up.
+/// How long one look-up may take, in seconds: until it is known whose address it is, and whether they may have a link. An
+/// application's own way to find its users may ask something that never answers: two of those would hold every other up.
 const LOOK_TAKES: u16 = 10;
 /// How long it waits for one of the connections there are for looks, in seconds. Nobody waits for the answer, and each
 /// of the searches that may have them all has half a minute.
@@ -201,8 +200,8 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     Ok(started.map_err(|_| TOO_MANY))
 }
 
-/// Does `work` with one of the connections there are for looks, and gives it up at its limit. Whoever asked is told the
-/// same whatever becomes of it, so the log is the only one to say that none was free, or that it took too long.
+/// Does `work` with one of the connections there are for looks. Whoever asked is told the same whatever becomes of it, so
+/// the log is the only one to say that none was free, or that it took too long.
 async fn with_a_connection<T>(rooms: &Rooms, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
     let Ok(connection) = laravel::task::timeout(LOOK_WAITS.seconds(), rooms.a_connection_for_an_address()).await else {
         return Err(laravel::Error::msg(format!(
@@ -211,34 +210,29 @@ async fn with_a_connection<T>(rooms: &Rooms, work: impl Future<Output = laravel:
         )));
     };
     let _connection = connection?;
-    let Ok(done) = laravel::task::timeout(i64::from(LOOK_TAKES).seconds(), work).await else {
-        return Err(laravel::Error::msg(format!(
-            "a link to set a password was asked for, and none is sent: it wasn't found out in {LOOK_TAKES} seconds whose \
-             address it is and whether they may have one"
-        )));
-    };
 
-    done.map_err(|error| error.context("a link to set a password was asked for, and none is sent"))
+    work.await
+        .map_err(|error| error.context("a link to set a password was asked for, and none is sent"))
 }
 
 /// Finds whose address `typed` is and takes their turn for a link, when they may have one.
-///
-/// Any stranger can ask, and what goes on at the server with nobody waiting for it would be one more session for each that
-/// does. So the first look at the users ends there too when its time is over, and one that waits for their table, which a
-/// backup holds, comes no further. The application's own way to find them isn't asked in the same transaction: that is taken
-/// back, and the application may write as it finds somebody. What it asks beside its users is the application's to end.
 async fn take<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Result<Option<(U, Claim)>> {
-    let login = one_look_beside(LOOK_TAKES, stored_spelling::<U>(typed)).await?;
-    let Some(user) = users.find_for_login(&login).await? else {
-        return Ok(None);
+    let Ok(found) = laravel::task::timeout(i64::from(LOOK_TAKES).seconds(), whose(users, typed)).await else {
+        return Err(laravel::Error::msg(format!(
+            "it wasn't found out in {LOOK_TAKES} seconds whose address it is and whether they may have one"
+        )));
+    };
+    let (user, may_have_one) = match found? {
+        Some(found) => found,
+        None => return Ok(None),
     };
     let id = user.auth_id().to_string();
-    if !may_have_one(users, &user).await? {
+    // What is written from here on has a time of its own, which ends it at the server as well. Were it given up with the
+    // look, it could have been kept in the same moment: a turn, and no link.
+    if !may_have_one {
         // For whoever looks into it. Any stranger can ask, so it is written once an hour.
-        if rate_limit::attempt(&format!("admin-lost-password:none:{id}"), Limit::per_hour(1))
-            .await?
-            .is_ok()
-        {
+        let key = format!("admin-lost-password:none:{id}");
+        if in_turn(|| rate_limit::attempt(&key, Limit::per_hour(1))).await?.is_ok() {
             tracing::info!(
                 user = %id,
                 "Admin: a link to set a password was asked for, and none was sent: the account can't sign in to the \
@@ -250,6 +244,23 @@ async fn take<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Re
     let account = Keys::of_the_application()?.account(&user);
 
     Ok(Claim::take(&id, &account).await?.map(|claim| (user, claim)))
+}
+
+/// Whose address `typed` is, and whether they may have a link.
+///
+/// Any stranger can ask, and what goes on at the server with nobody waiting for it would be one more session for each that
+/// does. So what the admin asks itself ends there too when its time is over: whose address it is, and whether they may
+/// enter. One that waits for the table of the users or of the roles, which a backup holds, comes no further. The
+/// application's own way to find its users isn't asked in the same transaction: that is taken back, and the application
+/// may write as it finds somebody. What it asks beside its users is the application's to end.
+async fn whose<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Result<Option<(U, bool)>> {
+    let login = one_look_beside(LOOK_TAKES, stored_spelling::<U>(typed)).await?;
+    let Some(user) = users.find_for_login(&login).await? else {
+        return Ok(None);
+    };
+    let may_have_one = one_look_beside(LOOK_TAKES, enters(&user)).await? && is_let_in(users, &user).await?;
+
+    Ok(Some((user, may_have_one)))
 }
 
 /// The application's own way to find its users, which its sign-in uses: whom it leaves out can't
@@ -268,9 +279,14 @@ pub(crate) async fn provider<U: AdminUser>() -> laravel::Result<Arc<dyn Provider
 ///
 /// Whom the application only leaves out of the Users screen signs in, and so has a link.
 pub(crate) async fn may_have_one<U: AdminUser>(users: &dyn Provider<U>, user: &U) -> laravel::Result<bool> {
+    Ok(may_enter(user).await && is_let_in(users, user).await?)
+}
+
+/// Whether the sign-in form would let `user` in, who may enter the admin.
+async fn is_let_in<U: AdminUser>(users: &dyn Provider<U>, user: &U) -> laravel::Result<bool> {
     let has_a_password = user.auth_password().is_some_and(|hash| !hash.as_str().is_empty());
 
-    Ok(may_enter(user).await && has_a_password && users.find(&user.auth_id()).await?.is_some())
+    Ok(has_a_password && users.find(&user.auth_id()).await?.is_some())
 }
 
 /// How many links managers may have sent to one person at once. Then it is one more every twelve

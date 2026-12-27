@@ -322,9 +322,10 @@ framework's `PasswordReset<User>` event is dispatched. Somebody else who is sign
 | 5 links at once that managers have sent to one person, then one every 12 minutes | the cache | Nobody fills a mailbox by accident | The manager, who is told, and can set a password instead |
 | 1,000 asks that wait to be looked at, in one copy of the application | its memory | A flood can't use up the memory | Everybody, for as long as the flood is that large: "Try again in a minute" |
 
-There is no limit on all visitors together, which any one of them could use up. Looking an ask up has 10 seconds, with the
-count in the cache and what your own provider asks as it finds somebody; one that takes longer, because one of them doesn't
-answer, is given up with an error in the log. What your provider writes meanwhile is kept, in no transaction of the admin's.
+There is no limit on all visitors together, which any one of them could use up. Looking an ask up has 10 seconds, with what
+your own provider asks as it finds somebody, and noting that it was asked, in the admin's table or in the cache, has 5 more.
+One that takes longer, because something doesn't answer, is given up with an error in the log. What your provider writes
+meanwhile is kept, in no transaction of the admin's.
 
 **How the mails go.** The one with the link goes at once, beside the answer to the request, and needs no queue worker: a
 queue would keep one that failed. One that the mail service refuses is in the log with the person's id, without the
