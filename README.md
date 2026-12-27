@@ -1085,9 +1085,9 @@ no more than half:
 | 1 or 2 | 1 | 1 |
 
 The next waits for its turn without a connection, for as long as its request may still take, and then nothing is changed.
-Thirty of one person's wait, each with the form it came with in memory, and one more is answered `429` at once: nothing was
-changed, and one line in the log says whose they are. So whoever sends many saves at once waits for themselves, and the pages
-go on. Measured with ten connections on PostgreSQL and a release build: with as many saves of one person on their way at any
+Thirty of one person's wait, each with the form it came with in memory, and one more is refused at once: a form or a card
+says that nothing was changed, anything else is answered `429`, and one line in the log says whose they are. So whoever sends
+many saves at once waits for themselves, and the pages go on. Measured with ten connections on PostgreSQL and a release build: with as many saves of one person on their way at any
 moment as are taken, a page of somebody else's took a hundredth of a second. With a thousand at any moment, each that
 was refused sent again, it took 0.15 seconds as a rule and 0.22 at the most, as beside a thousand requests for a page.
 A save alone takes as long as without turns. Of ten people's that arrive in the same few milliseconds the last is about two

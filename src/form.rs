@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::access::{Access, authorize};
+use crate::access::{Access, ManyWait, authorize};
 use crate::card;
 use crate::confirm;
 use crate::history;
@@ -1005,8 +1005,8 @@ pub(crate) fn bounded(id: &str) -> bool {
 }
 
 /// A resource's own failure may be the framework's validation error. Passed on, it would keep
-/// what was typed in the session. It goes back as a message instead. So does [`Held`]: as an error
-/// it would reach people as "Server Error", and nobody would know that nothing was changed.
+/// what was typed in the session. It goes back as a message instead. So do [`Held`] and [`ManyWait`]:
+/// an error's page would stand in place of what was typed, and nobody would know that nothing was changed.
 pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>> {
     match result {
         Ok(value) => Ok(Ok(value)),
@@ -1015,6 +1015,7 @@ pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result
 
             Ok(Err(Invalid::form(Held.to_string())))
         }
+        Err(error) if error.is::<ManyWait>() => Ok(Err(Invalid::form(ManyWait.to_string()))),
         Err(error) => match error.downcast_ref::<InvalidInput>() {
             Some(invalid) => {
                 let mut ours = Invalid::default();
@@ -1923,9 +1924,22 @@ mod tests {
         ]
     }
 
-    /// What a person's own is changed by finds their account held. It is no failure: they are told, and asked to come back.
-    #[test]
-    fn a_change_that_finds_the_account_held_is_told_as_a_message() {
+    /// Neither is a failure: nothing was changed, and whoever sent it is told so above what they typed.
+    #[laravel::test]
+    async fn what_was_refused_for_the_moment_is_told_as_a_message() {
+        let full = crate::access::Turns::of_nobody_waiting();
+        let turn = full.take_one_of(1, "7").await.unwrap();
+        let Err(refused) = full.take_one_of(1, "7").await else {
+            panic!("two have the one turn")
+        };
+        drop(turn);
+        let told = contained::<()>(Err(refused)).unwrap().unwrap_err();
+        assert!(
+            told.0[crate::resource::FORM].contains("nothing was changed"),
+            "{:?}",
+            told.0
+        );
+
         let held = laravel::Error::new(503, Held).context("what the change was about");
         let told = contained::<()>(Err(held)).unwrap().unwrap_err();
         assert!(

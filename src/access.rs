@@ -1185,8 +1185,19 @@ struct Line {
 /// with a tab for each of a few dozen entries sends fewer at a moment, since each is made in a few milliseconds.
 const SAVES_WAIT: usize = 30;
 
-const TOO_MANY_WAIT: &str = "Many of your changes are waiting already, so nothing was changed by this one. Try it again \
-                             in a moment.";
+/// What the next one is refused with, as a `429`.
+#[derive(Debug)]
+pub(crate) struct ManyWait;
+
+impl fmt::Display for ManyWait {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "Many of your changes are waiting already, so nothing was changed by this one. Try it again in a moment.",
+        )
+    }
+}
+
+impl std::error::Error for ManyWait {}
 
 impl Turns {
     /// Of what comes with a form.
@@ -1197,6 +1208,11 @@ impl Turns {
     /// Of what comes with an address and nothing else.
     pub(crate) fn of_looks() -> Self {
         Self::of(usize::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_nobody_waiting() -> Self {
+        Self::of(0)
     }
 
     fn of(wait: usize) -> Self {
@@ -1229,7 +1245,8 @@ impl Turns {
                         "Admin: more of a person's changes came at once than wait"
                     );
                 }
-                laravel::abort!(429, TOO_MANY_WAIT);
+
+                return Err(laravel::Error::new(429, ManyWait));
             }
         };
 
