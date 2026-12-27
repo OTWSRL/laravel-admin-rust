@@ -25,7 +25,7 @@ use laravel_http::auth::Provider;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::behind::{one_look_beside, transaction_within};
+use crate::behind::{one_change_for, one_look_beside};
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, look, may_enter, public, settings, stored_spelling, within};
 use crate::mail::{Line, Private, Reach, leaves_site, reaches_people};
@@ -57,8 +57,9 @@ const FORGOTTEN: i64 = 7 * 24 * 60 * 60;
 /// How many addresses are looked up at once, so that asking for links keeps few of the
 /// application's database connections busy.
 const LOOKS: usize = 2;
-/// How long one look-up may take, in seconds. An application's own way to find its users may ask
-/// something that never answers, and two of those would hold every other up.
+/// How long one look-up may take with all that follows from it, in seconds: until it is somebody's turn for a link, or
+/// known that it isn't. An application's own way to find its users may ask something that never answers, and so may the
+/// cache: two of those would hold every other up.
 const LOOK_TAKES: u16 = 10;
 /// How long it waits for one of the connections there are for looks, in seconds. Nobody waits for the answer, and each
 /// of the searches that may have them all has half a minute.
@@ -200,42 +201,39 @@ async fn asked<U: AdminUser>(request: &Request) -> laravel::Result<Result<(), &'
     Ok(started.map_err(|_| TOO_MANY))
 }
 
-/// Does `work` with one of the connections there are for looks. Whoever asked is told the same whatever becomes of it, so
-/// the log is the only one to say that none was free.
+/// Does `work` with one of the connections there are for looks, and gives it up at its limit. Whoever asked is told the
+/// same whatever becomes of it, so the log is the only one to say that none was free, or that it took too long.
 async fn with_a_connection<T>(rooms: &Rooms, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    let Ok(connection) = laravel::task::timeout(LOOK_WAITS.seconds(), rooms.a_connection_to_look()).await else {
+    let Ok(connection) = laravel::task::timeout(LOOK_WAITS.seconds(), rooms.a_connection_for_an_address()).await else {
         return Err(laravel::Error::msg(format!(
             "a link to set a password was asked for, and none is sent: searches had every database connection there is for \
              finding out whose address it is, for {LOOK_WAITS} seconds"
         )));
     };
     let _connection = connection?;
+    let Ok(done) = laravel::task::timeout(i64::from(LOOK_TAKES).seconds(), work).await else {
+        return Err(laravel::Error::msg(format!(
+            "a link to set a password was asked for, and none is sent: it wasn't found out in {LOOK_TAKES} seconds whose \
+             address it is and whether they may have one"
+        )));
+    };
 
-    work.await
+    done.map_err(|error| error.context("a link to set a password was asked for, and none is sent"))
 }
 
 /// Finds whose address `typed` is and takes their turn for a link, when they may have one.
 ///
-/// Each ends at the server too when its time is over: any stranger can ask, and what goes on there with nobody waiting
-/// for it would be one more session for each that does.
+/// Any stranger can ask, and what goes on at the server with nobody waiting for it would be one more session for each that
+/// does. So the first look at the users ends there too when its time is over, and one that waits for their table, which a
+/// backup holds, comes no further. The application's own way to find them isn't asked in the same transaction: that is taken
+/// back, and the application may write as it finds somebody. What it asks beside its users is the application's to end.
 async fn take<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Result<Option<(U, Claim)>> {
-    let looked = one_look_beside(LOOK_TAKES, async {
-        let login = stored_spelling::<U>(typed).await?;
-        let Some(user) = users.find_for_login(&login).await? else {
-            return Ok(None);
-        };
-        let may = may_have_one(users, &user).await?;
-
-        Ok(Some((user, may)))
-    });
-    let looked = looked.await.map_err(|error| {
-        error.context("a link to set a password was asked for, and whose address it is wasn't found out")
-    });
-    let Some((user, may)) = looked? else {
+    let login = one_look_beside(LOOK_TAKES, stored_spelling::<U>(typed)).await?;
+    let Some(user) = users.find_for_login(&login).await? else {
         return Ok(None);
     };
     let id = user.auth_id().to_string();
-    if !may {
+    if !may_have_one(users, &user).await? {
         // For whoever looks into it. Any stranger can ask, so it is written once an hour.
         if rate_limit::attempt(&format!("admin-lost-password:none:{id}"), Limit::per_hour(1))
             .await?
@@ -392,7 +390,7 @@ pub(crate) async fn hand_over<U: AdminUser>(
     }
     // An error is no proof that nothing went, only that nobody said it did. So the turn is never given back.
     if let Some(claim) = claim {
-        claim.mark_unsure().await?;
+        claim.mark_unsure(laravel::resolve::<Admin>().await?.rooms()).await?;
     }
 
     Ok(())
@@ -595,12 +593,7 @@ impl Claim {
     /// a link was sent a short while ago. Of several that ask at one moment, at any copies of the
     /// application, one gets it: each writes only over what it read.
     async fn take(user: &str, account: &str) -> laravel::Result<Option<Self>> {
-        let taken = transaction_within(TURN_TAKES, async |_| Self::taken(user, account).await).await;
-
-        match taken {
-            Err(error) if is_anothers(&error) => Ok(None),
-            taken => taken,
-        }
+        in_turn(|| Self::taken(user, account)).await
     }
 
     async fn taken(user: &str, account: &str) -> laravel::Result<Option<Self>> {
@@ -630,22 +623,27 @@ impl Claim {
     }
 
     /// Says that nobody knows whether the link arrived: see [`UNSURE`]. Not over a turn somebody took since.
-    async fn mark_unsure(&self) -> laravel::Result<()> {
+    async fn mark_unsure(&self, rooms: &Rooms) -> laravel::Result<()> {
         if self.count.sent <= UNSURE {
             return Ok(());
         }
+        let _connection = rooms.a_connection_for_an_address().await?;
         let (now, unsure) = (&self.count, self.count.unsure());
-        let written = transaction_within(TURN_TAKES, async |_| write(&self.user, now, &unsure).await).await;
-
-        match written {
-            Err(error) if is_anothers(&error) => Ok(()),
-            written => written.map(drop),
-        }
+        in_turn(|| write(&self.user, now, &unsure)).await.map(drop)
     }
 }
 
-/// Whether the database refused a turn because another took it since it was read. Some say so with an error, where
-/// others write nothing.
+/// Does `turn`, and once more where the database ended it for another's sake. That one may have been about the same
+/// person, which the second look finds, or about anything.
+async fn in_turn<T, F: Future<Output = laravel::Result<T>>>(turn: impl Fn() -> F) -> laravel::Result<T> {
+    match one_change_for(TURN_TAKES, turn()).await {
+        Err(error) if is_anothers(&error) => one_change_for(TURN_TAKES, turn()).await,
+        taken => taken,
+    }
+}
+
+/// Whether the database ended a turn because another was at it as well. Some say so with an error, where others write
+/// nothing.
 fn is_anothers(error: &laravel::Error) -> bool {
     error
         .downcast_ref::<db::DatabaseError>()

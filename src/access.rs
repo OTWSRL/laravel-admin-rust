@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use laravel::container::Inject;
-use laravel::db::{self, col};
+use laravel::db::{self, Transaction, col};
 use laravel::http::{Middleware, Next};
 use laravel::model::Model;
 use laravel::prelude::*;
@@ -23,11 +23,12 @@ use crate::capability::{
     UNFILTERED_HTML,
 };
 use crate::code::{AskedNothing, Stand, Waiting, stand};
+use crate::registry::MayHold;
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::AbortHandle;
+use tokio::task::{self, AbortHandle};
 use tokio::time::Instant;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
@@ -738,8 +739,8 @@ pub(crate) fn answers_until(time: Duration) -> Instant {
 /// of the application's connections, and the rest of the application goes on being served.
 ///
 /// Who may take one of those places is asked before it is taken, each kind in its own way: see
-/// [`Room`]. A place is given back when all of the change is through, what the application does once it is kept
-/// included: that may hold a connection too. See [`Allowed`].
+/// [`Room`]. A place is given back when the change is through, and its leave to hold a connection once what the application
+/// does after it is as well: that may hold one too. See [`Allowed`].
 pub(crate) async fn to_the_end<T, F>(room: Room, change: impl FnOnce(Allowed) -> F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
@@ -769,17 +770,17 @@ where
 
             (access.answer_by(), held)
         }
-        Room::ByLink { user, answer_by } => (Some(answer_by), a_place_of_ones_own(rooms, &rooms.own, &user).await?),
+        Room::ByLink { user, answer_by } => (Some(answer_by), a_place_by_link(rooms, &user).await?),
         Room::Settings(access) => {
             let held = a_place_of_ones_own(rooms, &rooms.settings, access.user_id()).await?;
 
             (access.answer_by(), held)
         }
     };
-    let allowed = Allowed::with(held, rooms, answer_by, &whose);
+    let allowed = Allowed::with(held, answer_by, &whose);
     // What is held goes with the change, and is given back when that has ended, not when
     // the request that asked for it has.
-    let (_waits, change) = crate::behind::heard(Box::pin(change(allowed)));
+    let (waits, change) = crate::behind::heard(Box::pin(change(allowed)));
     let (running, mut ended) = watch::channel(());
     let change = laravel::task::spawn(async move {
         // Dropped when the change has ended, has failed or has panicked.
@@ -803,52 +804,88 @@ where
         Ok(())
     });
     match change.await {
-        Ok(done) => done,
+        Ok(()) => waits.came_to(),
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change in the admin stopped before its end: {stopped}"
         ))),
     }
 }
 
-/// What a change was let in with: its place among those on their way, which is given back when the last copy of
-/// this is dropped, the moment by which whoever asked for it is told what became of it, and who that is. A change that
-/// nobody asked for in a request, as a command's is, has none of them.
+/// The tasks that do what follows a change, and the leave to hold a connection that the change has until that is through.
+/// The framework does all that waits for one commit in a task of its own, one thing after another, and hands nothing of
+/// this on to it.
+static FOLLOWS: Mutex<Vec<(task::Id, Weak<MayHold>)>> = Mutex::new(Vec::new());
+
+/// What a change was let in with: its place among those on their way and its leave to hold a connection, which are given
+/// back when the last copy of this is dropped, the moment by which whoever asked for it is told what became of it, and who
+/// that is. A change that nobody asked for in a request, as a command's is, has no more than the leave, if that.
 #[derive(Clone, Default)]
 pub(crate) struct Allowed {
     answer_by: Option<Instant>,
-    place: Option<Arc<Place>>,
+    place: Option<Arc<Mutex<Option<Held>>>>,
+    /// Of those there are for all of them together: see [`Rooms::a_connection`](crate::registry::Rooms::a_connection).
+    leave: Option<Arc<MayHold>>,
     has_gone_on: Arc<AtomicBool>,
     whose: Option<Arc<str>>,
 }
 
 impl Allowed {
-    fn with(held: Held, rooms: &crate::registry::Rooms, answer_by: Option<Instant>, whose: &str) -> Self {
+    fn with(held: Held, answer_by: Option<Instant>, whose: &str) -> Self {
         Self {
             answer_by,
-            place: Some(Arc::new(Place {
-                held: Mutex::new(held),
-                afterwards: Arc::clone(&rooms.afterwards),
-            })),
+            leave: Some(Arc::clone(&held.leave)),
+            place: Some(Arc::new(Mutex::new(Some(held)))),
             whose: Some(Arc::from(whose)),
             ..Self::default()
         }
     }
 
-    /// One that holds the only place there is, with none for what goes on afterwards, and leave to hold the only
-    /// connection: that place, and then that leave.
+    /// For a change that a package makes by itself: it waits for its leave as people's own changes do. One that follows
+    /// another change has that one's, which isn't through before this one is and would wait for it as well. An
+    /// application that hasn't the admin counts none.
+    pub(crate) async fn to_a_package() -> laravel::Result<Self> {
+        let here = task::try_id();
+        let had = lock(&FOLLOWS)
+            .iter()
+            .find_map(|(follows, leave)| (Some(*follows) == here).then(|| leave.upgrade())?);
+        let leave = match (had, laravel::resolve::<crate::Admin>().await) {
+            (Some(had), _) => had,
+            (None, Ok(admin)) => Arc::new(admin.rooms().a_connection_of_ones_own().await?),
+            (None, Err(_)) => return Ok(Self::default()),
+        };
+
+        Ok(Self {
+            leave: Some(leave),
+            ..Self::default()
+        })
+    }
+
+    /// Has the task be known that does what follows the change made in `tx`. What waits for a commit is done in the order
+    /// in which it was left to that, so this is asked before the change does anything.
+    pub(crate) async fn is_followed(&self, tx: &Transaction<'_>) -> laravel::Result<()> {
+        let leave = self.leave.as_ref().map(Arc::downgrade);
+        tx.after_commit(async move || {
+            let mut follows = lock(&FOLLOWS);
+            follows.retain(|(_, leave)| leave.strong_count() > 0);
+            follows.extend(task::try_id().zip(leave));
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// One that holds the only place there is, and leave to hold the only connection: that place, and then that leave.
     #[cfg(test)]
     pub(crate) fn in_the_only_place() -> (Self, [Arc<Semaphore>; 2]) {
-        let mut rooms = crate::registry::Rooms::default();
-        rooms.afterwards = Arc::new(Semaphore::new(0));
         let there_are = [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))];
         let one = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_owned().expect("nobody has it");
         let held = Held {
-            place: one(&there_are[0]),
-            turn: None,
-            _connection: vec![one(&there_are[1])],
+            _place: one(&there_are[0]),
+            _turn: None,
+            leave: Arc::new(vec![one(&there_are[1])]),
         };
 
-        (Self::with(held, &rooms, None, "7"), there_are)
+        (Self::with(held, None, "7"), there_are)
     }
 
     /// How many of `seconds` a change may still take: see [`Access::seconds_left`].
@@ -871,44 +908,20 @@ impl Allowed {
         self.has_gone_on.load(Ordering::Acquire)
     }
 
-    /// For a change that is made, while what the application does after it goes on: that moves to one of the few
-    /// places there are for it, and the change's own is free for the next. With all of those taken it stays where it
-    /// is until one is free. So a listener that never ends doesn't keep everybody from changing anything at once, and
-    /// any number of them never holds more connections than there are places.
+    /// For a change that is made, while what the application does after it goes on: its place and its person's turn are
+    /// free for the next. It keeps its leave to hold a connection, which it may do, so there are never more of these than
+    /// the application can spare connections for.
     pub(crate) fn goes_on(&self) {
         self.has_gone_on.store(true, Ordering::Release);
-        let Some(place) = &self.place else {
-            return;
-        };
-        let afterwards = Arc::clone(&place.afterwards);
-        if let Ok(free) = Arc::clone(&afterwards).try_acquire_owned() {
-            return place.moves_to(free);
+        if let Some(place) = &self.place {
+            let was = lock(place).take();
+            drop(was);
         }
-        let place = Arc::downgrade(place);
-        laravel::task::spawn(async move {
-            if let Ok(free) = afterwards.acquire_owned().await
-                && let Some(place) = place.upgrade()
-            {
-                place.moves_to(free);
-            }
-        });
     }
 }
 
-/// A place that is held, and where what comes after the change may move to.
-struct Place {
-    held: Mutex<Held>,
-    afterwards: Arc<Semaphore>,
-}
-
-impl Place {
-    fn moves_to(&self, place: OwnedSemaphorePermit) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let was = (std::mem::replace(&mut held.place, place), held.turn.take());
-        // Given back once the lock is let go of.
-        drop(held);
-        drop(was);
-    }
+pub(crate) fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Ends a change when it is dropped. A change that has ended by itself is left as it is.
@@ -932,9 +945,9 @@ async fn a_managers_place(rooms: &crate::registry::Rooms) -> laravel::Result<Hel
     };
 
     Ok(Held {
-        place,
-        turn: None,
-        _connection: connection?,
+        _place: place,
+        _turn: None,
+        leave: Arc::new(connection?),
     })
 }
 
@@ -949,10 +962,16 @@ async fn a_place_of_ones_own(
     waited_for((&rooms.turns, room), rooms.a_connection_of_ones_own(), person, OWN_WAIT).await
 }
 
+/// The same for a new password by a link. Its connection is one of those that people's own saves leave to the managers:
+/// what follows those may go on for ever, and whoever has a link can't sign in and ask for help.
+async fn a_place_by_link(rooms: &crate::registry::Rooms, person: &str) -> laravel::Result<Held> {
+    waited_for((&rooms.turns, &rooms.by_link), rooms.a_connection(), person, OWN_WAIT).await
+}
+
 /// `person`'s turn among `turns`, one of the places in `room` and then a `connection`, waited for `seconds` in all.
 async fn waited_for(
     (turns, room): (&Turns, &Arc<Semaphore>),
-    connection: impl Future<Output = laravel::Result<crate::registry::MayHold>>,
+    connection: impl Future<Output = laravel::Result<MayHold>>,
     person: &str,
     seconds: i64,
 ) -> laravel::Result<Held> {
@@ -968,9 +987,9 @@ async fn waited_for(
     };
 
     Ok(Held {
-        place,
-        turn: Some(turn),
-        _connection: connection?,
+        _place: place,
+        _turn: Some(turn),
+        leave: Arc::new(connection?),
     })
 }
 
@@ -1040,7 +1059,7 @@ async fn looked<T: Send + 'static>(
     look: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
     let place = a_place_to_look(rooms, person).await?;
-    let allowed = Allowed::with(place, rooms, answer_by, person);
+    let allowed = Allowed::with(place, answer_by, person);
     let look = LOOKING.scope((), look);
 
     crate::behind::to_its_end(async move { crate::behind::one_look(&allowed, LOOK, look).await }).await
@@ -1062,10 +1081,9 @@ const OWN_WAIT: i64 = 5;
 
 /// What a change holds while it is on its way.
 struct Held {
-    place: OwnedSemaphorePermit,
-    turn: Option<Turn>,
-    /// Of those there are for all of them together: see [`Rooms::a_connection`](crate::registry::Rooms::a_connection).
-    _connection: crate::registry::MayHold,
+    _place: OwnedSemaphorePermit,
+    _turn: Option<Turn>,
+    leave: Arc<MayHold>,
 }
 
 /// Which kind of change is asking for a place, and for whom.
@@ -1082,7 +1100,8 @@ pub(crate) enum Room {
     /// one account sends on, it is one in the line, and everyone else's save comes after one of theirs and not after
     /// all of them.
     Own(Access),
-    /// A new password by a link that was mailed to a person, who isn't signed in: a place of the same few.
+    /// A new password by a link that was mailed to a person, who isn't signed in. It is let in as one's own profile is,
+    /// to places of its own.
     ByLink { user: String, answer_by: Instant },
     /// A save of settings, by whoever holds the screen's capability. It waits for the lock of the changes to users
     /// and roles, which can be long, so it has a place of its own: in one of the two above it would keep people from
@@ -1560,7 +1579,7 @@ mod tests {
             let mut held = Vec::new();
             for person in ["1", "2", "3", "4", "5"] {
                 for (at, place) in of_each_kind(rooms, person).await.into_iter().enumerate() {
-                    let allowed = Allowed::with(place, rooms, None, person);
+                    let allowed = Allowed::with(place, None, person);
                     // What goes on after a change gives the change's place back, and not its connection.
                     if at < 3 {
                         allowed.goes_on();
@@ -1575,7 +1594,7 @@ mod tests {
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .create();
         app.scope(async || {
-            for (pool, together) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (10, 8), (40, 11)] {
+            for (pool, together) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (10, 8), (40, 15)] {
                 let rooms = crate::registry::Rooms::beside(pool);
                 assert_eq!(fills(&rooms).await, together, "of a pool of {pool}");
                 assert_eq!(fills(&rooms).await, together, "again, of a pool of {pool}");
@@ -1612,7 +1631,7 @@ mod tests {
     /// go on so, everybody can look still, and whoever saves only their own profile keeps nobody from being removed.
     #[laravel::test]
     async fn what_never_ends_after_changes_keeps_nobody_from_looking() {
-        async fn in_a_moment(place: impl Future<Output = laravel::Result<Held>>) -> Option<Held> {
+        async fn in_a_moment<T>(place: impl Future<Output = laravel::Result<T>>) -> Option<T> {
             laravel::task::timeout(20.milliseconds(), place)
                 .await
                 .ok()
@@ -1624,37 +1643,52 @@ mod tests {
             .create();
         app.scope(async || {
             // How many go on so until none is let in: of one person's own saves, and of managers' changes after them.
-            for (pool, own, managers) in [(3, 1, 0), (4, 1, 0), (5, 1, 1), (6, 2, 1), (10, 3, 3)] {
+            // Whoever has a link, or wants one, isn't kept out by the first.
+            for (pool, own, managers) in [
+                (1, 1, 0),
+                (2, 1, 0),
+                (3, 1, 0),
+                (4, 1, 0),
+                (5, 1, 1),
+                (6, 2, 1),
+                (10, 6, 1),
+            ] {
                 let rooms = crate::registry::Rooms::beside(pool);
                 let mut go_on = Vec::new();
                 while let Some(place) = in_a_moment(a_place_of_ones_own(&rooms, &rooms.own, "7")).await {
-                    let allowed = Allowed::with(place, &rooms, None, "7");
+                    let allowed = Allowed::with(place, None, "7");
                     allowed.goes_on();
                     go_on.push(allowed);
                 }
                 assert_eq!(go_on.len(), own, "of a pool of {pool}");
+                let by_link = in_a_moment(a_place_by_link(&rooms, "8")).await;
+                assert_eq!(by_link.is_some(), managers > 0, "of a pool of {pool}");
+                drop(by_link);
+                let asks = in_a_moment(async { rooms.a_connection_for_an_address().await }).await;
+                assert!(asks.is_some(), "of a pool of {pool}");
+                drop(asks);
                 while let Some(place) = in_a_moment(a_managers_place(&rooms)).await {
-                    let allowed = Allowed::with(place, &rooms, None, "1");
+                    let allowed = Allowed::with(place, None, "1");
                     allowed.goes_on();
                     go_on.push(allowed);
                 }
                 assert_eq!(go_on.len() - own, managers, "of a pool of {pool}");
                 let look = in_a_moment(a_place_to_look(&rooms, "7")).await;
-                assert!(look.is_some(), "of a pool of {pool}");
+                assert_eq!(look.is_some(), pool > 2, "of a pool of {pool}");
             }
             // The same of managers' changes alone, and of different people's own saves after them: the README's table.
-            for (pool, managers, own) in [(1, 1, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0), (5, 2, 0), (10, 5, 2)] {
+            for (pool, managers, own) in [(1, 1, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0), (5, 2, 0), (10, 7, 0)] {
                 let rooms = crate::registry::Rooms::beside(pool);
                 let mut go_on = Vec::new();
                 while let Some(place) = in_a_moment(a_managers_place(&rooms)).await {
-                    let allowed = Allowed::with(place, &rooms, None, "1");
+                    let allowed = Allowed::with(place, None, "1");
                     allowed.goes_on();
                     go_on.push(allowed);
                 }
                 assert_eq!(go_on.len(), managers, "of a pool of {pool}");
                 for whose in ["2", "3", "4"] {
                     if let Some(place) = in_a_moment(a_place_of_ones_own(&rooms, &rooms.own, whose)).await {
-                        let allowed = Allowed::with(place, &rooms, None, whose);
+                        let allowed = Allowed::with(place, None, whose);
                         allowed.goes_on();
                         go_on.push(allowed);
                     }

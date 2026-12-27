@@ -11,7 +11,7 @@
 //! undone: the admin asks for that itself ([`KEEPS`]), and the framework then ends an empty transaction in its place.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use laravel::config::app::Environment;
@@ -20,7 +20,7 @@ use laravel::task::spawn;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::access::Allowed;
+use crate::access::{Allowed, lock};
 use crate::section::standing;
 
 /// How long a change to users or roles has for all of it, in seconds: the wait for the lock that they all take, and what
@@ -489,6 +489,11 @@ async fn one_change_in<T>(
     limits: (u16, i64),
     change: impl AsyncFnOnce(&Server, &mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
+    let change = async |server: &Server, tx: &mut Transaction<'_>| {
+        allowed.is_followed(tx).await?;
+
+        change(server, tx).await
+    };
     let (mut under_way, came_to) = within_limits(allowed, limits, Stage::Begun, change).await?;
     let made = match came_to {
         Ok(value) => is_kept(&mut under_way).await.map(|known| Made { value, known }),
@@ -652,26 +657,30 @@ async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), No
     let outcome = tx.observe();
     let is_kept = || asks_itself || outcome.outcome() == Some(TransactionOutcome::Committed);
     // What the application does afterwards goes to its end whoever waits: the framework does it in a task of its own,
-    // which nothing here can end. The change's place is held until then, so there is never more of it than places.
-    let place = under_way.allowed.clone();
+    // which nothing here can end. The change has its leave to hold a connection until then, so there is never more of it
+    // than the application can spare connections for.
+    let leave = under_way.allowed.clone();
     let silent = Arc::new(OnceLock::new());
     let while_silent = Arc::clone(&silent);
     // An error of it that comes when nobody waits any more is said there.
-    let (_waits, commit) = heard(tx.commit());
+    let (waits, commit) = heard(tx.commit());
     let committed = spawn(async move {
-        let _held = (place, while_silent);
+        let _held = (leave, while_silent);
 
         commit.await
     });
     let error = match timeout_at(by, committed).await {
-        Ok(Ok(Ok(()))) => return Ok(Ok(())),
+        Ok(Ok(())) => match waits.came_to() {
+            Ok(()) => return Ok(Ok(())),
+            Err(error) => error,
+        },
         Err(_) if is_kept() => {
             under_way.allowed.goes_on();
             if outcome.outcome().is_none() {
                 silent.get_or_init(Silent::new);
                 tracing::error!(
                     "Admin: a change is made, and its connection doesn't answer to the framework's own COMMIT after it. \
-                     Nothing here can end that, so its connection and its place are taken for as long as the network \
+                     Nothing here can end that, so its connection is taken for as long as the network \
                      says nothing, and what the application does after the change is not begun until then"
                 );
 
@@ -686,7 +695,6 @@ async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), No
         }
         Err(_) => return Ok(Err(no_answer())),
         Ok(Err(stopped)) => laravel::Error::msg(format!("a change stopped as it was kept: {stopped}")),
-        Ok(Ok(Err(error))) => error,
     };
     if is_kept() || error.is::<AfterCommitError>() {
         laravel::report(if error.is::<db::DatabaseError>() {
@@ -749,6 +757,18 @@ fn no_answer() -> NotSaid {
     NotSaid(laravel::Error::msg("no answer came in time"))
 }
 
+/// The same for `seconds`, by what has leave to hold a connection already.
+pub(crate) async fn one_change_for<T>(
+    seconds: u16,
+    change: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    let limits = (seconds, seconds.into());
+
+    one_change_in(&Allowed::default(), limits, async |_, _| change.await)
+        .await?
+        .known_to_be()
+}
+
 /// The same, for [`ALONE`] seconds.
 pub(crate) async fn one_change<T>(
     allowed: &Allowed,
@@ -780,32 +800,60 @@ pub(crate) async fn one_after_another<T>(
 pub(crate) async fn to_its_end<T: Send + 'static>(
     work: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
-    let (_waits, work) = heard(work);
+    let (waits, work) = heard(work);
+    spawn(work).await?;
 
-    spawn(work).await?
+    waits.came_to()
 }
 
-/// `work`, and what whoever waits for it holds as long as they do. Nobody is told of an error that comes later, so it
-/// is reported here, as the framework reports one that is answered.
-pub(crate) fn heard<T>(
-    work: impl Future<Output = laravel::Result<T>>,
-) -> (Arc<()>, impl Future<Output = laravel::Result<T>>) {
-    let waits = Arc::new(());
-    let is_there = Arc::downgrade(&waits);
+/// What a piece of work comes to, for whoever waits for it.
+pub(crate) struct Heard<T>(Arc<Mutex<Told<T>>>);
+
+struct Told<T> {
+    waits: bool,
+    came_to: Option<laravel::Result<T>>,
+}
+
+/// `work`, and what it comes to, for whoever waits. An error that they didn't take, since it came once they had stopped
+/// waiting or as they did, is one that nobody is told of. So it is reported here, as the framework reports one that is
+/// answered.
+pub(crate) fn heard<T>(work: impl Future<Output = laravel::Result<T>>) -> (Heard<T>, impl Future<Output = ()>) {
+    let told = Arc::new(Mutex::new(Told {
+        waits: true,
+        came_to: None,
+    }));
+    let waits = Heard(Arc::clone(&told));
     let work = async move {
         let came_to = work.await;
-        if is_there.strong_count() > 0 {
-            return came_to;
+        let mut told = lock(&told);
+        if told.waits {
+            told.came_to = Some(came_to);
+        } else {
+            drop(told);
+            let _ = came_to.map_err(laravel::report);
         }
-
-        came_to.map_err(|error| {
-            laravel::report(error);
-
-            laravel::Error::msg("nobody waited for this any more")
-        })
     };
 
     (waits, work)
+}
+
+impl<T> Heard<T> {
+    /// What the work came to, once it is through.
+    pub(crate) fn came_to(&self) -> laravel::Result<T> {
+        let came_to = lock(&self.0).came_to.take();
+
+        came_to.unwrap_or_else(|| Err(laravel::Error::msg("what this came to was asked before its end")))
+    }
+}
+
+impl<T> Drop for Heard<T> {
+    fn drop(&mut self) {
+        let mut told = lock(&self.0);
+        told.waits = false;
+        let came_to = told.came_to.take();
+        drop(told);
+        let _ = came_to.transpose().map_err(laravel::report);
+    }
 }
 
 /// Makes a change of a package's as one transaction that has `seconds` and goes to its end once it has begun,
@@ -828,23 +876,33 @@ pub(crate) fn heard<T>(
 /// It is about the application's default connection. What `change` does on another connection is not part of
 /// it: not ended with it, and not undone.
 ///
-/// What waits for the commit (`db::after_commit`) can't take the change back: when that fails, the error is
-/// reported, and this answers with what was made.
+/// What waits for the commit (`db::after_commit`, a listener) can't take the change back: when that fails, the error is
+/// reported, and this answers with what was made. Such a listener may make a change of its own with this one: call it in
+/// the listener itself. One made in a task that the listener starts and waits for isn't known to follow the first, and is
+/// refused after its time where no more changes are let in.
+///
+/// Not more changes go on at once than the application can spare database connections for, with what follows each. So
+/// `seconds` include the wait to be let in, which is none unless as many are on their way.
 ///
 /// # Errors
 ///
-/// Fails with a `504` that says that nothing was changed when it takes longer; inside another transaction, another
-/// change or a look; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too, when the
+/// Fails with a `504` that says that nothing was changed when it takes longer, or wasn't let in; inside another
+/// transaction, another change or a look; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too, when the
 /// database didn't say whether the change is kept: it may have been made.
 pub async fn change_within<T: Send + 'static>(
     seconds: u16,
     change: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
-    // Asked here: the task it goes on in is in no transaction.
-    in_no_other()?;
+    // Asked here: the task it goes on in is in no transaction, and follows no change.
+    let (allowed, limits) = let_in(seconds).await?;
     let change = Box::pin(change);
 
-    to_its_end(Box::pin(transaction_within(seconds, async |_| change.await))).await
+    to_its_end(Box::pin(async move {
+        one_change_in(&allowed, limits, async |_, _| change.await)
+            .await?
+            .known_to_be()
+    }))
+    .await
 }
 
 /// Makes a change of a package's as one transaction that has `seconds`, as [`change_within`] does, in the task it is
@@ -886,12 +944,30 @@ pub async fn made_within<T>(
     seconds: u16,
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    in_no_other()?;
+    let (allowed, limits) = let_in(seconds).await?;
 
-    one_change_in(&Allowed::default(), (seconds, seconds.into()), async |_, tx| {
-        change(tx).await
-    })
-    .await
+    one_change_in(&allowed, limits, async |_, tx| change(tx).await).await
+}
+
+/// Lets a change of a package's in that has `seconds`, the wait for that included, and says what it has left of them. Not
+/// more of these go on at once than the application can spare connections for, with what it does after each.
+async fn let_in(seconds: u16) -> laravel::Result<(Allowed, (u16, i64))> {
+    in_no_other()?;
+    let end = Instant::now() + whole(seconds.into());
+    let allowed = timeout_at(end, Allowed::to_a_package()).await;
+    // A wait that nobody notices costs no second.
+    let left = (end + Duration::from_millis(100)).saturating_duration_since(Instant::now());
+    match (allowed, u16::try_from(left.as_secs()).unwrap_or(seconds)) {
+        (Ok(allowed), left @ 1..) => Ok((allowed?, (left, left.into()))),
+        _ => {
+            tracing::error!(
+                "Admin: a change of a package's was not begun. As many others as may go on at once took all of its time, \
+                 with what the application does after them: what takes long there belongs in a job"
+            );
+
+            Err(laravel::Error::new(504, TookTooLong(seconds.into())))
+        }
+    }
 }
 
 /// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for
@@ -1093,6 +1169,48 @@ mod tests {
         .await
     }
 
+    /// Whoever waits may stop once the error is there and before they took it: a limit and what it is for end in the same
+    /// moment. Whatever comes first, somebody hears of it, and once.
+    #[laravel::test]
+    async fn an_error_is_told_or_reported_whoever_is_first() -> laravel::Result<()> {
+        let reported = Arc::new(AtomicUsize::new(0));
+        let hears = Arc::clone(&reported);
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_errors(move |errors, _| {
+                errors.report(move |_: &NotKnown| {
+                    hears.fetch_add(1, Ordering::SeqCst);
+                });
+            })
+            .create();
+        app.scope(async || {
+            let goes_wrong = || heard(async { Err::<(), _>(laravel::Error::new(504, NotKnown)) });
+
+            let (waits, work) = goes_wrong();
+            drop(waits);
+            work.await;
+            assert_eq!(reported.swap(0, Ordering::SeqCst), 1, "nobody waited any more");
+
+            let (waits, work) = goes_wrong();
+            work.await;
+            drop(waits);
+            assert_eq!(
+                reported.swap(0, Ordering::SeqCst),
+                1,
+                "it was there, and nobody took it"
+            );
+
+            let (waits, work) = goes_wrong();
+            work.await;
+            assert!(waits.came_to().is_err());
+            drop(waits);
+            assert_eq!(reported.load(Ordering::SeqCst), 0, "whoever took it was told");
+        })
+        .await;
+
+        Ok(())
+    }
+
     /// SQLite computes in this process, and stops when nobody waits any more.
     #[laravel::test]
     async fn a_look_that_computes_in_this_process_ends_at_its_limit() -> laravel::Result<()> {
@@ -1132,11 +1250,11 @@ mod tests {
         Ok(())
     }
 
-    /// What the application does after a change can't be ended from here, however long it takes: so its place isn't
-    /// given back either, nor its leave to hold a connection, for it may hold one of its own. There are never more of
-    /// them than either.
+    /// What the application does after a change can't be ended from here, however long it takes: so its leave to hold a
+    /// connection isn't given back either, for it may hold one of its own. There are never more of them than that. Its
+    /// place is for changes, and free for the next.
     #[laravel::test]
-    async fn what_goes_on_after_a_change_keeps_its_place_to_its_end() -> laravel::Result<()> {
+    async fn what_goes_on_after_a_change_keeps_its_connection_to_its_end() -> laravel::Result<()> {
         let there = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("DB_CONNECTION", "sqlite")
@@ -1158,9 +1276,9 @@ mod tests {
                 });
                 made.await?.known_to_be()?;
                 assert!(allowed.has_gone_on());
+                assert_eq!(places.available_permits(), 1, "the next change waits for it");
                 drop(allowed);
                 laravel::task::sleep(std::time::Duration::from_secs(3)).await;
-                assert_eq!(places.available_permits(), 0, "it goes on, and its place is free");
                 assert_eq!(
                     connections.available_permits(),
                     0,
@@ -1168,10 +1286,8 @@ mod tests {
                 );
 
                 let _ = lets_go.send(());
-                for held in [places, connections] {
-                    let free = timeout(whole(2), held.acquire()).await;
-                    assert!(free.is_ok(), "it is through, and its place is held");
-                }
+                let free = timeout(whole(2), connections.acquire()).await;
+                assert!(free.is_ok(), "it is through, and its connection is held");
 
                 Ok(())
             })

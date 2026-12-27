@@ -322,8 +322,9 @@ framework's `PasswordReset<User>` event is dispatched. Somebody else who is sign
 | 5 links at once that managers have sent to one person, then one every 12 minutes | the cache | Nobody fills a mailbox by accident | The manager, who is told, and can set a password instead |
 | 1,000 asks that wait to be looked at, in one copy of the application | its memory | A flood can't use up the memory | Everybody, for as long as the flood is that large: "Try again in a minute" |
 
-There is no limit on all visitors together, which any one of them could use up. Looking an ask up has 10 seconds; one
-that takes longer, because the database doesn't answer, is given up with an error in the log.
+There is no limit on all visitors together, which any one of them could use up. Looking an ask up has 10 seconds, with the
+count in the cache and what your own provider asks as it finds somebody; one that takes longer, because one of them doesn't
+answer, is given up with an error in the log. What your provider writes meanwhile is kept, in no transaction of the admin's.
 
 **How the mails go.** The one with the link goes at once, beside the answer to the request, and needs no queue worker: a
 queue would keep one that failed. One that the mail service refuses is in the log with the person's id, without the
@@ -883,9 +884,10 @@ The database server holds a limit too, since what a change is at goes on there w
 to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
 until it has kept the change or undone it. A change that has the lock may do nothing for six seconds, and one statement of
 it may take six. So the lock is free thirteen seconds after a change got it at the latest, and
-whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). Two such changes one after the
-other are longer than anybody waits: whoever comes third is told that nothing was changed, and so is whoever waits for one of the
-exceptions below, or on a network that answers seconds late, which adds as many. The server alone ends anything: this
+whoever waits for it waits for longer (`whoever_waits_for_the_lock_outlasts_whoever_has_it`). Where the network falls silent for
+good behind a statement that began in its last second, the server has six more to see that nothing comes: seventeen. Two such
+changes one after the other are longer than anybody waits, and so is that one: whoever comes behind it is told that nothing was
+changed, and so is whoever waits for one of the exceptions below, or on a network that answers seconds late, which adds as many. The server alone ends anything: this
 process never ends a session from outside, since it knows one by its number, and that may be somebody else's by then. (A
 person's save of their own profile, and a new password by a link, take their own row and not that lock. They have twelve seconds in
 all, and a statement of theirs thirteen: that row can be held for twenty-five.) What the servers do beside that, and don't:
@@ -926,19 +928,45 @@ that says that a transaction is open in another task. Leave the admin's routes o
 What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
 when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, and nobody can tell from
-outside whether it holds a connection of its own. So it keeps its place among the few changes that are let in and is counted with a
-connection, to its end. (A listener that holds two connections at once holds one that isn't counted.)
+outside whether it holds a connection of its own. So it is counted with one to its end, and no more changes are let in than the
+application can spare connections for.
 
-One that hangs for ever counts until this copy of the application is started again, and that is its price:
+One that hangs counts until it is through, or this copy of the application is started again, and that is its price. The first
+column of changes is what anybody makes: posts, one's own profile, settings, codes of the second step, and what other packages
+change with a time of their own. The second is changes to users and roles, and a new password by a link:
 
-| `DB_MAX_CONNECTIONS` | Changes are a `503` | Pages, sign-in, lists, searches, "Lost your password?" |
-| --- | --- | --- |
-| 10, as it comes | to users and roles after five of those, and people's own profiles after two more | go on |
-| 5 | after two, and people's own profiles after one | go on |
-| 3 or 4 | after one | go on |
-| 1 or 2 | after one | pages, sign-in and "Lost your password?" go on; the list of users and searches are a `503` too |
+| `DB_MAX_CONNECTIONS` | What anybody changes is refused when | Users, roles and a password by a link when | Everything else |
+| --- | --- | --- | --- |
+| 20 | sixteen hang | seventeen hang | goes on |
+| 10, as it comes | six hang | seven hang | goes on |
+| 5 | one hangs | two hang | goes on |
+| 3 or 4 | one hangs | one hangs | goes on |
+| 2 | one hangs | one hangs | pages, sign-in and "Lost your password?" go on; the list of users and searches are a `503` |
+| 1 | one hangs | one hangs | nothing goes on while it holds the only connection |
 
-What takes long after a change, or can hang, belongs in a job, or has a time limit of its own.
+From five on it is four less than the pool, and one more. A change that isn't let in is refused after five seconds with a `503`, or a
+package's after its own time with a `504` that says that nothing was changed. A sign-in with a second step stops with the first
+column where a code is typed, since using one up is a change. Six is the pool from which two may hang and not one.
+
+**What asks the database two things at once after a change can stop the whole site.** One such listener holds two connections, and
+nobody can count the second from outside. When a few people save at the same moment, their listeners have every connection and each
+waits for one more: no page is answered until they are through. The framework does the same without this package, wherever code that
+holds a connection waits for another. So what takes long after a change, asks two things at once or can hang belongs in a job. A
+queued listener is one: it runs in the worker (`queue:work`), with the connections of that process, and the save is over once
+the job is written:
+
+```rust
+use laravel::event::{Event, listener};
+use laravel::model::Updated;
+
+#[listener(queued)]
+async fn tells_the_directory(event: Event<Updated<User>>) -> laravel::Result<()> {
+    // As slow as it likes: nobody's page waits for it.
+    Ok(())
+}
+```
+
+It takes a queue that is one: with `QUEUE_CONNECTION=sync` the job runs right there, after the save.
 
 **A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
 own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
@@ -971,11 +999,13 @@ their source and documentation, and wasn't waited for.)
 Users who are deleted together are deleted one after another, each as a change of
 their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
 so only a few are let in: three changes to users and roles, two saves of people's
-own profiles and one of a settings screen at once, and two that only go on. All of these, the looks through whole tables below and
+own profiles, two new passwords by a link and one of a settings screen at once. All of these, what packages change with a time of
+their own, the looks through whole tables below and
 the two that find whose address was typed at "Lost your password?" together hold no more connections than the pool has but two
-(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps. One of those is always a look's, one a
-change's, and of the changes' one is never for people's own profiles or settings, so that somebody can always be removed. **The
-admin is made for a pool of five or more**, and the log says so where it has fewer. In one of three or four there is one connection for changes and one
+(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps. In a pool of five or more one of those
+is always a look's, one a change's, and of the changes' one is only for users, roles and a password by a link, so that somebody can
+be removed while people's own saves hang. **The admin is made for a pool of five or more**, and the log says so where it has fewer.
+In one of three or four there is one connection for changes of any kind and one
 for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
 of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
 every page waits for them too.
@@ -1002,6 +1032,10 @@ holds every row its transaction locked. So a change that locks rows others need 
   and may borrow from that task. Where that task stops waiting for it, it is undone at once.
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
   writes it, also when the database didn't say whether the change is kept.
+
+These three are counted with a connection too (the table above), and their seconds include the wait for it. One that a listener
+of another change makes has that one's: call it in the listener itself, or in a job that runs there. In a task that the listener
+starts and then waits for, it is one more, and where no more are let in it is refused after its time.
 
 Nothing in a change sends a `COMMIT` or a `ROLLBACK` of its own. That ends the transaction which the change is, as it ends the
 framework's own `db::transaction`: what comes after it is in none, and the change may be told as made when it was undone, or the
@@ -1448,7 +1482,10 @@ any other. The example site's watchword (`site/src/watchword.rs`) uses all of it
 changed it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
 `EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the
 person as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps
-rows about people and must leave none behind. `Person::holding::<User>(&roles, after, many)` is the people of some roles,
+rows about people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it
+first there, before any lock that other people need: an application may take its time over a transaction that deletes
+somebody. A listener that removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its
+transaction MySQL and MariaDB don't show it what was written since that began. `Person::holding::<User>(&roles, after, many)` is the people of some roles,
 a page at a time, for a package whose settings name roles.
 
 ### A section on Profile and Edit User

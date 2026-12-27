@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use laravel::prelude::Request;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::{
     About, Act, Answer, Button, Card, Field, Group, Invalid, Person, RegistersAdmin, Section, SettingsScreen, Values,
 };
@@ -27,13 +28,17 @@ impl Section for Badge {
     }
 
     async fn act(&self, act: &Act) -> laravel::Result<Answer> {
-        let refuses = act.value("why") == "no";
+        let why = act.value("why").to_owned();
         act.change(async move {
-            if refuses {
-                return Err(Invalid::form("No.").into());
-            }
+            match &*why {
+                "no" => Err(Invalid::form("No.").into()),
+                "later" => {
+                    laravel::task::sleep(300.milliseconds()).await;
 
-            Ok(())
+                    Err(laravel::Error::msg("the printer is on fire"))
+                }
+                _ => Ok(()),
+            }
         })
         .await?;
 
@@ -111,6 +116,15 @@ async fn a_change_a_package_makes_is_a_line_in_the_log() -> laravel::Result<()> 
             assert!(line.contains(&said), "{said}: {line}");
         }
         assert!(!line.contains("because"), "{line}");
+
+        // Whoever asked has left by the time it goes wrong. The log says so once, as where somebody is told.
+        for waits in [true, false] {
+            logged_elsewhere();
+            let wait = if waits { 5_000 } else { 100 }.milliseconds();
+            assert_eq!(laravel::task::timeout(wait, press("later")).await.is_ok(), waits);
+            laravel::task::sleep(600.milliseconds()).await;
+            assert_eq!(logged_elsewhere(), 1, "somebody waits: {waits}");
+        }
 
         let page = inertia(&app, &session, "/admin/settings/badges").await;
         let seen = page["props"]["options"]["seen"].as_str().expect("what the form showed");

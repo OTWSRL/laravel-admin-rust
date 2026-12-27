@@ -31,6 +31,8 @@ pub enum Mood {
     TakesAndFails,
     /// It never answers.
     Hangs,
+    /// It answers nothing until it has another mood, and refuses the letter then.
+    HoldsBack,
 }
 
 /// Whether the mailer says it reaches people.
@@ -139,6 +141,12 @@ impl Transport for Post {
             Mood::Well | Mood::TakesAndFails => {}
             Mood::Fails => return Err(laravel::Error::msg(format!("refused: {} {}", letter.to, letter.text))),
             Mood::Hangs => std::future::pending().await,
+            Mood::HoldsBack => {
+                while self.state().mood == Mood::HoldsBack {
+                    laravel::task::sleep(20.milliseconds()).await;
+                }
+                return Err(laravel::Error::msg("refused at last"));
+            }
         }
         self.state().letters.push(letter);
         if mood == Mood::TakesAndFails {

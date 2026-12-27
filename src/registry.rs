@@ -599,9 +599,8 @@ pub(crate) struct Rooms {
     pub(crate) own: Arc<Semaphore>,
     /// Saves of settings, which wait for the managers' lock too.
     pub(crate) settings: Arc<Semaphore>,
-    /// What the application does after a change that is made, once it has taken so long that nobody waits for
-    /// it any more.
-    pub(crate) afterwards: Arc<Semaphore>,
+    /// New passwords by a link.
+    pub(crate) by_link: Arc<Semaphore>,
     /// Whose turn it is among one person's saves of their own profile, or of settings.
     pub(crate) turns: crate::access::Turns,
     /// Links to set a new password: the ones asked for, and the mails on their way.
@@ -625,11 +624,14 @@ struct Connections {
     /// Changes, with what the application does after them. That may never end, and nobody could look at a list or ask for
     /// a new password until the application is started again.
     changes: Arc<Semaphore>,
-    /// Of the changes, those that aren't to users and roles. Anybody makes one, of their own profile, and could keep
-    /// those out who would take that away from them.
+    /// Of the changes, those that aren't to users and roles. Anybody makes one, of their own profile or a post, and could
+    /// keep those out who would take that away from them.
     others: Arc<Semaphore>,
     /// Whether the looks are among all. In a pool of three the one is for changes, and one look goes on beside it.
     looks_are_among_all: bool,
+    /// The same of a look for whose address one is, which is over in a moment: it goes on beside a change in a smaller
+    /// pool as well.
+    addresses_are_among_all: bool,
 }
 
 /// Leave to hold one of them.
@@ -665,6 +667,7 @@ impl Connections {
             changes: all_but(1),
             others: all_but(2),
             looks_are_among_all: pool != 3,
+            addresses_are_among_all: pool > 3,
         }
     }
 
@@ -702,13 +705,14 @@ impl Rooms {
         Ok(self.connections.get_or_init(|| Connections::of_the_application(pool)))
     }
 
-    /// Waits for one of the connections there are for everything that may hold one for long: what is counted above,
-    /// and the looks for whose address one is ([`Lanes`](crate::lost_password::Lanes)). Each kind has a count of its
-    /// own, so that none takes all, and together they may be more than the application has. So this many hold one at
-    /// once.
+    /// Waits for one of the connections there are for everything that may hold one for long: what is counted above, the
+    /// changes that packages make by themselves, and the looks for whose address one is
+    /// ([`Lanes`](crate::lost_password::Lanes)). Each kind has a count of its own, so that none takes all, and together
+    /// they may be more than the application has. So this many hold one at once.
     ///
-    /// This is for a change to users or roles. A change has it until what the application does after it is through as
-    /// well: that may ask for a connection of its own, and nobody can tell from outside whether it has one.
+    /// This is for a change to users or roles, and for a new password by a link. A change has it until what the
+    /// application does after it is through as well: that may ask for a connection of its own, and nobody can tell from
+    /// outside whether it has one.
     pub(crate) async fn a_connection(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
 
@@ -722,12 +726,25 @@ impl Rooms {
         one_of_each(&[&connections.others, &connections.changes, &connections.all]).await
     }
 
+    /// The same to find out whose an address is that somebody lost the password of.
+    pub(crate) async fn a_connection_for_an_address(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+
+        self.one_to_look(connections.addresses_are_among_all).await
+    }
+
     /// The same for a look.
     pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
+
+        self.one_to_look(connections.looks_are_among_all).await
+    }
+
+    async fn one_to_look(&self, among_all: bool) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
         let counts = [&connections.looks, &connections.all];
 
-        one_of_each(&counts[..if connections.looks_are_among_all { 2 } else { 1 }]).await
+        one_of_each(&counts[..if among_all { 2 } else { 1 }]).await
     }
 }
 
@@ -737,7 +754,7 @@ impl Default for Rooms {
             managers: Arc::new(Semaphore::new(3)),
             own: Arc::new(Semaphore::new(2)),
             settings: Arc::new(Semaphore::new(1)),
-            afterwards: Arc::new(Semaphore::new(2)),
+            by_link: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::default(),
             lanes: crate::lost_password::Lanes::default(),
             looks: Arc::new(Semaphore::new(3)),

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
 use laravel::auth::UserProvider;
-use laravel::db;
+use laravel::db::{self, col, values};
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
@@ -412,6 +412,9 @@ struct Open {
     hangs_for: Arc<Mutex<Option<String>>>,
     /// How often it was asked about that one.
     hangs: Arc<Mutex<usize>>,
+    /// The address of somebody who has no account yet: it is made as they are first looked for, as from a directory of
+    /// the people of a house.
+    comes_first: Option<&'static str>,
 }
 
 impl UserProvider for Open {
@@ -428,7 +431,11 @@ impl UserProvider for Open {
             *self.hangs.lock().unwrap() += 1;
             std::future::pending::<()>().await;
         }
-        let found = Account::query().filter(Account::email.eq(login)).first().await?;
+        let mut found = Account::query().filter(Account::email.eq(login)).first().await?;
+        if found.is_none() && self.comes_first == Some(login) {
+            let name = login.split('@').next().unwrap_or_default().to_owned();
+            found = Some(otwdesign_admin::change_within(3, async move { account(&name, true).await }).await?);
+        }
 
         Ok(found.filter(|account| !self.suspended.lock().unwrap().contains(&account.id)))
     }
@@ -453,21 +460,23 @@ impl UserProvider for Open {
 
 /// A host that finds its users by [`Open`].
 fn that_suspends(post: &Post, open: &Open) -> Application {
+    finds_by(open, with_post(base(), post)).create()
+}
+
+fn finds_by(open: &Open, app: ApplicationBuilder) -> ApplicationBuilder {
     let open = open.clone();
-    with_post(base(), post)
-        .with_auth(|auth, _| {
-            auth.session::<Open>();
-        })
-        .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>());
-        })
-        .with_services(move |app| {
-            app.singleton(move |_| {
-                let open = open.clone();
-                async move { Ok(open) }
-            });
-        })
-        .create()
+    app.with_auth(|auth, _| {
+        auth.session::<Open>();
+    })
+    .with_providers(|providers| {
+        providers.add(otwdesign_admin::service_provider::<Account>());
+    })
+    .with_services(move |app| {
+        app.singleton(move |_| {
+            let open = open.clone();
+            async move { Ok(open) }
+        });
+    })
 }
 
 #[laravel::test]
@@ -1064,6 +1073,22 @@ async fn wait_for_a_table() -> laravel::Result<i64> {
 
 /// An application as it is served, on a database of its own, with one account.
 async fn served(name: &str, post: &Post) -> laravel::Result<Application> {
+    served_as(name, |app| {
+        with_post(app, post)
+            .with_auth(|auth, _| {
+                auth.session::<laravel::model::Users<Account>>();
+            })
+            .with_providers(|providers| {
+                providers.add(otwdesign_admin::service_provider::<Account>());
+            })
+    })
+    .await
+}
+
+async fn served_as(
+    name: &str,
+    is: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
+) -> laravel::Result<Application> {
     on_a_database_of_its_own(name).await?;
     let (connection, url) = database();
     let (server, _) = url.rsplit_once('/').expect("the address names a database");
@@ -1072,14 +1097,8 @@ async fn served(name: &str, post: &Post) -> laravel::Result<Application> {
         .with_env("APP_ENV", "staging")
         .with_env("DB_CONNECTION", &connection)
         .with_env("DATABASE_URL", format!("{server}/{name}"))
-        .with_migrations(migrations())
-        .with_auth(|auth, _| {
-            auth.session::<laravel::model::Users<Account>>();
-        })
-        .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>());
-        });
-    let app = with_post(app, post).create();
+        .with_migrations(migrations());
+    let app = is(app).create();
     app.scope(async || {
         app.command("migrate --force").await.assert_exit_code(0);
 
@@ -1129,6 +1148,241 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
         post.letter().await;
 
         Ok(())
+    })
+    .await
+}
+
+/// The mail service refuses many at the same moment while something holds the table of what was sent: what is noted
+/// about each waits for a connection as the looks do, and leaves the application the rest.
+#[laravel::test]
+async fn what_is_noted_of_refused_mails_leaves_connections() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served_as("admin_lost_refused", |app| {
+        with_post(app, &post)
+            .with_env("DB_MAX_CONNECTIONS", "5")
+            .with_auth(|auth, _| {
+                auth.session::<laravel::model::Users<Account>>();
+            })
+            .with_providers(|providers| {
+                providers.add(otwdesign_admin::service_provider::<Account>());
+            })
+    })
+    .await?;
+    app.scope(async || {
+        let names: Vec<_> = (0..12).map(|nth| format!("n{nth}@example.test")).collect();
+        for nth in 0..12 {
+            account(&format!("N{nth}"), true).await?;
+        }
+        for email in &names {
+            ask(&app, email).await;
+        }
+        post.letters(12).await;
+        // From the fifth link on, one that failed is noted.
+        db::table("admin_password_links").update(values! { sent: 5 }).await?;
+        app.travel(21.hours());
+        post.state().mood = Mood::HoldsBack;
+        for email in &names {
+            ask(&app, email).await;
+        }
+        for _ in 0..500 {
+            if post.state().asked == 24 {
+                break;
+            }
+            laravel::task::sleep(20.milliseconds()).await;
+        }
+        assert_eq!(post.state().asked, 24, "a mail for each");
+
+        let mut holds = db::begin().await?;
+        holds
+            .scope(async |_| {
+                if database().0 == "postgres" {
+                    runs("lock table admin_password_links in access exclusive mode").await
+                } else {
+                    runs("lock tables admin_password_links write").await
+                }
+            })
+            .await?;
+        post.state().mood = Mood::Fails;
+        laravel::task::sleep(1.seconds()).await;
+        let wait = laravel::task::timeout(2.seconds(), wait_for_a_table()).await;
+        assert_eq!(wait.expect("a connection for the rest")?, 2);
+        if database().0 != "postgres" {
+            holds.scope(async |_| runs("unlock tables").await).await?;
+        }
+        holds.rollback().await?;
+        for _ in 0..500 {
+            let is_noted = db::table("admin_password_links").filter(col("sent").eq(4));
+            if is_noted.count().await? == 12 {
+                return Ok(());
+            }
+            laravel::task::sleep(20.milliseconds()).await;
+        }
+        panic!("each is noted once there is room");
+    })
+    .await
+}
+
+/// An application may write as it finds somebody: it makes their account, from a directory of its own. That is kept, and
+/// so the link that is mailed to them opens it.
+#[laravel::test]
+async fn what_the_application_writes_as_it_finds_somebody_is_kept() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let open = Open {
+        comes_first: Some("bea@example.test"),
+        ..Open::default()
+    };
+    let app = served_as("admin_lost_finds", |app| finds_by(&open, with_post(app, &post))).await?;
+    app.scope(async || {
+        let secret = link_for(&app, &post, "bea@example.test").await.secret();
+        assert_eq!(db::table("accounts").count().await?, 2, "their account is there");
+        set(&app, &secret, ANOTHER).await.assert_ok();
+        assert!(signs_in(&app, "bea@example.test", ANOTHER).await);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A backup holds the cache's table, or the server it is on says nothing: whoever is counted there waits. The two who are
+/// looked at are given up with that, and whoever comes after them has a link.
+#[laravel::test]
+async fn who_waits_for_the_cache_keeps_nobody_from_a_link() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served_as("admin_lost_cache", |app| {
+        with_post(app, &post)
+            .with_env("CACHE_STORE", "database")
+            .with_auth(|auth, _| {
+                auth.session::<laravel::model::Users<Account>>();
+            })
+            .with_providers(|providers| {
+                providers.add(otwdesign_admin::service_provider::<Account>());
+            })
+    })
+    .await?;
+    app.scope(async || {
+        for name in ["Ben", "Cy"] {
+            // They hold no role, so they can't sign in, which the log says once in an hour.
+            account(name, false).await?;
+        }
+        // The first request finds out whether the cache keeps what it is given.
+        ask(&app, "nobody@example.test").await;
+        let mut holds = db::begin().await?;
+        holds
+            .scope(async |_| {
+                if database().0 == "postgres" {
+                    runs("lock table cache in access exclusive mode").await
+                } else {
+                    runs("lock tables cache write").await
+                }
+            })
+            .await?;
+        for email in ["ben@example.test", "cy@example.test"] {
+            assert!(said(&ask(&app, email).await).starts_with("If an account"));
+        }
+        laravel::task::sleep(1.seconds()).await;
+        assert!(wait_for_a_table().await? >= 2, "both wait for the cache");
+        ask(&app, "ada@example.test").await;
+        assert_eq!(post.letter().await.to, "ada@example.test");
+        if database().0 != "postgres" {
+            holds.scope(async |_| runs("unlock tables").await).await?;
+        }
+        holds.rollback().await
+    })
+    .await
+}
+
+/// The database ends one of two transactions that wait for each other, whatever the other is about. Whoever asked for a
+/// link then has one all the same.
+#[laravel::test]
+async fn a_turn_that_the_database_ended_for_something_else_is_taken_again() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served("admin_lost_deadlock", &post).await?;
+    app.scope(async || {
+        // The first row that is written ends as in a deadlock. How often one was is no part of any transaction.
+        if database().0 == "postgres" {
+            runs("create sequence written").await?;
+            runs(
+                "create function ends_the_first() returns trigger language plpgsql as $$ begin if nextval('written') = 1 \
+                 then raise exception 'deadlock detected' using errcode = '40P01'; end if; return new; end $$",
+            )
+            .await?;
+            runs(
+                "create trigger ends_the_first before insert on admin_password_links for each row execute procedure \
+                 ends_the_first()",
+            )
+            .await?;
+        } else {
+            runs("create table written (n int) engine=MyISAM").await?;
+            runs(
+                "create trigger ends_the_first before insert on admin_password_links for each row begin insert into \
+                 written values (1); if (select count(*) from written) = 1 then signal sqlstate '40001' set mysql_errno = \
+                 1213, message_text = 'Deadlock found'; end if; end",
+            )
+            .await?;
+        }
+        ask(&app, "ada@example.test").await;
+        assert_eq!(post.letter().await.to, "ada@example.test");
+        // One that has a link, and asks again, is sent no other.
+        ask(&app, "ada@example.test").await;
+        post.none().await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// The application deletes people in a transaction of its own that goes on for a while. Whoever asks for a link
+/// meanwhile is sent one, and sets a password with it; and what was written about those who are deleted after that
+/// transaction first looked at the database is gone with them. MySQL and MariaDB lock the place where a row belongs that
+/// they don't find, and the row of anybody who never asked before may belong there.
+#[laravel::test]
+async fn people_deleted_in_a_long_transaction_keep_nobody_from_a_link() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served("admin_lost_deleted", &post).await?;
+    app.scope(async || {
+        for name in ["Ben", "Cy", "Dan"] {
+            account_as(name, "editor").await?;
+        }
+        let mut goes_on = db::begin().await?;
+        goes_on.scope(async |_| Account::query().count().await).await?;
+        link_for(&app, &post, "dan@example.test").await;
+        goes_on
+            .scope(async |_| {
+                named("Ben").await?.delete().await?;
+                named("Dan").await?.delete().await
+            })
+            .await?;
+
+        let began = std::time::Instant::now();
+        let secret = link_for(&app, &post, "cy@example.test").await.secret();
+        set(&app, &secret, "another password").await.assert_ok();
+        assert!(began.elapsed().as_secs() < 3, "it waited: {:?}", began.elapsed());
+
+        goes_on.commit().await?;
+        let cy = named("Cy").await?.id.to_string();
+        for _ in 0..50 {
+            if db::table("admin_password_links").pluck::<String>("user_id").await? == [&*cy] {
+                return Ok(());
+            }
+            laravel::task::sleep(100.milliseconds()).await;
+        }
+
+        panic!("something is left of those who are gone");
     })
     .await
 }
