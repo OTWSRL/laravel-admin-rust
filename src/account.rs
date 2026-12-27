@@ -229,7 +229,7 @@ pub(crate) async fn sign_out<U: AdminUser>(auth: &Auth<U>, user: &U) -> laravel:
             user: user.clone(),
             person,
             since: tokio::time::Instant::now(),
-            span: tracing::Span::current(),
+            first: None,
         };
         one.after(FIRST_AGAIN);
     }
@@ -243,16 +243,18 @@ struct Later<U> {
     user: U,
     person: Person,
     since: tokio::time::Instant,
-    /// The request's own: each try begins in it, and not in the one before, hundreds deep after an hour.
-    span: tracing::Span,
+    /// The first try's own: each one after that begins in it, and not in the one before, hundreds deep after an hour.
+    first: Option<tracing::Span>,
 }
 
 impl<U: AdminUser> Later<U> {
     /// Tries it after `time`. Each time is a task of its own, so that an application that stops waits for one and no more.
-    fn after(self, time: Duration) {
-        let (id, span) = (self.person.id().to_owned(), self.span.clone());
-        let begun = span.in_scope(|| {
+    fn after(mut self, time: Duration) {
+        let id = self.person.id().to_owned();
+        let first = self.first.clone().unwrap_or_else(tracing::Span::none);
+        let begun = first.in_scope(|| {
             laravel::task::background(async move {
+                self.first.get_or_insert_with(tracing::Span::current);
                 tokio::time::sleep(time).await;
                 self.try_it(time).await;
 

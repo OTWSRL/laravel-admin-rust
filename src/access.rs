@@ -641,7 +641,7 @@ impl Access {
     ///
     /// # Errors
     ///
-    /// As [`made_within`](crate::made_within), with a `503` when too many of the person's wait already, and with a `504`
+    /// As [`made_within`](crate::made_within), with a `429` when too many of the person's wait already, and with a `504`
     /// when the request's time is used up before it is its turn. Nothing was begun then.
     pub async fn made_within<T>(
         &self,
@@ -1177,6 +1177,8 @@ struct Line {
     turns: Arc<Semaphore>,
     /// How many stand in it, waiting for a turn or having one.
     standing: usize,
+    /// Whether the log says that somebody found it full. It does once, until the line is empty.
+    said: bool,
 }
 
 /// How many saves of one person's wait at the most. Each does with the form it came with, all of it in memory. A browser
@@ -1213,25 +1215,22 @@ impl Turns {
     ///
     /// # Errors
     ///
-    /// Fails with a `503` at once when as many as may wait do so already.
+    /// Fails with a `429` at once when as many as may wait do so already.
     pub(crate) async fn take_one_of(&self, at_once: usize, person: &str) -> laravel::Result<Turn> {
         // Joined before the wait, so that a client who leaves while waiting leaves the line too.
-        let (turns, standing) = {
-            let mut lines = lock(&self.lines);
-            let line = lines.entry(person.to_owned()).or_insert_with(|| Line {
-                turns: Arc::new(Semaphore::new(at_once)),
-                standing: 0,
-            });
-            if line.standing >= at_once.saturating_add(self.wait) {
-                laravel::abort!(503, TOO_MANY_WAIT);
+        let (turns, standing) = match self.join(at_once, person) {
+            Ok(joined) => joined,
+            Err(IsFull { said }) => {
+                // Once for all who find it full. Each has its answer, and whoever sends thousands fills no log.
+                if !said {
+                    tracing::warn!(
+                        person,
+                        waiting = self.wait,
+                        "Admin: more of a person's changes came at once than wait"
+                    );
+                }
+                laravel::abort!(429, TOO_MANY_WAIT);
             }
-            line.standing += 1;
-            let standing = Standing {
-                turns: self.clone(),
-                person: person.to_owned(),
-            };
-
-            (Arc::clone(&line.turns), standing)
         };
 
         Ok(Turn {
@@ -1240,11 +1239,37 @@ impl Turns {
         })
     }
 
+    fn join(&self, at_once: usize, person: &str) -> Result<(Arc<Semaphore>, Standing), IsFull> {
+        let mut lines = lock(&self.lines);
+        let line = lines.entry(person.to_owned()).or_insert_with(|| Line {
+            turns: Arc::new(Semaphore::new(at_once)),
+            standing: 0,
+            said: false,
+        });
+        if line.standing >= at_once.saturating_add(self.wait) {
+            return Err(IsFull {
+                said: std::mem::replace(&mut line.said, true),
+            });
+        }
+        line.standing += 1;
+        let standing = Standing {
+            turns: self.clone(),
+            person: person.to_owned(),
+        };
+
+        Ok((Arc::clone(&line.turns), standing))
+    }
+
     /// How many people have a line now.
     #[cfg(test)]
     fn lines(&self) -> usize {
         lock(&self.lines).len()
     }
+}
+
+/// As many wait in a person's line as may, and whether the log says so already.
+struct IsFull {
+    said: bool,
 }
 
 /// A person's turn. Its fields are given back in this order: the turn first, to whoever of

@@ -1,4 +1,4 @@
-"""Signing out on a copy of the site that ends before the sign-out is written on the account.
+"""Signing out on a copy of the site while the account is held, and on one that ends before the sign-out is written on it.
 
     python3 -I tests/leaves.py postgres|mysql|mariadb <the copy on 8765> <the copy on 8766>
 
@@ -124,6 +124,20 @@ def signs_out(copy, elsewhere):
 
     return lambda: log.read_bytes()[before:].decode()
 
+
+elsewhere = Browser(0).signs_in(remember=True).remembers()
+print(f"The account is free again after a few seconds, on {DATABASE}")
+with Held():
+    logged = signs_out(0, elsewhere)
+    time.sleep(6)
+written = lambda: [line for line in logged().splitlines() if "written on the account, and other browsers" in line]
+until = time.monotonic() + 8
+while not written() and time.monotonic() < until:
+    time.sleep(0.1)
+expect(len(written()) == 1, "the log says that it was written")
+expect(not Browser(0, elsewhere).is_in(), "and that ends the other browser's sign-in")
+# Each try is a task that the one before began. It isn't named in the log as that one's.
+expect(all(line.count(":background") <= 2 for line in written()), f"in a line that doesn't grow with the tries: {written()}")
 
 elsewhere = Browser(0).signs_in(remember=True).remembers()
 print(f"A copy is told to stop while the account is held, on {DATABASE}")

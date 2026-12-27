@@ -184,4 +184,5 @@ test('a page that was asked for too often says to try again', async ({ page }) =
     await page.goto('/admin/nothing-here');
 
     await expect(page.getByRole('heading', { name: 'Too much was asked at once. Try again in a moment.' })).toBeVisible();
+    await expect(page.getByText('If you were saving or deleting something, nothing of it was changed.')).toBeVisible();
 });

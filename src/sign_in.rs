@@ -391,8 +391,8 @@ pub struct Held;
 impl fmt::Display for Held {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(
-            "nothing was changed: something else is changing this person's account, and isn't through yet. Try it again in \
-             a minute",
+            "Nothing was changed: something else is changing this person's account, and isn't through yet. Try it again in \
+             a minute.",
         )
     }
 }

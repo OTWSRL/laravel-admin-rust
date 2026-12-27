@@ -300,16 +300,17 @@ async fn whoever_has_very_many_waiting_is_told_at_once() -> laravel::Result<()> 
     if !on_a_server() {
         return Ok(());
     }
+    keep_the_log();
     let under = Under::default();
     let app = served("turns_many", 10, &under).await?;
     app.scope(async || {
-        for name in ["Ada", "Ben"] {
-            account(name, true).await?;
-        }
+        let ada = account("Ada", true).await?;
+        account("Ben", true).await?;
         let (adas, bens) = (enter(&app, "Ada").await, enter(&app, "Ben").await);
         let one = async || {
             let began = Instant::now();
-            let answer = app.post("/admin/saves/made").with_cookies_from(&adas).await;
+            let sent = app.post("/admin/saves/made").with_cookies_from(&adas);
+            let answer = sent.header("accept", "application/json").await;
 
             (answer.status().as_u16(), answer.text().to_owned(), began.elapsed())
         };
@@ -318,14 +319,20 @@ async fn whoever_has_very_many_waiting_is_told_at_once() -> laravel::Result<()> 
 
             at_once(&app, &bens, "made", 1).await
         };
+        warned("");
         let (sent, (other, took)) = join(join_all((0..45).map(|_| one())), beside).await;
         let refused: Vec<_> = sent.iter().filter(|(status, ..)| *status != 200).collect();
         assert_eq!(refused.len(), 45 - 3 - 30, "{refused:?}");
         for (status, says, after) in refused {
-            assert_eq!(*status, 503);
+            assert_eq!(*status, 429);
             assert!(says.contains("nothing was changed"), "{says}");
             assert!(*after < Duration::from_millis(1_500), "it waited: {after:?}");
         }
+        // Twelve were refused, and the log says once whose they are.
+        let lines: Vec<_> = warned("").into_iter().filter(|line| line.contains("changes")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("came at once than wait"), "{lines:?}");
+        assert!(lines[0].contains(&format!("person=\"{}\"", ada.id)), "{lines:?}");
         // Nobody else's are counted with them, and theirs are had again once those are through.
         other[0].assert_ok();
         assert!(took < Duration::from_millis(1_000), "{took:?}");

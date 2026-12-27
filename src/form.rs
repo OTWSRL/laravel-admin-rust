@@ -39,6 +39,7 @@ use crate::resource::{
 };
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
+use crate::sign_in::Held;
 use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
@@ -1004,10 +1005,16 @@ pub(crate) fn bounded(id: &str) -> bool {
 }
 
 /// A resource's own failure may be the framework's validation error. Passed on, it would keep
-/// what was typed in the session. It goes back as a message instead.
+/// what was typed in the session. It goes back as a message instead. So does [`Held`]: as an error
+/// it would reach people as "Server Error", and nobody would know that nothing was changed.
 pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>> {
     match result {
         Ok(value) => Ok(Ok(value)),
+        Err(error) if error.is::<Held>() => {
+            tracing::warn!("Admin: a change wasn't made, since something else holds the account of whom it is about");
+
+            Ok(Err(Invalid::form(Held.to_string())))
+        }
         Err(error) => match error.downcast_ref::<InvalidInput>() {
             Some(invalid) => {
                 let mut ours = Invalid::default();
@@ -1914,6 +1921,21 @@ mod tests {
             Field::select("plan", "Plan", [("free", "Free"), ("pro", "Pro")]),
             Field::checkbox("active", "Active"),
         ]
+    }
+
+    /// What a person's own is changed by finds their account held. It is no failure: they are told, and asked to come back.
+    #[test]
+    fn a_change_that_finds_the_account_held_is_told_as_a_message() {
+        let held = laravel::Error::new(503, Held).context("what the change was about");
+        let told = contained::<()>(Err(held)).unwrap().unwrap_err();
+        assert!(
+            told.0[crate::resource::FORM].starts_with("Nothing was changed: "),
+            "{:?}",
+            told.0
+        );
+
+        let another = laravel::Error::new(503, std::io::Error::other("the disk is full"));
+        assert_eq!(contained::<()>(Err(another)).unwrap_err().status(), 503);
     }
 
     fn problems(pairs: &[(&str, &str)], adding: bool) -> Vec<String> {

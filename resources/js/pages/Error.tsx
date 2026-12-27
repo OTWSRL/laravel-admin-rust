@@ -28,6 +28,7 @@ export default function Error({ error }: Props) {
                     <p>If you were saving or deleting something, look whether that was done before you send it again.</p>
                 )
             )}
+            {error.status === 429 && <p>If you were saving or deleting something, nothing of it was changed.</p>}
             {error.status === 403 && !user ? (
                 <p>
                     Ask an administrator for access, or{' '}
