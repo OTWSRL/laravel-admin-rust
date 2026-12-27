@@ -608,8 +608,6 @@ pub(crate) struct Rooms {
     /// Whose turn it is among one person's changes that packages make for them
     /// ([`Access::made_within`](crate::Access::made_within)).
     pub(crate) saves: crate::access::Turns,
-    /// Whose sign-outs aren't written on their accounts yet.
-    pub(crate) owed: crate::account::Owed,
     /// Looks through whole tables, such as a search of a list ([`look_in_turn`](crate::look_in_turn)).
     pub(crate) looks: Arc<Semaphore>,
     /// Whose turn it is among one person's looks.
@@ -640,6 +638,10 @@ struct Connections {
     /// Changes that packages make for a request, until each is kept or undone. A count of their own: what follows one
     /// isn't in it, so one that hangs keeps nobody from saving.
     of_packages: Arc<Semaphore>,
+    /// Whether what people save of their own is among those, so that together they leave one to a change of people. In a
+    /// smaller pool they leave none anyway, and what the application does after such a save, which may never end, would
+    /// keep everybody from saving.
+    own_are_of_packages: bool,
     /// How many of those are one person's: no more than half, where there is more than one.
     of_one_person: usize,
     /// All of these together, the admin's own and the packages'. Each count leaves something of the pool to the pages, and
@@ -694,6 +696,7 @@ impl Connections {
             looks_are_among_all: pool != 3,
             addresses_are_among_all: pool > 3,
             of_packages: Arc::new(Semaphore::new(of_packages)),
+            own_are_of_packages: pool > ENOUGH,
             of_one_person: (of_packages / 2).clamp(1, 3),
             together: Arc::new(Semaphore::new(together)),
         }
@@ -752,14 +755,12 @@ impl Rooms {
     /// The same for any other change.
     pub(crate) async fn a_connection_of_ones_own(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
+        let (others, changes, all) = (&connections.others, &connections.changes, &connections.all);
+        if !connections.own_are_of_packages {
+            return one_of_each(&[others, changes, all, &connections.together]).await;
+        }
 
-        one_of_each(&[
-            &connections.others,
-            &connections.changes,
-            &connections.all,
-            &connections.together,
-        ])
-        .await
+        one_of_each(&[others, changes, all, &connections.of_packages, &connections.together]).await
     }
 
     /// Waits for `person`'s turn among the changes that packages make for them, and then for one of the connections there
@@ -809,7 +810,6 @@ impl Default for Rooms {
             saves: crate::access::Turns::of_saves(),
             looks: Arc::new(Semaphore::new(3)),
             looking: crate::access::Turns::of_looks(),
-            owed: crate::account::Owed::default(),
             connections: Arc::default(),
         }
     }

@@ -516,3 +516,14 @@ pub fn warned(what: &str) -> Vec<String> {
 
     said
 }
+
+/// Whether the change that got `answer`, sent from the form at `form`, was refused because those before it left it no room.
+/// Whoever sent it is back at the form then, and it says so.
+pub async fn finds_no_room(app: &Application, answer: &TestResponse, form: &str) -> bool {
+    if answer.status() != 302 {
+        return false;
+    }
+    let page = app.get(form).with_cookies_from(answer).await;
+
+    page.text().contains("so nothing was changed by this one")
+}

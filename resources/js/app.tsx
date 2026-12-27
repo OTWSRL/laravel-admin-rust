@@ -43,6 +43,9 @@ void createInertiaApp({
         return page;
     },
     setup({ el, App, props }) {
+        // What the document came with has been read. It would stay in it under every page that is drawn after, the one
+        // that says what a sign-out couldn't end among them.
+        document.querySelector('script[data-page]')?.remove();
         createRoot(el).render(<App {...props} />);
     },
     progress: { color: '#3858e9' },

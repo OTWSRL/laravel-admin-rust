@@ -61,10 +61,8 @@ if grep -hE ' ERROR ' target/links-8765.log target/links-8766.log; then
     echo "The copies logged the errors above on $database." >&2
     status=1
 fi
-# This one ends the copies, and what they log then is what it looks for. SQLite has one writer at a time: while
-# something writes, nobody's session is written either.
+# SQLite has one writer at a time: while something writes, nobody's session is written either.
 if [ "$database" != sqlite ]; then
-    # shellcheck disable=SC2086
-    python3 -I tests/leaves.py "$database" $pids || status=1
+    python3 -I tests/leaves.py "$database" || status=1
 fi
 exit "$status"

@@ -19,6 +19,9 @@ use laravel::time::ToSpan;
 use otwdesign_admin::{Access, RegistersAdmin, made_within};
 use tokio::sync::oneshot;
 
+/// Whoever reads the log is the only one who writes to it: the tests share one.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// How long a change below takes, and what the application does after one of them, in milliseconds.
 const TAKES: i64 = 300;
 const FOLLOWS: i64 = 2_000;
@@ -300,6 +303,7 @@ async fn whoever_has_very_many_waiting_is_told_at_once() -> laravel::Result<()> 
     if !on_a_server() {
         return Ok(());
     }
+    let _alone = ALONE.lock().await;
     keep_the_log();
     let under = Under::default();
     let app = served("turns_many", 10, &under).await?;
@@ -329,7 +333,10 @@ async fn whoever_has_very_many_waiting_is_told_at_once() -> laravel::Result<()> 
             assert!(*after < Duration::from_millis(1_500), "it waited: {after:?}");
         }
         // Twelve were refused, and the log says once whose they are.
-        let lines: Vec<_> = warned("").into_iter().filter(|line| line.contains("changes")).collect();
+        let lines: Vec<_> = warned("")
+            .into_iter()
+            .filter(|line| line.contains("person=\"1\""))
+            .collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("came at once than wait"), "{lines:?}");
         assert!(lines[0].contains(&format!("person=\"{}\"", ada.id)), "{lines:?}");
@@ -338,6 +345,113 @@ async fn whoever_has_very_many_waiting_is_told_at_once() -> laravel::Result<()> 
         assert!(took < Duration::from_millis(1_000), "{took:?}");
         at_once(&app, &adas, "made", 1).await.0[0].assert_ok();
         assert_eq!(under.most(), [3, 1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The same with saves of one's own profile, which go one at a time: whoever sends one too many is back at the form, which
+/// says so above what was typed.
+#[laravel::test]
+async fn whoever_has_very_many_saves_of_their_own_waiting_goes_back_to_the_form() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = served("turns_own", 10, &Under::default()).await?;
+    app.scope(async || {
+        // The log of the test above counts the lines about the first account.
+        account("Ben", true).await?;
+        let ada = account("Ada", true).await?;
+        let (adas, elsewhere) = (enter(&app, "Ada").await, enter(&app, "Ada").await);
+        let save = async |session: &TestResponse| {
+            let form = [("values[name]", "Ada Again"), ("values[password]", "")];
+
+            app.put("/admin/profile").with_cookies_from(session).form(form).await
+        };
+        let mut holds = db::begin().await?;
+        let row = db::table("accounts").filter(db::col("id").eq(ada.id));
+        holds
+            .scope(async |_| row.update(db::values! { staff: true }).await)
+            .await?;
+        // One is made and thirty wait.
+        let many = join_all((0..31).map(|_| save(&adas)));
+        let one_more = async {
+            sleep(1.second()).await;
+            let began = Instant::now();
+            let answer = save(&elsewhere).await;
+            let took = began.elapsed();
+            holds.commit().await?;
+
+            Ok::<_, laravel::Error>((answer, took))
+        };
+        let (many, one_more) = join(many, one_more).await;
+        let (answer, took) = one_more?;
+        assert!(took < Duration::from_secs(1), "it waited: {took:?}");
+        for answer in many.iter().chain([&answer]) {
+            answer.assert_redirect_to("/admin/profile");
+        }
+        let page = app.get("/admin/profile").with_cookies_from(&answer).await;
+        let says = page.text();
+        assert!(says.contains("nothing was changed by this one"), "{says}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Those that waited for five seconds and got no turn go back to the form too, and the log doesn't have a line for each.
+#[laravel::test]
+async fn whoever_waited_in_vain_with_their_own_goes_back_to_the_form() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    keep_the_log();
+    let app = served("turns_own_vain", 10, &Under::default()).await?;
+    app.scope(async || {
+        // The log of the tests above counts the lines about the first two accounts.
+        for name in ["Ben", "Cy"] {
+            account(name, true).await?;
+        }
+        let ada = account("Ada", true).await?;
+        let mut browsers = Vec::new();
+        for _ in 0..6 {
+            browsers.push(enter(&app, "Ada").await);
+        }
+        let mut holds = db::begin().await?;
+        let row = db::table("accounts").filter(db::col("id").eq(ada.id));
+        holds
+            .scope(async |_| row.update(db::values! { staff: true }).await)
+            .await?;
+        warned("");
+        let save = async |browser: &TestResponse| {
+            let form = [("values[name]", "Ada Again"), ("values[password]", "")];
+
+            app.put("/admin/profile").with_cookies_from(browser).form(form).await
+        };
+        let saves = join_all(browsers.iter().map(save));
+        let lets_go = async {
+            sleep(6.seconds()).await;
+
+            holds.rollback().await
+        };
+        let (saves, let_go) = join(saves, lets_go).await;
+        let_go?;
+        let mut told = 0;
+        for answer in &saves {
+            let page = app.get("/admin/profile").with_cookies_from(answer).await;
+            told += usize::from(page.text().contains("so nothing was changed by this one"));
+        }
+        assert_eq!(
+            told,
+            5,
+            "{:?}",
+            saves.iter().map(TestResponse::status).collect::<Vec<_>>()
+        );
+        let person = format!("person=\"{}\"", ada.id);
+        let lines: Vec<_> = warned("").into_iter().filter(|line| line.contains(&person)).collect();
+        assert!((1..=2).contains(&lines.len()), "{lines:?}");
 
         Ok(())
     })
@@ -410,6 +524,7 @@ async fn a_change_whose_turn_never_comes_leaves_a_line() -> laravel::Result<()> 
     if !on_a_server() {
         return Ok(());
     }
+    let _alone = ALONE.lock().await;
     keep_the_log();
     let under = Under::default();
     let app = served("turns_in_vain", 3, &under).await?;

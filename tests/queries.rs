@@ -807,3 +807,40 @@ async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_
     })
     .await
 }
+
+/// Whoever ticked "Remember Me" brings that cookie with every request. Whether their browser signed out by it is asked of the
+/// cache once, by the request that opens a session with it, and no page after that asks for anything more.
+#[laravel::test]
+async fn a_page_costs_no_more_with_remember_me() -> laravel::Result<()> {
+    let app = bare().with_env("CACHE_STORE", "database").create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let form = [("email", "ada@example.test"), ("password", PASSWORD), ("remember", "1")];
+        let signed_in = app.post("/admin/login").form(form).await;
+        app.get("/admin/profile")
+            .with_cookies_from(&signed_in)
+            .await
+            .assert_ok();
+        let remembered = signed_in.cookie("remember_web").expect("it is remembered");
+
+        let queries = Queries::listen();
+        let of_the_cache = |ran: Vec<String>| {
+            ran.into_iter()
+                .filter(|query| query.contains("cache"))
+                .collect::<Vec<_>>()
+        };
+        app.get("/admin").with_cookies_from(&signed_in).await.assert_ok();
+        assert_eq!(of_the_cache(queries.take()), Vec::<String>::new());
+        let opened = app.get("/admin").cookie("remember_web", &remembered).await;
+        opened.assert_ok();
+        let asked = of_the_cache(queries.take());
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let session = opened.cookie("laravel_session").expect("a session");
+        let page = app.get("/admin").cookie("remember_web", &remembered);
+        page.cookie("laravel_session", session).await.assert_ok();
+        assert_eq!(of_the_cache(queries.take()), Vec::<String>::new());
+
+        Ok(())
+    })
+    .await
+}

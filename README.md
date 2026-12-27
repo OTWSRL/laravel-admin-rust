@@ -734,22 +734,31 @@ a user's other sessions end when their password changes, and when their stored h
 (see "Sign-in"). It ends every browser that remembers a sign-in of theirs as well, with a new token on the account.
 
 **When signing out can't write that token**, since something else holds the account, such as an import of the application's in
-one long transaction, or since the database is away, nobody waits for it. The session ends and this browser forgets them all the
-same, and a page tells them that other browsers may still be signed in, and to sign in and out again in a few minutes. Until
-the token is written a browser that remembers them is let in. The application goes on trying for an hour, and writes it some
-seconds after the account is free. The log has a warning when the token is still to be written, a line when it is, and an error
-when it never was: after that hour, or when the application stopped first. One that is killed writes no more lines, so a warning
-that no line follows means that those browsers are signed in still. When the database couldn't even say whose session it was,
-nothing is tried later, and the log has the error at once. **Where the sessions are in the database and it can't be
-asked**, the session can't be ended either. Within ten seconds this browser is told to forget it, the same page is shown and the
-log has an error. The session is then valid until it expires for whoever has a copy of its cookie. Another sign-out ends the
-other browsers, and a new password ends all of it. An application's own page that signs people out with
+one long transaction, nobody waits for it. The session ends and this browser's cookies go all the same, and a page tells them
+that other browsers remember them still, and that signing in and out again in a few minutes ends that. So it is when the
+database doesn't say within five seconds whose session it is. Nothing is tried later, and the log has a warning. Another tab
+of this browser may have a request on its way at that moment, with the cookie of "Remember Me", which is good until the token
+is written. In the admin it is a guest's all the same, for ten minutes. A page of the site's own, outside the admin, signs the
+browser in again by it, and the page they are told on says so.
+
+**Where the sessions can't be asked**, since their database or their Redis is away or says nothing for ten seconds, the
+session can't be ended in time. This browser is told to forget it all the same, so that whoever sits down there next isn't
+signed in once the sessions are to be had again, and a page says what is so. A database that only says nothing for a while is
+waited for without anybody, for up to thirty seconds in all, and the session ends when it answers by then. A Redis that is
+stopped, or silent for five seconds, isn't: the framework gives up there. A session that wasn't ended is valid until it
+expires for whoever has a copy of its cookie, another tab that was loading can bring it back to this browser, and other
+browsers that remember them still do. The log has a warning. A new password ends such a session, with every other one of
+theirs.
+
+Whoever closes the page just after they pressed is signed out all the same. An application's own page that signs people out with
 the framework's `auth.logout()` has none of this: it waits for as long as the account is held, with a connection in its hands.
 Have its button send the form to the admin's address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
 
-A listener hears the framework's `CurrentDeviceLoggedOut` when the session ends without the token, and `LoggedOut` with it.
-In the same way the first "Remember Me" of an
-account isn't kept while something holds that, and whoever ticked it is signed in for the session.
+A listener hears the framework's `LoggedOut` once the token is written, and `CurrentDeviceLoggedOut` when the session ended
+without it. Both come in the background, after the fact: what a listener does neither undoes a sign-out nor keeps anybody waiting.
+
+The first "Remember Me" of an account isn't kept while something holds that, and whoever ticked it is signed in for the
+session.
 
 The framework starts a session for every visitor, so a
 request without a cookie leaves a session row behind until it expires, on the admin's addresses as on the site's.
@@ -920,7 +929,7 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
 - **On MySQL a single statement that writes and computes for long holds the lock until it is through.** That server has a limit for
   what only reads, and none for this one. It takes such a statement in what the application or a package does as somebody is
   changed or deleted: `update … set total = slow_function(..)`, say, one that goes through millions of rows, or a stored procedure
-  that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and a `503` at once when three wait already in this copy;
+  that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and at once that there is no room when three wait already in this copy;
   nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
   Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has, but for a called procedure that pauses or polls
   (`do sleep(..)`, `do get_lock(..)`): the limit ends the pause it falls into, and the procedure goes on until it is through.
@@ -967,7 +976,7 @@ The second is changes to users and roles, and a new password by a link:
 | 1 | one hangs | one hangs | nothing goes on while it holds the only connection |
 
 From five on it is four less than the pool, and one more. Six is the pool from which two may hang and not one. A change that isn't
-let in is refused after five seconds with a `503`, and nothing is changed. A listener that makes such a change itself, with
+let in is refused after five seconds, and nothing is changed. A listener that makes such a change itself, with
 `Access::manage`, needs a second place while the change that it follows still has the first: in a pool of three or four it is
 refused, and whoever saved waits those five seconds. It belongs in a job.
 
@@ -1036,19 +1045,23 @@ to users and roles, two saves of people's own profiles, two new passwords by a l
 once. All of these, the looks through whole tables below and the two that find whose address was typed at "Lost your
 password?" together hold no more connections than the pool has but two (`DB_MAX_CONNECTIONS`, ten as it comes: so
 eight). What packages change for a request has a count of its own (`access.made_within`, below), and all of it together leaves
-one connection to the pages from a pool of three on: whatever holds an account and a post at once, a page opens. In a pool of five or
-more one of those is always a look's, one a change's, and of the changes' one is only for users, roles and a password by
-a link, so that somebody can be removed while people's own saves hang. **The admin is made for a pool of five or more**,
-and the log says so where it has fewer. In one of three or four there is one connection for changes of any kind and one
-for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
-of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool
-of one every page waits for them too.
+one connection to the pages from a pool of three on: whatever holds an account and a post at once, a page opens. In a pool of
+five or more one of those is always a look's, one a change's, and of the changes' one is only for users, roles and a password
+by a link, so that somebody can be removed while people's own saves hang. With six or more that is so whatever the saves of
+packages wait for: a save of one's own profile or of settings counts among those, and is refused after five seconds while as
+many as there may be hang. With fewer, packages' saves that wait can take all of them. **The admin is made for a pool of five
+or more**, and the log says so where it has fewer. In one of three or four there is one connection for changes of any kind and
+one for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
+of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
+every page waits for them too.
 A change to users or roles takes one of its three places only for someone who manages users and roles,
-which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
+which is asked before the place is taken; one that finds no room is refused at once and has changed nothing.
 Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
 settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
-it arrived, holding no connection. A save that has waited five seconds for its turn and a place is answered `503` and
-has changed nothing, and so is one that finds thirty of its person's waiting. Someone who sends saves without end is one
+it arrived, holding no connection. A save that has waited five seconds for its turn and a place is refused and
+has changed nothing, and so is one that finds thirty of its person's waiting. A form that is refused for want of room comes
+back with what was typed and a message that says that nothing was changed; anything else, such as a deletion from a list, is a
+`503`. The log has a warning for it, and one or two for all that one person has waiting. Someone who sends saves without end is one
 in that line, on however many connections, and so delays other people's saves by one of theirs at a time. The line is
 written after the change is kept, by the process that made it: a process killed between the two leaves a change without
 its line. One that is told to stop writes it. When its time to stop is over before the database has answered, a line of

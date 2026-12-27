@@ -9,17 +9,17 @@
 //! were loaded with, all of it, in the browser's history.
 
 use laravel::auth::Auth;
-use laravel::auth::events::PasswordReset;
+use laravel::auth::events::{LoggedOut, PasswordReset};
 use laravel::prelude::*;
 use laravel::view::{Html, data, view};
 use laravel_http::auth::Provider;
 use serde_json::json;
 
 use crate::access::{Room, answers_until, everyone, to_the_end};
-use crate::account;
 use crate::behind::one_change;
 use crate::by_mail;
-use crate::http::{AT_SIGN_IN, PAGE_TIME, client, emit, look, may_enter, settings};
+use crate::code::REMEMBER_ME;
+use crate::http::{AT_SIGN_IN, PAGE_TIME, client, emit_later, look, may_enter, settings};
 use crate::lost_password::{self, may_have_one, provider, tell};
 use crate::registry::Admin;
 use crate::reset_link::{HOURS, Keys, Link};
@@ -130,7 +130,9 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
             // Every session and every cookie that remembers one carries a mark of the password it
             // was opened with, so all of them have just ended.
             let Some(written) = account()?.use_write_connection().first::<U>().await? else {
-                return Err(laravel::Error::msg("an account was not there after its password was set"));
+                return Err(laravel::Error::msg(
+                    "an account was not there after its password was set",
+                ));
             };
             by_mail::note(&written).await?;
 
@@ -150,17 +152,8 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
         if let Some(written) = &set {
             let lanes = laravel::resolve::<Admin>().await?.rooms().lanes.clone();
             tell(lanes, written);
-            // As the framework's own reset says it, for whoever listens. A listener is somebody
-            // else's code: nobody waits for it.
-            let event = PasswordReset { user: written.clone() };
-            let told = laravel::task::background(async move {
-                emit(event).await;
-
-                Ok(())
-            });
-            if let Err(error) = told {
-                tracing::warn!(%error, "Admin: the application stops, so its listeners weren't told that a password was reset");
-            }
+            // As the framework's own reset says it, for whoever listens.
+            emit_later(PasswordReset { user: written.clone() });
         }
 
         Ok(set.is_some())
@@ -174,17 +167,22 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
     // sign-in page of the application's own, which can't be told what to say, it does too.
     match auth.user().await? {
         Some(other) if other.auth_id().to_string() != person => return Ok(Json(json!({ "to": null })).into_response()),
-        // No other browser remembers them by now, whatever this comes to: each did with the password before.
-        Some(them) => drop(account::sign_out(&auth, &them).await?),
+        // No other browser remembers them by now: each did with the password before.
+        Some(them) => {
+            request.session()?.invalidate()?;
+            emit_later(LoggedOut { user: them });
+        }
         None => {}
     }
     let settings = settings();
     if settings.login.is_some() {
-        return Ok(Json(json!({ "to": null })).into_response());
+        return Ok(Json(json!({ "to": null })).into_response().without_cookie(REMEMBER_ME));
     }
     request.session()?.flash(AT_SIGN_IN, DONE);
 
-    Ok(Json(json!({ "to": settings.sign_in() })).into_response())
+    Ok(Json(json!({ "to": settings.sign_in() }))
+        .into_response()
+        .without_cookie(REMEMBER_ME))
 }
 
 fn wrong(why: &str) -> Response {

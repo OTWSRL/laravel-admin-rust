@@ -315,14 +315,12 @@ async fn has_a_price(connections: u32, own: usize, more: usize) -> laravel::Resu
         let saves = async |session: &TestResponse| {
             let sent = app.put("/admin/profile").with_cookies_from(session);
 
-            sent.form([("values[name]", "Hangs"), ("values[password]", "")])
-                .await
-                .status()
+            sent.form([("values[name]", "Hangs"), ("values[password]", "")]).await
         };
         // There is room for two at a time, and each has it for the five seconds that whoever sent it waits.
         for two in people[..own].chunks(2) {
-            for status in join_all(two.iter().map(&saves)).await {
-                assert_eq!(status, 302);
+            for answer in join_all(two.iter().map(&saves)).await {
+                assert_eq!(answer.status(), 302);
             }
         }
 
@@ -332,7 +330,11 @@ async fn has_a_price(connections: u32, own: usize, more: usize) -> laravel::Resu
         if !goes_on {
             return Ok(());
         }
-        assert_eq!(saves(&people[own]).await, 503, "one more of their own");
+        let one_more = saves(&people[own]).await;
+        assert!(
+            finds_no_room(&app, &one_more, "/admin/profile").await,
+            "one more of their own"
+        );
         // What a package changes isn't kept waiting by any of it.
         let changes = is_there(moves("Max".to_owned(), "nobody")).await;
         changes.expect("it waits")?;
@@ -341,10 +343,14 @@ async fn has_a_price(connections: u32, own: usize, more: usize) -> laravel::Resu
         assert_eq!(by_link, if more > 0 { 200 } else { 503 }, "a password by a link");
         for nth in 0..=more {
             let user = account_as(&format!("Q{nth}"), "editor").await?;
-            let status = gives(&app, &session, &user, &format!("hangs@q{nth}.test"))
-                .await
-                .status();
-            assert_eq!(status == 503, nth == more, "{nth}: {status}");
+            let answer = gives(&app, &session, &user, &format!("hangs@q{nth}.test")).await;
+            let form = format!("/admin/users/{}/edit", user.id);
+            assert_eq!(
+                finds_no_room(&app, &answer, &form).await,
+                nth == more,
+                "{nth}: {}",
+                answer.status()
+            );
             assert_eq!(named(&user.name).await?.email == user.email, nth == more, "{nth}");
         }
 

@@ -1,17 +1,16 @@
-"""Signing out on a copy of the site while the account is held, and on one that ends before the sign-out is written on it.
+"""Signing out on two copies of the site, as only a real connection shows it.
 
-    python3 -I tests/leaves.py postgres|mysql|mariadb <the copy on 8765> <the copy on 8766>
+    python3 -I tests/leaves.py postgres|mysql|mariadb
 
-tests/links.sh starts the two copies, and names them by their process ids. This ends both. Something else holds the
-account while somebody signs out, so what makes other browsers forget them is still to be written, and then the copy is
-told to stop, or is killed. The session has to be over, whoever signed out has to know, and the log has to say it. It
-exits 1 if anything is otherwise.
+tests/links.sh starts the two copies on 127.0.0.1:8765 and 8766. Somebody signs out while something else holds their
+account, closes the page as they press, or presses with the token of a session that is over, over plain HTTP under a name.
+Their session has to be over on both copies, whoever signed out has to know what is left, and what they are told to do has
+to help. It exits 1 if anything is otherwise.
 """
+import http.client
 import http.cookiejar
-import os
 import pathlib
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -19,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DATABASE, PROCESSES = sys.argv[1], [int(pid) for pid in sys.argv[2:4]]
+DATABASE = sys.argv[1]
 PORTS = [8765, 8766]
 COPIES = [f"http://127.0.0.1:{port}" for port in PORTS]
 HERE = pathlib.Path(__file__).resolve().parent.parent
@@ -30,8 +29,6 @@ CLIENT = {
     "mariadb": ["docker", "exec", "-i", "admin-tests-mariadb-1", "mariadb", "-uroot", "-N", "admin_e2e"],
 }[DATABASE]
 EMAIL = "cara@example.test"
-# How long a copy that is told to stop may take, in seconds: what the framework gives it, and a little.
-STOPS_WITHIN = 25
 WRONG = []
 
 
@@ -97,67 +94,56 @@ class Browser:
         return [cookie for cookie in self.jar if cookie.name == "remember_web"]
 
 
-def ends(process, within):
-    """Whether the process is over in time. It is the shell's child, which waits for it later: until then it is a zombie."""
-    until = time.monotonic() + within
-    while time.monotonic() < until:
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process)], capture_output=True, text=True).stdout.strip()
-        if state == "" or state.startswith("Z"):
-            return True
-        time.sleep(0.1)
+def raw(headers, waits=30):
+    """What a sign-out on the first copy is answered, sent with `headers` alone. With no time to wait nobody reads it."""
+    connection = http.client.HTTPConnection("127.0.0.1", PORTS[0], timeout=30)
+    connection.request("POST", "/admin/logout", body="", headers=headers)
+    time.sleep(0.05)
+    status = connection.getresponse().status if waits else None
+    connection.close()
 
-    return False
+    return status
 
 
-def signs_out(copy, elsewhere):
-    """Signs out on `copy` while the account is held, and gives what that copy logged from then on."""
-    log = HERE / "target" / f"links-{PORTS[copy]}.log"
-    before = log.stat().st_size
-    here = Browser(copy).signs_in(remember=True)
+def cookies(jar):
+    return "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
+
+
+def as_before(browser, copy):
+    """Whether whoever kept a copy of the browser's session cookie is in, on `copy`."""
+    return Browser(copy, [cookie for cookie in browser.jar if cookie.name != "remember_web"]).is_in()
+
+
+elsewhere = Browser(0).signs_in(remember=True).remembers()
+print(f"The account is held while its person signs out, on {DATABASE}")
+here = Browser(0).signs_in(remember=True)
+kept = Browser(0, list(here.jar))
+with Held():
     began = time.monotonic()
     status = here.send("/admin/logout", {})
     expect(status == 503 and time.monotonic() - began < 3, f"the sign-out is answered with what is so: {status}")
-    expect("You are signed out in this browser. Other browsers that remember you may still be signed in" in here.said,
-           "whoever signed out is told")
+    expect("Your session in this browser is ended." in here.said, "whoever signed out is told")
     expect(not here.remembers() and not here.is_in(), "this browser is signed out")
-    expect(Browser(copy, elsewhere).is_in(), "another browser that remembers them is let in still")
-
-    return lambda: log.read_bytes()[before:].decode()
-
-
-elsewhere = Browser(0).signs_in(remember=True).remembers()
-print(f"The account is free again after a few seconds, on {DATABASE}")
-with Held():
-    logged = signs_out(0, elsewhere)
-    time.sleep(6)
-written = lambda: [line for line in logged().splitlines() if "written on the account, and other browsers" in line]
-until = time.monotonic() + 8
-while not written() and time.monotonic() < until:
-    time.sleep(0.1)
-expect(len(written()) == 1, "the log says that it was written")
-expect(not Browser(0, elsewhere).is_in(), "and that ends the other browser's sign-in")
-# Each try is a task that the one before began. It isn't named in the log as that one's.
-expect(all(line.count(":background") <= 2 for line in written()), f"in a line that doesn't grow with the tries: {written()}")
-
-elsewhere = Browser(0).signs_in(remember=True).remembers()
-print(f"A copy is told to stop while the account is held, on {DATABASE}")
-with Held():
-    logged = signs_out(1, elsewhere)
-    os.kill(PROCESSES[1], signal.SIGTERM)
-    expect(ends(PROCESSES[1], STOPS_WITHIN), "the copy stops in its time")
-expect("it was never written on the account" in logged(), "the log says that it was never written")
-expect(Browser(0, elsewhere).is_in(), "and that is so")
+    expect(not as_before(kept, 0) and not as_before(kept, 1), "and so is whoever has a copy of its session, on both copies")
+expect(Browser(0, elsewhere).is_in(), "another browser that remembers them is let in still, as they were told")
 again = Browser(0).signs_in()
 expect(again.send("/admin/logout", {}) == 302, "signing in and out again is answered as ever")
-expect(not Browser(0, elsewhere).is_in(), "and ends the other browser's sign-in, as they were told")
+expect(not Browser(1, elsewhere).is_in(), "and no browser remembers them any more")
 
-elsewhere = Browser(0).signs_in(remember=True).remembers()
-print(f"A copy is killed while the account is held, on {DATABASE}")
+print(f"Whoever signs out closes the page as they press, on {DATABASE}")
+here = Browser(0).signs_in()
 with Held():
-    logged = signs_out(0, elsewhere)
-    os.kill(PROCESSES[0], signal.SIGKILL)
-    expect(ends(PROCESSES[0], STOPS_WITHIN), "the copy is gone")
-expect("stay signed in until a line says that it was written" in logged(), "the log says what isn't written yet")
-expect("written on the account, and other browsers" not in logged(), "and never that it was")
+    raw({"Cookie": cookies(here.jar), "Origin": COPIES[0], "Sec-Fetch-Site": "same-origin"}, waits=0)
+    time.sleep(2)
+    expect(not as_before(here, 1), "they are signed out all the same")
+
+print(f"The session is over, and the browser has its token still, on {DATABASE}")
+here = Browser(0).signs_in(remember=True)
+stale = {"Cookie": cookies(here.remembers()), "Host": "intranet.test", "X-XSRF-TOKEN": "of another session"}
+expect(raw(stale | {"Origin": "http://elsewhere.test"}) == 403, "another site's page signs nobody out")
+expect(raw(stale) == 403, "nor does one that doesn't say whose it is")
+expect(Browser(0, here.remembers()).is_in(), "so the browser is let in still")
+expect(raw(stale | {"Origin": "http://intranet.test"}) == 302, "a page of this site's does")
+expect(not Browser(0, here.remembers()).is_in(), "and the browser isn't remembered any more")
 
 sys.exit(1 if WRONG else 0)

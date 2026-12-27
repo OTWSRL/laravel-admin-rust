@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::access::{Access, ManyWait, authorize};
+use crate::access::{Access, ManyWait, NoRoom, authorize};
 use crate::card;
 use crate::confirm;
 use crate::history;
@@ -1005,8 +1005,8 @@ pub(crate) fn bounded(id: &str) -> bool {
 }
 
 /// A resource's own failure may be the framework's validation error. Passed on, it would keep
-/// what was typed in the session. It goes back as a message instead. So do [`Held`] and [`ManyWait`]:
-/// an error's page would stand in place of what was typed, and nobody would know that nothing was changed.
+/// what was typed in the session. It goes back as a message instead. So do [`Held`], [`ManyWait`]
+/// and [`NoRoom`]: an error's page would stand in place of what was typed, and nobody would know that nothing was changed.
 pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>> {
     match result {
         Ok(value) => Ok(Ok(value)),
@@ -1016,6 +1016,7 @@ pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result
             Ok(Err(Invalid::form(Held.to_string())))
         }
         Err(error) if error.is::<ManyWait>() => Ok(Err(Invalid::form(ManyWait.to_string()))),
+        Err(error) if error.is::<NoRoom>() => Ok(Err(Invalid::form(NoRoom.to_string()))),
         Err(error) => match error.downcast_ref::<InvalidInput>() {
             Some(invalid) => {
                 let mut ours = Invalid::default();
@@ -1944,6 +1945,14 @@ mod tests {
         let told = contained::<()>(Err(held)).unwrap().unwrap_err();
         assert!(
             told.0[crate::resource::FORM].starts_with("Nothing was changed: "),
+            "{:?}",
+            told.0
+        );
+
+        let no_room = laravel::Error::new(503, crate::access::NoRoom);
+        let told = contained::<()>(Err(no_room)).unwrap().unwrap_err();
+        assert!(
+            told.0[crate::resource::FORM].contains("nothing was changed"),
             "{:?}",
             told.0
         );

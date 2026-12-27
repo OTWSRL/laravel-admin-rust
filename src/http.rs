@@ -129,15 +129,25 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: S
 /// answer shows nothing of the admin's to whoever has just left it. It takes a short body from
 /// everybody, and no other.
 ///
-/// [`ForgetsAnyway`] stands in front of all of it, with the means to draw a page of its own.
+/// [`Leaves`] stands in front of all of it, with the means to draw a page of its own.
 pub(crate) fn leaving<U: AdminUser>(door: &Door) -> MiddlewareGroup {
-    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(ForgetsAnyway);
+    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(Leaves);
 
-    pages::<U>(
-        in_a_session(front, door)
-            .with(SMALL_FORM)
-            .with(PreventRequestForgery::default()),
-    )
+    pages::<U>(in_a_session(front, door).with(SMALL_FORM).with(SentFromHere))
+}
+
+/// The framework's forgery check, for a form that needs no more than a browser's word that it is this site's: whoever signs
+/// out has, over plain HTTP under a name, the token of a session that is over, and would be refused for as long as they press.
+struct SentFromHere;
+
+impl Middleware for SentFromHere {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if crate::form::is_sent_from_here(&request) {
+            return Ok(next.run(request).await);
+        }
+
+        PreventRequestForgery::default().handle(request, next).await
+    }
 }
 
 fn pages<U: AdminUser>(stack: MiddlewareGroup) -> MiddlewareGroup {
@@ -1363,6 +1373,20 @@ pub(crate) async fn emit<E: Send + Sync + 'static>(event: E) {
     }
 }
 
+/// The same for what is done already. A listener is somebody else's code: nobody waits for it, and nothing it does is undone
+/// or held up by it.
+pub(crate) fn emit_later<E: Send + Sync + 'static>(event: E) {
+    let told = laravel::task::background(async move {
+        emit(event).await;
+
+        Ok(())
+    });
+    if let Err(error) = told {
+        let event = std::any::type_name::<E>();
+        tracing::warn!(%error, event, "Admin: the application stops, so nobody who listens was told of a sign-in event");
+    }
+}
+
 /// The address an account is stored under, as the database itself reads `typed`: the typed
 /// spelling when an account has it, the lowercase one otherwise. The Users screen stores
 /// addresses in lowercase, and an application may store them as they were typed.
@@ -1546,71 +1570,98 @@ pub async fn login<U: AdminUser>(
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.
 ///
 /// Whoever is signed out here and may not be elsewhere is told so: nobody can tell them later.
-pub async fn logout<U: AdminUser>(auth: Auth<U>, session: Session, inertia: Inertia) -> laravel::Result<Response> {
-    if !account::leave(&auth, &session).await? {
-        return Ok(only_here(&inertia));
-    }
-    // Pages are encrypted in the browser's history; this throws their key away.
-    inertia.clear_history();
+pub async fn logout<U: AdminUser>(
+    auth: Auth<U>,
+    session: Session,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Response> {
+    let answer = if account::leave(&auth, &session).await? {
+        // Pages are encrypted in the browser's history; this throws their key away.
+        inertia.clear_history();
 
-    leave(&settings().sign_in())
+        leave(&settings().sign_in())?
+    } else {
+        account::keep_out(&request).await;
+
+        says_what_is_left(&inertia, STILL_REMEMBERED)
+    };
+
+    Ok(answer.without_cookie(code::REMEMBER_ME))
 }
 
-fn only_here(inertia: &Inertia) -> Response {
-    let error = serde_json::json!({ "status": 503, "message": ONLY_HERE });
+fn says_what_is_left(inertia: &Inertia, message: &'static str) -> Response {
+    let error = serde_json::json!({ "status": 503, "message": message });
     let page = inertia.clear_history().render("Error", props! { error => error });
-    // The framework takes the cookie away only when it knows whose session it was.
-    let mut answer = (StatusCode::SERVICE_UNAVAILABLE, page)
-        .into_response()
-        .without_cookie(code::REMEMBER_ME);
+    let mut answer = (StatusCode::SERVICE_UNAVAILABLE, page).into_response();
     answer.extensions_mut().insert(SaidWhatIsLeft);
 
     answer
 }
 
-/// On the answer of a sign-out that ended the session, and says what it couldn't end.
+/// On the answer of a sign-out that says what it couldn't end.
 #[derive(Debug, Clone, Copy)]
 struct SaidWhatIsLeft;
 
-/// How long whoever signs out waits to hear what came of it, in seconds.
+/// How long whoever signs out waits to hear what came of it, and how long it goes on without them, in seconds.
 const LEAVES_WITHIN: i64 = 10;
+const LEAVES_AFTER_ALL: i64 = 30;
 
-/// Makes the browser forget whoever signs out of it also where their session can't be read or ended: the
-/// sessions are in a database that can't be asked, or one that gives no answer.
+/// Has a sign-out go on without whoever closes the page as they press, and says what is so when it came to nothing in time:
+/// the sessions are kept where nobody answers.
 ///
-/// That session is valid until it expires, for whoever has its cookie, and the log says so. The browser's own
-/// word that the form is this site's stands in for the session's token, which can't be read either.
-struct ForgetsAnyway;
+/// This browser is told to forget the session then, so that whoever sits down at it next isn't signed in once they are to
+/// be had again. The browser's own word that the form is this site's stands in for the session's token, which can't be read
+/// either.
+struct Leaves;
 
-impl Middleware for ForgetsAnyway {
+impl Middleware for Leaves {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let is_ours = crate::form::is_sent_from_here(&request);
+        let has_a_session = brings_a_session(&request)?;
         let inertia = request.inertia();
-        let answer = match laravel::task::timeout(LEAVES_WITHIN.seconds(), next.run(request)).await {
-            Ok(answer) if !answer.status().is_server_error() => return Ok(answer),
-            Ok(answer) if answer.extensions().get::<SaidWhatIsLeft>().is_some() => return Ok(answer),
-            Ok(answer) => answer,
-            Err(error) => {
-                laravel::report(error);
-
-                unavailable(NOT_NOW)
-            }
+        let ends = laravel::task::timeout(LEAVES_AFTER_ALL.seconds(), next.run(request));
+        let answer = match laravel::task::timeout(LEAVES_WITHIN.seconds(), laravel::task::spawn(ends)).await {
+            Ok(Ok(Ok(answer))) => answer,
+            _ => unavailable(NOT_NOW),
         };
-        let Some(inertia) = inertia.filter(|_| is_ours) else {
+        if !answer.status().is_server_error() || answer.extensions().get::<SaidWhatIsLeft>().is_some() {
+            return Ok(answer);
+        }
+        let Some(inertia) = inertia.filter(|_| is_ours && has_a_session) else {
             return Ok(answer);
         };
-        tracing::error!(
-            "Admin sign-out: the session couldn't be ended. This browser was told to forget it, and it is valid until it \
-             expires for whoever has its cookie. Other browsers that remember a sign-in of theirs stay signed in"
+        tracing::warn!(
+            "Admin sign-out: the session couldn't be ended, or not within {LEAVES_WITHIN} seconds. This browser was told to \
+             forget it. Unless it was ended a little later, it is valid until it expires for whoever has its cookie"
         );
 
-        Ok(only_here(&inertia).without_cookie(laravel::config().session.cookie.as_str()))
+        Ok(says_what_is_left(&inertia, STILL_VALID)
+            .without_cookie(laravel::config().session.cookie.as_str())
+            .without_cookie(code::REMEMBER_ME))
     }
 }
 
-/// It is so whatever comes after it: the write that is still to come, or none.
-const ONLY_HERE: &str = "You are signed out in this browser. Other browsers that remember you may still be signed in: your \
-                         account couldn't be written to just now. Sign in and out again in a few minutes to end those too.";
+/// Whether a cookie came along that this application made for a session, or to remember a sign-in.
+fn brings_a_session(request: &Request) -> laravel::Result<bool> {
+    let config = laravel::config();
+    for name in [config.session.cookie.as_str(), code::REMEMBER_ME] {
+        if let Some(cookie) = request.cookie(name)
+            && laravel_http::cookie::decrypt_value(name, &cookie, request.encrypter()?).is_some()
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+const STILL_REMEMBERED: &str = "Your session in this browser is ended. Your account couldn't be written to just now, so other \
+                                browsers that remember you still do, and a page of the site that was loading in another tab may \
+                                have signed this one in again. Sign in and out again in a few minutes and none remembers you.";
+const STILL_VALID: &str = "This browser was told to forget you, but your session couldn't be ended: it can't be reached just \
+                           now. Another tab that was loading may bring it back, so close this browser. Whoever has a copy of \
+                           its cookies can use it until it runs out. A new password ends it, and every other session of yours.";
 
 /// `GET {admin}`: the dashboard.
 pub async fn dashboard() -> Page {

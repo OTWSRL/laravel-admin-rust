@@ -17,12 +17,13 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
+use crate::account;
 use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another};
 use crate::capability::{
     ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES, PROMOTE_USERS,
     UNFILTERED_HTML,
 };
-use crate::code::{AskedNothing, Stand, Waiting, stand};
+use crate::code::{AskedNothing, REMEMBER_ME, Stand, Waiting, stand};
 use crate::registry::{MayHold, MaySave};
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
@@ -987,12 +988,15 @@ impl Drop for Ends {
 /// another behind one lock, so one more of them waiting is a longer queue for that lock, with a database connection
 /// held by each, and nothing else. One that has a place waits for a connection as everything else does.
 async fn a_managers_place(rooms: &crate::registry::Rooms) -> laravel::Result<Held> {
-    let Ok(place) = Arc::clone(&rooms.managers).try_acquire_owned() else {
-        laravel::abort!(503);
+    let no_room = || {
+        tracing::warn!("Admin: a change to users or roles wasn't begun, since others are on their way");
+
+        laravel::Error::new(503, NoRoom)
     };
-    let Ok(connection) = laravel::task::timeout(OWN_WAIT.seconds(), rooms.a_connection()).await else {
-        laravel::abort!(503);
-    };
+    let place = Arc::clone(&rooms.managers).try_acquire_owned().map_err(|_| no_room())?;
+    let connection = laravel::task::timeout(OWN_WAIT.seconds(), rooms.a_connection())
+        .await
+        .map_err(|_| no_room())?;
 
     Ok(Held {
         _place: place,
@@ -1009,22 +1013,39 @@ async fn a_place_of_ones_own(
     room: &Arc<Semaphore>,
     person: &str,
 ) -> laravel::Result<Held> {
-    waited_for((&rooms.turns, room), rooms.a_connection_of_ones_own(), person, OWN_WAIT).await
+    let waited = waited_for((&rooms.turns, room), rooms.a_connection_of_ones_own(), person, OWN_WAIT);
+    if let Some(held) = waited.await? {
+        return Ok(held);
+    }
+    if !rooms.turns.is_said(person) {
+        tracing::warn!(
+            person,
+            "Admin: a change of this person's own waited {OWN_WAIT} seconds for those before it, and wasn't begun"
+        );
+    }
+
+    Err(laravel::Error::new(503, NoRoom))
 }
 
 /// The same for a new password by a link. Its connection is one of those that people's own saves leave to the managers:
 /// what follows those may go on for ever, and whoever has a link can't sign in and ask for help.
 async fn a_place_by_link(rooms: &crate::registry::Rooms, person: &str) -> laravel::Result<Held> {
-    waited_for((&rooms.turns, &rooms.by_link), rooms.a_connection(), person, OWN_WAIT).await
+    let waited = waited_for((&rooms.turns, &rooms.by_link), rooms.a_connection(), person, OWN_WAIT);
+    let Some(held) = waited.await? else {
+        laravel::abort!(503);
+    };
+
+    Ok(held)
 }
 
-/// `person`'s turn among `turns`, one of the places in `room` and then a `connection`, waited for `seconds` in all.
+/// `person`'s turn among `turns`, one of the places in `room` and then a `connection`, waited for `seconds` in all: `None`
+/// when that wasn't enough.
 async fn waited_for(
     (turns, room): (&Turns, &Arc<Semaphore>),
     connection: impl Future<Output = laravel::Result<MayHold>>,
     person: &str,
     seconds: i64,
-) -> laravel::Result<Held> {
+) -> laravel::Result<Option<Held>> {
     let waited = laravel::task::timeout(seconds.seconds(), async {
         let turn = turns.take(person).await?;
         let place = Arc::clone(room).acquire_owned().await?;
@@ -1036,14 +1057,11 @@ async fn waited_for(
         })
     })
     .await;
-    let Ok(waited) = waited else {
-        laravel::abort!(503);
-    };
 
-    waited
+    waited.ok().transpose()
 }
 
-/// How long a look waits for its turn and for a place, in seconds, before it is answered `503`.
+/// How long a look waits for its turn and for a place, in seconds, before it is refused with a `503`.
 const LOOK_WAIT: i64 = 10;
 /// How long a look may take once it has begun, in seconds: as long as the framework waits for an answer, unless told
 /// otherwise.
@@ -1116,20 +1134,24 @@ async fn looked<T: Send + 'static>(
 }
 
 async fn a_place_to_look(rooms: &crate::registry::Rooms, person: &str) -> laravel::Result<Held> {
-    waited_for(
+    let waited = waited_for(
         (&rooms.looking, &rooms.looks),
         rooms.a_connection_to_look(),
         person,
         LOOK_WAIT,
-    )
-    .await
+    );
+    let Some(held) = waited.await? else {
+        laravel::abort!(503);
+    };
+
+    Ok(held)
 }
 
 /// How long a change of a package's waits for its person's turn where nothing tells the admin how long the request has.
 const SAVE_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a save of someone's own profile, or of settings, waits for its turn and for a place, in seconds,
-/// before it is answered `503`. It holds no database connection while it waits.
+/// before it is refused. It holds no database connection while it waits.
 const OWN_WAIT: i64 = 5;
 
 /// What a change holds while it is on its way.
@@ -1143,7 +1165,7 @@ struct Held {
 #[derive(Debug, Clone)]
 pub(crate) enum Room {
     /// A change to users or roles, for the person this request was let in as. Only someone who
-    /// manages takes a place, and one that finds none is answered `503` at once: these changes
+    /// manages takes a place, and one that finds none is refused at once: these changes
     /// go one after another behind one lock, so more of them waiting is a longer queue for a
     /// lock and nothing else.
     Managers(Access),
@@ -1198,6 +1220,20 @@ impl fmt::Display for ManyWait {
 }
 
 impl std::error::Error for ManyWait {}
+
+/// What a change is refused with, as a `503`, when those before it left it no room.
+#[derive(Debug)]
+pub(crate) struct NoRoom;
+
+impl fmt::Display for NoRoom {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "Other changes are still being made, so nothing was changed by this one. Try it again in a moment.",
+        )
+    }
+}
+
+impl std::error::Error for NoRoom {}
 
 impl Turns {
     /// Of what comes with a form.
@@ -1275,6 +1311,14 @@ impl Turns {
         };
 
         Ok((Arc::clone(&line.turns), standing))
+    }
+
+    /// Whether the log says already that more of `person`'s came than had room. It does from now on, until their line is
+    /// empty.
+    fn is_said(&self, person: &str) -> bool {
+        lock(&self.lines)
+            .get_mut(person)
+            .is_some_and(|line| std::mem::replace(&mut line.said, true))
     }
 
     /// How many people have a line now.
@@ -1462,6 +1506,12 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         let Some(user) = user else {
             return Ok(next.run(request).await);
         };
+        // A guest to everything behind this, which goes by the access they don't get.
+        if account::is_kept_out(&request).await? {
+            request.session()?.invalidate()?;
+
+            return Ok(next.run(request).await.without_cookie(REMEMBER_ME));
+        }
         let access = Access::for_user(&user).await?;
         let step = self.steps.first();
         // Someone who may not enter is told so, and is asked for no code first.
@@ -1822,6 +1872,46 @@ mod tests {
                         "nothing of the admin's own goes on in a pool of {pool}"
                     );
                 }
+            }
+        }
+    }
+
+    /// However many saves of packages' and of people's own wait for something, somebody can be removed meanwhile: in a pool
+    /// of six or more they leave a change of that kind its connection.
+    #[laravel::test]
+    async fn saves_that_wait_leave_a_change_of_people_its_connection() {
+        for pool in 6..=12 {
+            for packages_first in [true, false] {
+                let rooms = crate::registry::Rooms::beside(pool);
+                let soon = 20.milliseconds();
+                let (mut packages, mut own) = (Vec::new(), Vec::new());
+                for of_packages in [packages_first, !packages_first] {
+                    for person in 0..5 {
+                        let person = person.to_string();
+                        while of_packages
+                            && let Ok(leave) = laravel::task::timeout(soon, rooms.a_turn_to_save(&person)).await
+                        {
+                            packages.push(leave.expect("nobody closes a count"));
+                        }
+                    }
+                    while !of_packages
+                        && let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_of_ones_own()).await
+                    {
+                        own.push(leave.expect("nobody closes a count"));
+                    }
+                }
+                assert!(
+                    !packages.is_empty(),
+                    "nobody saves in a pool of {pool}, {packages_first}"
+                );
+                assert!(
+                    packages_first || !own.is_empty(),
+                    "nobody saves their own in a pool of {pool}"
+                );
+                assert!(
+                    laravel::task::timeout(soon, rooms.a_connection()).await.is_ok(),
+                    "nobody can be removed in a pool of {pool}, {packages_first}"
+                );
             }
         }
     }

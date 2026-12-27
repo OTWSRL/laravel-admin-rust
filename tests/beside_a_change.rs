@@ -151,17 +151,19 @@ async fn what_the_application_does_beside_a_change_neither_hides_nor_holds_it() 
                     ("values[role]", "editor"),
                 ])
                 .await
-                .status()
-                .as_u16()
         };
         let from = Instant::now();
-        assert_eq!(save("Never").await, 504);
+        assert_eq!(save("Never").await.status(), 504);
         assert!(from.elapsed().as_secs() < 12, "{:?}", from.elapsed());
         assert_eq!(
             Account::find(cara.id).await?.map(|cara| cara.name).as_deref(),
             Some("Cara")
         );
-        assert_eq!(save("Cara Two").await, 302, "whoever comes next finds nothing held");
+        assert_eq!(
+            save("Cara Two").await.status(),
+            302,
+            "whoever comes next finds nothing held"
+        );
 
         // One that never ends after it: the change is made, and answered. What goes on may hold a connection, so
         // it is counted as one: seven of the pool's ten, and the application has the rest. Nothing can end it, and the
@@ -169,19 +171,20 @@ async fn what_the_application_does_beside_a_change_neither_hides_nor_holds_it() 
         assert!(logged("what takes long belongs in a job").is_empty());
         for nth in 0..7 {
             let from = Instant::now();
-            assert_eq!(save(&format!("Told {nth}")).await, 302);
+            assert_eq!(save(&format!("Told {nth}")).await.status(), 302);
             assert!(from.elapsed().as_secs() < 8, "{:?}", from.elapsed());
         }
         assert_eq!(logged("what takes long belongs in a job").len(), 7);
-        assert_eq!(save("One more").await, 503);
+        let form = format!("/admin/users/{}/edit", cara.id);
+        assert!(finds_no_room(&app, &save("One more").await, &form).await);
         // One that comes to its end is counted no more.
         ANSWERED.add_permits(1);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(save("One more").await, 302);
+        assert!(!finds_no_room(&app, &save("One more").await, &form).await);
 
         // That one fails when nobody waits for it any more is in the log as well.
         ANSWERED.add_permits(6);
-        assert_eq!(save("Told late").await, 302);
+        assert_eq!(save("Told late").await.status(), 302);
         logged_elsewhere();
         ANSWERED.add_permits(1);
         tokio::time::sleep(Duration::from_millis(200)).await;

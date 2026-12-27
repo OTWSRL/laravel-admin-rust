@@ -133,6 +133,28 @@ test('after signing out, the Back button shows nothing of the admin', async ({ p
     }
 });
 
+test('a sign-out that says what is left leaves nothing of the page before it', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('button', { name: /Howdy, Ada Admin/ })).toBeVisible();
+    await page.goto('/admin/users');
+    await expect(page.locator('.wp-list-table')).toContainText('cara@example.test');
+    // As the server answers while something else holds the account (tests/signing.rs).
+    await page.route('**/admin/logout', async (route) => {
+        const message = 'Your session in this browser is ended.';
+        const admin = { name: 'Admin', root: '/admin', menu: [], user: null };
+        const props = { errors: {}, admin, error: { status: 503, message } };
+        await route.fulfill({
+            status: 503,
+            headers: { 'X-Inertia': 'true', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ component: 'Error', props, url: '/admin/logout', version: '', clearHistory: true }),
+        });
+    });
+    await page.getByRole('button', { name: /Howdy, Ada Admin/ }).click();
+    await page.getByRole('button', { name: 'Log Out' }).click();
+    await expect(page.getByText('Your session in this browser is ended.')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.outerHTML)).not.toContain('cara@example.test');
+});
+
 test('a session that never typed the password is asked for it before users and roles', async ({ page, context }) => {
     await page.goto('/admin');
     await page.getByLabel('Email Address').fill('admin@example.test');

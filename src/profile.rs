@@ -255,8 +255,12 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             }
         })
     })
-    .await?;
+    .await;
 
+    let saved = match form::contained(saved)? {
+        Ok(saved) => saved,
+        Err(invalid) => return Ok(form::refuse(path, &invalid).into_response()),
+    };
     let with_new_password = match saved {
         Saved::Done { with_new_password } => with_new_password,
         Saved::Stale => return Ok(form::changed_since(&request, "Profile", path)?.into_response()),

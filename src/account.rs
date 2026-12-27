@@ -5,23 +5,24 @@
 //! so has a connection, and one person in a few tabs would have all there are. So these ask for the account without waiting,
 //! a few times with nothing in their hands between them, and go on without it when it isn't to be had.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use laravel::auth::Auth;
-use laravel::auth::events::{CredentialsValidated, LoggedOut};
-
+use laravel::auth::events::{CredentialsValidated, CurrentDeviceLoggedOut, LoggedOut};
+use laravel::cache;
 use laravel::hash::{self, MAX_PASSWORD_BYTES, Password};
+use laravel::http::Request;
 use laravel::session::Session;
 use laravel::time::ToSpan;
 use laravel_core::hash::check_login;
 use laravel_http::auth::Provider;
 
 use crate::behind::change_within;
-use crate::http::emit;
+use crate::code::REMEMBER_ME;
+use crate::http::{emit, emit_later};
 use crate::lost_password::provider;
-use crate::registry::Admin;
+use crate::resource::checksum;
 use crate::sign_in::{Held, Person};
 use crate::user::AdminUser;
 
@@ -33,11 +34,6 @@ const TAKES: u16 = 5;
 const ASKED_FOR: Duration = Duration::from_millis(500);
 const ASKED_AGAIN: Duration = Duration::from_millis(10);
 
-/// How long after a sign-out the account is asked for again, twice as long after each time, and no longer than this.
-const FIRST_AGAIN: Duration = Duration::from_millis(200);
-const AT_LEAST_EVERY: Duration = Duration::from_secs(5);
-/// How long that goes on.
-const FOR_AS_LONG_AS: Duration = Duration::from_secs(60 * 60);
 const TOKEN_LENGTH: usize = 60;
 
 /// Makes `change`, which holds an account alone, and `None` when that isn't to be had.
@@ -154,42 +150,23 @@ pub(crate) async fn sign_in<U: AdminUser>(auth: &Auth<U>, user: &U, remember: bo
     Ok(false)
 }
 
-/// Whose sign-outs aren't written on their accounts yet, by their ids.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Owed(Arc<Mutex<HashSet<String>>>);
-
-impl Owed {
-    fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Notes one, and says whether nobody had.
-    fn note(&self, id: &str) -> bool {
-        self.ids().insert(id.to_owned())
-    }
-
-    fn is_tried(&self, id: &str) {
-        self.ids().remove(id);
-    }
-}
-
-/// Ends the session, and says whether every other browser that remembered a sign-in of the person's forgets it too. That is
-/// written on their account, and the session ends whatever becomes of it: the answer takes away this browser's cookies.
+/// Ends the session of whoever is signed in by it, and has the browsers that remember a sign-in of theirs forget it: `false`
+/// when that couldn't be written on their account. It isn't tried later: whoever signed out is told what is left.
 pub(crate) async fn leave<U: AdminUser>(auth: &Auth<U>, session: &Session) -> laravel::Result<bool> {
     let whose = laravel::task::timeout(i64::from(TAKES).seconds(), auth.user());
     match whose.await.flatten() {
         Ok(Some(user)) => {
             tracing::info!(user = %user.auth_id().to_string(), "Admin sign-out");
 
-            sign_out(auth, &user).await
+            sign_out(session, user).await
         }
-        Ok(None) => auth.logout().await.map(|()| true),
+        Ok(None) => session.invalidate().map(|()| true),
         Err(error) => {
             session.invalidate()?;
             laravel::report(error);
-            tracing::error!(
-                "Admin sign-out: the database didn't say whose session it was. The session is ended, and nothing was \
-                 written on the account, so other browsers that remember a sign-in of theirs stay signed in"
+            tracing::warn!(
+                "Admin sign-out: the database didn't say whose session it was. The session is ended, and other browsers that \
+                 remember a sign-in of theirs still do"
             );
 
             Ok(false)
@@ -197,111 +174,75 @@ pub(crate) async fn leave<U: AdminUser>(auth: &Auth<U>, session: &Session) -> la
     }
 }
 
-/// Signs `user` out. With a new token on the account every other browser that remembered a sign-in forgets it: `true` when
-/// that is written. While something else holds the account it is written once that is through, by a task that holds nothing
-/// until then, and nobody knows now whether it will be.
-pub(crate) async fn sign_out<U: AdminUser>(auth: &Auth<U>, user: &U) -> laravel::Result<bool> {
-    let person = Person::of(user).await?;
-    let signed_out = soon(|| {
-        let (auth, person) = (auth.clone(), person.clone());
+/// Ends `session`, which is `user`'s, and gives their account a new token, without which no browser remembers them.
+///
+/// The token is all that is written while the account is held, and it is kept before anybody hears of it: what a listener of
+/// the application's does, and how long it takes, comes after that.
+async fn sign_out<U: AdminUser>(session: &Session, user: U) -> laravel::Result<bool> {
+    session.invalidate()?;
+    let (users, person) = (provider::<U>().await?, Person::of(&user).await?);
+    let written = soon(|| {
+        let (users, person, user) = (users.clone(), person.clone(), user.clone());
 
         async move {
-            person.is_there_to_change().await?;
-
-            auth.logout().await
-        }
-    });
-    match signed_out.await {
-        Ok(Some(())) => return Ok(true),
-        Ok(None) => {}
-        Err(error) => laravel::report(error),
-    }
-    auth.logout_current_device().await?;
-    let owed = laravel::resolve::<Admin>().await?.rooms().owed.clone();
-    if owed.note(person.id()) {
-        tracing::warn!(
-            user = person.id(),
-            "Admin sign-out: the account couldn't be written to. Other browsers that remember a sign-in of theirs stay \
-             signed in until a line says that it was written"
-        );
-        let one = Later {
-            owed,
-            user: user.clone(),
-            person,
-            since: tokio::time::Instant::now(),
-            first: None,
-        };
-        one.after(FIRST_AGAIN);
-    }
-
-    Ok(false)
-}
-
-/// A sign-out that is still to be written on the account.
-struct Later<U> {
-    owed: Owed,
-    user: U,
-    person: Person,
-    since: tokio::time::Instant,
-    /// The first try's own: each one after that begins in it, and not in the one before, hundreds deep after an hour.
-    first: Option<tracing::Span>,
-}
-
-impl<U: AdminUser> Later<U> {
-    /// Tries it after `time`. Each time is a task of its own, so that an application that stops waits for one and no more.
-    fn after(mut self, time: Duration) {
-        let id = self.person.id().to_owned();
-        let first = self.first.clone().unwrap_or_else(tracing::Span::none);
-        let begun = first.in_scope(|| {
-            laravel::task::background(async move {
-                self.first.get_or_insert_with(tracing::Span::current);
-                tokio::time::sleep(time).await;
-                self.try_it(time).await;
-
-                Ok(())
-            })
-        });
-        if let Err(error) = begun {
-            tracing::error!(user = id, %error, "{STAY}");
-        }
-    }
-
-    async fn try_it(self, waited: Duration) {
-        // In front of it: a sign-out from here on has a task of its own.
-        self.owed.is_tried(self.person.id());
-        let Err(error) = self.once().await else {
-            tracing::info!(
-                user = self.person.id(),
-                "Admin sign-out: written on the account, and other browsers of theirs are signed out"
-            );
-            return;
-        };
-        if self.since.elapsed() >= FOR_AS_LONG_AS {
-            tracing::error!(user = self.person.id(), %error, "{STAY}");
-            return;
-        }
-        // Whoever signed out since goes on with it.
-        if self.owed.note(self.person.id()) {
-            self.after((waited * 2).min(AT_LEAST_EVERY));
-        }
-    }
-
-    async fn once(&self) -> laravel::Result<()> {
-        let users = provider::<U>().await?;
-        let token = laravel::str::random(TOKEN_LENGTH);
-        let (person, user) = (self.person.clone(), self.user.clone());
-
-        change_within(TAKES, async move {
             if person.is_there_to_change().await? {
+                let token = laravel::str::random(TOKEN_LENGTH);
                 users.update_remember_token(&user, &token).await?;
-                emit(LoggedOut { user }).await;
             }
 
             Ok(())
-        })
-        .await
+        }
+    });
+    let is_written = match written.await {
+        Ok(written) => written.is_some(),
+        Err(error) => {
+            laravel::report(error);
+
+            false
+        }
+    };
+    if is_written {
+        emit_later(LoggedOut { user });
+    } else {
+        tracing::warn!(
+            user = person.id(),
+            "Admin sign-out: the session is ended, and the account couldn't be written to. Other browsers that remember a \
+             sign-in of theirs still do"
+        );
+        emit_later(CurrentDeviceLoggedOut { user });
+    }
+
+    Ok(is_written)
+}
+
+/// How long a browser that signed out may have requests on their way still, in minutes.
+const ON_THEIR_WAY: i64 = 10;
+
+/// Has another tab of this browser's, whose request is on its way, not sign it in again. While the account can't be written
+/// to, the cookie of "Remember Me" that the tab sent is good still.
+pub(crate) async fn keep_out(request: &Request) {
+    let Some(cookie) = request.cookie(REMEMBER_ME) else {
+        return;
+    };
+    if let Err(error) = cache::put(&kept_out(&cookie), true, ON_THEIR_WAY.minutes()).await {
+        laravel::report(error);
     }
 }
 
-const STAY: &str = "Admin sign-out: it was never written on the account, so other browsers that remember a sign-in of theirs \
-                    stay signed in. Another sign-out ends them, and so does a new password";
+/// Whether this request signed its browser in by the cookie of one that signed out. The cache is asked when a session was
+/// opened by such a cookie, and at no other request.
+pub(crate) async fn is_kept_out(request: &Request) -> laravel::Result<bool> {
+    let Some(cookie) = request.cookie(REMEMBER_ME) else {
+        return Ok(false);
+    };
+    let had = request.cookie(&laravel::config().session.cookie);
+    if had.is_some_and(|had| request.session().is_ok_and(|session| session.id() == had)) {
+        return Ok(false);
+    }
+
+    cache::has(&kept_out(&cookie)).await
+}
+
+fn kept_out(cookie: &str) -> String {
+    format!("admin-signed-out:{}", checksum(cookie))
+}
