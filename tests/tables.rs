@@ -100,13 +100,12 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
         drops(&["admin_password_links"]).await?;
         app.command("migrate --force").await.assert_exit_code(0);
 
-        // A package's, cut after its first table and after its second.
+        // A package's, cut after its first table and after its second, which points at the first.
         for made in [1, 2] {
             drops(&["shelf_books", "shelves"]).await?;
+            migrated().await?;
             let left = &SHELVES[..made];
-            for table in left {
-                runs(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)")).await?;
-            }
+            drops(&SHELVES[made..]).await?;
             let says = migrated().await.expect_err("they are there").to_string();
             assert_eq!(are_there().await?, left, "nothing is dropped");
             assert!(says.contains(&format!("({})", left.join(", "))), "{says}");
@@ -129,7 +128,7 @@ async fn what_a_migration_finds_is_never_dropped_and_what_it_says_makes_it_good(
 /// as somebody at the database's own prompt does it.
 async fn gives_way(says: &str, table: &str) -> laravel::Result<()> {
     assert!(
-        says.contains("If the application has a table or a view of that name for itself"),
+        says.contains("If the application has a table, a view or a sequence of that name for itself"),
         "{says}"
     );
     let (schema, name) = table.rsplit_once('.').unwrap_or(("", table));
@@ -248,7 +247,7 @@ async fn a_view_that_is_in_the_way_is_told_of_before_anything_is_made() -> larav
         runs("CREATE VIEW shelf_books AS SELECT 7 AS n").await?;
         let says = migrated().await.expect_err("the name is taken").to_string();
         assert!(says.contains("(shelf_books)"), "{says}");
-        assert!(says.contains("a table or a view of that name"), "{says}");
+        assert!(says.contains("a table, a view or a sequence of that name"), "{says}");
         assert!(!says.contains("drop"), "a view is what no run left: {says}");
         assert_eq!(are_there().await?, [""; 0], "nothing was made");
         let kept: Option<i64> = db::table("shelf_books").value("n").await?;
@@ -273,6 +272,38 @@ async fn a_view_that_is_in_the_way_is_told_of_before_anything_is_made() -> larav
         if ["mysql", "mariadb"].contains(&database().0.as_str()) {
             assert_eq!(named(&says, "drop them, in this order: "), ["shelves"], "{says}");
         }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// On MariaDB a sequence has its name among those of the tables.
+#[laravel::test]
+async fn a_sequence_that_is_in_the_way_is_told_of_before_anything_is_made() -> laravel::Result<()> {
+    if database().0 != "mariadb" {
+        return Ok(());
+    }
+    let app = on_a_database_of_its_own("admin_tables_sequence").await?;
+    app.scope(async || {
+        runs("CREATE SEQUENCE shelf_books START WITH 7").await?;
+        let says = migrated().await.expect_err("the name is taken").to_string();
+        assert!(says.contains("(shelf_books)"), "{says}");
+        assert!(says.contains("a table, a view or a sequence of that name"), "{says}");
+        assert!(!says.contains("drop"), "a sequence is what no run left: {says}");
+        assert_eq!(are_there().await?, [""; 0], "nothing was made");
+
+        runs("RENAME TABLE shelf_books TO own_books").await?;
+        migrated().await?;
+        assert_eq!(are_there().await?, SHELVES);
+        let next: Option<i64> = db::default_connection()?
+            .query("SELECT NEXTVAL(own_books) AS n")
+            .select()
+            .await?
+            .first()
+            .map(|row| row.try_get("n"))
+            .transpose()?;
+        assert_eq!(next, Some(7), "it is as it was");
 
         Ok::<_, laravel::Error>(())
     })

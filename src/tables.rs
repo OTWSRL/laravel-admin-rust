@@ -24,14 +24,14 @@ use laravel::db::{self, Driver, Transaction};
 ///
 /// # Errors
 ///
-/// Fails when one of the tables is there, or a view of that name, or the database can't be asked.
+/// Fails when one of the tables is there, or a view or a sequence of that name, or the database can't be asked.
 pub async fn begin_again(tx: &mut Transaction<'_>, tables: &[&str]) -> laravel::Result<()> {
-    let (mut there, mut views, mut has_rows, mut indexes) = (Vec::new(), Vec::new(), false, Vec::new());
+    let (mut there, mut others, mut has_rows, mut indexes) = (Vec::new(), Vec::new(), false, Vec::new());
     for &table in tables {
         if !tx.schema().has_table(table).await? {
-            // No run of a migration leaves a view, so whose that is is known.
-            if tx.schema().has_view(table).await? {
-                views.push(table);
+            // No run of a migration leaves one of these, so whose it is is known.
+            if tx.schema().has_view(table).await? || is_a_sequence(tx, table).await? {
+                others.push(table);
             }
             continue;
         }
@@ -39,22 +39,35 @@ pub async fn begin_again(tx: &mut Transaction<'_>, tables: &[&str]) -> laravel::
         has_rows |= tx.scope(async |_| db::table(table.to_owned()).exists().await).await?;
         indexes.extend(tx.schema().indexes(table).await?);
     }
-    if there.is_empty() && views.is_empty() {
+    if there.is_empty() && others.is_empty() {
         return Ok(());
     }
 
     Err(laravel::Error::msg(what_to_do(
         tx.driver(),
         &there,
-        &views,
+        &others,
         has_rows,
         &indexes,
     )))
 }
 
+/// Whether the name is a sequence's. On MariaDB that has it among those of the tables, and the tables before it would be
+/// made and kept. PostgreSQL keeps none of them, and says itself what is in the way.
+async fn is_a_sequence(tx: &mut Transaction<'_>, name: &str) -> laravel::Result<bool> {
+    if tx.driver() != Driver::MariaDb {
+        return Ok(false);
+    }
+    let sequences = "select count(*) from information_schema.tables \
+                     where table_schema = database() and table_type = 'SEQUENCE' and table_name = ?";
+    let there: Option<i64> = tx.query(sequences).bind(name.to_owned()).scalar().await?;
+
+    Ok(there > Some(0))
+}
+
 /// It names what is in the way and prints no words for the database: those would have to be right for every name, schema
 /// and kind of index that an application may have.
-fn what_to_do(driver: Driver, there: &[&str], views: &[&str], has_rows: bool, indexes: &[Index]) -> String {
+fn what_to_do(driver: Driver, there: &[&str], others: &[&str], has_rows: bool, indexes: &[Index]) -> String {
     let named = |names: &mut dyn Iterator<Item = &str>| {
         let names: Vec<_> = names.map(|name| format!("`{name}`")).collect();
 
@@ -62,7 +75,7 @@ fn what_to_do(driver: Driver, there: &[&str], views: &[&str], has_rows: bool, in
     };
     let mut says = format!(
         "This migration makes tables that are there already ({}), and it has never come to its end. Nothing was changed.",
-        [there, views].concat().join(", ")
+        [there, others].concat().join(", ")
     );
     let keeps_each_table = matches!(driver, Driver::MySql | Driver::MariaDb) && !there.is_empty();
     if keeps_each_table && !has_rows {
@@ -74,8 +87,8 @@ fn what_to_do(driver: Driver, there: &[&str], views: &[&str], has_rows: bool, in
             named(&mut there.iter().rev().copied())
         );
     }
-    says += " If the application has a table or a view of that name for itself, give it another name in the database, and in \
-             whatever reads it, and then run `migrate` again: all that is in it stays.";
+    says += " If the application has a table, a view or a sequence of that name for itself, give it another name in the \
+             database, and in whatever reads it, and then run `migrate` again: all that is in it stays.";
     let theirs = indexes.iter().filter(|index| match driver {
         // The names of indexes are each table's own.
         Driver::MySql | Driver::MariaDb => false,
