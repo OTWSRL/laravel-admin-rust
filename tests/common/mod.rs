@@ -242,9 +242,19 @@ pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application
     let url = if on_a_server() {
         let there = on(&url).create();
         let made = there.scope(async || {
-            for sql in ["drop database if exists", "create database"] {
+            // What a test before left running there ends first: PostgreSQL drops no database that somebody is in.
+            let ends = format!("select pg_terminate_backend(pid) from pg_stat_activity where datname = '{name}'");
+            for sql in [
+                if connection == "postgres" {
+                    ends
+                } else {
+                    String::from("do 0")
+                },
+                format!("drop database if exists {name}"),
+                format!("create database {name}"),
+            ] {
                 laravel::db::default_connection()?
-                    .query(laravel::db::AssertSqlSafe(format!("{sql} {name}")))
+                    .query(laravel::db::AssertSqlSafe(sql))
                     .unprepared()
                     .await?;
             }
