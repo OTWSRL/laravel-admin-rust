@@ -19,7 +19,9 @@ Spatie, the admin honours, and the other way round.
 ## Installing
 
 The admin is built on `laravel-rust` 0.5, with its `database`, `inertia` and `minijinja` features, which it
-asks for itself. An application on an earlier or a later framework can't use this version of it.
+asks for itself. An application on an earlier or a later framework can't use this version of it. It uses parts of the
+framework that may change in any release, so it asks for the one release it was tested with, `0.5.0`, and Cargo gives the
+application that one: a later one of the framework, a security release too, can be had once a version of the admin names it.
 
 Add the crate, and Spatie's permission crate beside it:
 
@@ -3449,7 +3451,8 @@ only where each has servers of its own. A step that is in neither part stops the
 
 Before it builds anything, the script, its quick part too, checks that this repository's `Cargo.lock` holds one
 version of the framework (`tools/one-framework.sh`; `tests/one-framework.sh` holds that look), and stops with the
-step from "Installing" when it holds two.
+step from "Installing" when it holds two. It stops too when the line for `laravel-rust-http` in `Cargo.toml` is gone or
+names another release than the lock file has.
 
 The script and the browser tests each start the application on port 8765 themselves, `tests/links.sh` a second copy of
 it on 8766, and ask nothing of that port

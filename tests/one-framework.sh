@@ -4,7 +4,8 @@
 # The repository's own lock file passes; a copy of it with a second version of the framework
 # beside the first, an earlier one or a later one, is refused with the README's step for those
 # two; so is one that holds two and neither of them the crate's, one with no framework in it,
-# and a path with no file.
+# and a path with no file. A manifest that doesn't hold the framework to the lock file's release is
+# refused too.
 set -eu
 unset CDPATH
 cd "$(dirname "$0")/.."
@@ -77,4 +78,36 @@ if ./tools/one-framework.sh "$work/missing.lock" 2>/dev/null; then
     echo "A lock file that isn't there was let through." >&2
     exit 1
 fi
-echo "The lock file's look holds."
+
+# The manifest holds the framework to that one release, where a build reads it: among the dependencies of every build, in a
+# line that isn't a comment.
+pin='laravel_http = { package = "laravel-rust-http", version = "='$own'", default-features = false }'
+if [ "$(grep -cFx "$pin" Cargo.toml)" -ne 1 ]; then
+    echo "The manifest's line isn't the one this check changes: $pin" >&2
+    exit 1
+fi
+# Writes the manifest with another line for that one, and says what the look answers.
+held_by() {
+    PIN="$pin" LINE="$1" awk '$0 == ENVIRON["PIN"] { $0 = ENVIRON["LINE"] } { print }' Cargo.toml >"$work/Cargo.toml"
+    ./tools/one-framework.sh Cargo.lock "$work/Cargo.toml" 2>&1
+}
+if ! held_by "$pin"; then
+    echo "The manifest as it is was refused." >&2
+    exit 1
+fi
+with() { printf '%s' "$pin" | sed "s/version = \"=$own\"/version = \"$1\"/"; }
+for line in '' "# $pin" "$(with "${own%.*}")" "$(with "$own")" "$(with "=${own%.*}")" "$(with "^$own")" "$(with "=0.4.9")" \
+    "$(with "=0.99.0")" "$(printf '[dev-dependencies]\n%s' "$pin")"; do
+    if said=$(held_by "$line"); then
+        echo "A manifest that doesn't hold the framework to $own was let through: $line" >&2
+        exit 1
+    fi
+    case "$said" in
+        *"laravel-rust-http"*"\"=$own\""*) ;;
+        *)
+            echo "A manifest that doesn't hold the framework to $own was refused in other words: $said" >&2
+            exit 1
+            ;;
+    esac
+done
+echo "The lock file's look holds, and the manifest's."
