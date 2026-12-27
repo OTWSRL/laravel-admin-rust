@@ -213,11 +213,25 @@ impl Person {
     }
 
     /// Whether they are in the application's users table still. A package that writes a row about somebody asks this
-    /// first in the transaction it writes it in: the account is held until that is through, and can't be deleted
-    /// meanwhile. One statement, asked of the database that is written to.
+    /// first in the transaction it writes it in: the account is held until that is through, with others who only hold it,
+    /// and can't be deleted or changed meanwhile. One statement, asked of the database that is written to.
     ///
-    /// Ask it before you take any lock that other people need. The application may delete somebody in a transaction
-    /// that goes on for a while, and this waits for it: with such a lock taken before, everybody would.
+    /// It waits for nobody. The application may delete or change somebody in a transaction that goes on for a while, and
+    /// whoever waited for that would have a connection for as long: one person in a few tabs would have them all. It fails
+    /// with [`Held`] then. Let go of the transaction, and make it again after a moment, for as long as whoever asked can
+    /// wait:
+    ///
+    /// ```ignore
+    /// let began = Instant::now();
+    /// let noted = loop {
+    ///     match change_within(5, note(person.clone())).await {
+    ///         Err(error) if error.is::<Held>() && began.elapsed().as_secs() < 3 => sleep(100.milliseconds()).await,
+    ///         noted => break noted,
+    ///     }
+    /// };
+    /// ```
+    ///
+    /// A row that only refers to the account, as an import writes many, holds nobody up.
     ///
     /// The listener that removes the rows is registered with `listen_at_dispatch`, which runs inside the transaction
     /// that deletes them, and once more with `listen`, for when that is through. MySQL and MariaDB show a transaction the
@@ -226,7 +240,7 @@ impl Person {
     ///
     /// # Errors
     ///
-    /// Fails with the database.
+    /// Fails with [`Held`], a `503`, while something else changes or deletes the account, and with the database.
     pub async fn is_there(&self) -> laravel::Result<bool> {
         (self.there)(self.id.clone()).await
     }
@@ -326,9 +340,38 @@ async fn is_a_user<U: AdminUser>(id: String) -> laravel::Result<bool> {
     let there = users
         .filter(U::META.key.eq(key))
         .use_write_connection()
-        .lock_for_update();
+        .shared_lock()
+        .no_wait();
+    match there.value::<i64>(U::META.key.name()).await {
+        Ok(there) => Ok(there.is_some()),
+        Err(error) if is_held(&error) => Err(laravel::Error::new(503, Held)),
+        Err(error) => Err(error),
+    }
+}
 
-    Ok(there.value::<i64>(U::META.key.name()).await?.is_some())
+/// What [`Person::is_there`] fails with while something else changes or deletes their account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held;
+
+impl fmt::Display for Held {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "nothing was changed: something else is changing this person's account, and isn't through yet. Try it again in \
+             a minute",
+        )
+    }
+}
+
+impl std::error::Error for Held {}
+
+/// Whether a server says that a row isn't to be had without waiting. MariaDB says it as it says that a wait was too long.
+fn is_held(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<db::DatabaseError>()
+        .and_then(db::DatabaseError::as_server_error)
+        .is_some_and(|server| {
+            server.code.as_deref() == Some("55P03") || matches!(server.mysql_errno, Some(1205 | 3572))
+        })
 }
 
 /// Who it is, by their id alone: a log line that quotes a person says no address.

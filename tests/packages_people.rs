@@ -5,13 +5,17 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{Account, account, account_as, bare, enter, inertia, named};
-use laravel::db;
+use common::{
+    Account, account, account_as, bare, database, enter, inertia, named, on_a_database_of_its_own, on_a_server,
+};
+use laravel::db::{self, col, values};
 use laravel::event::Event;
 use laravel::model::update;
+use laravel::task::timeout;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{EmailChangedByManager, Person};
+use laravel::time::ToSpan;
+use otwdesign_admin::{EmailChangedByManager, Held, Person};
 use serde_json::Value;
 use spatie_permission::HasRoles;
 
@@ -144,6 +148,74 @@ async fn a_person_is_there_until_they_are_deleted() -> laravel::Result<()> {
     assert!(!person.is_there().await?);
 
     Ok(())
+}
+
+/// The application changes or deletes somebody in a transaction that goes on for a while. Whoever asks for them is told so
+/// at once and keeps no connection. One that only refers to them, or holds them too, is in nobody's way.
+#[laravel::test]
+async fn somebody_whom_something_else_changes_is_not_waited_for() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = on_a_database_of_its_own("admin_somebody_held").await?;
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let eve = account("Eve", false).await?;
+        let person = Person::of(&eve).await?;
+        let id = eve.id;
+        let whole = if database().0 == "postgres" {
+            "bigint"
+        } else {
+            "bigint unsigned"
+        };
+        let sql = format!("create table notes (account_id {whole}, foreign key (account_id) references accounts (id))");
+        db::default_connection()?
+            .query(db::AssertSqlSafe(sql))
+            .unprepared()
+            .await?;
+        let in_a_moment = async || {
+            let there = timeout(2.seconds(), person.is_there()).await;
+
+            there.expect("it waits for whoever has them")
+        };
+
+        let mut refers = db::begin().await?;
+        refers
+            .scope(async |_| db::table("notes").insert(values! { account_id: id }).await)
+            .await?;
+        assert!(in_a_moment().await?, "a row that refers to them stands in the way");
+        refers.rollback().await?;
+
+        let mut holds = db::begin().await?;
+        assert!(holds.scope(async |_| person.is_there().await).await?);
+        assert!(
+            in_a_moment().await?,
+            "one that holds them stands in the way of the next"
+        );
+        holds.rollback().await?;
+
+        for goes in [false, true] {
+            let mut changes = db::begin().await?;
+            changes
+                .scope(async |_| {
+                    let theirs = db::table("accounts").filter(col("id").eq(id));
+                    if goes {
+                        theirs.delete().await
+                    } else {
+                        theirs.update(values! { staff: true }).await
+                    }
+                })
+                .await?;
+            let held = in_a_moment().await.expect_err("they are held");
+            assert!(held.is::<Held>(), "{held:?}");
+            assert_eq!(held.status(), 503);
+            changes.commit().await?;
+            assert_eq!(in_a_moment().await?, !goes);
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 /// The people of a role, by its id as a settings screen keeps it, a page at a time.

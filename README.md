@@ -1484,10 +1484,12 @@ changed it through the model. When a manager gives somebody else an address on t
 `EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the
 person as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps
 rows about people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it
-first there, before any lock that other people need: an application may take its time over a transaction that deletes
-somebody. A listener that removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its
-transaction MySQL and MariaDB don't show it what was written since that began. `Person::holding::<User>(&roles, after, many)` is the people of some roles,
-a page at a time, for a package whose settings name roles.
+first there. It waits for nobody: an application may take its time over a transaction that changes or deletes somebody, and
+until then it fails with `otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment (its
+documentation has the lines). A listener that removes the rows is registered twice, with `listen_at_dispatch` and with
+`listen`: inside its transaction MySQL and MariaDB don't show it what was written since that began.
+`Person::holding::<User>(&roles, after, many)` is the people of some roles, a page at a time, for a package whose settings
+name roles.
 
 ### A section on Profile and Edit User
 
