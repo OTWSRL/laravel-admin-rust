@@ -475,7 +475,10 @@ test('a sign-out in another tab takes a form with words in it as well', async ({
     await page.getByLabel('Email Address').fill('admin@example.test');
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Log In' }).click();
-    await expect(page).toHaveURL(edit);
+    // Both tabs asked without a session at one moment, and the session that is kept may be the other one's, which
+    // doesn't know where this tab was.
+    await expect(page).not.toHaveURL('/admin/login');
+    await page.goto(edit);
     await page.getByLabel('Address').fill('10.0.0.78');
     await page.route('**/admin/printers/*/edit', async (route) => {
         const answer = await route.fetch();

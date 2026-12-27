@@ -164,23 +164,23 @@ async fn what_the_application_does_beside_a_change_neither_hides_nor_holds_it() 
         assert_eq!(save("Cara Two").await, 302, "whoever comes next finds nothing held");
 
         // One that never ends after it: the change is made, and answered. What goes on may hold a connection, so
-        // it keeps a place: five of them, and the application has the rest of its connections. Nothing can end it, and
-        // the log says so there and then.
+        // it is counted as one: seven of the pool's ten, and the application has the rest. Nothing can end it, and the
+        // log says so there and then.
         assert!(logged("what takes long belongs in a job").is_empty());
-        for nth in 0..5 {
+        for nth in 0..7 {
             let from = Instant::now();
             assert_eq!(save(&format!("Told {nth}")).await, 302);
             assert!(from.elapsed().as_secs() < 8, "{:?}", from.elapsed());
         }
-        assert_eq!(logged("what takes long belongs in a job").len(), 5);
+        assert_eq!(logged("what takes long belongs in a job").len(), 7);
         assert_eq!(save("One more").await, 503);
-        // One that comes to its end gives its place back.
+        // One that comes to its end is counted no more.
         ANSWERED.add_permits(1);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(save("One more").await, 302);
 
         // That one fails when nobody waits for it any more is in the log as well.
-        ANSWERED.add_permits(4);
+        ANSWERED.add_permits(6);
         assert_eq!(save("Told late").await, 302);
         logged_elsewhere();
         ANSWERED.add_permits(1);
