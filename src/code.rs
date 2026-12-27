@@ -828,6 +828,8 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     laravel::cache::forget(&taken).await?;
     if let Some(held) = held {
         session.forget(HELD);
+        // Whoever has the framework's own two-factor sign-in on isn't asked for its code as well: they
+        // have just typed one.
         let remembered = account::sign_in(&auth, &user, held.remember).await?;
         crate::confirm::typed_at(session, &user, held.at);
         put(session, &user, if remembered { How::Remember } else { How::Code });

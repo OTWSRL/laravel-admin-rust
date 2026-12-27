@@ -226,16 +226,40 @@ their row in the database by hand, or give another user the role with Spatie's c
 
 **Where people sign in.** Unless `ADMIN_LOGIN` is set, the admin has a sign-in page of its own, at
 `{admin}/login`, and it is a sign-in to the whole site: it takes an email address and a password, asks for nothing
-else, and opens the session the application's own pages share. An application that already has a sign-in, and
-asks more there than a password (a second factor, a confirmed address) or turns some accounts away (suspended
+else but what is named below, and opens the session the application's own pages share. An application that already has a sign-in, and
+asks more there than a password (a second factor of its own, a confirmed address) or turns some accounts away (suspended
 ones), must set `ADMIN_LOGIN` to that page, such as `ADMIN_LOGIN=/login`. The admin then has no sign-in page and
 sends guests to the application's. Left unset on such a site, the admin's page is a second way in that asks
 none of it: anyone with the password of an account that may enter the admin, every role the installer makes
 among them, is signed in to the site. The admin's own page asks for a password and nothing else, unless a package
-adds a step after it ("A step after the password", under "Adding to signing in, to Profile and to settings"): then nobody
-who has to pass it is signed in before they have, and a session the application opened is asked for it at the admin's
+adds a step after it ("A step after the password", under "Adding to signing in, to Profile and to settings"), or the
+person turned on Laravel's own two-factor sign-in, below: then nobody
+who has to pass it is signed in before they have, and a session the application opened is asked for a package's step at the admin's
 door. The application says which of these is on in its log, once, when the first request to the admin arrives after a
-start: as a warning while a password is all the admin's own page asks for.
+start: as a warning while a password is all the admin's own page asks of everyone, or of some.
+
+**Laravel's own two-factor sign-in** (a `two_factor` field on the user, and the application's page marked
+`#[laravel::auth::page(two_factor_challenge)]`) is asked for here as at the application's own sign-in. Whoever set it up
+types their password in the admin's form and is led to that page, on the host the admin is at. Nobody is signed in before
+their code is right there, and nobody else is asked for anything. One code is enough: where a package's step after the
+password asked for one and got it, the framework's isn't asked for as well, and where the step asked for nothing, it
+is. A person who sets a new password on their own Profile stays signed in without a code, and one who sets it by a mailed
+link is asked at the sign-in that follows. After the code the person is where the application's form sends them. The framework
+gives a package no way to say where that should be, and its `Redirect::intended` doesn't know the page of the admin
+somebody came for. So have that form send whoever belongs in the admin to `/admin`:
+
+```rust
+async fn challenge(two_factor: TwoFactor<User>, Valid(form): Valid<Code>) -> laravel::Result<Redirect> {
+    let user = two_factor.challenge(&form.code).await?;
+    let access = otwdesign_admin::Access::for_user(&user).await?;
+
+    Ok(if access.can(otwdesign_admin::capability::ACCESS_ADMIN).await? {
+        Redirect::to("/admin")
+    } else {
+        Redirect::intended(dashboard, ())
+    })
+}
+```
 
 If the application already has Spatie roles named `administrator`, `editor`, `author`, `contributor` or
 `subscriber`, or permissions under a capability's name such as `access_admin` or `list_users`, `admin:install`
@@ -404,7 +428,7 @@ this but six things: the first five, and that a page of its own that takes a fil
 - **On a cache store that keeps nothing the admin answers `503`, whatever the store's settings call it.** The first request to the admin after a start asks the store itself, with a value it has to give back: three cache operations, once, where it keeps. With a driver of the application's own that keeps nothing, under any name, every address of the admin answers `503` and the log says why once a minute; so it does while the store answers with an error or gives no answer in five seconds, and the admin is served from the moment the store keeps, with no new start. A question the store has not answered after thirty seconds is given up, and the next request asks again. 0.1.0 counted nothing there and said nothing.
 - **A cache store whose settings name a driver of the application's own gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done. A driver registered under one of the framework's own names (`database`, `redis`) gets no such line: the settings don't show it.
 - **A refused sign-in at an address no account has leaves a line only while its client is within ten refused sign-ins at once (one more every six seconds), and one line a minute says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. A refused sign-in that names an account is always written, as in 0.1.0: the count of tries bounds those. The refusals, the count of tries and the `LoginFailed` event are as they were.
-- **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
+- **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone, unless they turned on Laravel's own two-factor sign-in. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is to be `database` or `redis` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
 - **On `SESSION_DRIVER=file` the admin answers `503` too.** The rest of the site goes on as it was, and the log names the setting at every start. The framework writes a session's file again at the end of a page that was on its way as its reader signed out, so signing out didn't end the session there. Before the update, set `SESSION_DRIVER` to `redis`, or to `database`. For `database`, add a migration of one line if the application has no table `sessions` yet (`laravel::session::table!();`, in a file such as `database/migrations/2027_01_01_000000_create_sessions_table.rs`), and run `cargo run -- migrate` before the start with the new setting: without the table every page of the site fails. Everybody signs in once more, and nothing else is touched. There is no switch that accepts files.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
@@ -881,7 +905,7 @@ or signs a request in by a guard of its own, has not run when the session is end
 works on the session's own user and the default connection. It is not a rule about who may sign in. The admin's own sign-in page opens the
 session of the whole site once the password is right: a middleware that then refuses the account every admin
 page does so in a session that is already open, and the application's own pages take that session. So an
-application that has a sign-in of its own, a second factor, or accounts that must not sign in sets
+application that has a sign-in of its own, a second factor other than Laravel's, or accounts that must not sign in sets
 `ADMIN_LOGIN=/login`, its own page, which is outside the admin's path: the admin then has no sign-in page, and
 no address of the admin opens a session. One thing in the admin still takes a password then: the page that asks
 a signed-in person for theirs again (`{admin}/confirm`), which signs nobody in and counts its tries as the

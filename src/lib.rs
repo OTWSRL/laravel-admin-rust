@@ -203,7 +203,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         let door = http::Door::new(
             off,
             counts.leaves.clone(),
-            first_lines(app.config(), &settings, &counts),
+            first_lines(app.config(), &settings, &counts, U::TWO_FACTOR_FIELD.is_some()),
             steps.clone(),
         );
         let stack = http::stack::<U>(&self.middleware, &door, steps.clone());
@@ -620,8 +620,9 @@ fn leads_here(url: &str) -> bool {
 }
 
 /// What a process that serves says once, when the first request to the admin arrives: what an
-/// operator should know about the setup the admin runs on, and can still be served on.
-fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<http::Said> {
+/// operator should know about the setup the admin runs on, and can still be served on. `two_factor`
+/// is whether the application's users can have the framework's own two-factor sign-in on.
+fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts, two_factor: bool) -> Vec<http::Said> {
     use http::Said::{Info, PasswordAlone, Warn};
 
     let mut lines = Vec::new();
@@ -655,12 +656,18 @@ fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<
     // know that this is a second one. So it is a warning, and the other is not.
     lines.push(match &settings.login {
         None => PasswordAlone(format!(
-            "Admin: people sign in at the admin's own page, `{}`, with a password and nothing else, and that \
+            "Admin: people sign in at the admin's own page, `{}`, {}, and that \
              signs them in to the whole site. A package can add a step after the password. An application whose \
              own sign-in asks more than a password (a second factor, a confirmed address) or turns some accounts \
              away sets ADMIN_LOGIN to that page, such as ADMIN_LOGIN=/login; the admin then has no sign-in page \
              of its own.",
-            settings.sign_in()
+            settings.sign_in(),
+            if two_factor {
+                "with a password, and with a code after it only where they turned on the framework's two-factor \
+                 sign-in"
+            } else {
+                "with a password and nothing else"
+            }
         )),
         Some(login) => Info(format!(
             "Admin: people sign in at the application's own page, `{login}`, as ADMIN_LOGIN says. The admin \

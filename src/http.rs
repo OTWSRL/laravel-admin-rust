@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use laravel::auth::Auth;
 use laravel::auth::events::{AttemptingLogin, CredentialsValidated, LoginFailed, LoginThrottled};
+use laravel::auth::{Auth, TwoFactorRequired};
 use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
@@ -230,8 +230,8 @@ struct Behind {
 pub(crate) enum Said {
     Warn(String),
     Info(String),
-    /// A warning that people sign in with a password and nothing else. Where a package added a
-    /// step after the password, a line that names it is said in its place.
+    /// A warning that people sign in with a password and nothing else, or some of them do. Where a
+    /// package added a step after the password, a line that names it is said in its place.
     PasswordAlone(String),
 }
 
@@ -796,11 +796,20 @@ pub(crate) fn elsewhere(mut response: Response) -> Response {
 /// password at the confirmation could land on the dashboard and say nothing. So every answer
 /// of these two forms but the one that says the form was taken ([`Made`]) leads to the form's
 /// own page, by its name, where the words are shown.
+///
+/// One answer is no refusal: that the framework wants its own two-factor code, which it asks for on a
+/// page of the application's. That page is not the admin's to draw, so the browser loads it afresh.
 pub(crate) struct OnItsOwnPage(pub(crate) &'static str);
 
 impl Middleware for OnItsOwnPage {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let mut response = next.run(request).await;
+        if response.status().is_redirection()
+            && response.error().is_some_and(laravel::Error::is::<TwoFactorRequired>)
+            && let Some(page) = response.headers().get(header::LOCATION)
+        {
+            return leave(page.to_str()?);
+        }
         if response.status().is_redirection()
             && response.extensions().get::<Made>().is_none()
             && let Ok(page) = HeaderValue::from_str(&settings().url(self.0))
@@ -1521,7 +1530,8 @@ pub async fn show_login(request: Request) -> laravel::Result<Response> {
 /// refusal is a wrong password's in every way: the same message, the same count, and no cookie.
 ///
 /// With a step after the password ([`SignInStep`](crate::SignInStep)), whoever has to pass it is
-/// led to the page that asks for a code, and is signed in there.
+/// led to the page that asks for a code, and is signed in there. Where no step asked for one, whoever
+/// has the framework's own two-factor sign-in on is led to the page the application has for its code.
 pub async fn login<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
@@ -1629,8 +1639,27 @@ pub async fn login<U: AdminUser>(
             Begun::Refused(why) => return Err(refused::<U>(why)),
         }
     }
-    account::sign_in(&auth, &user, form.remember).await?;
     rate_limit::clear(&key).await?;
+    // Whoever has the framework's own two-factor sign-in on is not signed in here either: it asks
+    // them for their code on the application's page ([`OnItsOwnPage`]). A step that got a code of its
+    // own has signed them in by then, and never comes here. Whom it asked nothing gets here, and the
+    // admin's door asks it again, as of every session that wasn't opened here.
+    let signed_in = if user.two_factor().is_some() {
+        auth.login(&user).with_two_factor().remember(form.remember).await
+    } else {
+        account::sign_in(&auth, &user, form.remember).await.map(drop)
+    };
+    if let Err(error) = signed_in {
+        if error.is::<TwoFactorRequired>() {
+            crate::confirm::typed_now(&session, &user);
+            tracing::info!(
+                client,
+                user = %user.auth_id().to_string(),
+                "Admin sign-in: the password was right, and the application's own two-factor code is wanted"
+            );
+        }
+        return Err(error);
+    }
     if let Some(person) = &asked_about {
         code::asked_nothing(&session, person, &user);
     }

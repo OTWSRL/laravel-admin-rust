@@ -271,7 +271,8 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     };
     // A new password ends every session the old one opened, this one among them. The person who
     // just set it stays signed in, in a session opened by the new one. What the session holds
-    // stays with it, the time the password was last typed included.
+    // stays with it, the time the password was last typed included. The framework's own two-factor
+    // sign-in asks them for no code: it was asked for when they came.
     if let Some(written) = with_new_password {
         auth.login(&written).await?;
         // The typed password is kept for an account and its password: it goes on counting for
