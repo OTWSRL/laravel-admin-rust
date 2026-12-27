@@ -1121,8 +1121,8 @@ says that nothing was changed, anything else is answered `429`, and one line in 
 many saves at once waits for themselves, and the pages go on. Measured with ten connections on PostgreSQL and a release build: with as many saves of one person on their way at any
 moment as are taken, a page of somebody else's took a hundredth of a second. With a thousand at any moment, each that
 was refused sent again, it took 0.15 seconds as a rule and 0.22 at the most, as beside a thousand requests for a page.
-A save alone takes as long as without turns. Of ten people's that arrive in the same few milliseconds the last is about two
-milliseconds later, and of ten of one person's eight to ten.
+A save alone takes as long as without turns. Of ten people's that arrive in the same few milliseconds the last is two to
+three milliseconds later, and of ten of one person's seven to ten.
 
 What is left with a small pool: with one or two connections there is one turn in all, so a change that waits for a row which
 something else holds keeps every other such change waiting until it is given up. The pages go on beside it with two, and wait

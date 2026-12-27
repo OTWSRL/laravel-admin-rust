@@ -636,11 +636,11 @@ impl Access {
     /// ```
     ///
     /// A few of one person's are made at a time, in each copy of the application: three, and fewer where that has less than
-    /// eight connections. All people's together leave two connections to the pages, or one in a pool of five or less. The
-    /// next waits for its turn, without a connection and for as long as the request may still take, and has its `seconds`
-    /// from then on. So whoever sends a thousand saves at once waits for themselves. Thirty of one person's wait, each with
-    /// the form it came with, and one more is refused at once. A turn is over once the change is kept or undone: what the
-    /// application does after it keeps nobody's next save waiting.
+    /// eight connections. All people's together leave three connections to the pages and to the admin's own changes and
+    /// looks, or one in a pool of five or less. The next waits for its turn, without a connection and for as long as the
+    /// request may still take, and has its `seconds` from then on. So whoever sends a thousand saves at once waits for
+    /// themselves. Thirty of one person's wait, each with the form it came with, and one more is refused at once. A turn is
+    /// over once the change is kept or undone: what the application does after it keeps nobody's next save waiting.
     ///
     /// Each has its turn, also of those that one request makes side by side. So make what a change waits for, in a task
     /// that has been given it, with [`made_within`](crate::made_within): it would wait here for the turn of the change that
