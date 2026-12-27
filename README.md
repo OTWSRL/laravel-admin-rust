@@ -168,7 +168,8 @@ included, and writes no line about it. Left unset it is `http://localhost`, so a
 address answers `400` to everything until `APP_URL` says that name. And `DB_CONNECTION` names the database
 driver the application was built with (`sqlite`, `postgres`, `mysql` or `mariadb`): the framework's default is
 `postgres`, and with another driver compiled in nothing connects until it is set. Of MySQL the framework asks for
-8.0.19 (its own `upsert`, which its sessions in the database go through), and of MariaDB for 10.5.
+8.0.19, and of MariaDB for 10.6: its `upsert`, which its sessions and its cache in the database go through, fails on
+an earlier one.
 
 Then, once (where the application runs as production, which it does unless `APP_ENV` says otherwise, `migrate`
 asks before it goes on: `migrate --force` answers for a deploy that nobody watches):
@@ -408,6 +409,9 @@ What changes for an application that ran 0.1.0. Everything else works as it did.
 this but six things: the first five, and that a page of its own that takes a file is made with `takes_files` now
 (the eighth point).
 
+- **A site on MariaDB before 10.6 moves its server first.** The framework asks for 10.6 now: its `upsert` fails on an
+  earlier one, and with it the framework's sessions and cache in the database and the admin's links to a new password.
+  The version the site runs works on 10.6 too, so move the server before the application.
 - **The admin has a table of its own, and "Lost your password?" on its sign-in page.** Run `cargo run -- migrate` with the deploy, before the new version answers: without the table no link is sent, a manager can't set a user's password, and a step after the password that asks where the password came from lets nobody in. Set `APP_URL` to the address people reach the site at. An application that has a page for lost passwords already names it in `ADMIN_LOST_PASSWORD`, and one that wants none sets that to `false`; one with `ADMIN_LOGIN` set has none until it asks for it.
 
 - **The admin's changes run at read committed on PostgreSQL, whatever level the database is set to.** 0.1.1 made them at the
@@ -1157,8 +1161,7 @@ async fn tells_the_directory(event: Event<Updated<User>>) -> laravel::Result<()>
 }
 ```
 
-It takes a queue that is one: with `QUEUE_CONNECTION=sync` the job runs right there, after the save. On MariaDB the
-framework's `database` queue needs 10.6: an older one needs another queue, such as Redis.
+It takes a queue that is one: with `QUEUE_CONNECTION=sync` the job runs right there, after the save.
 
 **A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
 own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is
