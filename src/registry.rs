@@ -605,6 +605,9 @@ pub(crate) struct Rooms {
     pub(crate) turns: crate::access::Turns,
     /// Links to set a new password: the ones asked for, and the mails on their way.
     pub(crate) lanes: crate::lost_password::Lanes,
+    /// Whose turn it is among one person's changes that packages make for them
+    /// ([`Access::made_within`](crate::Access::made_within)).
+    pub(crate) saves: crate::access::Turns,
     /// Looks through whole tables, such as a search of a list ([`look_in_turn`](crate::look_in_turn)).
     pub(crate) looks: Arc<Semaphore>,
     /// Whose turn it is among one person's looks.
@@ -632,10 +635,21 @@ struct Connections {
     /// The same of a look for whose address one is, which is over in a moment: it goes on beside a change in a smaller
     /// pool as well.
     addresses_are_among_all: bool,
+    /// Changes that packages make for a request, until each is kept or undone. A count of their own: what follows one
+    /// isn't in it, so one that hangs keeps nobody from saving.
+    of_packages: Arc<Semaphore>,
+    /// How many of those are one person's: no more than half, where there is more than one.
+    of_one_person: usize,
 }
 
 /// Leave to hold one of them.
 pub(crate) type MayHold = Vec<OwnedSemaphorePermit>;
+
+/// Leave to make a change of a package's for a request.
+pub(crate) struct MaySave {
+    _connection: OwnedSemaphorePermit,
+    _turn: Option<crate::access::Turn>,
+}
 
 /// Each of `counts` in turn.
 async fn one_of_each(counts: &[&Arc<Semaphore>]) -> laravel::Result<MayHold> {
@@ -655,11 +669,16 @@ impl Connections {
     /// All but two of `pool`, which every page and the sign-in have, and one in any case, without which nothing could
     /// be changed. So of three it is all but one, of two one, and the only one of a pool of one.
     fn of(pool: u32) -> Self {
-        let all = usize::try_from(pool.saturating_sub(2))
-            .unwrap_or(Semaphore::MAX_PERMITS)
-            .clamp(1, Semaphore::MAX_PERMITS);
+        let but = |pages: u32| {
+            usize::try_from(pool.saturating_sub(pages))
+                .unwrap_or(Semaphore::MAX_PERMITS)
+                .clamp(1, Semaphore::MAX_PERMITS)
+        };
+        let all = but(2);
 
         let all_but = |others: usize| Arc::new(Semaphore::new(all.saturating_sub(others).max(1)));
+        // Of a small pool all but one, so that a few changes that wait for a row leave a turn for the others there too.
+        let of_packages = but(if pool > ENOUGH { 2 } else { 1 });
 
         Self {
             all: all_but(0),
@@ -668,6 +687,8 @@ impl Connections {
             others: all_but(2),
             looks_are_among_all: pool != 3,
             addresses_are_among_all: pool > 3,
+            of_packages: Arc::new(Semaphore::new(of_packages)),
+            of_one_person: (of_packages / 2).clamp(1, 3),
         }
     }
 
@@ -727,6 +748,18 @@ impl Rooms {
         one_of_each(&[&connections.others, &connections.changes, &connections.all]).await
     }
 
+    /// Waits for `person`'s turn among the changes that packages make for them, and then for one of the connections there
+    /// are for all such changes. In this order, so that whoever sends many stands in front of the others with a few.
+    pub(crate) async fn a_turn_to_save(&self, person: &str) -> laravel::Result<MaySave> {
+        let connections = self.connections()?;
+        let turn = self.saves.take_one_of(connections.of_one_person, person).await;
+
+        Ok(MaySave {
+            _connection: Arc::clone(&connections.of_packages).acquire_owned().await?,
+            _turn: turn,
+        })
+    }
+
     /// The same to find out whose an address is that somebody lost the password of.
     pub(crate) async fn a_connection_for_an_address(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
@@ -758,6 +791,7 @@ impl Default for Rooms {
             by_link: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::default(),
             lanes: crate::lost_password::Lanes::default(),
+            saves: crate::access::Turns::default(),
             looks: Arc::new(Semaphore::new(3)),
             looking: crate::access::Turns::default(),
             connections: Arc::default(),

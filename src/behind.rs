@@ -641,6 +641,7 @@ async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), No
             Ok(Err(error)) => return Ok(Err(NotSaid(error))),
             Err(_) => return Ok(Err(no_answer())),
         }
+        under_way.allowed.is_made();
         if let Err(error) = tx.scope(async |_| server.forgets(database).await).await {
             laravel::report(error.context(NOT_BEGUN));
 
@@ -932,14 +933,22 @@ pub async fn made_within<T>(
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
     in_no_other()?;
-    let limits = (seconds, seconds.into());
 
-    one_change_in(&Allowed::default(), limits, async |_, tx| change(tx).await).await
+    made_for(&Allowed::default(), seconds, change).await
+}
+
+/// The same for whom it is `allowed`.
+pub(crate) async fn made_for<T>(
+    allowed: &Allowed,
+    seconds: u16,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<Made<T>> {
+    one_change_in(allowed, (seconds, seconds.into()), async |_, tx| change(tx).await).await
 }
 
 /// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for
 /// its. A look is taken back whatever is done in it, and on SQLite, where it isn't, it says the same.
-fn in_no_other() -> laravel::Result<()> {
+pub(crate) fn in_no_other() -> laravel::Result<()> {
     if crate::access::is_looking() || db::in_transaction()? {
         return Err(laravel::Error::msg(
             "a change with a time of its own can't be made inside another transaction, another change or a look: make it \

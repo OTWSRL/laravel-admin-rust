@@ -11,11 +11,11 @@ use common::{
 use laravel::db::{self, col, values};
 use laravel::event::Event;
 use laravel::model::update;
-use laravel::task::timeout;
+use laravel::task::{sleep, timeout};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::{EmailChangedByManager, Held, Person};
+use otwdesign_admin::{EmailChangedByManager, Held, Person, change_within};
 use serde_json::Value;
 use spatie_permission::HasRoles;
 
@@ -211,6 +211,47 @@ async fn somebody_whom_something_else_changes_is_not_waited_for() -> laravel::Re
             assert_eq!(held.status(), 503);
             changes.commit().await?;
             assert_eq!(in_a_moment().await?, !goes);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A button of a package's that changes the account itself, pressed twice in the same moment: one goes after the other. Each
+/// holds the account as it asks whether it is there. Were that with the other, both would wait for each other to change it.
+#[laravel::test]
+async fn two_that_change_an_account_go_one_after_the_other() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = on_a_database_of_its_own("admin_two_change").await?;
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let person = Person::of(&account("Eve", false).await?).await?;
+        let id = person.id().parse::<i64>()?;
+        let presses = async |name: &'static str| -> laravel::Result<()> {
+            loop {
+                let person = person.clone();
+                let made = change_within(5, async move {
+                    assert!(person.is_there_to_change().await?);
+                    sleep(100.milliseconds()).await;
+
+                    db::table("accounts")
+                        .filter(col("id").eq(id))
+                        .update(values! { name: name })
+                        .await
+                });
+                match made.await {
+                    Err(error) if error.is::<Held>() => sleep(20.milliseconds()).await,
+                    made => return made.map(drop),
+                }
+            }
+        };
+        for _ in 0..3 {
+            let (first, second) = tokio::join!(presses("Eva"), presses("Evi"));
+            first?;
+            second?;
         }
 
         Ok(())

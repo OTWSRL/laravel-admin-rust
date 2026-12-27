@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::container::Inject;
-use laravel::db::{self, col};
+use laravel::db::{self, Transaction, col};
 use laravel::http::{Middleware, Next};
 use laravel::model::Model;
 use laravel::prelude::*;
@@ -23,7 +23,7 @@ use crate::capability::{
     UNFILTERED_HTML,
 };
 use crate::code::{AskedNothing, Stand, Waiting, stand};
-use crate::registry::MayHold;
+use crate::registry::{MayHold, MaySave};
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
@@ -73,6 +73,8 @@ struct Inner {
     since: Instant,
     /// By when the request is answered, on the admin's own pages: [`Access::answers_within`].
     answer_by: Mutex<Option<Instant>>,
+    /// How many changes of packages' this request makes now that have their turn: [`Access::made_within`].
+    turns: AtomicUsize,
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
@@ -253,6 +255,7 @@ impl Access {
             about: Mutex::default(),
             since: Instant::now(),
             answer_by: Mutex::default(),
+            turns: AtomicUsize::new(0),
             manager: manager_again::<U>,
             asked_nothing: None,
         })))
@@ -615,6 +618,82 @@ impl Access {
         seconds_left(self.answer_by(), seconds)
     }
 
+    /// Makes a change of a package's for this request, as [`made_within`](crate::made_within) does, for `seconds` or for
+    /// what the request has left ([`seconds_left`](Self::seconds_left)).
+    ///
+    /// ```ignore
+    /// access.made_within(8, async |_| store(&printer).await)
+    ///     .await?
+    ///     .said(|_, kept| tracing::info!(actor = access.user_id(), kept, "Printers: one was changed"))
+    /// ```
+    ///
+    /// A few of one person's are made at a time, in each copy of the application: three, and fewer where that has less than
+    /// eight connections. All people's together leave two connections to the pages, or one in a pool of five or less. The
+    /// next waits for its turn, without a connection and for as long as the request may still take, and has its `seconds`
+    /// from then on. So whoever sends a thousand saves at once waits for themselves. A turn is over once the change is kept
+    /// or undone: what the application does after it keeps nobody's next save waiting. A change that this request makes
+    /// while another of its own is under way needs no turn.
+    ///
+    /// Use it for whatever a person can send as often as they like: a form, a button, an autosave. Work that nobody asked
+    /// for with a request (a command, a job, a listener), and what has to be made whoever else is at it, such as a wrong
+    /// try that has to be counted, is [`made_within`](crate::made_within).
+    ///
+    /// # Errors
+    ///
+    /// As [`made_within`](crate::made_within), and with a `504` when the request's time is used up before it is its turn.
+    /// Nothing was begun then.
+    pub async fn made_within<T>(
+        &self,
+        seconds: u16,
+        change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+    ) -> laravel::Result<crate::Made<T>> {
+        crate::behind::in_no_other()?;
+        let allowed = Allowed {
+            answer_by: self.answer_by(),
+            whose: Some(Arc::from(self.user_id())),
+            turn: Arc::new(Mutex::new(self.a_turn().await?)),
+            ..Allowed::default()
+        };
+
+        crate::behind::made_for(&allowed, seconds, async |tx| {
+            // The first of all that waits for the commit. Where the server is asked to keep the change it is over by then.
+            let of_this = allowed.clone();
+            tx.after_commit(async move || {
+                of_this.is_made();
+
+                Ok(())
+            })
+            .await?;
+
+            change(tx).await
+        })
+        .await
+    }
+
+    /// Waits for the turn of a change of a package's. `None` is one that needs none: this request makes another, which has
+    /// a connection and perhaps waits for this one. That one's turn is for both.
+    async fn a_turn(&self) -> laravel::Result<Option<HasItsTurn>> {
+        if self.0.turns.load(Ordering::Acquire) > 0 {
+            return Ok(None);
+        }
+        let admin = laravel::resolve::<crate::Admin>().await?;
+        let until = self.answer_by().unwrap_or_else(|| Instant::now() + SAVE_WAIT);
+        let Ok(turn) = tokio::time::timeout_at(until, admin.rooms().a_turn_to_save(self.user_id())).await else {
+            tracing::error!(
+                actor = self.user_id(),
+                "Admin: a change was not begun, since the changes before it took all of the request's time"
+            );
+            laravel::abort!(504);
+        };
+        let turn = turn?;
+        self.0.turns.fetch_add(1, Ordering::AcqRel);
+
+        Ok(Some(HasItsTurn {
+            request: self.clone(),
+            _turn: turn,
+        }))
+    }
+
     /// The same for a part of the request that is given up sooner.
     pub(crate) fn answers_by(&self, moment: Instant) {
         let mut answer_by = self.0.answer_by.lock().unwrap_or_else(PoisonError::into_inner);
@@ -822,6 +901,8 @@ pub(crate) struct Allowed {
     _leave: Option<Arc<MayHold>>,
     has_gone_on: Arc<AtomicBool>,
     whose: Option<Arc<str>>,
+    /// Of a change that a package makes for a request, until it is made or undone.
+    turn: Arc<Mutex<Option<HasItsTurn>>>,
 }
 
 impl Allowed {
@@ -867,6 +948,12 @@ impl Allowed {
     /// Whether what the application does after a change made with this goes on still, with nobody waiting for it.
     pub(crate) fn has_gone_on(&self) -> bool {
         self.has_gone_on.load(Ordering::Acquire)
+    }
+
+    /// For a change that is made: the next one of a package's may begin.
+    pub(crate) fn is_made(&self) {
+        let was = lock(&self.turn).take();
+        drop(was);
     }
 
     /// For a change that is made, while what the application does after it goes on: its place and its person's turn are
@@ -1036,6 +1123,21 @@ async fn a_place_to_look(rooms: &crate::registry::Rooms, person: &str) -> larave
     .await
 }
 
+/// The turn of a change that a package makes for `request`.
+struct HasItsTurn {
+    request: Access,
+    _turn: MaySave,
+}
+
+impl Drop for HasItsTurn {
+    fn drop(&mut self) {
+        self.request.0.turns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// How long a change of a package's waits for its person's turn where nothing tells the admin how long the request has.
+const SAVE_WAIT: Duration = Duration::from_secs(10);
+
 /// How long a save of someone's own profile, or of settings, waits for its turn and for a place, in seconds,
 /// before it is answered `503`. It holds no database connection while it waits.
 const OWN_WAIT: i64 = 5;
@@ -1071,8 +1173,8 @@ pub(crate) enum Room {
     Settings(Access),
 }
 
-/// Whose saves of their own profile are on their way or waiting: a line for each such person,
-/// kept only while someone stands in it.
+/// Whose saves of one kind are on their way or waiting: a line for each such person, kept only while someone stands in
+/// it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Turns(Arc<Mutex<HashMap<String, Arc<Semaphore>>>>);
 
@@ -1080,12 +1182,17 @@ impl Turns {
     /// Waits for `person`'s turn, behind the saves of theirs that arrived before. `None` is
     /// never the answer while the admin runs: a line is closed by nobody.
     async fn take(&self, person: &str) -> Option<Turn> {
+        self.take_one_of(1, person).await
+    }
+
+    /// The same where `at_once` of a person's may be on their way beside each other: as many for everybody who asks here.
+    pub(crate) async fn take_one_of(&self, at_once: usize, person: &str) -> Option<Turn> {
         let line = {
             let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(
                 lines
                     .entry(person.to_owned())
-                    .or_insert_with(|| Arc::new(Semaphore::new(1))),
+                    .or_insert_with(|| Arc::new(Semaphore::new(at_once))),
             )
         };
         // Made before the wait, so that a client who leaves while waiting leaves the line too.
@@ -1111,7 +1218,7 @@ impl Turns {
 
 /// A person's turn. Its fields are given back in this order: the turn first, to whoever of
 /// theirs is next, and then the place in the line.
-struct Turn {
+pub(crate) struct Turn {
     _first: OwnedSemaphorePermit,
     _standing: Standing,
 }
@@ -1128,8 +1235,8 @@ impl Drop for Standing {
     /// are those of the saves on their way and no more.
     fn drop(&mut self) {
         let mut lines = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // The table holds the line once and this holds it once. Anyone else standing in it, or
-        // waiting to, holds it too, and joined under the lock held here.
+        // The table holds the line once and this holds it once. Anyone else standing in it, waiting to or having a turn
+        // beside this one, holds it too, and joined under the lock held here.
         if Arc::strong_count(&self.line) <= 2
             && lines
                 .get(&self.person)
@@ -1586,6 +1693,37 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// What packages change for people: so many of one person's at once, and of everybody's all but two of the pool, or
+    /// all but one in a small one. One person has half of them at the most, where there is more than one.
+    /// Whoever leaves while they wait leaves no line behind.
+    #[laravel::test]
+    async fn packages_changes_go_a_few_at_a_time_and_leave_the_pages_two_connections() {
+        for (pool, of_one, of_all) in [
+            (1, 1, 1),
+            (2, 1, 1),
+            (3, 1, 2),
+            (4, 1, 3),
+            (5, 2, 4),
+            (6, 2, 4),
+            (8, 3, 6),
+            (10, 3, 8),
+        ] {
+            let rooms = crate::registry::Rooms::beside(pool);
+            let mut had = Vec::new();
+            for person in 0..5 {
+                let person = person.to_string();
+                let before = had.len();
+                while let Ok(leave) = laravel::task::timeout(20.milliseconds(), rooms.a_turn_to_save(&person)).await {
+                    had.push(leave.expect("nobody closes a count"));
+                }
+                let left = of_all - before;
+                assert_eq!(had.len() - before, of_one.min(left), "of a pool of {pool}");
+            }
+            had.clear();
+            assert_eq!(rooms.saves.lines(), 0, "no line is kept for nobody");
+        }
     }
 
     /// What the application does after changes may never end, and may hold a connection of its own. However many of them

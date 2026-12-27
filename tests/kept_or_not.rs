@@ -16,10 +16,10 @@ use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::Updated;
 use laravel::prelude::*;
-use laravel::task::spawn;
+use laravel::task::{sleep, spawn};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{NotKnown, change_within, made_within, transaction_within};
+use otwdesign_admin::{Access, NotKnown, RegistersAdmin, change_within, made_within, transaction_within};
 
 /// What becomes of the next message that says the words it is told of.
 const PASSES: u8 = 0;
@@ -198,6 +198,11 @@ async fn on_a_line(
             .with_events(|events, _| {
                 events.listen_at_dispatch(waits_for_another);
             })
+            .with_services(|app| {
+                app.admin().routes(|route| {
+                    route.post("/renames/{id}/{name}", renames);
+                });
+            })
             .with_routing(|routing, _| {
                 routing.web(|route| {
                     route.get("/healthy", async || {
@@ -226,6 +231,22 @@ async fn on_a_line(
         .await?;
 
     told
+}
+
+/// A change of a package's, made for whoever asked.
+async fn renames(Params((id, name)): Params<(i64, String)>, request: Request) -> laravel::Result<&'static str> {
+    let access = Access::of(&request).expect("an address of the admin's");
+    let renamed = access.made_within(5, async |_| {
+        let account = db::table("accounts").filter(col("id").eq(id));
+
+        account.update(db::values! { name: &name }).await
+    });
+
+    renamed
+        .await?
+        .said(|_, kept| tracing::info!(id, kept, "Renames: one was made"))?;
+
+    Ok("Renamed")
 }
 
 fn served(connection: &str, url: &str) -> ApplicationBuilder {
@@ -329,7 +350,7 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
 /// wait there is in its last moment.
 async fn waits_for_another(event: Event<Updated<Account>>) -> laravel::Result<()> {
     if event.model.name == "Slow" {
-        laravel::task::sleep(4_500.milliseconds()).await;
+        sleep(4_500.milliseconds()).await;
         looks_at_nobody().await?;
         db::table("accounts")
             .filter(col("name").eq("Cara"))
@@ -394,7 +415,7 @@ async fn whoever_waits_for_the_lock_outlasts_whoever_has_it() -> laravel::Result
         let begun = Instant::now();
         let given_up = async { (saves(app, &adas, &ben, "Slow").await, begun.elapsed()) };
         let waits_for_it = async {
-            laravel::task::sleep(500.milliseconds()).await;
+            sleep(500.milliseconds()).await;
             let saved = beside.scope(async || saves(beside, &eves, &dan, "Dan Two").await).await;
 
             (saved, begun.elapsed())
@@ -415,7 +436,7 @@ async fn whoever_waits_for_the_lock_outlasts_whoever_has_it() -> laravel::Result
 
         let _ = lets_go.send(());
         outside.await??;
-        laravel::task::sleep(1.seconds()).await;
+        sleep(1.seconds()).await;
         assert_eq!(named(cara).await?, "Cara", "what was given up isn't made later");
 
         Ok(())
@@ -539,7 +560,7 @@ async fn what_a_change_held_is_free_when_the_network_is_silent_at_its_end() -> l
             let begun = Instant::now();
             while !line.is_dark.load(Ordering::SeqCst) {
                 assert!(begun.elapsed() < Duration::from_secs(5), "{words} was never sent");
-                laravel::task::sleep(20.milliseconds()).await;
+                sleep(20.milliseconds()).await;
             }
             let free = beside
                 .scope(async || {
@@ -618,7 +639,7 @@ fn a_change_that_sqlite_is_not_through_with_is_told_as_one_that_may_have_been_ma
             let _ = let_go.send(());
             while n().await? != Some(1) {
                 assert!(begun.elapsed() < Duration::from_secs(15), "it is made in the end");
-                laravel::task::sleep(50.milliseconds()).await;
+                sleep(50.milliseconds()).await;
             }
 
             Ok::<_, laravel::Error>(())
@@ -651,7 +672,7 @@ async fn a_connection_keeps_no_limit_of_a_change_that_was_never_begun() -> larav
         line.at("set session", LATE);
         // The answer is there, and the only thread is somebody else's until the second is over.
         let blocks = spawn(async {
-            laravel::task::sleep(200.milliseconds()).await;
+            sleep(200.milliseconds()).await;
             std::thread::sleep(Duration::from_millis(1_500));
         });
         let answer = change_within(1, async { Ok(()) }).await;
@@ -703,7 +724,7 @@ async fn a_change_nobody_waits_for_as_it_is_kept_leaves_a_line() -> laravel::Res
         let begun = Instant::now();
         while line.does.load(Ordering::SeqCst) != PASSES {
             assert!(begun.elapsed() < Duration::from_secs(5), "it was never asked");
-            laravel::task::sleep(20.milliseconds()).await;
+            sleep(20.milliseconds()).await;
         }
         change.abort();
         assert!(change.await.is_err());
@@ -734,12 +755,7 @@ async fn what_the_framework_cannot_end_is_said() -> laravel::Result<()> {
     on_a_line("admin_ends_nothing", 10, async |line, app, _| {
         app.command("migrate --force").await.assert_exit_code(0);
         // Before PostgreSQL 12 the admin asks in the same words, just before.
-        let asks_alike = database().0 == "postgres" && {
-            let version = "select current_setting('server_version_num')::int < 120000";
-            let asked: Option<(bool,)> = db::default_connection()?.query(version).select_one_as().await?;
-
-            asked.is_some_and(|(is_old,)| is_old)
-        };
+        let asks_alike = database().0 == "postgres" && the_admin_asks_in_the_same_words().await?;
         let id = account("Ada", true).await?.id;
         let is_healthy = async || app.get("/healthy").await.status().as_u16();
         for (does, name, said) in [(LOSES, "Lost", ""), (SWALLOWS, "Silent", "own COMMIT after it")] {
@@ -781,12 +797,73 @@ async fn what_the_framework_cannot_end_is_said() -> laravel::Result<()> {
         let from = Instant::now();
         while is_healthy().await != 200 {
             assert!(from.elapsed() < Duration::from_secs(5), "it is gone");
-            laravel::task::sleep(50.milliseconds()).await;
+            sleep(50.milliseconds()).await;
         }
 
         Ok(())
     })
     .await
+}
+
+/// As many of one person's changes as go at a time are kept, and their connections fall silent at that end. They are made,
+/// and the next one of theirs isn't kept waiting for a network.
+#[laravel::test]
+async fn a_connection_that_falls_silent_after_a_change_keeps_no_turn() -> laravel::Result<()> {
+    on_a_line("admin_silent_turns", 10, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        if database().0 == "postgres" && the_admin_asks_in_the_same_words().await? {
+            return Ok(());
+        }
+        let id = account("Ada", true).await?.id;
+        let session = enter(app, "Ada").await;
+        let renames = async |name: &str| {
+            app.post(format!("/admin/renames/{id}/{name}"))
+                .with_cookies_from(&session)
+                .await
+        };
+        // One begins once the one before it is silent.
+        let after = async |many: usize| {
+            for _ in 0..many {
+                sleep(20.milliseconds()).await;
+                while line.does.load(Ordering::SeqCst) != PASSES {
+                    sleep(5.milliseconds()).await;
+                }
+                line.at(the_frameworks_own_commit(), SWALLOWS);
+            }
+        };
+        line.at(the_frameworks_own_commit(), SWALLOWS);
+        let one = async |nth: usize| {
+            sleep((i64::try_from(nth).unwrap() * 700).milliseconds()).await;
+
+            renames(&format!("Silent-{nth}")).await
+        };
+        let next = async {
+            sleep(2_500.milliseconds()).await;
+            assert_eq!(line.does.load(Ordering::SeqCst), PASSES, "all three are silent");
+            let began = Instant::now();
+            renames("Next").await.assert_ok();
+
+            began.elapsed()
+        };
+        let (first, second, third, (), took) = tokio::join!(one(0), one(1), one(2), after(2), next);
+        assert!(took < Duration::from_secs(2), "it waited for them: {took:?}");
+        for made in [first, second, third] {
+            made.assert_ok();
+        }
+        assert_eq!(otwdesign_admin::silent_connections(), 3);
+        assert_eq!(named(id).await?, "Next");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Before PostgreSQL 12 the admin has a change kept in the words the framework has.
+async fn the_admin_asks_in_the_same_words() -> laravel::Result<bool> {
+    let version = "select current_setting('server_version_num')::int < 120000";
+    let asked: Option<(bool,)> = db::default_connection()?.query(version).select_one_as().await?;
+
+    Ok(asked.is_some_and(|(is_old,)| is_old))
 }
 
 /// A package that ends the transaction itself has its change kept there and then. Whoever asked isn't told that
@@ -821,12 +898,12 @@ async fn an_error_that_nobody_waits_for_is_reported() -> laravel::Result<()> {
         for waits in [true, false] {
             logged_elsewhere();
             let change = change_within(5, async {
-                laravel::task::sleep(300.milliseconds()).await;
+                sleep(300.milliseconds()).await;
 
                 Err::<(), _>(laravel::Error::msg("the printer is on fire"))
             });
             let answer = laravel::task::timeout(if waits { 5_000 } else { 50 }.milliseconds(), change).await;
-            laravel::task::sleep(600.milliseconds()).await;
+            sleep(600.milliseconds()).await;
             // The one who is told has the framework report it, or does it themselves.
             assert_eq!((answer.is_ok(), logged_elsewhere()), (waits, usize::from(!waits)));
         }

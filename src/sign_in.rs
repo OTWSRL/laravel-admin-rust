@@ -152,7 +152,7 @@ pub struct Person {
     email: String,
     subject: Subject,
     /// Asks the application's users table for a key.
-    there: fn(String) -> Pending<'static, bool>,
+    there: fn(String, Holds) -> Pending<'static, bool>,
     /// Whether their password came by mail, once that was asked.
     by_mail: Arc<OnceLock<bool>>,
 }
@@ -170,7 +170,7 @@ impl Person {
             name: user.admin_name(),
             email: user.admin_email(),
             subject: registrar().await?.for_model(user)?.subject().clone(),
-            there: |id| Box::pin(is_a_user::<U>(id)),
+            there: |id, holds| Box::pin(is_a_user::<U>(id, holds)),
             by_mail: Arc::default(),
         })
     }
@@ -237,6 +237,9 @@ impl Person {
     ///
     /// A row that only refers to the account, as an import writes many, holds nobody up.
     ///
+    /// It isn't for a transaction that changes the account itself, or deletes it: two of those that both hold it wait for
+    /// each other then, and the database ends one of them. Those ask [`is_there_to_change`](Self::is_there_to_change).
+    ///
     /// The listener that removes the rows is registered with `listen_at_dispatch`, which runs inside the transaction
     /// that deletes them, and once more with `listen`, for when that is through. MySQL and MariaDB show a transaction the
     /// rows there were when it first read anything, and not those that were written since. Hold nothing in the first
@@ -246,7 +249,18 @@ impl Person {
     ///
     /// Fails with [`Held`], a `503`, while something else changes or deletes the account, and with the database.
     pub async fn is_there(&self) -> laravel::Result<bool> {
-        (self.there)(self.id.clone()).await
+        (self.there)(self.id.clone(), Holds::WithOthers).await
+    }
+
+    /// The same for a transaction that changes the account itself, or deletes it: the account is held by nobody else
+    /// until that is through. Two that ask at the same moment go one after the other, the second when it tries again as
+    /// above. Whatever else holds the account is in its way, a row that refers to it and isn't kept yet too.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Held`], a `503`, while something else holds the account, and with the database.
+    pub async fn is_there_to_change(&self) -> laravel::Result<bool> {
+        (self.there)(self.id.clone(), Holds::Alone).await
     }
 
     /// Whether the password they have was set by a link that was mailed to them, and they haven't
@@ -330,7 +344,14 @@ impl Person {
     }
 }
 
-async fn is_a_user<U: AdminUser>(id: String) -> laravel::Result<bool> {
+/// How a transaction holds an account.
+#[derive(Debug, Clone, Copy)]
+enum Holds {
+    WithOthers,
+    Alone,
+}
+
+async fn is_a_user<U: AdminUser>(id: String, holds: Holds) -> laravel::Result<bool> {
     let Some(key) = <U::Key as IntegerKey>::spelled(&id) else {
         return Ok(false);
     };
@@ -341,19 +362,20 @@ async fn is_a_user<U: AdminUser>(id: String) -> laravel::Result<bool> {
         None => db::table(U::META.table),
     };
 
-    let there = users
-        .filter(U::META.key.eq(key))
-        .use_write_connection()
-        .shared_lock()
-        .no_wait();
-    match there.value::<i64>(U::META.key.name()).await {
+    let there = users.filter(U::META.key.eq(key)).use_write_connection();
+    let there = match holds {
+        Holds::WithOthers => there.shared_lock(),
+        Holds::Alone => there.lock_for_update(),
+    };
+    match there.no_wait().value::<i64>(U::META.key.name()).await {
         Ok(there) => Ok(there.is_some()),
         Err(error) if is_held(&error) => Err(laravel::Error::new(503, Held)),
         Err(error) => Err(error),
     }
 }
 
-/// What [`Person::is_there`] fails with while something else changes or deletes their account.
+/// What [`Person::is_there`] fails with while something else changes or deletes their account, and
+/// [`Person::is_there_to_change`] while something else holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held;
 

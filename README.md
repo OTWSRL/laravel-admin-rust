@@ -951,17 +951,19 @@ let in is refused after five seconds with a `503`, and nothing is changed. A lis
 `Access::manage`, needs a second place while the change that it follows still has the first: in a pool of three or four it is
 refused, and whoever saved waits those five seconds. It belongs in a job.
 
-**What packages change by themselves isn't counted, nor is what follows it:** posts, codes of the second step, and all that is made
-with `change_within`, `transaction_within` or `made_within`. Most listeners hold no connection, and with a count one that hangs
-would keep everybody from saving. So a site's own slow code that runs in the request after a save and keeps a database
-connection can, when about as many saves as the pool has connections come while it runs, bring the whole site to a halt until it is
-through. The framework does the same without this package. This was measured with ten connections and a listener that keeps one for ten
-seconds after each post. With nine saves at the same moment no page waited. With ten, which one contributor can send, the lowest
-role that writes, every page waited for those ten seconds, and then it was over by itself. A page that waits for longer than
-thirty seconds is a `500`, and so is the answer to whoever saved, though what they saved is kept. Whoever goes on sending keeps
-the site waiting. A listener that asks for a second connection while it keeps one, as one does that opens a transaction and has
-something else read beside it, can bring that about however quick it is: when as many of those as the pool has connections run
-at the same moment they wait for each other, and nothing is answered for thirty seconds, or longer where more of them come.
+**What follows a change of a package's isn't counted:** after a post, after a code of the second step, and after all that is
+made with `change_within`, `transaction_within` or `made_within`. What a person changes with a request has a turn until it
+is made (see `access.made_within` below), and nothing after that. Most listeners hold no connection, and with a count one
+that hangs would keep everybody from saving. So a site's own slow code that runs in the request after a save and keeps a
+database connection can, when about as many saves as the pool has connections come while it runs, bring the whole site to a
+halt until it is through. The framework does the same without this package. This was measured with ten connections and a
+listener that keeps one for ten seconds after each post. With nine saves at the same moment no page waited. With ten, which
+one contributor can send, the lowest role that writes, every page waited for those ten seconds, and then it was over by
+itself. A page that waits for longer than thirty seconds is a `500`, and so is the answer to whoever saved, though what they
+saved is kept. Whoever goes on sending keeps the site waiting. A listener that asks for a second connection while it keeps
+one, as one does that opens a transaction and has something else read beside it, can bring that about however quick it is:
+when as many of those as the pool has connections run at the same moment they wait for each other, and nothing is answered
+for thirty seconds, or longer where more of them come.
 
 **What takes long after a change, needs two connections or can hang belongs in a job.** A queued listener is one: it
 runs in the worker (`queue:work`), with the connections of that process, and the save is over once the job is written:
@@ -1043,21 +1045,53 @@ holds every row its transaction locked. So a change that locks rows others need 
   and may borrow from that task. Where that task stops waiting for it, it is undone at once.
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
   writes it, also when the database didn't say whether the change is kept.
+- `access.made_within(5, async |tx| { .. })` for the same made for a request, as a save on a package's own screen is
+  (`Access::of(&request)`).
 
-These three aren't counted with a connection (see above). A listener of another change may make one of them.
+These four aren't counted with a connection (see above). A listener of another change may make one of the first three.
+
+**Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
+its connections but two, which the pages have, or but one in a small pool, and one person has three of them at the most and
+no more than half:
+
+| `DB_MAX_CONNECTIONS` | Changes for requests at once | Of these one person's |
+| --- | --- | --- |
+| 10, as it comes | 8 | 3 |
+| 5 or 6 | 4 | 2 |
+| 4 | 3 | 1 |
+| 3 | 2 | 1 |
+| 1 or 2 | 1 | 1 |
+
+The next waits for its turn without a connection, for as long as its request may still take, and then nothing is changed. So
+whoever sends many saves at once waits for themselves, and the pages go on. Measured with ten connections on PostgreSQL, with
+a thousand saves of one person on their way at any moment: a page of somebody else's took a hundredth of a second as a rule
+and half a second at the most. Without turns half of them took more than half a second, and one three and a half. A save alone
+takes as long as without them. Of ten people's that arrive in the same few milliseconds the last is about two milliseconds
+later, and of ten of one person's eight to ten.
+
+What is left with a small pool: with one or two connections there is one turn in all, so a change that waits for a row which
+something else holds keeps every other such change waiting until it is given up. The pages go on beside it with two, and wait
+with one. With more connections it takes as many changes as there are turns, of two people at least and of three with ten.
+
+A turn is over when the change is kept or undone. What the application does after it has none and keeps nobody from saving. A
+change that this request makes while another one of its own is under way needs no turn, since it would wait for itself.
+
+Use it for whatever a person can send as often as they like: a form of your package's, a button, an autosave. Don't use it for
+work that nobody asked for with a request, such as a command, a job of the queue or a listener, nor for what has to be made
+whoever else is at it, such as a wrong try that has to be counted: that is `made_within`, which waits for no turn.
 
 Nothing in a change sends a `COMMIT` or a `ROLLBACK` of its own. That ends the transaction which the change is, as it ends the
 framework's own `db::transaction`: what comes after it is in none, and the change may be told as made when it was undone, or the
 other way round. On MySQL and MariaDB every statement that makes or changes a table does that too.
 
 They are about the application's default connection. What a change does on another connection is no part of it: not ended with
-it, and not undone. None of the last three is made inside another change or another transaction: it is refused with an error
+it, and not undone. None of the last four is made inside another change or another transaction: it is refused with an error
 that says so. Make it before that one or after it.
 
-How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left. A
-resource's `autosave` asks it too, and so does the `update` that a restored version goes through.
-A change that isn't through in its time is a `504` that says that nothing was changed. The error `NotKnown`, a `504` too, says
-that nobody knows whether a change is kept: don't make it again by yourself.
+How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
+`access.made_within` asks it by itself, once it is its turn. A resource's `autosave` asks it too, and so does the `update`
+that a restored version goes through. A change that isn't through in its time is a `504` that says that nothing was changed.
+The error `NotKnown`, a `504` too, says that nobody knows whether a change is kept: don't make it again by yourself.
 
 Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
 application may answer nobody. A database server lets go of what the change holds all the same, once nothing was asked of it for
@@ -1487,17 +1521,18 @@ set a new password for you.")`. A package's own way to help such a person ends i
 was anything to end. It is noted while the application has a step, so a password from before the step was added counts as
 any other. The example site's watchword (`site/src/watchword.rs`) uses all of it but `forget`.
 
-**When somebody's address changes**, the framework's own `Updated<User>` event tells a package that listens, whoever
-changed it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
-`EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the
-person as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps
-rows about people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it
-first there. It waits for nobody: an application may take its time over a transaction that changes or deletes somebody, and
-until then it fails with `otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment (its
-documentation has the lines). A step that couldn't look at a code for that answers `Checked::Refused` with words for the
-person: after an error the admin keeps the try. A listener that removes the rows is registered twice, with
-`listen_at_dispatch` and with `listen`: inside its transaction MySQL and MariaDB don't show it what was written since that
-began.
+**When somebody's address changes**, the framework's own `Updated<User>` event tells a package that listens, whoever changed
+it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
+`EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the person
+as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps rows about
+people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it first there. A
+transaction that changes the account itself, or deletes it, asks `person.is_there_to_change()` instead, which holds it
+alone: two that hold it together and then change it end each other. Neither waits for anybody: an application may take its
+time over a transaction that changes or deletes somebody, and until then it fails with `otwdesign_admin::Held`. Let go of
+your transaction then, and make it again after a moment (its documentation has the lines). A step that couldn't look at a
+code for that answers `Checked::Refused` with words for the person: after an error the admin keeps the try. A listener that
+removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its transaction MySQL and MariaDB
+don't show it what was written since that began.
 `Person::holding::<User>(&roles, after, many)` is the people of some roles, a page at a time, for a package whose settings
 name roles.
 

@@ -292,11 +292,20 @@ async fn a_sequence_that_is_in_the_way_is_told_of_before_anything_is_made() -> l
         assert!(says.contains("a table, a view or a sequence of that name"), "{says}");
         assert!(!says.contains("drop"), "a sequence is what no run left: {says}");
         assert_eq!(are_there().await?, [""; 0], "nothing was made");
-        // An application may name a table with its database, as in `TAGS_TABLE`.
-        let named =
-            db::transaction(async |tx| otwdesign_admin::begin_again(tx, &["admin_tables_sequence.shelf_books"]).await);
-        let says = named.await.expect_err("the name is taken there").to_string();
-        assert!(says.contains("(admin_tables_sequence.shelf_books)"), "{says}");
+        // An application may name a table with its database, as in `TAGS_TABLE`, and that may be another than its own.
+        runs("CREATE OR REPLACE DATABASE admin_tables_beside").await?;
+        runs("CREATE SEQUENCE admin_tables_beside.own_books").await?;
+        for (name, is_taken) in [
+            ("admin_tables_sequence.shelf_books", true),
+            ("admin_tables_beside.own_books", true),
+            ("admin_tables_beside.shelf_books", false),
+            ("own_books", false),
+        ] {
+            let looks = db::transaction(async |tx| otwdesign_admin::begin_again(tx, &[name]).await).await;
+            let says = looks.err().map(|error| error.to_string()).unwrap_or_default();
+            assert_eq!(says.contains(&format!("({name})")), is_taken, "{name}: {says}");
+        }
+        runs("DROP DATABASE admin_tables_beside").await?;
 
         runs("RENAME TABLE shelf_books TO own_books").await?;
         migrated().await?;
