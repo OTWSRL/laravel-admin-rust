@@ -1617,13 +1617,15 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         let Some(user) = user else {
             return Ok(next.run(request).await);
         };
+        // Asked at once, so that a browser that is remembered waits for one of them only.
+        let (is_kept_out, access) = tokio::join!(account::is_kept_out(&request), Access::for_user(&user));
         // A guest to everything behind this, which goes by the access they don't get.
-        if account::is_kept_out(&request).await {
+        if is_kept_out {
             request.session()?.invalidate()?;
 
             return Ok(next.run(request).await.without_cookie(REMEMBER_ME));
         }
-        let access = Access::for_user(&user).await?;
+        let access = access?;
         let step = self.steps.first();
         // Someone who may not enter is told so, and is asked for no code first.
         let (stand, cookie) = match &step {

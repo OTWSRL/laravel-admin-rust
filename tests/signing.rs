@@ -330,6 +330,76 @@ async fn every_copy_knows_who_signed_out_where_they_share_a_cache() -> laravel::
     Ok(())
 }
 
+/// How many statements wait for a table at the server.
+async fn wait_for_a_table() -> laravel::Result<i64> {
+    let waits = if database().0 == "postgres" {
+        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
+    } else {
+        "select count(*) from information_schema.processlist where db = database() and state like 'Waiting for%lock'"
+    };
+
+    Ok(db::default_connection()?.query(waits).scalar().await?.unwrap_or(0))
+}
+
+/// Something holds the cache's table while browsers that are remembered come, more of them than there are connections. What
+/// is given up here waits on at the server, so there is to be one of it at the most, and nobody's page finds no connection.
+#[laravel::test]
+async fn a_cache_that_is_held_costs_one_connection() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    let app = served_as("signing_cache_held", "database", |app| {
+        app.with_env("CACHE_STORE", "database")
+    })
+    .await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let here = remembered(&app, &ada).await;
+        let cookie = here.cookie("remember_web").expect("it is remembered");
+        let on_postgres = database().0 == "postgres";
+        let mut import = db::begin().await?;
+        let table = if on_postgres {
+            "lock table cache in access exclusive mode"
+        } else {
+            "lock tables cache write"
+        };
+        import.scope(async |_| runs(table).await).await?;
+        let lines = warned("the cache couldn't be asked who signed out").len();
+        for _ in 0..3 {
+            let come = join_all((0..2 * CONNECTIONS).map(|_| is_let_in(&app, &cookie)));
+            let (came, took, page) = beside(&app, come).await;
+            assert!(
+                came.iter().all(|is_in| *is_in),
+                "nobody is kept out for a cache that says nothing"
+            );
+            assert!(
+                took < 2 * SOON && page < SOON,
+                "they took {took:?}, and somebody else's page {page:?}"
+            );
+        }
+        assert_eq!(wait_for_a_table().await?, 1, "one of thirty is asked for still");
+        assert_eq!(warned("the cache couldn't be asked who signed out").len(), lines + 1);
+        if !on_postgres {
+            import.scope(async |_| runs("unlock tables").await).await?;
+        }
+        import.rollback().await?;
+
+        // It answers again, and is asked again.
+        sleep(200.milliseconds()).await;
+        let import = holds(&ada).await?;
+        let told = app.post("/admin/logout").with_cookies_from(&here).await;
+        assert_told(&told, STILL_REMEMBERED);
+        assert!(
+            !is_let_in(&app, &cookie).await,
+            "whoever signed out is out in their other tab too"
+        );
+
+        import.commit().await
+    })
+    .await
+}
+
 /// What listens to a sign-out does then: nothing, fail at the database, or never end.
 static LISTENERS: AtomicU8 = AtomicU8::new(0);
 const FAILS: u8 = 1;

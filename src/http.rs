@@ -295,7 +295,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// connection the store gives it then. It is six times what a request waits, so no request
 /// waits for an asking that is about to be given up, and a write that waits behind a lock on
 /// the cache's table for less than this is still that asking's own.
-const ASKING_ENDS: Duration = Duration::from_secs(30);
+pub(crate) const ASKING_ENDS: Duration = Duration::from_secs(30);
 
 /// How long the store is asked to keep the value it is asked with, in minutes. The value is
 /// read back at once and then taken away, so it has to outlive only the asking that wrote it

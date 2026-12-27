@@ -116,6 +116,7 @@ def as_before(browser, copy):
 
 elsewhere = Browser(0).signs_in(remember=True).remembers()
 print(f"The account is held while its person signs out, on {DATABASE}")
+time.sleep(1.1)  # the browser's token says when it was given, to the second: in the same one both browsers have the same
 here = Browser(0).signs_in(remember=True)
 kept = Browser(0, list(here.jar))
 with Held():

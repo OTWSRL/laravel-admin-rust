@@ -18,10 +18,12 @@ use laravel::session::Session;
 use laravel::time::ToSpan;
 use laravel_core::hash::check_login;
 use laravel_http::auth::Provider;
+use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
 
 use crate::behind::change_within;
 use crate::code::REMEMBER_ME;
-use crate::http::{emit, emit_later};
+use crate::http::{ASKING_ENDS, emit, emit_later};
 use crate::lost_password::provider;
 use crate::resource::checksum;
 use crate::sign_in::{Held, Person};
@@ -225,9 +227,9 @@ async fn sign_out<U: AdminUser>(session: &Session, user: U) -> laravel::Result<b
 /// How long a browser that signed out may have requests on their way still, in minutes.
 const ON_THEIR_WAY: i64 = 10;
 
-/// How long the cache has to say what follows, or to take it, in seconds. When it doesn't, all is as without it: nobody who
-/// may come in is kept out for that.
-const CACHE_TAKES: i64 = 1;
+/// How long the cache has to say what follows, or to take it. When it doesn't, all is as without it: nobody who may come in
+/// is kept out for that.
+const CACHE_TAKES: Duration = Duration::from_secs(1);
 
 /// Notes that this browser signed out, where its account couldn't be written to. The cookie of "Remember Me" that another
 /// tab of it sent is good still, and that request isn't to sign it in again; nor is one that came in on the session and
@@ -235,20 +237,16 @@ const CACHE_TAKES: i64 = 1;
 pub(crate) async fn keep_out(request: &Request) {
     let config = laravel::config();
     let both = [REMEMBER_ME, config.session.cookie.as_str()];
-    let noted = async {
-        for cookie in both.iter().filter_map(|name| request.cookie(name)) {
-            note(&cookie).await?;
-        }
-
-        Ok(())
-    };
-    in_time(noted).await;
+    let theirs = both.iter().filter_map(|name| request.cookie(name)).collect();
+    in_time(note(theirs)).await;
 }
 
-async fn note(cookie: &str) -> laravel::Result<()> {
-    cache::put(&kept_out(cookie), true, ON_THEIR_WAY.minutes())
-        .await
-        .map(drop)
+async fn note(cookies: Vec<String>) -> laravel::Result<()> {
+    for cookie in cookies {
+        cache::put(&kept_out(&cookie), true, ON_THEIR_WAY.minutes()).await?;
+    }
+
+    Ok(())
 }
 
 /// Notes that the session is over that this request came in on, where the framework gives no way to ask for one: a request
@@ -260,7 +258,7 @@ pub(crate) fn note_the_end(request: &Request) {
     }
     if let Some(session) = request.cookie(&config.session.cookie) {
         laravel::task::spawn(async move {
-            in_time(note(&session)).await;
+            in_time(note(vec![session])).await;
         });
     }
 }
@@ -281,7 +279,9 @@ pub(crate) async fn is_kept_out(request: &Request) -> bool {
 
 /// Whether [`keep_out`] noted `cookie`, the one of "Remember Me" or a session's id.
 pub(crate) async fn is_out(cookie: &str) -> bool {
-    in_time(cache::has(&kept_out(cookie))).await.unwrap_or(false)
+    let noted = kept_out(cookie);
+
+    in_time(async move { cache::has(&noted).await }).await.unwrap_or(false)
 }
 
 /// Whether the session is one that this request opened, by the cookie of "Remember Me".
@@ -293,12 +293,27 @@ pub(crate) fn opened_a_session(request: &Request) -> bool {
         .is_ok_and(|session| had.is_none_or(|had| had != session.id()))
 }
 
-async fn in_time<T>(asked: impl Future<Output = laravel::Result<T>>) -> Option<T> {
-    let asked = laravel::task::timeout(CACHE_TAKES.seconds(), asked).await;
-    let error = match asked {
-        Ok(Ok(said)) => return Some(said),
-        Ok(Err(error)) => format!("{error:#}"),
-        Err(error) => error.to_string(),
+/// The one question of these that the cache is asked at a time. It runs by itself, and has the place until the cache
+/// answered: a cache in the database whose table is held, or a server that says nothing, costs one connection. Given up
+/// with whoever asked, each would leave its connection waiting there and the next one open another, until nobody's page
+/// finds any.
+static ASKS: Semaphore = Semaphore::const_new(1);
+
+async fn in_time<T: Send + 'static>(asked: impl Future<Output = laravel::Result<T>> + Send + 'static) -> Option<T> {
+    let until = Instant::now() + CACHE_TAKES;
+    // Whoever finds the place taken for all of that time goes on without. That the cache says nothing is in the log already,
+    // by whoever has the place.
+    let place = timeout_at(until.into(), ASKS.acquire()).await.ok()?.ok()?;
+    let asked = laravel::task::spawn(async move {
+        let _place = place;
+
+        laravel::task::timeout(ASKING_ENDS, asked).await.flatten()
+    });
+    let error = match timeout_at(until.into(), asked).await {
+        Ok(Ok(Ok(said))) => return Some(said),
+        Ok(Ok(Err(error))) => format!("{error:#}"),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => format!("it said nothing for {} s", CACHE_TAKES.as_secs()),
     };
     tracing::warn!(
         error,
