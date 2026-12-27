@@ -1,10 +1,11 @@
 //! An application that signs admin requests in by a guard of its own, in the middleware it gives
-//! the admin: a key in a header, beside the session.
+//! the admin: a key in a header, beside the session. And one that gives its users the framework's
+//! personal access tokens, which are for its API.
 
 mod common;
 
 use common::*;
-use laravel::auth::{Authenticate, RequestGuard};
+use laravel::auth::{Auth, Authenticate, PersonalAccessToken, RequestGuard};
 use laravel::model;
 use laravel::prelude::Request;
 use laravel::testing::prelude::*;
@@ -81,6 +82,61 @@ async fn a_change_by_the_applications_own_guard_is_held_to_what_a_guests_is(app:
         .form(user_form(&"a".repeat(70_000)))
         .await;
     assert_ne!(by_session.status().as_u16(), 413, "the same change with a session");
+
+    Ok(())
+}
+
+async fn whoami(auth: Auth<Account>) -> laravel::Result<String> {
+    Ok(auth.user().await?.map_or("nobody".to_owned(), |account| account.name))
+}
+
+fn with_tokens() -> Application {
+    base()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Account>>();
+            auth.tokens();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/whoami", whoami);
+            });
+        })
+        .create()
+}
+
+/// A personal access token is asked for no password, no code and no limit of tries, and outlives a
+/// new password. An administrator's opens the application's API and nothing of the admin: not a
+/// page, not a change, and not as somebody else beside a session.
+#[laravel::test(app = with_tokens)]
+async fn a_personal_access_token_opens_nothing_in_the_admin(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    account("Bea", true).await?;
+    let token = PersonalAccessToken::create(&ada, "A script").await?;
+    let bearer = format!("Bearer {}", token.plain_text());
+    let with_it = |request: laravel::testing::TestRequest| request.header("authorization", &bearer);
+
+    // The control: the token is good, where the application takes it.
+    let answer = with_it(app.get("/api/whoami")).await;
+    answer.assert_ok();
+    assert_eq!(answer.text(), "Ada");
+
+    for page in ["/admin", "/admin/users", "/admin/profile", "/admin/settings/general"] {
+        with_it(app.get(page)).await.assert_redirect_to("/admin/login");
+    }
+    with_it(app.post("/admin/users"))
+        .form(user_form("Mallory"))
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(Account::query().count().await?, 2);
+
+    let session = enter(&app, "Bea").await;
+    let page = with_it(app.get("/admin/profile")).with_cookies_from(&session).await;
+    page.assert_ok();
+    assert!(page.text().contains("bea@example.test"));
+    assert!(!page.text().contains("ada@example.test"));
 
     Ok(())
 }

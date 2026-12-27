@@ -689,6 +689,49 @@ async fn pages_are_encrypted_only_where_the_browser_can(app: Application) -> lar
     Ok(())
 }
 
+/// An application can say which headers it believes of its proxies. The README names the two that
+/// the admin needs among them: without the first every visitor is the proxy and has the tries of
+/// all, and without the second every page came over plain HTTP.
+#[laravel::test]
+async fn a_named_proxy_is_believed_about_the_visitor_and_the_scheme() -> laravel::Result<()> {
+    const ADDRESS: &str = "X-Forwarded-For";
+    const SCHEME: &str = "X-Forwarded-Proto";
+
+    for believed in [&[ADDRESS, SCHEME][..], &[SCHEME], &[ADDRESS]] {
+        let app = bare()
+            .with_middleware(move |middleware, _| {
+                middleware.trust_proxies(["127.0.0.1", "0.0.0.0"]);
+                middleware.trust_forwarded_headers(believed);
+            })
+            .create();
+        app.scope(async || {
+            let ada = account("Ada", true).await?;
+            for _ in 0..5 {
+                let wrong = try_from(&app, "203.0.113.50", &ada.email, "a guess").await;
+                assert!(refusal(&wrong).contains(LOOKED_AT), "{believed:?}: {}", refusal(&wrong));
+            }
+            let other = try_from(&app, "203.0.113.51", &ada.email, PASSWORD).await;
+            if believed.contains(&ADDRESS) {
+                other.assert_redirect_to("/admin").assert_authenticated_as(&ada);
+            } else {
+                assert!(refusal(&other).contains(TOO_MANY), "{believed:?}: {}", refusal(&other));
+            }
+            let page = app
+                .get("/admin/login")
+                .header("host", "admin.example.test")
+                .header("x-forwarded-proto", "https")
+                .await;
+            let is_secure = page_object(&page.text())["encryptHistory"] == true;
+            assert_eq!(is_secure, believed.contains(&SCHEME), "{believed:?}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// A session that ended on the server, and a person whose capability to enter was taken: the
 /// browser is told to throw its history key away, and to load the next page afresh.
 #[laravel::test(app = create)]

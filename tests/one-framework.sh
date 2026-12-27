@@ -26,8 +26,8 @@ beside() {
     printf '\n[[package]]\nname = "laravel-rust"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' "$2" >>"$work/$1.lock"
 }
 
-# What an application that comes from 0.4 has, and what a new one gets once a later one is out.
-for other in 0.4.0 0.99.0; do
+# What an application that comes from 0.4 or 0.5 has, and what a new one gets once a later one is out.
+for other in 0.4.0 0.5.0 0.99.0; do
     beside two "$other"
     if said=$(./tools/one-framework.sh "$work/two.lock" 2>&1); then
         echo "A lock file with $own and $other of the framework was let through." >&2

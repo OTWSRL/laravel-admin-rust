@@ -9,7 +9,7 @@ a Roles screen, a Packages screen, and list, add and edit screens for any record
 registers, with the building blocks a library of files is made of: a list shown as a grid, an upload screen, a
 form's attachment field and the editor's "Add Media". A package can add a step after the password, a section on
 Profile and Edit User, and a settings screen. Laravel Rust
-is itself in beta (0.5), so expect changes.
+is itself in beta (0.7), so expect changes.
 
 Roles and permissions are [Spatie's](https://github.com/spatie/laravel-permission-rust)
 (`spatie-laravel-permission`): the admin keeps nothing of its own. A role is a Spatie role, a capability is a Spatie
@@ -18,9 +18,9 @@ Spatie, the admin honours, and the other way round.
 
 ## Installing
 
-The admin is built on `laravel-rust` 0.5, with its `database`, `inertia` and `minijinja` features, which it
+The admin is built on `laravel-rust` 0.7, with its `database`, `inertia` and `minijinja` features, which it
 asks for itself. An application on an earlier or a later framework can't use this version of it. It uses parts of the
-framework that may change in any release, so it asks for the one release it was tested with, `0.5.0`, and Cargo gives the
+framework that may change in any release, so it asks for the one release it was tested with, `0.7.0`, and Cargo gives the
 application that one: a later one of the framework, a security release too, can be had once a version of the admin names it.
 
 Add the crate, and Spatie's permission crate beside it:
@@ -31,17 +31,19 @@ otwdesign-laravel-admin = "0.2"
 spatie-laravel-permission = "0.1.7"
 ```
 
-The lock file has to hold one `laravel-rust`. Spatie's crates take any from 0.3 up, so there can be two in it: 0.5 for
+The lock file has to hold one `laravel-rust`. Spatie's crates take any from 0.3 up, so there can be two in it: 0.7 for
 the application and the admin, and another for Spatie's crates. That does not compile, with errors that name
-neither. A new application gets one, and has nothing to do, for as long as 0.5 is the newest. An application that
-moves to 0.5 keeps the 0.4 of its lock file for Spatie's crates until they are moved too:
+neither. A new application gets one, and has nothing to do, for as long as 0.7 is the newest. An application that
+moves up to 0.7 keeps the earlier one of its lock file for Spatie's crates until they are moved too. One that was on
+0.5 does that with:
 
 ```sh
-cargo update -p laravel-rust@0.4.0 --precise 0.5.0
+cargo update -p laravel-rust@0.5.0 --precise 0.7.0
 ```
 
-Once a later framework is out, a lock file that Cargo writes afresh gives Spatie's crates that one, and the same step
-brings them back, with the later version in the place of `0.4.0`. `cargo tree -d` lists `laravel-rust` when the lock
+One that was on another version names that one in the place of `0.5.0`, such as `0.4.0`. Once a later framework is
+out, `cargo update` gives Spatie's crates that one, and so does a lock file that Cargo writes afresh. The same step
+brings them back, with the later version in the place of `0.5.0`. `cargo tree -d` lists `laravel-rust` when the lock
 file holds two, and shows which. Commit `Cargo.lock`.
 
 Tell the admin about the application's user model. For a model of the usual shape, with a `name`, an `email` and a
@@ -417,7 +419,7 @@ this but six things: the first five, and that a page of its own that takes a fil
   `Accept: application/json` was answered with a redirect, as the form is, whatever became of it. Now it is `201` with
   the new record's id, or `422` with what is wrong ("From a script", under "Add and edit screens"). It matters to an
   application whose own script adds records there and reads the redirect. A form is answered as before.
-- **The application is on `laravel-rust` 0.5.** Its own `laravel-rust` line says `0.5`, and Spatie's crates are moved to it with the step under "Installing". The framework's upgrade guide says what else 0.5 changes. Two things of it reach the admin's pages: a request that comes after more than a second of quiet asks its database connection whether it is still there, one round trip more, and a statement outside a transaction whose connection is lost is sent once more on a new one. The admin's own changes are made in transactions, which are not: one whose connection is lost is answered with an error, as before. What can count twice is a try at a password, whose count is such a statement: one of the five is then gone.
+- **The application is on `laravel-rust` 0.7.** Its own `laravel-rust` line says `0.7`, and Spatie's crates are moved to it with the step under "Installing", with `0.4.0` in the place of `0.5.0`. The framework's upgrade guide says what else changes: 0.1 was built on 0.4, so read its parts for 0.5, 0.6 and 0.7, the oldest first. Three things of 0.6 reach the sign-in. Whoever turned on Laravel's own two-factor sign-in, which is new there, is asked for its code at the admin's own sign-in page too ("Where people sign in"). The application's own sign-in counts the tries at a password now, five a minute, and the admin goes on counting its own: the one count takes nothing from the other. And the framework's personal access tokens open nothing of the admin. Two things of 0.5 reach every page: a request that comes after more than a second of quiet asks its database connection whether it is still there, one round trip more, and a statement outside a transaction whose connection is lost is sent once more on a new one. The admin's own changes are made in transactions, which are not: one whose connection is lost is answered with an error, as before. What can count twice is a try at a password, whose count is such a statement: one of the five is then gone.
 - **On IPv6 a client is its `/64` network.** The tries at a password, and the lines the log keeps of refused sign-ins, were counted for each single address, so that a line with a whole `/64` had five tries at each of its addresses. Now it has five in all, as with Laravel's own sign-in from 0.5 on. On IPv4 nothing changes.
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
@@ -670,7 +672,7 @@ use otwdesign_admin::RegistersAdmin;
 ```
 
 In a workspace the lock file sits higher up: `packages!("../Cargo.lock")`. Without this line the screen is empty.
-Laravel Rust 0.5 gives a package no way to read the application's list of service providers, so the screen shows
+Laravel Rust 0.7 gives a package no way to read the application's list of service providers, so the screen shows
 dependencies, not providers.
 
 ## Settings
@@ -927,6 +929,10 @@ own, in the middleware it gives the admin (a key or a token in a header, say), h
 which stands in front of the check that a change comes from this site: such a request is nobody yet where a long
 body is refused, and its changes are taken up to 64 kB and answered `413` beyond. Send long changes with a
 session, or keep such a client's changes short.
+
+The framework's personal access tokens are for the application's API. They open nothing of the admin, whoever's they
+are: its pages have a session, and where there is one the framework reads no token. A new password, set in the admin or
+by a mailed link, ends a person's sessions and none of their tokens: `PersonalAccessToken::revoke_all(&user)` does.
 
 **A plain form is read before the admin is asked.** The framework looks into every `POST` of a plain form
 (`application/x-www-form-urlencoded`) for a `_method` field before it has chosen a route, and reads the whole form
@@ -1443,7 +1449,9 @@ such an entry for a visitor lets that visitor choose as well, so have the proxy 
 proxy's own address and is one client: five wrong passwords for an address by anyone keep its owner out for that
 minute. The admin says so in the log the first time a sign-in comes from a loopback, private or carrier address.
 The scheme comes from the proxy too: behind one that serves HTTPS and isn't named, the admin takes the page for
-plain HTTP.
+plain HTTP. An application that says which headers it believes of its proxies (`trust_forwarded_headers`) names
+`X-Forwarded-For` and `X-Forwarded-Proto` among them: a header that is left out is as if no proxy were named, the first
+for the address and the second for the scheme.
 
 **Headers.** Every answer from the admin's routes, an unknown page under its path included, says
 `Cache-Control: no-store`, refuses to be framed, and carries a content security policy that allows the admin's own

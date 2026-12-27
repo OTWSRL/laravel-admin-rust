@@ -82,7 +82,7 @@ pub enum LostPassword {
     Page(String),
 }
 
-/// First segments the framework serves itself, as its 0.5 does: packages' files under `vendor`,
+/// First segments the framework serves itself, as its 0.7 does: packages' files under `vendor`,
 /// the admin's own among them; its workflows, its page reload and its Inertia tools under the
 /// three that begin with `_`; the address browsers ask for a private channel; and the public
 /// disk's files under `storage`, where the framework puts them unless told otherwise. An admin
