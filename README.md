@@ -1085,12 +1085,13 @@ no more than half:
 | 1 or 2 | 1 | 1 |
 
 The next waits for its turn without a connection, for as long as its request may still take, and then nothing is changed.
-Thirty of one person's wait, each with the form it came with in memory, and one more is answered `503` at once, with words
-that say that nothing was changed. So whoever sends many saves at once waits for themselves, and the pages go on. Measured with ten connections on PostgreSQL, with
-a thousand saves of one person on their way at any moment: a page of somebody else's took a hundredth of a second as a rule
-and half a second at the most. Without turns half of them took more than half a second, and one three and a half. A save alone
-takes as long as without them. Of ten people's that arrive in the same few milliseconds the last is about two milliseconds
-later, and of ten of one person's eight to ten.
+Thirty of one person's wait, each with the form it came with in memory, and one more is answered `429` at once: nothing was
+changed, and one line in the log says whose they are. So whoever sends many saves at once waits for themselves, and the pages
+go on. Measured with ten connections on PostgreSQL and a release build: with as many saves of one person on their way at any
+moment as are taken, a page of somebody else's took a hundredth of a second. With a thousand at any moment, each that
+was refused sent again, it took 0.15 seconds as a rule and 0.22 at the most, as beside a thousand requests for a page.
+A save alone takes as long as without turns. Of ten people's that arrive in the same few milliseconds the last is about two
+milliseconds later, and of ten of one person's eight to ten.
 
 What is left with a small pool: with one or two connections there is one turn in all, so a change that waits for a row which
 something else holds keeps every other such change waiting until it is given up. The pages go on beside it with two, and wait
@@ -1556,10 +1557,11 @@ alone: two that hold it together and then change it end each other. It asks that
 `is_there()`, or after a row that refers to the account, two such transactions refuse each other. Neither question waits for
 anybody: an application may take its time over a transaction that changes or deletes somebody, and until then it fails with
 `otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment that isn't the same each time (the
-documentation of `is_there` has the lines): two that refused each other and come back together do it again. A step that
-couldn't look at a code for that answers `Checked::Refused` with words for the person: after an error the admin keeps the
-try. A listener that removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its transaction
-MySQL and MariaDB don't show it what was written since that began.
+documentation of `is_there` has the lines): two that refused each other and come back together do it again. Handed on from a
+form's save, a settings screen or a card's button it is a message to whoever sent it: nothing was changed, try it again. A
+step that couldn't look at a code for that answers `Checked::Refused` with words for the person: after an error the admin
+keeps the try. A listener that removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its
+transaction MySQL and MariaDB don't show it what was written since that began.
 `Person::holding::<User>(&roles, after, many)` is the people of some roles, a page at a time, for a package whose settings
 name roles.
 
