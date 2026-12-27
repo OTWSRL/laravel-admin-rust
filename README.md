@@ -160,7 +160,8 @@ framework answers every request made under another host name with a bare `400`, 
 included, and writes no line about it. Left unset it is `http://localhost`, so a site reached by its name or its
 address answers `400` to everything until `APP_URL` says that name. And `DB_CONNECTION` names the database
 driver the application was built with (`sqlite`, `postgres`, `mysql` or `mariadb`): the framework's default is
-`postgres`, and with another driver compiled in nothing connects until it is set.
+`postgres`, and with another driver compiled in nothing connects until it is set. Of MySQL the framework asks for
+8.0.19 (its own `upsert`, which its sessions in the database go through), and of MariaDB for 10.5.
 
 Then, once (where the application runs as production, which it does unless `APP_ENV` says otherwise, `migrate`
 asks before it goes on: `migrate --force` answers for a deploy that nobody watches):
@@ -976,7 +977,8 @@ async fn tells_the_directory(event: Event<Updated<User>>) -> laravel::Result<()>
 }
 ```
 
-It takes a queue that is one: with `QUEUE_CONNECTION=sync` the job runs right there, after the save.
+It takes a queue that is one: with `QUEUE_CONNECTION=sync` the job runs right there, after the save. On MariaDB the
+framework's `database` queue needs 10.6: an older one needs another queue, such as Redis.
 
 **A connection can fall silent just after a change is kept.** The framework ends an empty transaction then, with a `COMMIT` of its
 own that nothing can take back or give up, and it has no setting for how long a silent connection is waited for. The change is

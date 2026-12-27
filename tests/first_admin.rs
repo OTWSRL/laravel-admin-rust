@@ -581,7 +581,7 @@ struct Way {
 /// The ways for the database the tests run on. A Turkish rule makes the small letter of `I`
 /// the dotless one, so `INFO` is not `info` to anything that goes by it; a binary one tells
 /// every capital apart.
-fn ways_with_capitals() -> Vec<Way> {
+async fn ways_with_capitals() -> laravel::Result<Vec<Way>> {
     let column = |said, collation| Way {
         said,
         column: Some(collation),
@@ -592,7 +592,7 @@ fn ways_with_capitals() -> Vec<Way> {
         column: None,
         servers: Some(collation),
     };
-    match database().0.as_str() {
+    let mut ways = match database().0.as_str() {
         "mysql" => vec![
             column("a binary column", "utf8mb4_bin"),
             column("a Turkish column", "utf8mb4_turkish_ci"),
@@ -613,7 +613,13 @@ fn ways_with_capitals() -> Vec<Way> {
             column: None,
             servers: None,
         }],
+    };
+    // MariaDB 10 has no such setting: no server of it is set up like that.
+    if db::default_connection()?.server_version().await?.starts_with("10.") {
+        ways.retain(|way| way.servers.is_none());
     }
+
+    Ok(ways)
 }
 
 /// Sets the database up in that way, and makes sure the way is what it is said to be: a test
@@ -738,7 +744,7 @@ async fn put_back(way: &Way) -> laravel::Result<()> {
 #[laravel::test(app = told_in_small_letters)]
 async fn a_taken_address_is_found_whatever_the_databases_way_with_capitals(app: Application) -> laravel::Result<()> {
     otwdesign_admin::install().await?;
-    for way in ways_with_capitals() {
+    for way in ways_with_capitals().await? {
         let said_of = way.said;
         set_up(&way).await?;
         for stored in ["INFO@EXAMPLE.TEST", "Info@Example.Test", "info@example.test"] {
