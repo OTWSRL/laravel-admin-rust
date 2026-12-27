@@ -58,9 +58,17 @@ async fn is_a_sequence(tx: &mut Transaction<'_>, name: &str) -> laravel::Result<
     if tx.driver() != Driver::MariaDb {
         return Ok(false);
     }
+    let (schema, name) = name
+        .split_once('.')
+        .map_or((None, name), |(schema, name)| (Some(schema), name));
     let sequences = "select count(*) from information_schema.tables \
-                     where table_schema = database() and table_type = 'SEQUENCE' and table_name = ?";
-    let there: Option<i64> = tx.query(sequences).bind(name.to_owned()).scalar().await?;
+                     where table_schema = coalesce(?, database()) and table_type = 'SEQUENCE' and table_name = ?";
+    let there: Option<i64> = tx
+        .query(sequences)
+        .bind(schema.map(str::to_owned))
+        .bind(name.to_owned())
+        .scalar()
+        .await?;
 
     Ok(there > Some(0))
 }

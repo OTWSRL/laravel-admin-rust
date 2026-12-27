@@ -292,6 +292,11 @@ async fn a_sequence_that_is_in_the_way_is_told_of_before_anything_is_made() -> l
         assert!(says.contains("a table, a view or a sequence of that name"), "{says}");
         assert!(!says.contains("drop"), "a sequence is what no run left: {says}");
         assert_eq!(are_there().await?, [""; 0], "nothing was made");
+        // An application may name a table with its database, as in `TAGS_TABLE`.
+        let named =
+            db::transaction(async |tx| otwdesign_admin::begin_again(tx, &["admin_tables_sequence.shelf_books"]).await);
+        let says = named.await.expect_err("the name is taken there").to_string();
+        assert!(says.contains("(admin_tables_sequence.shelf_books)"), "{says}");
 
         runs("RENAME TABLE shelf_books TO own_books").await?;
         migrated().await?;
