@@ -929,14 +929,14 @@ that says that a transaction is open in another task. Leave the admin's routes o
 What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
 when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, and nobody can tell from
-outside whether it holds a connection of its own. So it is counted with one to its end, and no more changes are let in than the
-application can spare connections for.
+outside whether it holds a connection of its own. So behind a change on the admin's own screens it is counted with one to its
+end, and no more of those are let in than the application can spare connections for.
 
-One that hangs counts until it is through, or this copy of the application is started again, and that is its price. The first
-column of changes is what anybody makes: posts, one's own profile, settings, codes of the second step, and what other packages
-change with a time of their own. The second is changes to users and roles, and a new password by a link:
+One that hangs there counts until it is through, or this copy of the application is started again, and that is its price. The
+first column of changes is what anybody saves on those screens: their profile, settings, and what a package's card does there.
+The second is changes to users and roles, and a new password by a link:
 
-| `DB_MAX_CONNECTIONS` | What anybody changes is refused when | Users, roles and a password by a link when | Everything else |
+| `DB_MAX_CONNECTIONS` | What anybody saves there is refused when | Users, roles and a password by a link when | Everything else |
 | --- | --- | --- | --- |
 | 20 | sixteen hang | seventeen hang | goes on |
 | 10, as it comes | six hang | seven hang | goes on |
@@ -945,16 +945,25 @@ change with a time of their own. The second is changes to users and roles, and a
 | 2 | one hangs | one hangs | pages, sign-in and "Lost your password?" go on; the list of users and searches are a `503` |
 | 1 | one hangs | one hangs | nothing goes on while it holds the only connection |
 
-From five on it is four less than the pool, and one more. A change that isn't let in is refused after five seconds with a `503`, or a
-package's after its own time with a `504` that says that nothing was changed. A sign-in with a second step stops with the first
-column where a code is typed, since using one up is a change. Six is the pool from which two may hang and not one.
+From five on it is four less than the pool, and one more. Six is the pool from which two may hang and not one. A change that isn't
+let in is refused after five seconds with a `503`, and nothing is changed. A listener that makes such a change itself, with
+`Access::manage`, needs a second place while the change that it follows still has the first: in a pool of three or four it is
+refused, and whoever saved waits those five seconds. It belongs in a job.
 
-**What asks the database two things at once after a change can stop the whole site.** One such listener holds two connections, and
-nobody can count the second from outside. When a few people save at the same moment, their listeners have every connection and each
-waits for one more: no page is answered until they are through. The framework does the same without this package, wherever code that
-holds a connection waits for another. So what takes long after a change, asks two things at once or can hang belongs in a job. A
-queued listener is one: it runs in the worker (`queue:work`), with the connections of that process, and the save is over once
-the job is written:
+**What packages change by themselves isn't counted, nor is what follows it:** posts, codes of the second step, and all that is made
+with `change_within`, `transaction_within` or `made_within`. Most listeners hold no connection, and with a count one that hangs
+would keep everybody from saving. So a site's own slow code that runs in the request after a save and keeps a database
+connection can, when about as many saves as the pool has connections come while it runs, bring the whole site to a halt until it is
+through. The framework does the same without this package. This was measured with ten connections and a listener that keeps one for ten
+seconds after each post. With nine saves at the same moment no page waited. With ten, which one contributor can send, the lowest
+role that writes, every page waited for those ten seconds, and then it was over by itself. A page that waits for longer than
+thirty seconds is a `500`, and so is the answer to whoever saved, though what they saved is kept. Whoever goes on sending keeps
+the site waiting. A listener that asks for a second connection while it keeps one, as one does that opens a transaction and has
+something else read beside it, can bring that about however quick it is: when as many of those as the pool has connections run
+at the same moment they wait for each other, and nothing is answered for thirty seconds, or longer where more of them come.
+
+**What takes long after a change, needs two connections or can hang belongs in a job.** A queued listener is one: it
+runs in the worker (`queue:work`), with the connections of that process, and the save is over once the job is written:
 
 ```rust
 use laravel::event::{Event, listener};
@@ -997,19 +1006,18 @@ route.get("/healthy", async || {
 (What the change is told as, the line and this check are tested on each server. How long the system and the drivers wait is read in
 their source and documentation, and wasn't waited for.)
 
-Users who are deleted together are deleted one after another, each as a change of
-their own, so one of whom it fails keeps nobody else from it. Each change on its way holds one database connection,
-so only a few are let in: three changes to users and roles, two saves of people's
-own profiles, two new passwords by a link and one of a settings screen at once. All of these, what packages change with a time of
-their own, the looks through whole tables below and
-the two that find whose address was typed at "Lost your password?" together hold no more connections than the pool has but two
-(`DB_MAX_CONNECTIONS`, ten as it comes: so eight), which the rest of the application keeps. In a pool of five or more one of those
-is always a look's, one a change's, and of the changes' one is only for users, roles and a password by a link, so that somebody can
-be removed while people's own saves hang. **The admin is made for a pool of five or more**, and the log says so where it has fewer.
-In one of three or four there is one connection for changes of any kind and one
+Users who are deleted together are deleted one after another, each as a change of their own, so one of whom it fails
+keeps nobody else from it. Each change on its way holds one database connection, so only a few are let in: three changes
+to users and roles, two saves of people's own profiles, two new passwords by a link and one of a settings screen at
+once. All of these, the looks through whole tables below and the two that find whose address was typed at "Lost your
+password?" together hold no more connections than the pool has but two (`DB_MAX_CONNECTIONS`, ten as it comes: so
+eight), which the rest of the application keeps, and what packages change with a time of their own. In a pool of five or
+more one of those is always a look's, one a change's, and of the changes' one is only for users, roles and a password by
+a link, so that somebody can be removed while people's own saves hang. **The admin is made for a pool of five or more**,
+and the log says so where it has fewer. In one of three or four there is one connection for changes of any kind and one
 for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
-of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
-every page waits for them too.
+of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool
+of one every page waits for them too.
 A change to users or roles takes one of its three places only for someone who manages users and roles,
 which is asked before the place is taken; one that finds no room is answered `503` at once and has changed nothing.
 Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
@@ -1034,9 +1042,7 @@ holds every row its transaction locked. So a change that locks rows others need 
 - `made_within(5, async |tx| { .. })` for one that leaves a line in the log: `.said(|made, kept| tracing::info!(kept, ..))`
   writes it, also when the database didn't say whether the change is kept.
 
-These three are counted with a connection too (the table above), and their seconds include the wait for it. One that a listener
-of another change makes has that one's: call it in the listener itself, or in a job that runs there. In a task that the listener
-starts and then waits for, it is one more, and where no more are let in it is refused after its time.
+These three aren't counted with a connection (see above). A listener of another change may make one of them.
 
 Nothing in a change sends a `COMMIT` or a `ROLLBACK` of its own. That ends the transaction which the change is, as it ends the
 framework's own `db::transaction`: what comes after it is in none, and the change may be told as made when it was undone, or the

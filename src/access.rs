@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::container::Inject;
-use laravel::db::{self, Transaction, col};
+use laravel::db::{self, col};
 use laravel::http::{Middleware, Next};
 use laravel::model::Model;
 use laravel::prelude::*;
@@ -28,7 +28,7 @@ use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::{self, AbortHandle};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 /// Spatie's registrar, which holds its guard and answers every question about grants.
@@ -811,20 +811,15 @@ where
     }
 }
 
-/// The tasks that do what follows a change, and the leave to hold a connection that the change has until that is through.
-/// The framework does all that waits for one commit in a task of its own, one thing after another, and hands nothing of
-/// this on to it.
-static FOLLOWS: Mutex<Vec<(task::Id, Weak<MayHold>)>> = Mutex::new(Vec::new());
-
 /// What a change was let in with: its place among those on their way and its leave to hold a connection, which are given
 /// back when the last copy of this is dropped, the moment by which whoever asked for it is told what became of it, and who
-/// that is. A change that nobody asked for in a request, as a command's is, has no more than the leave, if that.
+/// that is. A change that a package makes by itself, or that nobody asked for in a request, as a command's is, has none.
 #[derive(Clone, Default)]
 pub(crate) struct Allowed {
     answer_by: Option<Instant>,
     place: Option<Arc<Mutex<Option<Held>>>>,
     /// Of those there are for all of them together: see [`Rooms::a_connection`](crate::registry::Rooms::a_connection).
-    leave: Option<Arc<MayHold>>,
+    _leave: Option<Arc<MayHold>>,
     has_gone_on: Arc<AtomicBool>,
     whose: Option<Arc<str>>,
 }
@@ -833,45 +828,11 @@ impl Allowed {
     fn with(held: Held, answer_by: Option<Instant>, whose: &str) -> Self {
         Self {
             answer_by,
-            leave: Some(Arc::clone(&held.leave)),
+            _leave: Some(Arc::clone(&held.leave)),
             place: Some(Arc::new(Mutex::new(Some(held)))),
             whose: Some(Arc::from(whose)),
             ..Self::default()
         }
-    }
-
-    /// For a change that a package makes by itself: it waits for its leave as people's own changes do. One that follows
-    /// another change has that one's, which isn't through before this one is and would wait for it as well. An
-    /// application that hasn't the admin counts none.
-    pub(crate) async fn to_a_package() -> laravel::Result<Self> {
-        let here = task::try_id();
-        let had = lock(&FOLLOWS)
-            .iter()
-            .find_map(|(follows, leave)| (Some(*follows) == here).then(|| leave.upgrade())?);
-        let leave = match (had, laravel::resolve::<crate::Admin>().await) {
-            (Some(had), _) => had,
-            (None, Ok(admin)) => Arc::new(admin.rooms().a_connection_of_ones_own().await?),
-            (None, Err(_)) => return Ok(Self::default()),
-        };
-
-        Ok(Self {
-            leave: Some(leave),
-            ..Self::default()
-        })
-    }
-
-    /// Has the task be known that does what follows the change made in `tx`. What waits for a commit is done in the order
-    /// in which it was left to that, so this is asked before the change does anything.
-    pub(crate) async fn is_followed(&self, tx: &Transaction<'_>) -> laravel::Result<()> {
-        let leave = self.leave.as_ref().map(Arc::downgrade);
-        tx.after_commit(async move || {
-            let mut follows = lock(&FOLLOWS);
-            follows.retain(|(_, leave)| leave.strong_count() > 0);
-            follows.extend(task::try_id().zip(leave));
-
-            Ok(())
-        })
-        .await
     }
 
     /// One that holds the only place there is, and leave to hold the only connection: that place, and then that leave.

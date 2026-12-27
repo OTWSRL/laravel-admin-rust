@@ -624,8 +624,8 @@ struct Connections {
     /// Changes, with what the application does after them. That may never end, and nobody could look at a list or ask for
     /// a new password until the application is started again.
     changes: Arc<Semaphore>,
-    /// Of the changes, those that aren't to users and roles. Anybody makes one, of their own profile or a post, and could
-    /// keep those out who would take that away from them.
+    /// Of the changes, those that aren't to users and roles. Anybody makes one, of their own profile, and could keep
+    /// those out who would take that away from them.
     others: Arc<Semaphore>,
     /// Whether the looks are among all. In a pool of three the one is for changes, and one look goes on beside it.
     looks_are_among_all: bool,
@@ -705,10 +705,11 @@ impl Rooms {
         Ok(self.connections.get_or_init(|| Connections::of_the_application(pool)))
     }
 
-    /// Waits for one of the connections there are for everything that may hold one for long: what is counted above, the
-    /// changes that packages make by themselves, and the looks for whose address one is
-    /// ([`Lanes`](crate::lost_password::Lanes)). Each kind has a count of its own, so that none takes all, and together
-    /// they may be more than the application has. So this many hold one at once.
+    /// Waits for one of the connections there are for everything of the admin's own that may hold one for long: what is
+    /// counted above, and the looks for whose address one is ([`Lanes`](crate::lost_password::Lanes)). Each kind has a
+    /// count of its own, so that none takes all, and together they may be more than the application has. So this many hold
+    /// one at once. What packages change by themselves isn't counted: most of what follows such a change holds no
+    /// connection, and with a count every save would wait for one that hangs.
     ///
     /// This is for a change to users or roles, and for a new password by a link. A change has it until what the
     /// application does after it is through as well: that may ask for a connection of its own, and nobody can tell from

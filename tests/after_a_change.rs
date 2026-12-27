@@ -1,6 +1,6 @@
 //! What an application does once a change is kept, in a listener that waits for the commit, goes on for as long as it
-//! likes, on a connection of its own. The changes that a package makes with a time of their own are let in by the same
-//! count as the admin's: however many of them have such a listener behind them, a page has a connection.
+//! likes, on a connection of its own. The changes on the admin's own screens are let in by a count of connections, so a page
+//! has one whatever hangs behind them. Those that a package makes by itself are not counted, nor is what follows them.
 
 mod common;
 #[path = "common/post.rs"]
@@ -15,10 +15,11 @@ use laravel::event::{Event, listener};
 use laravel::model::{Updated, update};
 use laravel::queue::{Queueable, job};
 use laravel::task::sleep;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::{change_within, transaction_within};
-use post::{Post, ask, with_post};
+use post::{Post, ask, link_for, set, with_post};
 
 /// How long the listener keeps its connection, in seconds: longer than a change waits for its turn.
 const SLOW: u8 = 7;
@@ -57,12 +58,17 @@ impl Marks {
     }
 }
 
-/// By the address that somebody was given: a report that takes its time, or a change that a package makes once it hears of
-/// this one, as many ways as there are to make it.
+/// By the address that somebody was given, or by the name they gave themselves: a report that takes its time, or a change
+/// that a package makes once it hears of this one, as many ways as there are to make it.
 async fn follows(event: Event<Updated<Account>>) -> laravel::Result<()> {
     let id = event.model.id;
     let marks = move || is_marked(id);
-    match event.model.email.split('@').next().unwrap_or_default() {
+    let given = event.model.email.split('@').next().unwrap_or_default();
+    match if event.model.name.starts_with("Hangs") {
+        "hangs"
+    } else {
+        given
+    } {
         "slow" => has_a_connection(SLOW).await,
         "hangs" => has_a_connection(HANGS).await,
         "followed" => change_within(HAS, marks()).await,
@@ -135,100 +141,104 @@ async fn served(name: &str, connections: u32, post: &Post) -> laravel::Result<Ap
 
 /// Gives the account `name` the address `mailbox@name.test`, in a change of a package's.
 async fn moves(name: String, mailbox: &'static str) -> laravel::Result<()> {
-    change_within(HAS, async move {
-        let mut account = named(&name).await?;
-        let email = format!("{mailbox}@{name}.test");
+    change_within(HAS, gets(name, mailbox)).await
+}
 
-        update!(account { email: email }).await
+async fn gets(name: String, mailbox: &'static str) -> laravel::Result<()> {
+    let mut account = named(&name).await?;
+    let email = format!("{mailbox}@{name}.test");
+
+    update!(account { email: email }).await
+}
+
+/// The same in a transaction inside the change, as Spatie's functions make one. The framework does what waits for that one
+/// before anything that waits for the change.
+async fn moves_inside(name: String, mailbox: &'static str) -> laravel::Result<()> {
+    db::transaction(async |_| gets(name.clone(), mailbox).await).await
+}
+
+/// As many slow reports as there are connections, each behind a change of a package's, keep every page waiting until they
+/// are through, and no longer. With one fewer a page has its connection.
+#[laravel::test]
+async fn a_report_for_each_connection_keeps_the_pages_waiting_until_they_are_through() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = served("admin_after_a_change", 4, &Post::default()).await?;
+    app.scope(async || {
+        for nth in 0..4 {
+            account_as(&format!("P{nth}"), "editor").await?;
+        }
+        for (reports, waits) in [(3, false), (4, true)] {
+            let changes = join_all((0..reports).map(|nth| moves(format!("P{nth}"), "slow")));
+            let page = async {
+                sleep(1.seconds()).await;
+                let began = Instant::now();
+                db::table("accounts").count().await?;
+
+                Ok::<_, laravel::Error>(began.elapsed())
+            };
+            let (changes, took) = join(changes, page).await;
+            let took = took?;
+            for made in changes {
+                made?;
+            }
+            assert_eq!(took > Duration::from_secs(2), waits, "with {reports} reports: {took:?}");
+            assert!(took < Duration::from_secs(SLOW.into()), "{took:?}");
+            // Through, all of them.
+            sleep(i64::from(SLOW).seconds()).await;
+            let began = Instant::now();
+            for nth in 0..4 {
+                moves(format!("P{nth}"), "nobody").await?;
+            }
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        }
+
+        Ok(())
     })
     .await
 }
 
-/// A dozen changes at once, each followed by a report that has its connection for longer than all of them may take. A
-/// page is answered beside them. Whoever's change isn't let in is told so, and it is so.
+/// A package that hears of a change makes one of its own, however small the pool, and so does one that hears of that. It is
+/// so behind changes of packages and behind the admin's own, and whichever transaction the first was made in.
 #[laravel::test]
-async fn what_follows_the_changes_of_packages_leaves_a_page_its_connection() -> laravel::Result<()> {
+async fn a_change_that_follows_another_waits_for_nobody() -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
-    for (connections, let_in) in [(10, 6), (4, 1)] {
-        let app = served("admin_after_a_change", connections, &Post::default()).await?;
-        app.scope(async || {
-            for nth in 0..12 {
-                account_as(&format!("P{nth}"), "editor").await?;
-            }
-            let changes = join_all((0..12).map(|nth| async move {
-                let began = Instant::now();
-
-                (nth, moves(format!("P{nth}"), "slow").await, began.elapsed())
-            }));
-            let pages = async {
-                let mut slowest = Duration::ZERO;
-                for _ in 0..12 {
-                    sleep(500.milliseconds()).await;
-                    let began = Instant::now();
-                    db::table("accounts").count().await?;
-                    slowest = slowest.max(began.elapsed());
-                }
-
-                Ok::<_, laravel::Error>(slowest)
-            };
-            let (changes, slowest) = join(changes, pages).await;
-            let slowest = slowest?;
-            assert!(
-                slowest < Duration::from_secs(1),
-                "a page waited {slowest:?} for a connection of {connections}"
-            );
-            let mut made = 0;
-            for (nth, told, took) in changes {
-                let is_made = named(&format!("P{nth}")).await?.email.starts_with("slow@");
-                assert_eq!(told.is_ok(), is_made, "P{nth} was told {told:?}");
-                made += usize::from(is_made);
-                if let Err(refused) = told {
-                    assert_eq!(refused.status(), 504, "{refused:?}");
-                    assert!(refused.to_string().contains("nothing was changed"), "{refused:?}");
-                    assert!(took < Duration::from_secs(u64::from(HAS) + 1), "told after {took:?}");
-                }
-            }
-            assert_eq!(made, let_in, "with {connections} connections");
-
-            Ok::<_, laravel::Error>(())
-        })
-        .await?;
-    }
-
-    Ok(())
-}
-
-/// A package that hears of a change makes one of its own. The first is through once the second is, and the second would
-/// wait for the first: so it is let in with that one, and so is a third that follows the second.
-#[laravel::test]
-async fn a_change_that_follows_another_is_let_in_with_it() -> laravel::Result<()> {
-    if !on_a_server() {
-        return Ok(());
-    }
-    // One change is let in at a time, with the only connection, or with one of three.
+    // One change of the admin's own is let in at a time, with the only connection, or with one of three.
     for connections in [1, 3] {
         let app = served("admin_after_another", connections, &Post::default()).await?;
         app.scope(async || {
+            account("Ada", true).await?;
+            let session = enter(&app, "Ada").await;
             for mailbox in [
                 "followed",
                 "followed-in-its-task",
                 "followed-by-a-job",
                 "followed-twice",
             ] {
-                let name = format!("{mailbox}-{connections}");
-                account_as(&name, "editor").await?;
-                let began = Instant::now();
-                moves(name.clone(), mailbox).await?;
-                let took = began.elapsed();
-                assert!(named(&name).await?.staff, "{mailbox}: what follows it wasn't made");
-                assert!(took < Duration::from_secs(1), "{mailbox}: it took {took:?}");
+                for how in ["alone", "nested", "users"] {
+                    let name = format!("{mailbox}-{how}-{connections}");
+                    let user = account_as(&name, "editor").await?;
+                    let began = Instant::now();
+                    match how {
+                        "alone" => moves(name.clone(), mailbox).await?,
+                        "nested" => {
+                            let moved = moves_inside(name.clone(), mailbox);
+                            change_within(HAS, moved).await?;
+                        }
+                        _ => {
+                            let email = format!("{mailbox}@{name}.test");
+                            let sent = gives(&app, &session, &user, &email);
+                            sent.await.assert_redirect_to(format!("/admin/users/{}/edit", user.id));
+                        }
+                    }
+                    let took = began.elapsed();
+                    assert!(named(&name).await?.staff, "{name}: what follows it wasn't made");
+                    assert!(took < Duration::from_secs(2), "{name}: it took {took:?}");
+                }
             }
-            // Through, each of them: the next is let in.
-            let began = Instant::now();
-            moves(format!("followed-{connections}"), "nobody").await?;
-            assert!(began.elapsed() < Duration::from_secs(1));
 
             Ok::<_, laravel::Error>(())
         })
@@ -236,6 +246,19 @@ async fn a_change_that_follows_another_is_let_in_with_it() -> laravel::Result<()
     }
 
     Ok(())
+}
+
+/// Ada, who manages the users, gives `user` the address `email` on the Users screen.
+async fn gives(app: &Application, session: &TestResponse, user: &Account, email: &str) -> TestResponse {
+    app.put(format!("/admin/users/{}/edit", user.id))
+        .with_cookies_from(session)
+        .form([
+            ("values[name]", user.name.as_str()),
+            ("values[email]", email),
+            ("values[password]", ""),
+            ("values[role]", "editor"),
+        ])
+        .await
 }
 
 /// What takes long after a save is a job: every save is made at once, however many there are, in a small pool as well.
@@ -267,9 +290,10 @@ async fn is_there<T>(answer: impl IntoFuture<Output = T>) -> Option<T> {
     laravel::task::timeout(2.seconds(), answer.into_future()).await.ok()
 }
 
-/// What the README's table says of an application with `connections`, once something hangs for good behind each change:
-/// how many `changes` of packages are made, how many `more` to users then, and what goes on after that.
-async fn has_a_price(connections: u32, changes: usize, more: usize) -> laravel::Result<()> {
+/// What the README's table says of an application with `connections`, once something hangs for good behind each change
+/// that is made on the admin's own screens: how many people save their `own` profile, how many `more` users are changed
+/// then, and what goes on after that.
+async fn has_a_price(connections: u32, own: usize, more: usize) -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
@@ -277,12 +301,30 @@ async fn has_a_price(connections: u32, changes: usize, more: usize) -> laravel::
     let app = served(&format!("admin_price_{connections}"), connections, &post).await?;
     app.scope(async || {
         account("Ada", true).await?;
-        for nth in 0..changes + 2 {
-            account_as(&format!("P{nth}"), "editor").await?;
+        for name in ["Lou", "Max"] {
+            account_as(name, "editor").await?;
+        }
+        let mut people = Vec::new();
+        for nth in 0..=own {
+            let name = format!("P{nth}");
+            account_as(&name, "editor").await?;
+            people.push(enter(&app, &name).await);
         }
         let session = enter(&app, "Ada").await;
-        let made = join_all((0..changes + 2).map(|nth| moves(format!("P{nth}"), "hangs"))).await;
-        assert_eq!(made.iter().filter(|made| made.is_ok()).count(), changes, "{made:?}");
+        let letter = link_for(&app, &post, "lou@example.test").await;
+        let saves = async |session: &TestResponse| {
+            let sent = app.put("/admin/profile").with_cookies_from(session);
+
+            sent.form([("values[name]", "Hangs"), ("values[password]", "")])
+                .await
+                .status()
+        };
+        // There is room for two at a time, and each has it for the five seconds that whoever sent it waits.
+        for two in people[..own].chunks(2) {
+            for status in join_all(two.iter().map(&saves)).await {
+                assert_eq!(status, 302);
+            }
+        }
 
         let goes_on = connections > 1;
         let page = is_there(app.get("/admin").with_cookies_from(&session)).await;
@@ -290,26 +332,21 @@ async fn has_a_price(connections: u32, changes: usize, more: usize) -> laravel::
         if !goes_on {
             return Ok(());
         }
+        assert_eq!(saves(&people[own]).await, 503, "one more of their own");
+        // What a package changes isn't kept waiting by any of it.
+        let changes = is_there(moves("Max".to_owned(), "nobody")).await;
+        changes.expect("it waits")?;
+
+        let by_link = set(&app, &letter.secret(), "another password 1").await.status();
+        assert_eq!(by_link, if more > 0 { 200 } else { 503 }, "a password by a link");
         for nth in 0..=more {
             let user = account_as(&format!("Q{nth}"), "editor").await?;
-            let answer = app
-                .put(format!("/admin/users/{}/edit", user.id))
-                .with_cookies_from(&session)
-                .form([
-                    ("values[name]", user.name.as_str()),
-                    ("values[email]", &format!("hangs@q{nth}.test")),
-                    ("values[password]", ""),
-                    ("values[role]", "editor"),
-                ])
-                .await;
-            assert_eq!(answer.status() == 503, nth == more, "{nth}: {}", answer.status());
+            let status = gives(&app, &session, &user, &format!("hangs@q{nth}.test"))
+                .await
+                .status();
+            assert_eq!(status == 503, nth == more, "{nth}: {status}");
             assert_eq!(named(&user.name).await?.email == user.email, nth == more, "{nth}");
         }
-        let own = app
-            .put("/admin/profile")
-            .with_cookies_from(&session)
-            .form([("values[name]", "Ada Two"), ("values[password]", "")]);
-        assert_eq!(own.await.status(), 503);
 
         // What nobody is kept from.
         for path in ["/admin", "/admin/profile", "/admin/login/lost-password"] {

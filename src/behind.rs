@@ -489,11 +489,6 @@ async fn one_change_in<T>(
     limits: (u16, i64),
     change: impl AsyncFnOnce(&Server, &mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    let change = async |server: &Server, tx: &mut Transaction<'_>| {
-        allowed.is_followed(tx).await?;
-
-        change(server, tx).await
-    };
     let (mut under_way, came_to) = within_limits(allowed, limits, Stage::Begun, change).await?;
     let made = match came_to {
         Ok(value) => is_kept(&mut under_way).await.map(|known| Made { value, known }),
@@ -687,8 +682,8 @@ async fn asks_to_keep(under_way: &mut UnderWay) -> laravel::Result<Result<(), No
                 return Ok(Ok(()));
             }
             tracing::warn!(
-                "Admin: a change is made, and what the application does after it goes on. It can't be ended, and until its \
-                 end one change fewer is let in: what takes long belongs in a job"
+                "Admin: a change is made, and what the application does after it goes on. It can't be ended, and may keep a \
+                 connection that pages need: what takes long belongs in a job"
             );
 
             return Ok(Ok(()));
@@ -757,7 +752,7 @@ fn no_answer() -> NotSaid {
     NotSaid(laravel::Error::msg("no answer came in time"))
 }
 
-/// The same for `seconds`, by what has leave to hold a connection already.
+/// The same for `seconds`, for nobody in particular.
 pub(crate) async fn one_change_for<T>(
     seconds: u16,
     change: impl Future<Output = laravel::Result<T>>,
@@ -877,32 +872,24 @@ impl<T> Drop for Heard<T> {
 /// it: not ended with it, and not undone.
 ///
 /// What waits for the commit (`db::after_commit`, a listener) can't take the change back: when that fails, the error is
-/// reported, and this answers with what was made. Such a listener may make a change of its own with this one: call it in
-/// the listener itself. One made in a task that the listener starts and waits for isn't known to follow the first, and is
-/// refused after its time where no more changes are let in.
+/// reported, and this answers with what was made. Such a listener may make a change of its own with this one.
 ///
-/// Not more changes go on at once than the application can spare database connections for, with what follows each. So
-/// `seconds` include the wait to be let in, which is none unless as many are on their way.
+/// Nobody counts these changes, or what the application does after them. While that keeps a database connection it has
+/// one that pages need too: what takes long there belongs in a job (see the README's table beside `DB_MAX_CONNECTIONS`).
 ///
 /// # Errors
 ///
-/// Fails with a `504` that says that nothing was changed when it takes longer, or wasn't let in; inside another
-/// transaction, another change or a look; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too, when the
-/// database didn't say whether the change is kept: it may have been made.
+/// Fails with a `504` that says that nothing was changed when it takes longer; inside another transaction, another
+/// change or a look; and with what `change` failed with. Nothing is kept then. It fails with [`NotKnown`], a `504` too,
+/// when the database didn't say whether the change is kept: it may have been made.
 pub async fn change_within<T: Send + 'static>(
     seconds: u16,
     change: impl Future<Output = laravel::Result<T>> + Send + 'static,
 ) -> laravel::Result<T> {
-    // Asked here: the task it goes on in is in no transaction, and follows no change.
-    let (allowed, limits) = let_in(seconds).await?;
-    let change = Box::pin(change);
+    // Asked here: the task it goes on in is in no transaction.
+    in_no_other()?;
 
-    to_its_end(Box::pin(async move {
-        one_change_in(&allowed, limits, async |_, _| change.await)
-            .await?
-            .known_to_be()
-    }))
-    .await
+    to_its_end(Box::pin(one_change_for(seconds, Box::pin(change)))).await
 }
 
 /// Makes a change of a package's as one transaction that has `seconds`, as [`change_within`] does, in the task it is
@@ -944,30 +931,10 @@ pub async fn made_within<T>(
     seconds: u16,
     change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    let (allowed, limits) = let_in(seconds).await?;
-
-    one_change_in(&allowed, limits, async |_, tx| change(tx).await).await
-}
-
-/// Lets a change of a package's in that has `seconds`, the wait for that included, and says what it has left of them. Not
-/// more of these go on at once than the application can spare connections for, with what it does after each.
-async fn let_in(seconds: u16) -> laravel::Result<(Allowed, (u16, i64))> {
     in_no_other()?;
-    let end = Instant::now() + whole(seconds.into());
-    let allowed = timeout_at(end, Allowed::to_a_package()).await;
-    // A wait that nobody notices costs no second.
-    let left = (end + Duration::from_millis(100)).saturating_duration_since(Instant::now());
-    match (allowed, u16::try_from(left.as_secs()).unwrap_or(seconds)) {
-        (Ok(allowed), left @ 1..) => Ok((allowed?, (left, left.into()))),
-        _ => {
-            tracing::error!(
-                "Admin: a change of a package's was not begun. As many others as may go on at once took all of its time, \
-                 with what the application does after them: what takes long there belongs in a job"
-            );
+    let limits = (seconds, seconds.into());
 
-            Err(laravel::Error::new(504, TookTooLong(seconds.into())))
-        }
-    }
+    one_change_in(&Allowed::default(), limits, async |_, tx| change(tx).await).await
 }
 
 /// A limit inside another transaction would end that one's connection, and what waits for the commit would wait for
