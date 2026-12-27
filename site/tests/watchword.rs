@@ -16,17 +16,29 @@ const PASSWORD: &str = "example-only-password-1";
 const ANOTHER: &str = "example-only-password-2";
 const CODE: &str = "/admin/login/code";
 
+/// The mails that are in the file, whole lines only: what stands behind the last newline is still being written, and may
+/// end inside a letter.
+fn written(outbox: &std::path::Path) -> Vec<Value> {
+    let sent = fs::read(outbox).unwrap();
+    let mut lines: Vec<&[u8]> = sent.split(|byte| *byte == b'\n').collect();
+    lines.pop();
+
+    lines
+        .into_iter()
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
 /// The mails the site sent, once there are `many`.
 async fn mails(outbox: &std::path::Path, many: usize) -> Vec<Value> {
     for _ in 0..500 {
-        if fs::read_to_string(outbox).unwrap().lines().count() >= many {
+        if written(outbox).len() >= many {
             break;
         }
         laravel::task::sleep(20.milliseconds()).await;
     }
-    let sent = fs::read_to_string(outbox).unwrap();
-    let mails: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(mails.len(), many, "{sent}");
+    let mails = written(outbox);
+    assert_eq!(mails.len(), many, "{mails:?}");
 
     mails
 }

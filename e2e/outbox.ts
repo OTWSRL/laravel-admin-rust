@@ -27,7 +27,8 @@ export async function mailsTo(to: string, many: number): Promise<Mail[]> {
     const mails = () =>
         (existsSync(OUTBOX) ? readFileSync(OUTBOX, 'utf8') : '')
             .split('\n')
-            .filter(Boolean)
+            // What stands behind the last newline is still being written.
+            .slice(0, -1)
             .map((line) => JSON.parse(line) as Mail)
             .filter((mail) => mail.to === to);
     await expect.poll(() => mails().length, { message: `${many} mails to ${to}` }).toBe(many);

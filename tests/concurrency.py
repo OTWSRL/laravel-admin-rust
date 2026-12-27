@@ -920,7 +920,8 @@ OUTBOX.touch()
 
 def links():
     """The links that were mailed to Cara."""
-    mails = [json.loads(line) for line in OUTBOX.read_text().splitlines()]
+    # Whole lines only: what stands behind the last newline is still being written, and may end inside a letter.
+    mails = [json.loads(line) for line in OUTBOX.read_bytes().rpartition(b"\n")[0].splitlines()]
     return [found.group(1) for mail in mails if mail["to"] == PEOPLE[CARA][1]
             for found in [re.search(r"new-password#(\S+)", mail["text"])] if found]
 

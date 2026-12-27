@@ -102,7 +102,8 @@ class Browser:
 
 def mails(email, subject):
     """The mails that were sent to `email` with `subject` in their subject."""
-    lines = [json.loads(line) for line in OUTBOX.read_text().splitlines()]
+    # Whole lines only: what stands behind the last newline is still being written, and may end inside a letter.
+    lines = [json.loads(line) for line in OUTBOX.read_bytes().rpartition(b"\n")[0].splitlines()]
 
     return [line["text"] for line in lines if line["to"] == email and subject in line["subject"]]
 
