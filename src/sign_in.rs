@@ -223,13 +223,18 @@ impl Person {
     /// It waits for nobody. The application may delete or change somebody in a transaction that goes on for a while, and
     /// whoever waited for that would have a connection for as long: one person in a few tabs would have them all. It fails
     /// with [`Held`] then. Let go of the transaction, and make it again after a moment, for as long as whoever asked can
-    /// wait:
+    /// wait. Let no two of those moments be alike: two that are in each other's way and wait for as long come back at the
+    /// same time, and are again.
     ///
     /// ```ignore
     /// let began = Instant::now();
     /// let noted = loop {
     ///     match change_within(5, note(person.clone())).await {
-    ///         Err(error) if error.is::<Held>() && began.elapsed().as_secs() < 3 => sleep(100.milliseconds()).await,
+    ///         Err(error) if error.is::<Held>() && began.elapsed().as_secs() < 3 => {
+    ///             // Another each time: the last digits of a clock.
+    ///             let uneven = i64::from(began.elapsed().subsec_micros() % 120);
+    ///             sleep((40 + uneven).milliseconds()).await;
+    ///         }
     ///         noted => break noted,
     ///     }
     /// };
@@ -257,8 +262,8 @@ impl Person {
     /// above. Whatever else holds the account is in its way, a row that refers to it and isn't kept yet too.
     ///
     /// Ask this before the transaction does anything about them: not after [`is_there`](Self::is_there), and not after it
-    /// wrote a row that refers to the account. Either holds the account with others, and two that did and then ask for it
-    /// alone are in each other's way every time they try.
+    /// wrote a row that refers to the account. Either holds the account with others, and of two that did and then ask for it
+    /// alone neither has it: both begin anew, and only the uneven pause lets one of them through.
     ///
     /// # Errors
     ///

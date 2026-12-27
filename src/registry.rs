@@ -653,7 +653,7 @@ pub(crate) type MayHold = Vec<OwnedSemaphorePermit>;
 /// Leave to make a change of a package's for a request.
 pub(crate) struct MaySave {
     _connection: MayHold,
-    _turn: Option<crate::access::Turn>,
+    _turn: crate::access::Turn,
 }
 
 /// Each of `counts` in turn.
@@ -766,7 +766,7 @@ impl Rooms {
     /// are for all such changes. In this order, so that whoever sends many stands in front of the others with a few.
     pub(crate) async fn a_turn_to_save(&self, person: &str) -> laravel::Result<MaySave> {
         let connections = self.connections()?;
-        let turn = self.saves.take_one_of(connections.of_one_person, person).await;
+        let turn = self.saves.take_one_of(connections.of_one_person, person).await?;
 
         Ok(MaySave {
             _connection: one_of_each(&[&connections.of_packages, &connections.together]).await?,
@@ -804,11 +804,11 @@ impl Default for Rooms {
             own: Arc::new(Semaphore::new(2)),
             settings: Arc::new(Semaphore::new(1)),
             by_link: Arc::new(Semaphore::new(2)),
-            turns: crate::access::Turns::default(),
+            turns: crate::access::Turns::of_saves(),
             lanes: crate::lost_password::Lanes::default(),
-            saves: crate::access::Turns::default(),
+            saves: crate::access::Turns::of_saves(),
             looks: Arc::new(Semaphore::new(3)),
-            looking: crate::access::Turns::default(),
+            looking: crate::access::Turns::of_looks(),
             owed: crate::account::Owed::default(),
             connections: Arc::default(),
         }

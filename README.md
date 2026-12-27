@@ -1048,14 +1048,15 @@ which is asked before the place is taken; one that finds no room is answered `50
 Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
 settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
 it arrived, holding no connection. A save that has waited five seconds for its turn and a place is answered `503` and
-has changed nothing. Someone who sends saves without end is one in that line, on however many connections, and so
-delays other people's saves by one of theirs at a time. The line is written after the change is kept, by the process
-that made it: a process killed between the two leaves a change without its line. One that is told to stop writes it. When its
-time to stop is over before the database has answered, a line of another kind stands there: a change was let go of as the
-database kept it, with whose it was. A resource of your own is stopped where it stands when its client
-leaves, as any handler is: what must follow a write goes into the same transaction. The database server doesn't stop
-with it: a statement that nobody waits for any more, because the client left or a time ran out, goes on there and
-holds every row its transaction locked. So a change that locks rows others need is made in one that ends there too:
+has changed nothing, and so is one that finds thirty of its person's waiting. Someone who sends saves without end is one
+in that line, on however many connections, and so delays other people's saves by one of theirs at a time. The line is
+written after the change is kept, by the process that made it: a process killed between the two leaves a change without
+its line. One that is told to stop writes it. When its time to stop is over before the database has answered, a line of
+another kind stands there: a change was let go of as the database kept it, with whose it was. A resource of your own is
+stopped where it stands when its client leaves, as any handler is: what must follow a write goes into the same
+transaction. The database server doesn't stop with it: a statement that nobody waits for any more, because the client
+left or a time ran out, goes on there and holds every row its transaction locked. So a change that locks rows others
+need is made in one that ends there too:
 
 - `Access::manage` and `act.change(..)`, where the admin asks who is asking.
 - `otwdesign_admin::change_within(5, async move { .. })` at a sign-in, in a command or a job: it has five seconds and goes
@@ -1083,8 +1084,9 @@ no more than half:
 | 3 | 2 | 1 |
 | 1 or 2 | 1 | 1 |
 
-The next waits for its turn without a connection, for as long as its request may still take, and then nothing is changed. So
-whoever sends many saves at once waits for themselves, and the pages go on. Measured with ten connections on PostgreSQL, with
+The next waits for its turn without a connection, for as long as its request may still take, and then nothing is changed.
+Thirty of one person's wait, each with the form it came with in memory, and one more is answered `503` at once, with words
+that say that nothing was changed. So whoever sends many saves at once waits for themselves, and the pages go on. Measured with ten connections on PostgreSQL, with
 a thousand saves of one person on their way at any moment: a page of somebody else's took a hundredth of a second as a rule
 and half a second at the most. Without turns half of them took more than half a second, and one three and a half. A save alone
 takes as long as without them. Of ten people's that arrive in the same few milliseconds the last is about two milliseconds
@@ -1095,8 +1097,9 @@ something else holds keeps every other such change waiting until it is given up.
 with one. With more connections it takes as many changes as there are turns, of two people at least and of three with ten.
 In a pool of five or less so many keep the admin's own changes, its searches and the list of users waiting too.
 
-A turn is over when the change is kept or undone. What the application does after it has none and keeps nobody from saving. A
-change that this request makes while another one of its own is under way needs no turn, since it would wait for itself.
+A turn is over when the change is kept or undone. What the application does after it has none and keeps nobody from saving.
+Each change has its turn, also of a dozen that one request makes side by side. What a change has made in a task and waits for
+is made with `made_within`, which waits for no turn: with `access.made_within` it would wait for the change that waits for it.
 
 Use it for whatever a person can send as often as they like: a form of your package's, a button, an autosave. Don't use it for
 work that nobody asked for with a request, such as a command, a job of the queue or a listener, nor for what has to be made
@@ -1550,13 +1553,13 @@ as the step sees them, and `person.is_there()` says whether they still have an a
 people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it first there. A
 transaction that changes the account itself, or deletes it, asks `person.is_there_to_change()` instead, which holds it
 alone: two that hold it together and then change it end each other. It asks that before anything else about them: after
-`is_there()`, or after a row that refers to the account, two such transactions refuse each other each time they try.
-Neither waits for anybody: an application may take its
-time over a transaction that changes or deletes somebody, and until then it fails with `otwdesign_admin::Held`. Let go of
-your transaction then, and make it again after a moment (its documentation has the lines). A step that couldn't look at a
-code for that answers `Checked::Refused` with words for the person: after an error the admin keeps the try. A listener that
-removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its transaction MySQL and MariaDB
-don't show it what was written since that began.
+`is_there()`, or after a row that refers to the account, two such transactions refuse each other. Neither question waits for
+anybody: an application may take its time over a transaction that changes or deletes somebody, and until then it fails with
+`otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment that isn't the same each time (the
+documentation of `is_there` has the lines): two that refused each other and come back together do it again. A step that
+couldn't look at a code for that answers `Checked::Refused` with words for the person: after an error the admin keeps the
+try. A listener that removes the rows is registered twice, with `listen_at_dispatch` and with `listen`: inside its transaction
+MySQL and MariaDB don't show it what was written since that began.
 `Person::holding::<User>(&roles, after, many)` is the people of some roles, a page at a time, for a package whose settings
 name roles.
 

@@ -16,12 +16,14 @@ use laravel::task::sleep;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::{Access, RegistersAdmin};
+use otwdesign_admin::{Access, RegistersAdmin, made_within};
 use tokio::sync::oneshot;
 
 /// How long a change below takes, and what the application does after one of them, in milliseconds.
 const TAKES: i64 = 300;
 const FOLLOWS: i64 = 2_000;
+/// How long it may take, in seconds, and does where it takes long.
+const LONG: u16 = 13;
 
 /// How many changes of each person are under way, and how many were at the most. Those of nobody are all of them.
 #[derive(Clone, Default)]
@@ -61,7 +63,16 @@ impl Under {
     }
 }
 
-/// `POST /admin/saves/{what}`: a change that fails, that something follows, or that is only made.
+async fn takes_a_while(under: &Under, person: &str) -> laravel::Result<()> {
+    under.begins(person);
+    sleep(TAKES.milliseconds()).await;
+    under.ends(person);
+
+    Ok(())
+}
+
+/// `POST /admin/saves/{what}`: a change that fails, that something follows, that is made twelve times side by side, or
+/// that is only made.
 async fn saves(request: Request, what: String, under: Under) -> laravel::Result<String> {
     let access = Access::of(&request).expect("an address of the admin's");
     if what == "inside" {
@@ -70,17 +81,29 @@ async fn saves(request: Request, what: String, under: Under) -> laravel::Result<
         return Ok(inside.unwrap_err().to_string());
     }
     let person = access.user_id();
-    let made = access.made_within(5, async |_| {
-        under.begins(person);
-        sleep(TAKES.milliseconds()).await;
-        under.ends(person);
+    if what == "together" {
+        let one = async || {
+            access
+                .made_within(5, async |_| takes_a_while(&under, person).await)
+                .await
+        };
+        for made in join_all((0..12).map(|_| one())).await {
+            made?.said(|(), _| ())?;
+        }
+
+        return Ok(what);
+    }
+    let made = access.made_within(LONG, async |_| {
+        takes_a_while(&under, person).await?;
+        if what == "long" {
+            sleep((i64::from(LONG) - 1).seconds()).await;
+        }
         if what == "nested" {
             // As a listener does that has something of its own made meanwhile, and waits for it with this one's connection.
             // The framework refuses that in a task of the change's own, and not in one in the background.
-            let access = access.clone();
             let (says, hears) = oneshot::channel();
             laravel::task::background(async move {
-                let _ = says.send(access.made_within(5, async |_| Ok(())).await.map(drop));
+                let _ = says.send(made_within(5, async |_| Ok(())).await.map(drop));
 
                 Ok(())
             })?;
@@ -240,10 +263,84 @@ async fn everybodys_changes_together_leave_the_pages_their_connections() -> lara
     .await
 }
 
-/// A change that waits for another one of its request's, made in a task of its own, has a connection meanwhile. As many of
-/// them as go at a time would wait for each other's turn.
+/// A dozen that one request makes side by side are a dozen of its person's.
 #[laravel::test]
-async fn a_change_inside_another_of_its_request_needs_no_turn() -> laravel::Result<()> {
+async fn changes_side_by_side_of_one_request_each_have_a_turn() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let under = Under::default();
+    let app = served("turns_beside", 10, &under).await?;
+    app.scope(async || {
+        for name in ["Ada", "Ben"] {
+            account(name, true).await?;
+        }
+        let (adas, bens) = (enter(&app, "Ada").await, enter(&app, "Ben").await);
+        let beside = async {
+            sleep(100.milliseconds()).await;
+
+            at_once(&app, &bens, "made", 1).await
+        };
+        let ((sent, _), (other, took)) = join(at_once(&app, &adas, "together", 1), beside).await;
+        for answer in sent.iter().chain(&other) {
+            answer.assert_ok();
+        }
+        assert!(took < Duration::from_millis(1_000), "somebody else waited: {took:?}");
+        assert_eq!(under.most(), [3, 1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Each that waits for its turn is there with the whole form it came with. Beyond a number that nobody has who uses the
+/// admin, whoever sends more is told at once that nothing of it was changed.
+#[laravel::test]
+async fn whoever_has_very_many_waiting_is_told_at_once() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let under = Under::default();
+    let app = served("turns_many", 10, &under).await?;
+    app.scope(async || {
+        for name in ["Ada", "Ben"] {
+            account(name, true).await?;
+        }
+        let (adas, bens) = (enter(&app, "Ada").await, enter(&app, "Ben").await);
+        let one = async || {
+            let began = Instant::now();
+            let answer = app.post("/admin/saves/made").with_cookies_from(&adas).await;
+
+            (answer.status().as_u16(), answer.text().to_owned(), began.elapsed())
+        };
+        let beside = async {
+            sleep(200.milliseconds()).await;
+
+            at_once(&app, &bens, "made", 1).await
+        };
+        let (sent, (other, took)) = join(join_all((0..45).map(|_| one())), beside).await;
+        let refused: Vec<_> = sent.iter().filter(|(status, ..)| *status != 200).collect();
+        assert_eq!(refused.len(), 45 - 3 - 30, "{refused:?}");
+        for (status, says, after) in refused {
+            assert_eq!(*status, 503);
+            assert!(says.contains("nothing was changed"), "{says}");
+            assert!(*after < Duration::from_millis(1_500), "it waited: {after:?}");
+        }
+        // Nobody else's are counted with them, and theirs are had again once those are through.
+        other[0].assert_ok();
+        assert!(took < Duration::from_millis(1_000), "{took:?}");
+        at_once(&app, &adas, "made", 1).await.0[0].assert_ok();
+        assert_eq!(under.most(), [3, 1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A change that waits for another one, made in a task of its own, has a connection and a turn meanwhile. As many of them
+/// as go at a time would wait for each other's turn, so that other one is made without.
+#[laravel::test]
+async fn what_a_change_waits_for_is_made_without_a_turn() -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
@@ -294,6 +391,38 @@ async fn what_follows_a_change_keeps_no_turn() -> laravel::Result<()> {
             "{}",
             inside.text()
         );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever waited in vain is told, and so is the log: the ones before it took all the time there is.
+#[laravel::test]
+async fn a_change_whose_turn_never_comes_leaves_a_line() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    keep_the_log();
+    let under = Under::default();
+    let app = served("turns_in_vain", 3, &under).await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        logged("");
+        // Of one that isn't on a screen of the admin's nothing tells how long its request has: it waits for ten seconds.
+        let waits = async {
+            sleep(100.milliseconds()).await;
+
+            at_once(&app, &adas, "made", 1).await
+        };
+        let ((first, _), (second, took)) = join(at_once(&app, &adas, "long", 1), waits).await;
+        first[0].assert_ok();
+        assert_eq!(second[0].status().as_u16(), 504, "after {took:?}");
+        let lines = logged("a change was not begun");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(&format!("actor=\"{}\"", ada.id)), "{lines:?}");
+        assert_eq!(under.most(), [1]);
 
         Ok(())
     })

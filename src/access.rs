@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -73,8 +73,6 @@ struct Inner {
     since: Instant,
     /// By when the request is answered, on the admin's own pages: [`Access::answers_within`].
     answer_by: Mutex<Option<Instant>>,
-    /// How many changes of packages' this request makes now that have their turn: [`Access::made_within`].
-    turns: AtomicUsize,
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
@@ -255,7 +253,6 @@ impl Access {
             about: Mutex::default(),
             since: Instant::now(),
             answer_by: Mutex::default(),
-            turns: AtomicUsize::new(0),
             manager: manager_again::<U>,
             asked_nothing: None,
         })))
@@ -630,9 +627,13 @@ impl Access {
     /// A few of one person's are made at a time, in each copy of the application: three, and fewer where that has less than
     /// eight connections. All people's together leave two connections to the pages, or one in a pool of five or less. The
     /// next waits for its turn, without a connection and for as long as the request may still take, and has its `seconds`
-    /// from then on. So whoever sends a thousand saves at once waits for themselves. A turn is over once the change is kept
-    /// or undone: what the application does after it keeps nobody's next save waiting. A change that this request makes
-    /// while another of its own is under way needs no turn.
+    /// from then on. So whoever sends a thousand saves at once waits for themselves. Thirty of one person's wait, each with
+    /// the form it came with, and one more is refused at once. A turn is over once the change is kept or undone: what the
+    /// application does after it keeps nobody's next save waiting.
+    ///
+    /// Each has its turn, also of those that one request makes side by side. So make what a change waits for, in a task
+    /// that has been given it, with [`made_within`](crate::made_within): it would wait here for the turn of the change that
+    /// waits for it, until that one is given up.
     ///
     /// Use it for whatever a person can send as often as they like: a form, a button, an autosave. Work that nobody asked
     /// for with a request (a command, a job, a listener), and what has to be made whoever else is at it, such as a wrong
@@ -640,18 +641,29 @@ impl Access {
     ///
     /// # Errors
     ///
-    /// As [`made_within`](crate::made_within), and with a `504` when the request's time is used up before it is its turn.
-    /// Nothing was begun then.
+    /// As [`made_within`](crate::made_within), with a `503` when too many of the person's wait already, and with a `504`
+    /// when the request's time is used up before it is its turn. Nothing was begun then.
     pub async fn made_within<T>(
         &self,
         seconds: u16,
         change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
     ) -> laravel::Result<crate::Made<T>> {
         crate::behind::in_no_other()?;
+        let admin = laravel::resolve::<crate::Admin>().await?;
+
+        self.made_in_turn(admin.rooms(), seconds, change).await
+    }
+
+    async fn made_in_turn<T>(
+        &self,
+        rooms: &crate::registry::Rooms,
+        seconds: u16,
+        change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
+    ) -> laravel::Result<crate::Made<T>> {
         let allowed = Allowed {
             answer_by: self.answer_by(),
             whose: Some(Arc::from(self.user_id())),
-            turn: Arc::new(Mutex::new(self.a_turn().await?)),
+            turn: Arc::new(Mutex::new(Some(self.a_turn(rooms).await?))),
             ..Allowed::default()
         };
 
@@ -670,28 +682,18 @@ impl Access {
         .await
     }
 
-    /// Waits for the turn of a change of a package's. `None` is one that needs none: this request makes another, which has
-    /// a connection and perhaps waits for this one. That one's turn is for both.
-    async fn a_turn(&self) -> laravel::Result<Option<HasItsTurn>> {
-        if self.0.turns.load(Ordering::Acquire) > 0 {
-            return Ok(None);
-        }
-        let admin = laravel::resolve::<crate::Admin>().await?;
+    /// Waits for the turn of a change of a package's, for as long as whoever asked does.
+    async fn a_turn(&self, rooms: &crate::registry::Rooms) -> laravel::Result<MaySave> {
         let until = self.answer_by().unwrap_or_else(|| Instant::now() + SAVE_WAIT);
-        let Ok(turn) = tokio::time::timeout_at(until, admin.rooms().a_turn_to_save(self.user_id())).await else {
+        let Ok(turn) = tokio::time::timeout_at(until, rooms.a_turn_to_save(self.user_id())).await else {
             tracing::error!(
                 actor = self.user_id(),
                 "Admin: a change was not begun, since the changes before it took all of the request's time"
             );
             laravel::abort!(504);
         };
-        let turn = turn?;
-        self.0.turns.fetch_add(1, Ordering::AcqRel);
 
-        Ok(Some(HasItsTurn {
-            request: self.clone(),
-            _turn: turn,
-        }))
+        turn
     }
 
     /// The same for a part of the request that is given up sooner.
@@ -902,7 +904,7 @@ pub(crate) struct Allowed {
     has_gone_on: Arc<AtomicBool>,
     whose: Option<Arc<str>>,
     /// Of a change that a package makes for a request, until it is made or undone.
-    turn: Arc<Mutex<Option<HasItsTurn>>>,
+    turn: Arc<Mutex<Option<MaySave>>>,
 }
 
 impl Allowed {
@@ -1024,21 +1026,21 @@ async fn waited_for(
     seconds: i64,
 ) -> laravel::Result<Held> {
     let waited = laravel::task::timeout(seconds.seconds(), async {
-        let turn = turns.take(person).await;
-        let place = Arc::clone(room).acquire_owned().await;
+        let turn = turns.take(person).await?;
+        let place = Arc::clone(room).acquire_owned().await?;
 
-        (turn, place, connection.await)
+        Ok(Held {
+            _place: place,
+            _turn: Some(turn),
+            leave: Arc::new(connection.await?),
+        })
     })
     .await;
-    let Ok((Some(turn), Ok(place), connection)) = waited else {
+    let Ok(waited) = waited else {
         laravel::abort!(503);
     };
 
-    Ok(Held {
-        _place: place,
-        _turn: Some(turn),
-        leave: Arc::new(connection?),
-    })
+    waited
 }
 
 /// How long a look waits for its turn and for a place, in seconds, before it is answered `503`.
@@ -1123,18 +1125,6 @@ async fn a_place_to_look(rooms: &crate::registry::Rooms, person: &str) -> larave
     .await
 }
 
-/// The turn of a change that a package makes for `request`.
-struct HasItsTurn {
-    request: Access,
-    _turn: MaySave,
-}
-
-impl Drop for HasItsTurn {
-    fn drop(&mut self) {
-        self.request.0.turns.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// How long a change of a package's waits for its person's turn where nothing tells the admin how long the request has.
 const SAVE_WAIT: Duration = Duration::from_secs(10);
 
@@ -1175,36 +1165,77 @@ pub(crate) enum Room {
 
 /// Whose saves of one kind are on their way or waiting: a line for each such person, kept only while someone stands in
 /// it.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Turns(Arc<Mutex<HashMap<String, Arc<Semaphore>>>>);
+#[derive(Debug, Clone)]
+pub(crate) struct Turns {
+    lines: Arc<Mutex<HashMap<String, Line>>>,
+    /// How many of one person's wait at the most.
+    wait: usize,
+}
+
+#[derive(Debug)]
+struct Line {
+    turns: Arc<Semaphore>,
+    /// How many stand in it, waiting for a turn or having one.
+    standing: usize,
+}
+
+/// How many saves of one person's wait at the most. Each does with the form it came with, all of it in memory. A browser
+/// with a tab for each of a few dozen entries sends fewer at a moment, since each is made in a few milliseconds.
+const SAVES_WAIT: usize = 30;
+
+const TOO_MANY_WAIT: &str = "Many of your changes are waiting already, so nothing was changed by this one. Try it again \
+                             in a moment.";
 
 impl Turns {
-    /// Waits for `person`'s turn, behind the saves of theirs that arrived before. `None` is
-    /// never the answer while the admin runs: a line is closed by nobody.
-    async fn take(&self, person: &str) -> Option<Turn> {
+    /// Of what comes with a form.
+    pub(crate) fn of_saves() -> Self {
+        Self::of(SAVES_WAIT)
+    }
+
+    /// Of what comes with an address and nothing else.
+    pub(crate) fn of_looks() -> Self {
+        Self::of(usize::MAX)
+    }
+
+    fn of(wait: usize) -> Self {
+        Self {
+            lines: Arc::default(),
+            wait,
+        }
+    }
+
+    /// Waits for `person`'s turn, behind the saves of theirs that arrived before.
+    async fn take(&self, person: &str) -> laravel::Result<Turn> {
         self.take_one_of(1, person).await
     }
 
     /// The same where `at_once` of a person's may be on their way beside each other: as many for everybody who asks here.
-    pub(crate) async fn take_one_of(&self, at_once: usize, person: &str) -> Option<Turn> {
-        let line = {
-            let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(
-                lines
-                    .entry(person.to_owned())
-                    .or_insert_with(|| Arc::new(Semaphore::new(at_once))),
-            )
-        };
-        // Made before the wait, so that a client who leaves while waiting leaves the line too.
-        let standing = Standing {
-            turns: self.clone(),
-            person: person.to_owned(),
-            line: Arc::clone(&line),
-        };
-        let first = line.acquire_owned().await.ok()?;
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `503` at once when as many as may wait do so already.
+    pub(crate) async fn take_one_of(&self, at_once: usize, person: &str) -> laravel::Result<Turn> {
+        // Joined before the wait, so that a client who leaves while waiting leaves the line too.
+        let (turns, standing) = {
+            let mut lines = lock(&self.lines);
+            let line = lines.entry(person.to_owned()).or_insert_with(|| Line {
+                turns: Arc::new(Semaphore::new(at_once)),
+                standing: 0,
+            });
+            if line.standing >= at_once.saturating_add(self.wait) {
+                laravel::abort!(503, TOO_MANY_WAIT);
+            }
+            line.standing += 1;
+            let standing = Standing {
+                turns: self.clone(),
+                person: person.to_owned(),
+            };
 
-        Some(Turn {
-            _first: first,
+            (Arc::clone(&line.turns), standing)
+        };
+
+        Ok(Turn {
+            _first: turns.acquire_owned().await?,
             _standing: standing,
         })
     }
@@ -1212,7 +1243,7 @@ impl Turns {
     /// How many people have a line now.
     #[cfg(test)]
     fn lines(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+        lock(&self.lines).len()
     }
 }
 
@@ -1227,21 +1258,18 @@ pub(crate) struct Turn {
 struct Standing {
     turns: Turns,
     person: String,
-    line: Arc<Semaphore>,
 }
 
 impl Drop for Standing {
     /// Takes the line away when this was the last one standing in it, so that the lines kept
     /// are those of the saves on their way and no more.
     fn drop(&mut self) {
-        let mut lines = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // The table holds the line once and this holds it once. Anyone else standing in it, waiting to or having a turn
-        // beside this one, holds it too, and joined under the lock held here.
-        if Arc::strong_count(&self.line) <= 2
-            && lines
-                .get(&self.person)
-                .is_some_and(|kept| Arc::ptr_eq(kept, &self.line))
-        {
+        let mut lines = lock(&self.turns.lines);
+        let Some(line) = lines.get_mut(&self.person) else {
+            return;
+        };
+        line.standing -= 1;
+        if line.standing == 0 {
             lines.remove(&self.person);
         }
     }
@@ -1527,8 +1555,8 @@ mod tests {
     async fn in_a_moment(turns: &Turns, person: &str) -> Option<Turn> {
         laravel::task::timeout(50.milliseconds(), turns.take(person))
             .await
+            .ok()?
             .ok()
-            .flatten()
     }
 
     /// Whether a place of `person`'s own is had within a moment.
@@ -1908,9 +1936,65 @@ mod tests {
         assert_eq!((rooms.looks.available_permits(), rooms.looking.lines()), (3, 0));
     }
 
+    /// One that is on its way for a request of `person`'s, which is answered by then.
+    fn asked_by(person: &str, answer_by: Option<Instant>) -> Access {
+        Access(Arc::new(Inner {
+            id: person.to_owned(),
+            name: person.to_owned(),
+            password: 0,
+            subject: Subject::new("user", person, "web"),
+            grants: Grants::Asked,
+            asked: Mutex::default(),
+            roles: Mutex::default(),
+            session: None,
+            beside: Mutex::default(),
+            about: Mutex::default(),
+            since: Instant::now(),
+            answer_by: Mutex::new(answer_by),
+            manager: |_| Box::pin(async { Err(laravel::Error::msg("nobody asks this")) }),
+            asked_nothing: None,
+        }))
+    }
+
+    /// A change of a package's that waits for its turn, or that has it, ends with its request: whoever asked is told that
+    /// nothing was changed, and nothing is made after that.
+    #[laravel::test]
+    async fn a_change_in_turn_ends_with_its_request() {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("DB_CONNECTION", "sqlite")
+            .with_env("DATABASE_URL", "sqlite::memory:")
+            .create();
+        app.scope(async || {
+            let rooms = crate::registry::Rooms::beside(3);
+            let has_it = rooms.a_turn_to_save("7").await.expect("nobody was before it");
+            let begun = Instant::now();
+            let soon = asked_by("7", Some(begun + Duration::from_millis(300)));
+            let waits = laravel::task::timeout(3.seconds(), soon.made_in_turn(&rooms, 8, async |_| Ok(())));
+            let error = waits.await.expect("its request is answered by now").unwrap_err();
+            assert_eq!(error.status().as_u16(), 504);
+            assert_eq!(rooms.saves.lines(), 1, "it left the line");
+            drop(has_it);
+
+            // One second of what is left is the database's.
+            let begun = Instant::now();
+            let soon = asked_by("7", Some(begun + Duration::from_millis(3_500)));
+            let goes_on = async |_: &mut Transaction<'_>| {
+                laravel::task::sleep(20.seconds()).await;
+
+                Ok(())
+            };
+            let error = soon.made_in_turn(&rooms, 8, goes_on).await.unwrap_err();
+            assert_eq!(error.status().as_u16(), 504);
+            assert!(begun.elapsed() < Duration::from_millis(3_500), "{:?}", begun.elapsed());
+            assert_eq!(rooms.saves.lines(), 0, "its turn is over");
+        })
+        .await;
+    }
+
     #[laravel::test]
     async fn one_persons_saves_take_turns_and_nobody_waits_for_someone_elses() {
-        let turns = Turns::default();
+        let turns = Turns::of_saves();
         let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
         assert!(
             in_a_moment(&turns, "7").await.is_none(),
@@ -1929,7 +2013,7 @@ mod tests {
 
     #[laravel::test]
     async fn a_save_that_leaves_while_it_waits_leaves_the_line() {
-        let turns = Turns::default();
+        let turns = Turns::of_saves();
         let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
         for _ in 0..3 {
             // Each waits, is given up on, and is gone: the wait is dropped where it stands, as a
@@ -1945,7 +2029,7 @@ mod tests {
 
     #[laravel::test]
     async fn a_save_that_panics_gives_its_turn_back() {
-        let turns = Turns::default();
+        let turns = Turns::of_saves();
         let turn = in_a_moment(&turns, "7").await.expect("nobody was before it");
         let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _turn = turn;
@@ -1961,9 +2045,9 @@ mod tests {
         use std::pin::Pin;
         use std::task::{Context, Poll, Waker};
 
-        let turns = Turns::default();
+        let turns = Turns::of_saves();
         let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
-        let mut waiting: Vec<Pin<Box<dyn Future<Output = Option<Turn>>>>> = Vec::new();
+        let mut waiting: Vec<Pin<Box<dyn Future<Output = laravel::Result<Turn>>>>> = Vec::new();
         for _ in 0..5 {
             let turns = turns.clone();
             waiting.push(Box::pin(async move { turns.take("7").await }));
@@ -1981,7 +2065,7 @@ mod tests {
             let Poll::Ready(turn) = waiting[next].as_mut().poll(&mut context) else {
                 panic!("save {next} was next and did not get its turn");
             };
-            assert!(turn.is_some());
+            assert!(turn.is_ok());
         }
         drop(waiting);
         assert_eq!(turns.lines(), 0);
