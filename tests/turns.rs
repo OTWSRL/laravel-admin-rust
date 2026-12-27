@@ -229,7 +229,7 @@ async fn one_persons_changes_go_a_few_at_a_time_and_nobody_elses_wait() -> larav
     Ok(())
 }
 
-/// Three people who send as many as they may at the same moment leave the pages two connections of six.
+/// Three people who send as many as they may at the same moment leave three connections of six to everything else.
 #[laravel::test]
 async fn everybodys_changes_together_leave_the_pages_their_connections() -> laravel::Result<()> {
     if !on_a_server() {
@@ -259,7 +259,7 @@ async fn everybodys_changes_together_leave_the_pages_their_connections() -> lara
             answer.assert_ok();
         }
         assert!(took < Duration::from_millis(250), "a page waited: {took:?}");
-        assert_eq!(under.most_together(), 4);
+        assert_eq!(under.most_together(), 3);
 
         Ok(())
     })
