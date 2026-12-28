@@ -186,7 +186,8 @@ impl Ends {
     }
 
     /// One statement, which reads no table, and holds until the transaction ends. A setting the server doesn't have is
-    /// left out. It answers whether the server can keep a transaction and stay in one, as 12 and newer can.
+    /// left out. It answers whether the server can keep a transaction and stay in one, as 12 and newer can, and whether
+    /// each statement of this one reads what is so by then.
     ///
     /// The last setting has the server look, each second while a statement runs, whether anybody is there still: one that
     /// nobody waits for any more ends then. PostgreSQL knows it from 14 on, and refuses it where the system can't tell:
@@ -194,7 +195,9 @@ impl Ends {
     /// long with what it was left to check, came with 17.
     fn for_postgres(&self) -> String {
         format!(
-            "select current_setting('server_version_num')::int >= 120000, concat({}, {}, {}, {})",
+            "select current_setting('server_version_num')::int >= 120000, \
+             current_setting('transaction_isolation') not in ('repeatable read', 'serializable'), \
+             concat({}, {}, {}, {})",
             least("idle_in_transaction_session_timeout", self.idle, ""),
             least("statement_timeout", self.all, ""),
             least("transaction_timeout", self.all, ""),
@@ -306,12 +309,20 @@ impl Server {
         match database.driver() {
             Driver::Sqlite => Ok(()),
             Driver::Postgres => {
-                let asked: Option<(bool, String)> = database
-                    .query(AssertSqlSafe(ends.for_postgres()))
-                    .use_write_connection()
-                    .select_one_as()
-                    .await?;
-                let (stays, _) = asked.ok_or_else(no_limits)?;
+                let words = ends.for_postgres();
+                let asked = async || {
+                    let told = database.query(AssertSqlSafe(words.clone())).use_write_connection();
+                    let answer: Option<(bool, bool, String)> = told.select_one_as().await?;
+
+                    answer.ok_or_else(no_limits)
+                };
+                let (stays, reads_anew, _) = asked().await?;
+                // A site can have its transactions read as of their first statement. What waited for a row would then be
+                // judged by what was so before the wait. Nothing is done in this one yet, so another takes its place.
+                if !reads_anew {
+                    says(database, "rollback; begin isolation level read committed".to_owned()).await?;
+                    asked().await?;
+                }
                 *self = Self::Postgres { stays };
 
                 Ok(())
@@ -1366,6 +1377,49 @@ mod tests {
             let looks = looks.await?;
             tx.rollback().await?;
             assert!(matches!(looks.as_deref(), None | Some("0")), "{looks:?}");
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Whoever waited for a row reads what is so once they have it. PostgreSQL can be set to have every transaction read as
+    /// of its first statement: a change isn't one of those, kept or undone, and what the site is set to stays.
+    #[laravel::test]
+    async fn a_change_reads_what_is_so_whatever_the_site_s_transactions_do() -> laravel::Result<()> {
+        on_a_server(async |database| {
+            if database.driver() != Driver::Postgres {
+                return Ok(());
+            }
+            let set = async |name: &str| {
+                let set: Option<(String,)> = database
+                    .query(AssertSqlSafe(format!("select current_setting('{name}')")))
+                    .select_one_as()
+                    .await?;
+
+                Ok::<_, laravel::Error>(set.expect("a row").0)
+            };
+            for level in ["read committed", "repeatable read", "serializable"] {
+                let words = format!("set session characteristics as transaction isolation level {level}");
+                says(database, words).await?;
+                for is_kept in [true, false] {
+                    let made = one_change_for(5, async {
+                        says(database, "create table reads_anew (id int)".to_owned()).await?;
+                        assert_eq!(set("transaction_isolation").await?, "read committed", "{level}");
+                        assert_eq!(set("statement_timeout").await?, "6s", "{level}");
+                        if !is_kept {
+                            laravel::abort!(403);
+                        }
+
+                        Ok(())
+                    });
+                    assert_eq!(made.await.is_ok(), is_kept, "{level}");
+                    let there = says(database, "drop table reads_anew".to_owned()).await;
+                    assert_eq!(there.is_ok(), is_kept, "{level}");
+                    assert_eq!(set("default_transaction_isolation").await?, level);
+                    assert_eq!(set("statement_timeout").await?, "0", "{level}");
+                }
+            }
 
             Ok(())
         })

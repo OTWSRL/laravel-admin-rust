@@ -342,7 +342,8 @@ impl Access {
     /// database's to say. On MySQL and MariaDB, as they come, a transaction goes on reading
     /// what it first read, so a look that is not the transaction's first read sees the person
     /// as they were at that first read. There, do the slow part before the transaction begins
-    /// and make this look its first read.
+    /// and make this look its first read. A PostgreSQL that is set to `repeatable read` or `serializable`
+    /// does the same, but in the changes made with [`made_within`](Self::made_within).
     ///
     /// Whether the session is still stored is asked for the framework's `database` session driver, by
     /// reading where the framework's settings say that it keeps a session: in the statement that reads the
@@ -371,7 +372,9 @@ impl Access {
 
     /// The same, and holds the person's account alone until the caller's transaction ends. It is for a change
     /// of a row that is deleted with the account, and that nobody is to write while that goes on. It waits
-    /// for whatever holds the account.
+    /// for whatever holds the account, and what it says is so after that wait: where it is the first thing the
+    /// transaction reads on MySQL and MariaDB, and in [`made_within`](Self::made_within) on a PostgreSQL that is
+    /// set to `repeatable read` or `serializable`.
     ///
     /// # Errors
     ///

@@ -2096,7 +2096,10 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   Inside a transaction, what the look can see of a change made meanwhile is the database's to say. On MySQL and
   MariaDB, as they come, a transaction goes on reading what it first read, so a look that is not the
   transaction's first read sees the person as they were at that first read, however late it is asked: there, do
-  the slow part before the transaction begins and make the look its first read.
+  the slow part before the transaction begins and make the look its first read. That goes for `Access::now_held` too,
+  which holds the person's account: ask it before anything else is read. PostgreSQL does the same where somebody set it
+  to `repeatable read` or `serializable`, and counts from the transaction's first statement: a change made with
+  `access.made_within` isn't such a transaction, whatever the site is set to, and one of your own `db::transaction` is.
 - **A second limit stands behind the refusal.** Every route under the admin's path that was not made for files
   also names 64 kB as the most the framework reads of a form with files, where the framework takes 16 MB unless
   a route says otherwise. With the refusal in front, no such form gets as far as a reader there.
