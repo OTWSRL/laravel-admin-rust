@@ -80,6 +80,9 @@ enum Door {
     TheirCard,
     Profile,
     AddARole,
+    EditARole,
+    DeleteARole,
+    AddAUser,
     EditAUser,
     DeleteAUser,
     SendALink,
@@ -98,6 +101,9 @@ const OF_PACKAGES: &[Door] = &[
 const OF_THE_ADMIN: &[Door] = &[
     Door::Profile,
     Door::AddARole,
+    Door::EditARole,
+    Door::DeleteARole,
+    Door::AddAUser,
     Door::EditAUser,
     Door::DeleteAUser,
     Door::SendALink,
@@ -136,8 +142,22 @@ impl Door {
 
 // ── The site ────────────────────────────────────────────────────────────────────────────────
 
-/// Whom an application that keeps such a list to itself leaves out of the users of its admin.
-static LEFT_OUT: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
+/// Whom an application that keeps such a list to itself leaves out of the users of its admin, by its name: the sites of
+/// tests that run beside each other give their accounts the same ids.
+static LEFT_OUT: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
+
+fn leaves_out(id: i64) {
+    LEFT_OUT
+        .lock()
+        .unwrap()
+        .insert((laravel::config().app.name.clone(), id));
+}
+
+fn whom_it_leaves_out() -> Vec<i64> {
+    let (all, here) = (LEFT_OUT.lock().unwrap(), &laravel::config().app.name);
+
+    all.iter().filter(|(site, _)| site == here).map(|(_, id)| *id).collect()
+}
 
 /// A user of an application that finds those of its admin by another table, `left_out`, and by what it knows itself.
 macro_rules! teammate {
@@ -187,7 +207,7 @@ macro_rules! teammate {
             }
 
             fn admin_users() -> db::Builder<Self> {
-                let known: Vec<i64> = LEFT_OUT.lock().unwrap().iter().copied().collect();
+                let known = whom_it_leaves_out();
                 let out = db::table("left_out").select(["user_id"]);
 
                 Self::query().filter(Self::staff.eq(true) & !Self::id.is_in(out) & !Self::id.is_in(known))
@@ -342,6 +362,7 @@ async fn site<U: AdminUser>(app: ApplicationBuilder, name: &str, edits_everybody
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         // In a test's own surroundings the admin leaves a transaction as it is, since that is the test's.
         .with_env("APP_ENV", "staging")
+        .with_env("APP_NAME", name)
         .with_env("DB_CONNECTION", database().0)
         .with_env("DATABASE_URL", on_the_server(name))
         .with_env("DB_MAX_CONNECTIONS", "5")
@@ -424,7 +445,7 @@ async fn takes(step: Step, held: [i64; 2], meanwhile: Meanwhile, has_them: tokio
         // Nothing tells the database of these, so they have to come while the change waits already.
         match meanwhile {
             Meanwhile::AWayTheStepKnows => drop(step.state().asked.insert(id.to_string())),
-            Meanwhile::OutByItself => drop(LEFT_OUT.lock().unwrap().insert(id)),
+            Meanwhile::OutByItself => leaves_out(id),
             _ => {}
         }
 
@@ -437,6 +458,15 @@ impl Door {
     async fn request(self, app: &laravel::Application, hers: &mut Browser<'_>, cy: &Account) -> TestRequest {
         let form = json!({ "values": { "name": "Renamed", "email": cy.email, "role": HELPER } });
         let users = |action: &str| json!({ "action": action, "ids": [cy.id.to_string()] });
+        let role = if matches!(self, Self::EditARole | Self::DeleteARole) {
+            let role = format!("role-{}", cy.id);
+            role_with(&role, &[ACCESS_ADMIN]).await.expect("a role");
+            let role = db::table("roles").filter(col("name").eq(role)).value::<i64>("id").await;
+
+            role.expect("it is read").expect("it is there").to_string()
+        } else {
+            String::new()
+        };
 
         match self {
             Self::Held => app.post(format!("/admin/renames/held/{}", cy.id)),
@@ -452,6 +482,15 @@ impl Door {
             Self::AddARole => app
                 .post("/admin/roles")
                 .json(json!({ "values": { "name": format!("role-{}", cy.id), "can_access_admin": "1" } })),
+            Self::EditARole => app
+                .put(format!("/admin/roles/{role}/edit"))
+                .json(json!({ "values": { "name": format!("renamed-{}", cy.id), "can_access_admin": "1" } })),
+            Self::DeleteARole => app
+                .post("/admin/roles/bulk")
+                .json(json!({ "action": "delete", "ids": [role] })),
+            Self::AddAUser => app.post("/admin/users").json(json!({
+                "values": { "name": "Dee", "email": format!("of-{}@example.test", cy.id), "role": HELPER, "password": json!(PASSWORD).to_string() }
+            })),
             Self::EditAUser => app.put(format!("/admin/users/{}/edit", cy.id)).json(form),
             Self::DeleteAUser => app.post("/admin/users/bulk").json(users("delete")),
             Self::SendALink => app.post("/admin/users/bulk").json(users("send_reset")),
@@ -477,15 +516,18 @@ impl Door {
             Ok::<_, laravel::Error>(there.is_some_and(|there| there.name == "Renamed"))
         };
 
+        let is_there = async |table: &'static str, by: &'static str, name: String| {
+            db::table(table).filter(col(by).eq(name)).exists().await
+        };
+
         Ok(match self {
             Self::Held | Self::BehindARow | Self::Manage | Self::EditAUser => is_renamed(cy.id).await?,
             Self::Profile => is_renamed(ada.id).await?,
             Self::OwnCard | Self::TheirCard | Self::Settings | Self::ManagersSettings => site.changed.so_far() > before,
-            Self::AddARole => {
-                let role = db::table("roles").filter(col("name").eq(format!("role-{}", cy.id)));
-
-                role.exists().await?
-            }
+            Self::AddARole => is_there("roles", "name", format!("role-{}", cy.id)).await?,
+            Self::EditARole => is_there("roles", "name", format!("renamed-{}", cy.id)).await?,
+            Self::DeleteARole => !is_there("roles", "name", format!("role-{}", cy.id)).await?,
+            Self::AddAUser => is_there("accounts", "email", format!("of-{}@example.test", cy.id)).await?,
             Self::DeleteAUser => Account::find(cy.id).await?.is_none(),
             Self::SendALink => {
                 laravel::task::sleep(250.milliseconds()).await;
