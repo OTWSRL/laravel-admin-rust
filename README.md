@@ -1502,6 +1502,13 @@ impl SignInStep for Watchword {
         })
     }
 
+    /// The query for whether somebody may be asked by now: whoever has set a word.
+    fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
+        let user: i64 = user_id.parse().ok()?;
+
+        Some(db::table("watchwords").filter(col("user_id").eq(user)))
+    }
+
     /// Whether what they typed is right. A code that works once is used up here.
     async fn check(&self, person: &Person, _way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
         Ok(word_is(person.id(), code).await?.into())
@@ -1540,24 +1547,16 @@ The rest is the admin's:
   session again, behind the change's own locks: a session from before somebody set a way up changes nothing without a
   code. A page is sent to the code page, a script gets a `401`, and a step that can't answer is a `503`. That is the step's
   own statements, for a session it asked nothing of, on a change.
-- **Before a package's change** (`Access::now`, so posts, pages and files too) such a session is asked about as well. A
-  step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query goes along
-  in the statement that reads the person again, so it costs nobody a statement; `ways` is asked only where it finds
-  something. A step without the query is asked for its `ways` at each such change instead, and so is every step where the
-  users aren't on the default connection. `access.made_within` asks it before the change is begun, so a slow one holds up
-  nobody else's changes, and what it says then counts for two seconds. In a transaction of the package's own it is asked
-  inside. Where the query itself fails, as with its table missing, reading the person fails with it: a `500` with the
-  database's error in the log, and the change isn't made. What the query doesn't see, such as a role that needs a code
-  from now on, waits for the quarter of an hour at a package's change. Whoever is sent to the code page by their Save
-  loses what they typed since the last autosave, as at the Save of a session that has ended.
-
-  ```rust
-  fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
-      let user: i64 = user_id.parse().ok()?;
-
-      Some(db::table("watchwords").filter(col("user_id").eq(user)))
-  }
-  ```
+- **Before a package's change** (`Access::now`, so posts, pages and files too) such a session is asked about as well.
+  Each step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query
+  goes along in the statement that reads the person again, so it costs nobody a statement, but where the users aren't
+  on the default connection. `ways` is asked only where it finds something. The change holds a place among all
+  packages' changes meanwhile, so the query is one that is as quick as a look by a key, and a step whose codes are
+  another service's keeps whom that service has something of in a table of the site's. Where the query itself fails,
+  as with its table missing, reading the person fails with it: a `500` with the database's error in the log, and the
+  change isn't made. What the query doesn't see, such as a role that needs a code from now on, waits for the quarter
+  of an hour at a package's change. Whoever is sent to the code page by their Save loses what they typed since the
+  last autosave, as at the Save of a session that has ended.
 - **Remember Me** at the admin's sign-in page remembers the pass with the sign-in: beside the framework's cookie
   stands one of the admin's own (`admin_passed`), made of that cookie, the account's password, its remember token and
   the step's `mark`. It counts only beside that very cookie, and ends with it, with a new password, with signing out and

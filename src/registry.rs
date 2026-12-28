@@ -811,15 +811,9 @@ impl Rooms {
 
     /// Waits for `person`'s turn among the changes that packages make for them, and then for one of the connections there
     /// are for all such changes. In this order, so that whoever sends many stands in front of the others with a few.
-    /// `first` is done between the two: it may be slow, and only this person's own changes wait for it.
-    pub(crate) async fn a_turn_to_save(
-        &self,
-        person: &str,
-        first: impl Future<Output = laravel::Result<()>>,
-    ) -> laravel::Result<MaySave> {
+    pub(crate) async fn a_turn_to_save(&self, person: &str) -> laravel::Result<MaySave> {
         let connections = self.connections()?;
         let turn = self.saves.take_one_of(connections.of_one_person, person).await?;
-        first.await?;
 
         Ok(MaySave {
             _connection: one_of_each(&[

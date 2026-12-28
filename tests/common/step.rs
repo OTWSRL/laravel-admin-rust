@@ -62,8 +62,8 @@ pub struct State {
     pub came_by_mail: Vec<bool>,
     /// While it is so, a question waits for its answer.
     pub held: bool,
-    /// Whether it gives a query for what somebody has set up: an account named "Way of " and their id.
-    pub has_a_query: bool,
+    /// Whether whoever has an account named "Way of " and their id is asked too.
+    pub in_a_table: bool,
     /// Whether the table that query reads is gone.
     pub query_fails: bool,
 }
@@ -100,6 +100,11 @@ async fn in_a(mood: Mood) -> laravel::Result<()> {
     }
 }
 
+/// What somebody may have set up: an account named after them.
+fn way_of(user_id: &str) -> db::Builder {
+    db::table("accounts").filter(db::col("name").eq(format!("Way of {user_id}")))
+}
+
 impl SignInStep for Step {
     fn name(&self) -> &str {
         "test step"
@@ -119,6 +124,8 @@ impl SignInStep for Step {
         while self.state().held {
             laravel::task::sleep(laravel::time::Span::new().milliseconds(1)).await;
         }
+        let looks = self.state().in_a_table;
+        let in_a_table = looks && way_of(person.id()).exists().await?;
         let asks = self.state().asks_where_from;
         if asks {
             let so = person.password_came_by_mail().await?;
@@ -128,7 +135,7 @@ impl SignInStep for Step {
         let known = visit
             .browser()
             .is_some_and(|browser| state.browsers.contains_key(browser));
-        if known || !state.asked.contains(person.id()) {
+        if known || !(in_a_table || state.asked.contains(person.id())) {
             return Ok(Ways::none());
         }
 
@@ -152,11 +159,14 @@ impl SignInStep for Step {
 
     fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
         let state = self.state();
-        let table = if state.query_fails { "no_such_table" } else { "accounts" };
+        if state.query_fails {
+            return Some(db::table("no_such_table"));
+        }
+        if state.asked.contains(user_id) {
+            return Some(db::table("accounts").filter(db::col("id").eq(user_id.parse::<i64>().ok()?)));
+        }
 
-        state
-            .has_a_query
-            .then(|| db::table(table).filter(db::col("name").eq(format!("Way of {user_id}"))))
+        Some(way_of(user_id))
     }
 
     async fn send(&self, _: &Person, way: &str, _: &Visit) -> laravel::Result<Sending> {

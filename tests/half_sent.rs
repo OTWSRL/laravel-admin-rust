@@ -39,6 +39,16 @@ async fn renames(request: Request, how: &str) -> laravel::Result<String> {
     let rename = async move { row.update(values! { name: name }).await.map(drop) };
     match how {
         "manage" => access.manage("edit_users", "a name", rename).await?,
+        "now held" => {
+            db::transaction(async move |_| {
+                if !access.now_held::<Account>().await?.can("edit_users").await? {
+                    laravel::abort!(403);
+                }
+
+                rename.await
+            })
+            .await?;
+        }
         _ => {
             if !access.now::<Account>().await?.can("edit_users").await? {
                 laravel::abort!(403);
@@ -129,6 +139,14 @@ fn served() -> Application {
     builds(base())
 }
 
+fn where_spatie_is_asked() -> Application {
+    builds(base().with_config(|config, _| {
+        config
+            .section_mut::<spatie_permission::PermissionConfig>()
+            .enable_wildcard_permission = true;
+    }))
+}
+
 fn builds(base: ApplicationBuilder) -> Application {
     base.with_env("APP_URL", HERE)
         .with_env("SESSION_DRIVER", "database")
@@ -145,6 +163,9 @@ fn builds(base: ApplicationBuilder) -> Application {
             app.admin().routes(|route| {
                 route.post("/by-manage", async |request: Request| renames(request, "manage").await);
                 route.post("/by-now", async |request: Request| renames(request, "now").await);
+                route.post("/by-now-held", async |request: Request| {
+                    renames(request, "now held").await
+                });
             });
         })
         .create()
@@ -221,6 +242,16 @@ fn cookies(answer: &TestResponse, names: &[&str]) -> String {
 /// Every kind of change: who may make it still makes it, and whoever's session ended meanwhile doesn't.
 #[laravel::test(app = served)]
 async fn a_form_half_sent_isnt_made_once_its_senders_session_ended(app: Application) -> laravel::Result<()> {
+    each_kind_ends_with_the_session(app).await
+}
+
+/// The same where the admin can't read what somebody may do by itself, and Spatie is asked each time.
+#[laravel::test(app = where_spatie_is_asked)]
+async fn nor_is_it_where_spatie_is_asked(app: Application) -> laravel::Result<()> {
+    each_kind_ends_with_the_session(app).await
+}
+
+async fn each_kind_ends_with_the_session(app: Application) -> laravel::Result<()> {
     let ada = account("Ada", true).await?;
     let mut number = 0;
     for (what, method, path) in [
@@ -240,6 +271,7 @@ async fn a_form_half_sent_isnt_made_once_its_senders_session_ended(app: Applicat
         ),
         ("a package's change by a manager", "POST", "/admin/by-manage"),
         ("a package's own change", "POST", "/admin/by-now"),
+        ("the same, the account held", "POST", "/admin/by-now-held"),
     ] {
         for ends in [false, true] {
             number += 1;
@@ -401,6 +433,8 @@ async fn a_form_half_sent_isnt_made_where_the_sessions_are_kept_elsewhere() -> l
             ("/admin/by-now", "Cy, too late", true),
             ("/admin/by-manage", "Cy by manage", false),
             ("/admin/by-manage", "Cy, too late", true),
+            ("/admin/by-now-held", "Cy by now, held", false),
+            ("/admin/by-now-held", "Cy, too late", true),
         ] {
             let here = enter(&app, "Ada").await;
             let sessions = || Ok::<_, laravel::Error>(db::connection("sessions")?.table("sessions").use_write_connection());

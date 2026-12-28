@@ -19,6 +19,12 @@
 //!         })
 //!     }
 //!
+//!     fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
+//!         let user: i64 = user_id.parse().ok()?;
+//!
+//!         Some(db::table("watchwords").filter(col("user_id").eq(user)))
+//!     }
+//!
 //!     async fn check(&self, person: &Person, _way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
 //!         Ok(watchword_is(person.id(), code).await?.into())
 //!     }
@@ -67,34 +73,21 @@ pub trait SignInStep: Send + Sync + 'static {
     /// [`Ways::none`].
     fn ways(&self, person: &Person, visit: &Visit) -> impl Future<Output = laravel::Result<Ways>> + Send;
 
-    /// A query that finds a row wherever this step may ask the person with the key `user_id` for a code, or `None`
-    /// where no query knows.
+    /// A query that finds a row wherever this step may ask the person with the key `user_id` for a code by now, or `None`
+    /// where it is known to ask them for nothing, as while it is switched off.
     ///
     /// It is for a session [`ways`](Self::ways) answered "none" for, whose person has set something up since, or has
     /// had this browser forgotten. When a package asks again who is there ([`Access::now`](crate::Access::now)), as
     /// posts and files do before each change, the query goes along in the statement that reads the person: it costs
-    /// nobody a statement of its own. Where it finds a row, `ways` is asked, and has the last word. Where it finds
+    /// nobody a statement of its own, but where the users aren't on the application's default connection, which is where
+    /// the query is taken to belong. Where it finds a row, `ways` is asked, and has the last word. Where it finds
     /// none, the change is made. So it leaves nobody out who has something set up. What it doesn't see, such as a role
     /// that needs a code from now on, is asked for within the quarter of an hour.
     ///
-    /// Without a query, as when a step leaves this out, `ways` itself is asked at every such change of somebody it
-    /// answered "none" for. So it is where the users aren't on the application's default connection, which is where
-    /// the query is taken to belong. [`Access::made_within`](crate::Access::made_within) asks it before the change is begun,
-    /// with nothing held for it, and what it says then counts for two seconds. In a transaction of the package's own it
-    /// is asked inside, and whatever that holds waits with it.
-    ///
-    /// ```ignore
-    /// fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
-    ///     let user: i64 = user_id.parse().ok()?;
-    ///
-    ///     Some(db::table("watchwords").filter(col("user_id").eq(user)))
-    /// }
-    /// ```
-    fn may_ask(&self, user_id: &str, visit: &Visit) -> Option<db::Builder> {
-        let _ = (user_id, visit);
-
-        None
-    }
+    /// It has to be as quick as a look by a key: a package's change holds a place among all such changes meanwhile, and
+    /// `ways` is asked in that place too. So a step whose codes are another service's keeps in a table of the site's whom
+    /// that service has something of, and asks this table here.
+    fn may_ask(&self, user_id: &str, visit: &Visit) -> Option<db::Builder>;
 
     /// Sends a code by `way`, one of the ways [`ways`](Self::ways) gave that
     /// [sends](Way::sends). How often a code may be sent, to an address and to a person, is the

@@ -11,9 +11,7 @@
 //! browser that passed before has a count of its own ([`own_value`]), and so has each address that
 //! codes nobody could guess come from.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use laravel::auth::Auth;
 use laravel::cookie::Cookie;
@@ -24,7 +22,7 @@ use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use crate::access::{Access, everyone, lock, password_mark};
+use crate::access::{Access, everyone, password_mark};
 use crate::account;
 use crate::capability::ACCESS_ADMIN;
 use crate::form::refuse;
@@ -58,8 +56,6 @@ const MAX_CODE: usize = 64;
 
 /// How long a step has for each of its answers, in seconds. A person waits for each of them.
 const WAYS_TAKE: i64 = 5;
-/// How long a "nothing" counts that a step gave right before a change: for as long as the change takes to begin.
-const SAID_FOR: Duration = Duration::from_secs(2);
 const CHECK_TAKES: i64 = 10;
 const SEND_TAKES: i64 = 20;
 
@@ -863,21 +859,15 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
 /// person's own asks the step again, behind the change's own locks ([`Self::still_nothing`]).
 pub(crate) struct AskedNothing {
     step: std::sync::Arc<dyn AnyStep>,
-    /// Who it asked nothing of, as this request came in.
-    person: Person,
     visit: Visit,
     session: Session,
     /// What the session keeps once a code is wanted.
     asked: Passed,
     wants: AtomicBool,
-    /// Whether the users are where the step's own query is taken to belong: on the default connection.
-    beside_its_query: bool,
-    /// When a step without such a query last said "nothing" before a change.
-    said: Mutex<Option<Instant>>,
 }
 
 impl AskedNothing {
-    pub(crate) async fn here<U: AdminUser>(
+    pub(crate) fn here<U: AdminUser>(
         step: std::sync::Arc<dyn AnyStep>,
         request: &Request,
         user: &U,
@@ -886,54 +876,21 @@ impl AskedNothing {
 
         Ok(Self {
             step,
-            person: Person::of(user).await?,
             visit: visit(request, user, false),
             session: session.clone(),
             asked: passed(session, user, How::Asked),
             wants: AtomicBool::new(false),
-            beside_its_query: U::META
-                .connection
-                .is_none_or(|users| users == laravel::config().database.default),
-            said: Mutex::default(),
         })
     }
 
-    /// The step's own query for whether it may ask this person for a code by now, where the statement that reads them can
-    /// take it along.
-    pub(crate) fn may_ask(&self) -> Option<laravel::db::Builder> {
-        self.beside_its_query
-            .then(|| self.step.may_ask(self.person.id(), &self.visit))
-            .flatten()
-    }
-
-    /// Asks a step without such a query before a change of a package's is begun, with nothing held for it: the step may
-    /// be asking a service, and every other change would wait for that. What it says then counts for a moment
-    /// ([`Self::still_nothing`]).
-    pub(crate) async fn before_a_change(&self) -> laravel::Result<()> {
-        if self.is_said() || self.may_ask().is_some() {
-            return Ok(());
-        }
-        self.asks_nothing_of(&self.person).await?;
-        *lock(&self.said) = Some(Instant::now());
-
-        Ok(())
+    /// The step's own query for whether it may ask the person with the key `user_id` for a code by now.
+    pub(crate) fn may_ask(&self, user_id: &str) -> Option<laravel::db::Builder> {
+        self.step.may_ask(user_id, &self.visit)
     }
 
     /// Fails unless the step still asks nothing of `user`, who was just read again.
     pub(crate) async fn still_nothing<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
-        if self.is_said() {
-            return Ok(());
-        }
-
-        self.asks_nothing_of(&Person::of(user).await?).await
-    }
-
-    fn is_said(&self) -> bool {
-        lock(&self.said).is_some_and(|said| said.elapsed() < SAID_FOR)
-    }
-
-    async fn asks_nothing_of(&self, person: &Person) -> laravel::Result<()> {
-        match ways(&*self.step, person, &self.visit).await {
+        match ways(&*self.step, &Person::of(user).await?, &self.visit).await {
             Some(ways) if ways.ask_nothing() => Ok(()),
             Some(_) => {
                 self.wants.store(true, Ordering::SeqCst);

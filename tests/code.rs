@@ -556,6 +556,9 @@ async fn two_steps_are_an_application_that_does_not_start() {
         async fn ways(&self, _: &Person, _: &Visit) -> laravel::Result<Ways> {
             Ok(Ways::none())
         }
+        fn may_ask(&self, _: &str, _: &Visit) -> Option<db::Builder> {
+            None
+        }
         async fn check(&self, _: &Person, _: &str, _: &str, _: &Visit) -> laravel::Result<Checked> {
             Ok(Checked::Right)
         }
@@ -1537,6 +1540,13 @@ async fn a_package_renames(
     let Some(access) = Access::of(&request) else {
         laravel::abort!(403)
     };
+    let update = async move || {
+        db::table("accounts")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { name: "Renamed" })
+            .await
+            .map(drop)
+    };
     let renames = async || {
         let now = if how == "held" {
             access.now_held::<Account>().await?
@@ -1546,26 +1556,20 @@ async fn a_package_renames(
         if !now.can("list_users").await? {
             laravel::abort!(403);
         }
-        db::table("accounts")
-            .filter(db::col("id").eq(id))
-            .update(db::values! { name: "Renamed" })
-            .await?;
 
-        Ok(())
+        update().await
     };
     match how.as_str() {
-        // By the admin's own call for it, and the same where the change takes its time before it asks.
+        // By the admin's own call for it.
         "turn" => access
             .made_within(8, async |_| renames().await)
             .await?
             .said(|(), _| ())?,
-        "late" => access
-            .made_within(8, async |_| {
-                laravel::task::sleep(2_200.milliseconds()).await;
-                renames().await
-            })
-            .await?
-            .said(|(), _| ())?,
+        "manager" => {
+            access
+                .manage("edit_users", "a name", async move { update().await })
+                .await?
+        }
         _ => db::transaction(async |_| renames().await).await?,
     }
 
@@ -1594,10 +1598,11 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
 
             theirs.update(db::values! { name: "Cy" }).await
         };
-        for has_a_query in [true, false] {
-            step.state().has_a_query = has_a_query;
+        // What the step's query finds is a row of a table of its own, or simply the person, where the step itself is to say.
+        for in_a_table in [true, false] {
+            step.state().in_a_table = in_a_table;
             for how in ["looked", "held", "turn"] {
-                let what = format!("{how}, a query: {has_a_query}");
+                let what = format!("{how}, in a table: {in_a_table}");
                 let path = format!("/admin/renames/{how}/{}", cy.id);
                 for script in [true, false] {
                     step.state().asked.clear();
@@ -1619,11 +1624,14 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
                     step.heard();
                     old.send(request()).await.assert_ok();
                     assert!(is_renamed().await?, "{what}");
-                    assert_eq!(step.heard().is_empty(), has_a_query, "{what}");
+                    assert_eq!(step.heard(), Vec::<String>::new(), "{what}");
 
                     named_again().await?;
-                    step.clone().asks(&ada);
-                    account(&way, false).await?;
+                    if in_a_table {
+                        account(&way, false).await?;
+                    } else {
+                        step.clone().asks(&ada);
+                    }
                     let answer = old.send(request()).await;
                     if script {
                         assert_eq!(answer.status().as_u16(), 401, "{what}: {}", answer.text());
@@ -1642,8 +1650,9 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
             }
         }
         // What is set up may be a way the site switched off: the step is asked, and asks nothing.
-        step.state().has_a_query = true;
+        step.state().in_a_table = false;
         step.state().asked.clear();
+        account(&way, false).await?;
         let mut old = Browser::new(&app);
         old.sign_in(&ada, false).await;
         step.heard();
@@ -1699,7 +1708,6 @@ async fn what_was_given_to_whoever_asked_again_knows_the_session_still() -> lara
         .create();
     app.scope(async || {
         let ada = account("Ada", true).await?;
-        step.state().has_a_query = true;
         for how in ["alone", "looked", "held", "manage"] {
             step.state().asked.clear();
             db::table("accounts")
@@ -1740,9 +1748,9 @@ struct Apart {
 otwdesign_admin::admin_user!(Apart, new { staff: false });
 
 /// Where the users are on another connection than the packages' tables, the statement that reads them can't take the
-/// step's query along: the step itself is asked.
+/// step's query along: it is asked by itself.
 #[laravel::test]
-async fn a_step_is_asked_itself_where_the_users_are_kept_elsewhere() -> laravel::Result<()> {
+async fn the_step_s_query_is_asked_where_the_users_are_kept_elsewhere() -> laravel::Result<()> {
     let place = tempfile::tempdir()?;
     let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
     let (step, people) = (Step::default(), at("people.sqlite"));
@@ -1789,96 +1797,17 @@ async fn a_step_is_asked_itself_where_the_users_are_kept_elsewhere() -> laravel:
         db::table("accounts").delete().await?;
         let there = Apart::find(ada.id).await?.expect("the same person there");
         there.assign_role(capability::ADMINISTRATOR).await?;
-        step.state().has_a_query = true;
+        step.state().in_a_table = true;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
         step.heard();
         browser.send(app.post("/admin/of-a-package")).await.assert_ok();
-        assert_eq!(step.heard().len(), 1);
-        step.clone().asks(&ada);
+        assert_eq!(step.heard(), Vec::<String>::new());
         account(&format!("Way of {}", ada.id), false).await?;
         browser
             .send(app.post("/admin/of-a-package"))
             .await
             .assert_redirect_to(CODE);
-
-        Ok(())
-    })
-    .await
-}
-
-/// A step that gives no query for it is asked before a package's change is begun, while nothing is held for it: however
-/// long it takes, everybody else's changes go on.
-#[laravel::test]
-async fn a_slow_step_holds_up_nobody_elses_changes() -> laravel::Result<()> {
-    let step = Step::default();
-    let app = with_step(&step)
-        .with_services(|app| {
-            app.admin().routes(|route| {
-                route.post("/renames/{how}/{id}", a_package_renames);
-            });
-        })
-        .create();
-    app.scope(async || {
-        let (ada, bob) = (account("Ada", true).await?, account("Bob", true).await?);
-        let cy = account("Cy", false).await?;
-        let path = |how: &str| format!("/admin/renames/{how}/{}", cy.id);
-        let sends = |browser: &Browser, how: &str| {
-            let request = app.post(path(how)).header("accept", "application/json");
-
-            browser.cookies(request)
-        };
-        let (mut hers, mut his) = (Browser::new(&app), Browser::new(&app));
-        hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
-        // More of them than there are places for such changes.
-        let mut slow = Vec::new();
-        for n in 0..12 {
-            let one = account(&format!("Slow-{n}"), true).await?;
-            let mut theirs = Browser::new(&app);
-            theirs.sign_in(&one, false).await.assert_redirect_to("/admin");
-            slow.push(theirs);
-        }
-        step.clone().asks(&bob);
-        his.sign_in(&bob, false).await.assert_redirect_to(CODE);
-        his.type_code(RIGHT).await;
-
-        step.heard();
-        step.state().held = true;
-        let made = slow.iter().map(async |theirs| {
-            let answer = sends(theirs, "turn").await;
-
-            (answer.status().as_u16(), step.state().held)
-        });
-        let made = futures_util::future::join_all(made);
-        let others = async {
-            while step.state().log.len() < slow.len() {
-                laravel::task::sleep(1.milliseconds()).await;
-            }
-            step.heard();
-            for _ in 0..3 {
-                let answer = laravel::task::timeout(3.seconds(), sends(&his, "turn")).await;
-                let answer = answer.expect("nobody waits for somebody else's step");
-                assert_eq!(answer.status().as_u16(), 200, "{}", answer.text());
-            }
-            step.state().held = false;
-        };
-        let made = async { laravel::task::timeout(20.seconds(), futures_util::future::join(made, others)).await };
-        let (made, ()) = made.await.expect("each of them is asked about, whoever else is");
-        assert!(
-            made.iter().all(|one| *one == (200, false)),
-            "made once the step has answered: {made:?}"
-        );
-        assert_eq!(step.heard(), Vec::<String>::new(), "and it is asked once for a change");
-
-        // What it said counts for as long as a change takes to begin. One that comes to it later asks again.
-        sends(&hers, "late").await.assert_ok();
-        assert_eq!(step.heard().len(), 2, "asked before it, and again");
-
-        // A code is asked for before anything is begun.
-        step.clone().asks(&ada);
-        let answer = sends(&hers, "turn").await;
-        assert_eq!(answer.status().as_u16(), 401, "{}", answer.text());
-        assert_eq!(step.heard().len(), 1);
 
         Ok(())
     })
@@ -1911,6 +1840,7 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
         })
         .with_services(move |app| {
             app.admin().sign_in_step(asked.clone());
+            app.admin().section(OwnWay::default());
             app.admin().routes(|route| {
                 route.post("/renames/{how}/{id}", a_package_renames);
             });
@@ -1918,24 +1848,24 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
         .create();
     app.scope(async || {
         app.command("migrate --force").await.assert_exit_code(0);
-        step.state().has_a_query = true;
+        step.state().in_a_table = true;
         let cy = account("Cy", false).await?;
-        for (n, (meanwhile, status)) in [
+        let cases = [
             ("nothing", 200),
             ("a way", 401),
             ("the role", 403),
             ("the session", 403),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        // A package's change, a manager's, and one of what is the person's own.
+        let each = ["held", "manager", "own"]
+            .into_iter()
+            .flat_map(|how| cases.map(|case| (how, case)));
+        let mut wrong = Vec::new();
+        for (n, (how, (meanwhile, status))) in each.enumerate() {
             let ada = account(&format!("Ada-{n}"), true).await?;
             let mut hers = Browser::new(&app);
             hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
             let (has_it, had) = tokio::sync::oneshot::channel();
-            if meanwhile == "a way" {
-                step.state().asked.insert(ada.id.to_string());
-            }
             let id = ada.id;
             let holder = laravel::task::spawn(async move {
                 let made = db::transaction(async |_| {
@@ -1963,12 +1893,20 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
             });
             had.await.expect("her account is held");
             let began = std::time::Instant::now();
-            let request = app.post(format!("/admin/renames/held/{}", cy.id));
+            let request = if how == "own" {
+                app.post("/admin/profile/sections/own_way/remove").json(json!({}))
+            } else {
+                app.post(format!("/admin/renames/{how}/{}", cy.id))
+            };
             let answer = hers.send(request.header("accept", "application/json")).await;
-            assert!(began.elapsed().as_millis() > 300, "{meanwhile}: it didn't wait");
-            assert_eq!(answer.status().as_u16(), status, "{meanwhile}: {}", answer.text());
+            let what = format!("{how}, {meanwhile}");
+            assert!(began.elapsed().as_millis() > 300, "{what}: it didn't wait");
+            if answer.status().as_u16() != status {
+                wrong.push(format!("{what}: {} {}", answer.status().as_u16(), answer.text()));
+            }
             holder.await.expect("it ran")?;
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
 
         Ok(())
     })

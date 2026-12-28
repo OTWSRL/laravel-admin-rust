@@ -304,6 +304,10 @@ impl SignInStep for ByMail {
         })
     }
 
+    fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
+        Some(db::table("accounts").filter(db::col("id").eq(user_id.parse::<i64>().ok()?)))
+    }
+
     async fn check(&self, _: &Person, _: &str, _: &str, _: &Visit) -> laravel::Result<Checked> {
         Ok(false.into())
     }

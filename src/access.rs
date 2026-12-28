@@ -190,8 +190,8 @@ pub(crate) fn key_spelled(id: &str) -> Option<<Role as RoleModel>::ModelKey> {
 ///
 /// Spatie's `get_all_permissions` gives the same names in six. This reads the same rows of
 /// Spatie's tables, named by Spatie's own models, and a test holds the two answers together.
-/// It is used only where [`grants_decide`] says names are the whole answer.
-pub(crate) async fn held(subject: &Subject) -> laravel::Result<BTreeSet<String>> {
+/// It is used only where [`grants_decide`] says names are the whole answer. Where `only` isn't so, there are none.
+pub(crate) async fn held(subject: &Subject, only: Option<db::Condition>) -> laravel::Result<BTreeSet<String>> {
     let Some(key) = key_spelled(&subject.id) else {
         return Ok(BTreeSet::new());
     };
@@ -213,6 +213,7 @@ pub(crate) async fn held(subject: &Subject) -> laravel::Result<BTreeSet<String>>
             Permission::GUARD.eq(subject.guard.clone())
                 & (Permission::META.key.is_in(direct) | Permission::META.key.is_in(through_roles)),
         )
+        .filter(only)
         .pluck(Permission::NAME)
         .await?;
 
@@ -233,6 +234,11 @@ impl Access {
     /// Fails for a user whose id (the one a session carries, `auth_id`) is not their key in the
     /// users table, and when Spatie's tables can't be read.
     pub async fn for_user<U: AdminUser>(user: &U) -> laravel::Result<Self> {
+        Self::for_user_only(user, None).await
+    }
+
+    /// The same for as long as `only` is so, a condition on the default connection. Where it isn't, `user` may do nothing.
+    async fn for_user_only<U: AdminUser>(user: &U, only: Option<db::Condition>) -> laravel::Result<Self> {
         // Everything the admin reads of a person afterwards, it reads by key from their id.
         if !crate::user::carries_own_key(user) {
             return Err(laravel::Error::msg(crate::user::NOT_KEYED));
@@ -240,15 +246,20 @@ impl Access {
         let registrar = registrar().await?;
         let subject = registrar.for_model(user)?.subject().clone();
         let grants = if grants_decide(&registrar) {
-            let names = held(&subject).await?;
+            let names = held(&subject, only).await?;
             let exact_for = if spellings_may_merge()? {
                 Some(exact_names(&subject, &names).await?)
             } else {
                 None
             };
             Grants::Held { names, exact_for }
-        } else {
+        } else if only.is_none() || <Permission as GrantModel>::query().filter(only).exists().await? {
             Grants::Asked
+        } else {
+            Grants::Held {
+                names: BTreeSet::new(),
+                exact_for: None,
+            }
         };
 
         Ok(Self(Arc::new(Inner {
@@ -355,8 +366,7 @@ impl Access {
     /// Fails with a `403` as said above, and when the user, their grants or the session can't be
     /// read.
     pub async fn now<U: AdminUser>(&self) -> laravel::Result<Self> {
-        // Asked where changes are written, since a copy for reading may not know yet.
-        self.read_again::<U>(|own| own.use_write_connection()).await
+        self.look_again::<U>().await
     }
 
     /// The same, and holds the person's account alone until the caller's transaction ends. It is for a change
@@ -367,35 +377,92 @@ impl Access {
     ///
     /// As [`now`](Self::now).
     pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
-        // The account first, by itself: a statement that waited for a row answers with what stood beside it before the
-        // wait, and whoever held this one may have set a way up, taken a role or ended the session.
-        if let Some(key) = crate::users::key::<U>(self.user_id()) {
-            let own = everyone::<U>()?.filter(U::META.key.eq(key));
-            own.lock_for_update().value::<i64>(U::META.key.name()).await?;
+        let own = |key| U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
+        let actor = match crate::users::key::<U>(self.user_id()) {
+            Some(key) => own(key).first().await?,
+            None => None,
+        };
+        let step = self.0.asked_nothing.as_deref();
+        let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
+        let (actor, now, finds) = self.behind_a_hold(actor, may_ask).await?;
+        if let Some(step) = step.filter(|_| finds) {
+            step.still_nothing(&actor).await?;
         }
 
-        self.read_again::<U>(|own| own.lock_for_update()).await
+        Ok(self.goes_on_as(now))
     }
 
-    async fn read_again<U: AdminUser>(&self, how: impl Fn(db::Builder<U>) -> db::Builder<U>) -> laravel::Result<Self> {
+    /// What the person behind the request may do now, where the caller's transaction holds their account since the
+    /// statement before this, which read `actor`. The last of the three says whether `may_ask`, a step's query, finds
+    /// something. It is a `403` for whoever is no longer who the request was let in as, or may not enter any more.
+    ///
+    /// A statement that waited for a row answers with what stood beside it before the wait, and on MySQL and MariaDB every
+    /// read after it may do so too. Whoever held the account may have set a way up, taken a role or ended the session.
+    /// So the one that waits asks for nothing but the account, and all the rest is asked by the one after it, which reads
+    /// what the person holds: it costs no statement, and finds that they hold nothing where the session is gone.
+    async fn behind_a_hold<U: AdminUser>(
+        &self,
+        actor: Option<U>,
+        may_ask: Option<db::Builder>,
+    ) -> laravel::Result<(U, Self, bool)> {
+        let Some(actor) = actor.filter(|actor| self.is_theirs_still(actor)) else {
+            laravel::abort!(403);
+        };
+        let session = match self.session_row()? {
+            Some((row, its_own)) if its_own == laravel::config().database.default => Some(db::exists(row)),
+            Some((row, _)) => {
+                if !row.use_write_connection().exists().await? {
+                    laravel::abort!(403);
+                }
+                None
+            }
+            None => None,
+        };
+        let also = may_ask.map(|rows| !db::exists(rows));
+        let both = [session.clone(), also.clone()].into_iter().flatten();
+        let now = Self::for_user_only(&actor, both.reduce(|session, also| session & also)).await?;
+        if now.can(ACCESS_ADMIN).await? {
+            return Ok((actor, now, false));
+        }
+        if also.is_some() {
+            let now = Self::for_user_only(&actor, session).await?;
+            if now.can(ACCESS_ADMIN).await? {
+                return Ok((actor, now, true));
+            }
+        }
+
+        laravel::abort!(403)
+    }
+
+    async fn look_again<U: AdminUser>(&self) -> laravel::Result<Self> {
         // What they may do is Spatie's to say, and its own reads take no word on where to ask. They are on this connection.
         db::default_connection()?.use_write_connection_when_reading(true);
         let Some(key) = crate::users::key::<U>(self.user_id()) else {
             laravel::abort!(403);
         };
-        let own = || self.on_its_session::<U, _>(U::admin_users().filter(U::META.key.eq(key.clone())));
-        // A session the step asked nothing of goes on only while it still does. The step's query for that goes along, and
-        // the step is asked where it has none, or finds something.
-        let step = self.0.asked_nothing.as_deref();
-        let may_ask = step.and_then(AskedNothing::may_ask);
-        let mut asks = step.filter(|_| may_ask.is_none());
-        let mut actor = match may_ask {
-            Some(rows) => how(own()?.filter(!db::exists(rows))).first().await?,
-            None => how(own()?).first().await?,
+        // Asked where changes are written, since a copy for reading may not know yet.
+        let own = || {
+            let own = U::admin_users().filter(U::META.key.eq(key.clone()));
+
+            self.on_its_session::<U>(own.use_write_connection())
         };
-        if actor.is_none() && asks.is_none() && step.is_some() {
-            asks = step;
-            actor = how(own()?).first().await?;
+        // A session the step asked nothing of goes on only while it still does. The step's query for that goes along where
+        // it can, and the step is asked where it finds something.
+        let step = self.0.asked_nothing.as_deref();
+        let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
+        let beside = users_are_on::<U>() == laravel::config().database.default;
+        let (along, apart) = if beside { (may_ask, None) } else { (None, may_ask) };
+        let mut finds = false;
+        let mut actor = match along {
+            Some(rows) => {
+                let actor = own()?.filter(!db::exists(rows)).first().await?;
+                finds = actor.is_none();
+                actor
+            }
+            None => own()?.first().await?,
+        };
+        if finds {
+            actor = own()?.first().await?;
         }
         let Some(actor) = actor else {
             laravel::abort!(403);
@@ -403,21 +470,28 @@ impl Access {
         if !self.is_let_in_still(&actor).await? {
             laravel::abort!(403);
         }
-        let now = Self::for_user(&actor)
-            .await?
-            .of_a_request(self.0.let_in_by.clone(), self.0.asked_nothing.clone());
-        if !now.can(crate::capability::ACCESS_ADMIN).await? {
+        let now = Self::for_user(&actor).await?;
+        if !now.can(ACCESS_ADMIN).await? {
             laravel::abort!(403);
         }
-        if let Some(step) = asks {
+        if let Some(rows) = apart {
+            finds = rows.use_write_connection().exists().await?;
+        }
+        if let Some(step) = step.filter(|_| finds) {
             step.still_nothing(&actor).await?;
         }
-        // It is the same request still.
+
+        Ok(self.goes_on_as(now))
+    }
+
+    /// `now`, which was read a moment ago for the same request.
+    fn goes_on_as(&self, now: Self) -> Self {
+        let now = now.of_a_request(self.0.let_in_by.clone(), self.0.asked_nothing.clone());
         if let Some(answer_by) = self.answer_by() {
             now.answers_by(answer_by);
         }
 
-        Ok(now)
+        now
     }
 
     /// Every role with what it holds, read once for the request however many parts of a page
@@ -736,13 +810,7 @@ impl Access {
     /// Waits for the turn of a change of a package's, for as long as whoever asked does.
     async fn a_turn(&self, rooms: &crate::registry::Rooms) -> laravel::Result<MaySave> {
         let until = self.answer_by().unwrap_or_else(|| Instant::now() + SAVE_WAIT);
-        let first = async {
-            match &self.0.asked_nothing {
-                Some(asked) => asked.before_a_change().await,
-                None => Ok(()),
-            }
-        };
-        let Ok(turn) = tokio::time::timeout_at(until, rooms.a_turn_to_save(self.user_id(), first)).await else {
+        let Ok(turn) = tokio::time::timeout_at(until, rooms.a_turn_to_save(self.user_id())).await else {
             tracing::error!(
                 actor = self.user_id(),
                 "Admin: a change was not begun, since the changes before it took all of the request's time"
@@ -791,25 +859,24 @@ impl Access {
     }
 
     /// The row in which the framework's `database` driver keeps the session the request came in on, by its settings, and
-    /// whether it is on the connection of the users. Signing out, and a new password, take that row away. The store itself
+    /// the name of the connection it is on. Signing out, and a new password, take that row away. The store itself
     /// can't be asked: the framework keeps it to itself. For any other driver there is none.
-    fn session_row<U: AdminUser>(&self) -> laravel::Result<Option<(db::Builder, bool)>> {
+    fn session_row(&self) -> laravel::Result<Option<(db::Builder, String)>> {
         let config = laravel::config();
         let (Some(LetInBy::Session(id)), Driver::Database) = (&self.0.let_in_by, &config.session.driver) else {
             return Ok(None);
         };
-        let named = |name: Option<&str>| name.unwrap_or(&config.database.default).to_owned();
-        let (its_own, users) = (named(config.session.connection.as_deref()), named(U::META.connection));
-        let row = db::connection(&its_own)?.table(config.session.table.as_str());
+        let its_own = config.session.connection.as_deref().unwrap_or(&config.database.default);
+        let row = db::connection(its_own)?.table(config.session.table.as_str());
 
-        Ok(Some((row.filter(col("id").eq(id.clone())), its_own == users)))
+        Ok(Some((row.filter(col("id").eq(id.clone())), its_own.to_owned())))
     }
 
     /// `own`, which reads the person behind the request, and nobody where the session it came in on isn't stored any more.
     /// So it costs no statement. As it is where that can't be asked there.
-    fn on_its_session<U: AdminUser, M>(&self, own: db::Builder<M>) -> laravel::Result<db::Builder<M>> {
-        Ok(match self.session_row::<U>()? {
-            Some((row, true)) => own.filter(db::exists(row)),
+    fn on_its_session<U: AdminUser>(&self, own: db::Builder<U>) -> laravel::Result<db::Builder<U>> {
+        Ok(match self.session_row()? {
+            Some((row, its_own)) if its_own == users_are_on::<U>() => own.filter(db::exists(row)),
             _ => own,
         })
     }
@@ -817,18 +884,26 @@ impl Access {
     /// Whether what let the request in would let `actor`, who was just read by a statement of [`on_its_session`](Self::on_its_session),
     /// in now. It costs a statement where the sessions are on another connection than the users.
     async fn is_let_in_still<U: AdminUser>(&self, actor: &U) -> laravel::Result<bool> {
-        if password_mark(actor) != self.0.password {
+        if !self.is_theirs_still(actor) {
             return Ok(false);
         }
-        if let Some(LetInBy::Remembered(token)) = &self.0.let_in_by {
-            return Ok(mark(actor.remember_token()) == *token);
-        }
 
-        match self.session_row::<U>()? {
+        match self.session_row()? {
             // Asked where the store writes, since a copy for reading may not know yet.
-            Some((row, false)) => row.use_write_connection().exists().await,
+            Some((row, its_own)) if its_own != users_are_on::<U>() => row.use_write_connection().exists().await,
             _ => Ok(true),
         }
+    }
+
+    /// Whether `actor`, who was just read, has the password the request was let in with, and the token of "Remember Me"
+    /// where that alone did.
+    fn is_theirs_still<U: AdminUser>(&self, actor: &U) -> bool {
+        let remembered = match &self.0.let_in_by {
+            Some(LetInBy::Remembered(token)) => mark(actor.remember_token()) == *token,
+            _ => true,
+        };
+
+        password_mark(actor) == self.0.password && remembered
     }
 
     /// The name the admin shows for the signed-in user.
@@ -1498,8 +1573,8 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     // change, and the change would be made all the same.
     let actor = match crate::users::key::<U>(access.user_id()) {
         Some(key) => {
-            let own = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
-            access.on_its_session::<U, _>(own)?.first().await?
+            let own = U::admin_users().filter(U::META.key.eq(key));
+            own.lock_for_update().first().await?
         }
         None => None,
     };
@@ -1518,13 +1593,20 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
 pub(crate) async fn actor_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
     let actor = match crate::users::key::<U>(access.user_id()) {
         Some(key) => {
-            let own = everyone::<U>()?.filter(U::META.key.eq(key)).lock_for_update();
-            access.on_its_session::<U, _>(own)?.first::<U>().await?
+            let own = everyone::<U>()?.filter(U::META.key.eq(key));
+            own.lock_for_update().first::<U>().await?
         }
         None => None,
     };
 
     as_let_in::<U>(access, actor).await
+}
+
+/// The name of the connection the users are on.
+fn users_are_on<U: AdminUser>() -> String {
+    let default = &laravel::config().database.default;
+
+    U::META.connection.unwrap_or(default).to_owned()
 }
 
 /// The users table itself, without what [`AdminUser::admin_users`] leaves out of it.
@@ -1539,18 +1621,9 @@ pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
 /// `403` when it is gone or the session the request came in on is, when its password is not the one the
 /// request was let in with, and when it may not enter the admin any more.
 async fn as_let_in<U: AdminUser>(access: &Access, actor: Option<U>) -> laravel::Result<(U, Access)> {
-    let Some(actor) = actor else {
-        laravel::abort!(403);
-    };
     // A password reset is how a session is taken from whoever holds it. A request that was let
     // in before the reset, and reads the account after it, comes from such a session.
-    if !access.is_let_in_still(&actor).await? {
-        laravel::abort!(403);
-    }
-    let now = Access::for_user(&actor).await?;
-    if !now.can(ACCESS_ADMIN).await? {
-        laravel::abort!(403);
-    }
+    let (actor, now, _) = access.behind_a_hold(actor, None).await?;
     access.step_goes_on(&actor).await?;
 
     Ok((actor, now))
@@ -1611,10 +1684,10 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         match stand {
             Stand::Passed | Stand::AskedNothing => {
                 let let_in_by = let_in_by(&request, &user);
-                let asked = match step.filter(|_| matches!(stand, Stand::AskedNothing)) {
-                    Some(step) => Some(Arc::new(AskedNothing::here(step, &request, &user).await?)),
-                    None => None,
-                };
+                let asked = step
+                    .filter(|_| matches!(stand, Stand::AskedNothing))
+                    .map(|step| AskedNothing::here(step, &request, &user).map(Arc::new))
+                    .transpose()?;
                 request.extensions_mut().insert(access.of_a_request(let_in_by, asked));
             }
             Stand::Waits => {
@@ -1638,7 +1711,7 @@ mod tests {
     use std::any::Any;
     use std::pin::pin;
 
-    use futures_util::future::{poll_immediate, ready};
+    use futures_util::future::poll_immediate;
     use spatie_permission::PermissionConfig;
 
     use super::*;
@@ -1919,9 +1992,7 @@ mod tests {
             for person in 0..5 {
                 let person = person.to_string();
                 let before = had.len();
-                while let Ok(leave) =
-                    laravel::task::timeout(20.milliseconds(), rooms.a_turn_to_save(&person, ready(Ok(())))).await
-                {
+                while let Ok(leave) = laravel::task::timeout(20.milliseconds(), rooms.a_turn_to_save(&person)).await {
                     had.push(leave.expect("nobody closes a count"));
                 }
                 let left = of_all - before;
@@ -1944,7 +2015,7 @@ mod tests {
                 had.push(leave.expect("nobody closes a count"));
             }
             assert_eq!(had.len(), files, "of a pool of {pool}");
-            let turn = laravel::task::timeout(soon, rooms.a_turn_to_save("7", ready(Ok(())))).await;
+            let turn = laravel::task::timeout(soon, rooms.a_turn_to_save("7")).await;
             assert!(turn.is_ok_and(|turn| turn.is_ok()), "of a pool of {pool}");
         }
     }
@@ -1967,9 +2038,7 @@ mod tests {
                         }
                         for person in 0..5 {
                             let person = person.to_string();
-                            while let Ok(leave) =
-                                laravel::task::timeout(soon, rooms.a_turn_to_save(&person, ready(Ok(())))).await
-                            {
+                            while let Ok(leave) = laravel::task::timeout(soon, rooms.a_turn_to_save(&person)).await {
                                 packages.push(leave.expect("nobody closes a count"));
                             }
                         }
@@ -2025,7 +2094,7 @@ mod tests {
                         while let Ok(leave) = laravel::task::timeout(soon, async {
                             match kind {
                                 'p' => rooms
-                                    .a_turn_to_save(&person, ready(Ok(())))
+                                    .a_turn_to_save(&person)
                                     .await
                                     .map(|leave| Box::new(leave) as Box<dyn Any>),
                                 'o' => rooms.a_connection_of_ones_own().await.map(|leave| Box::new(leave) as _),
@@ -2236,10 +2305,7 @@ mod tests {
             .create();
         app.scope(async || {
             let rooms = crate::registry::Rooms::beside(3);
-            let has_it = rooms
-                .a_turn_to_save("7", ready(Ok(())))
-                .await
-                .expect("nobody was before it");
+            let has_it = rooms.a_turn_to_save("7").await.expect("nobody was before it");
             let begun = Instant::now();
             let soon = asked_by("7", Some(begun + Duration::from_millis(300)));
             let waits = laravel::task::timeout(3.seconds(), soon.made_in_turn(&rooms, 8, async |_| Ok(())));

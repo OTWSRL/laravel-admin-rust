@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use laravel::db::{self, col};
 use laravel::hash::{self, PasswordHash};
 use laravel::mail::{self, Message};
 use laravel::time::{Timestamp, ToSpan};
@@ -63,6 +64,15 @@ impl SignInStep for Watchword {
             own,
             Way::new("mail", "A word by email", "Type the word we just mailed you.").sends(),
         ]))
+    }
+
+    /// The words are in memory, so it is known here who has one. The query finds them, and nobody else is asked.
+    fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
+        if !words().contains_key(user_id) {
+            return None;
+        }
+
+        Some(db::table("accounts").filter(col("id").eq(user_id.parse::<i64>().ok()?)))
     }
 
     async fn send(&self, person: &Person, _way: &str, _: &Visit) -> laravel::Result<Sending> {
