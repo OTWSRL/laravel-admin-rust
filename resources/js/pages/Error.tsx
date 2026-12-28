@@ -1,4 +1,5 @@
 import { Head, Link, router, usePage } from '@inertiajs/react';
+import { signedOut } from '../typed';
 import type { SharedProps } from '../types';
 
 interface Props {
@@ -32,7 +33,7 @@ export default function Error({ error }: Props) {
             {error.status === 403 && !user ? (
                 <p>
                     Ask an administrator for access, or{' '}
-                    <button type="button" className="button-link" onClick={() => router.post(`${root}/logout`)}>
+                    <button type="button" className="button-link" onClick={() => router.post(`${root}/logout`, {}, { onFinish: signedOut })}>
                         log out
                     </button>{' '}
                     and sign in as someone else.

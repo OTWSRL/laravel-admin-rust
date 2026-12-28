@@ -115,7 +115,7 @@ pub(crate) fn look(settings: &AdminConfig) -> String {
 /// `door` stands in front of everything but the headers: see [`Door`]. `steps` is asked whether a
 /// session has passed the step after the password.
 pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: Steps) -> MiddlewareGroup {
-    let mut stack = in_a_session(MiddlewareGroup::new().with(Headers), door)
+    let mut stack = in_a_session(MiddlewareGroup::new().with(Headers).with(door.clone()))
         // In front of the forgery check, which reads a request's body to look for a token in it.
         .with(LongBodies::<U>(steps.clone(), PhantomData))
         .with(PreventRequestForgery::default());
@@ -130,11 +130,14 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: S
 /// answer shows nothing of the admin's to whoever has just left it. It takes a short body from
 /// everybody, and no other.
 ///
+/// There is no [`Door`] in front of it: nothing here is counted in the cache store, and a session ends while that can't be
+/// had as at any other time. Where the settings switch the admin off (`off`), it ends what can be ended there.
+///
 /// [`Leaves`] stands in front of all of it, with the means to draw a page of its own.
-pub(crate) fn leaving<U: AdminUser>(door: &Door) -> MiddlewareGroup {
-    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(Leaves::<U>(PhantomData));
+pub(crate) fn leaving<U: AdminUser>(off: bool) -> MiddlewareGroup {
+    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(Leaves::<U> { off, user: PhantomData });
 
-    pages::<U>(in_a_session(front, door).with(SMALL_FORM).with(SentFromHere))
+    pages::<U>(in_a_session(front).with(SMALL_FORM).with(SentFromHere))
 }
 
 /// The framework's forgery check, for a form that needs no more than a browser's word that it is this site's: whoever signs
@@ -157,9 +160,8 @@ fn pages<U: AdminUser>(stack: MiddlewareGroup) -> MiddlewareGroup {
         .with(History)
 }
 
-fn in_a_session(front: MiddlewareGroup, door: &Door) -> MiddlewareGroup {
+fn in_a_session(front: MiddlewareGroup) -> MiddlewareGroup {
     front
-        .with(door.clone())
         .with(OneSpelling)
         // In front of the session: a form with files sent where none is taken is refused from
         // its headers, and nothing is stored for whoever sent it. A route that takes files
@@ -1377,7 +1379,7 @@ pub(crate) async fn emit<E: Send + Sync + 'static>(event: E) {
 /// How long what listens to an event may take when nobody waits for it, in seconds: as long as a request may.
 const LISTENS_FOR: i64 = 30;
 
-/// How many events may be on their way to who listens: the one that is listened to, and those behind it.
+/// How many people's events may be on their way to who listens: the one that is listened to, and those behind it.
 const ON_THEIR_WAY: usize = 100;
 
 /// Says in the log that who listens wasn't told all of an event, unless they were.
@@ -1393,8 +1395,8 @@ impl Drop for Untold {
             tracing::warn!(
                 event,
                 user,
-                "Admin: who listens wasn't told of a sign-in event, or not to the end: {ON_THEIR_WAY} were on their way \
-                 already, the application stops, or a listener panicked"
+                "Admin: who listens wasn't told of a sign-in event, or not to the end: many of this person's or \
+                 {ON_THEIR_WAY} people's were on their way already, the application stops, or a listener panicked"
             );
         }
     }
@@ -1402,30 +1404,44 @@ impl Drop for Untold {
 
 /// The same for what `user` has done already. A listener is somebody else's code: nobody waits for it, and nothing it does is
 /// undone or held up by it. However many events come at once, one is listened to at a time: a slow listener that asks the
-/// database has one connection for all of them, and leaves the pages theirs. The line has an end, so that a listener that
-/// hangs doesn't fill the memory: an event that finds it full is a warning in the log, which names whose it was.
+/// database has one connection for all of them, which is counted with those of the admin's changes and looks, and leaves the
+/// pages theirs. The line has an end, so that a listener that hangs doesn't fill the memory, and each person has one place in
+/// it at a time, with a few of theirs waiting behind that: whoever signs out hundreds of sessions keeps nobody else's from
+/// being told. An event that finds no place is a warning in the log, which names whose it was.
 pub(crate) fn emit_later<U: AdminUser, E: Send + Sync + 'static>(user: &U, event: E) {
     static LISTENS: Semaphore = Semaphore::const_new(1);
     static LINE: Semaphore = Semaphore::const_new(ON_THEIR_WAY);
 
+    let person = user.auth_id().to_string();
     let mut untold = Untold {
         event: std::any::type_name::<E>(),
-        user: Some(user.auth_id().to_string()),
-    };
-    let Ok(place) = LINE.try_acquire() else {
-        return;
+        user: Some(person.clone()),
     };
     let told = laravel::task::background(async move {
-        let _place = place;
+        let admin = laravel::resolve::<Admin>().await?;
+        let Ok(_theirs) = admin.rooms().telling.take_one_of(1, &person).await else {
+            return Ok(());
+        };
+        let Ok(_place) = LINE.try_acquire() else {
+            return Ok(());
+        };
         let _turn = LISTENS.acquire().await?;
-        let heard = laravel::task::timeout(LISTENS_FOR.seconds(), emit(event)).await;
+        let heard = laravel::task::timeout(LISTENS_FOR.seconds(), async {
+            let _connection = admin.rooms().a_connection_to_listen().await?;
+            emit(event).await;
+
+            Ok::<_, laravel::Error>(())
+        });
+        let heard = heard.await.flatten();
         let user = untold.user.take();
-        if heard.is_err() {
+        if let Err(error) = heard {
             let event = untold.event;
             tracing::error!(
+                %error,
                 event,
                 user,
-                "A listener for an admin sign-in event took over {LISTENS_FOR} seconds, and was given up"
+                "A listener for an admin sign-in event took over {LISTENS_FOR} seconds, or had no database connection for as \
+                 long, and was given up"
             );
         }
 
@@ -1625,19 +1641,25 @@ pub async fn logout<U: AdminUser>(
     inertia: Inertia,
     request: Request,
 ) -> laravel::Result<Response> {
-    let whose = account::ends(auth, &session).await?;
-    if let Some(left) = request.extension::<Left<U>>() {
-        lock(&left.0).replace(whose);
-    }
+    let Some(left) = request.extension::<Left<U>>() else {
+        return Err(laravel::Error::msg(
+            "nothing goes on with a sign-out here once the session is over",
+        ));
+    };
+    let whose = account::ends(auth, &session, request.encrypter()?, left.until).await?;
+    lock(&left.whose).replace(whose);
     // Pages are encrypted in the browser's history; this throws their key away.
     inertia.clear_history();
 
     Ok(leave(&settings().sign_in())?.without_cookie(code::REMEMBER_ME))
 }
 
-/// Whose session a sign-out ended, once its handler ran.
+/// Whose session a sign-out ended, once its handler ran, and by when all of it is over.
 #[derive(Clone)]
-struct Left<U: AdminUser>(Arc<Mutex<Option<account::Whose<U>>>>);
+struct Left<U: AdminUser> {
+    whose: Arc<Mutex<Option<account::Whose<U>>>>,
+    until: Instant,
+}
 
 /// How long a sign-out may take, in seconds: nothing of it goes on after that, and whoever signs out is told what is so.
 const LEAVES_WITHIN: u64 = 10;
@@ -1648,7 +1670,13 @@ const LEAVES_WITHIN: u64 = 10;
 /// Where the session couldn't be ended, this browser is told to forget it, so that whoever sits down at it next isn't
 /// signed in once the sessions are to be had again. The browser's own word that the form is this site's stands in for the
 /// session's token, which can't be read then.
-struct Leaves<U>(PhantomData<fn() -> U>);
+///
+/// Where the settings switch the admin off, the answer is what it is at every other address, and says nothing of a session:
+/// what such sites keep one in is often why.
+struct Leaves<U> {
+    off: bool,
+    user: PhantomData<fn() -> U>,
+}
 
 impl<U: AdminUser> Middleware for Leaves<U> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
@@ -1658,11 +1686,14 @@ impl<U: AdminUser> Middleware for Leaves<U> {
         let inertia = request.inertia();
         // The browser's word is enough then, and nothing waits for a form that has nothing more to say, or never ends.
         let mut request = if is_ours { without_its_body(request) } else { request };
-        let left = Left::<U>(Arc::default());
+        let left = Left::<U> {
+            whose: Arc::default(),
+            until,
+        };
         request.extensions_mut().insert(left.clone());
         let signs_out = outlives(async move {
             let answer = timeout_at(until.into(), next.run(request)).await.ok()?;
-            let whose = lock(&left.0).take();
+            let whose = lock(&left.whose).take();
             let is_forgotten = match whose {
                 Some(whose) => account::forgets(whose, until).await,
                 None => true,
@@ -1675,17 +1706,18 @@ impl<U: AdminUser> Middleware for Leaves<U> {
             .ok()
             .flatten()
             .unwrap_or_else(|| (unavailable(NOT_NOW), false));
+        if self.off {
+            return Ok(with_the_cookies_of(&answer, switched_off()));
+        }
         let is_ended = !answer.status().is_server_error();
         let Some(inertia) = inertia.filter(|_| !(is_ended && is_forgotten)) else {
             return Ok(answer);
         };
         if is_ended {
-            let mut said = says_what_is_left(&inertia, STILL_REMEMBERED);
-            for cookie in answer.headers().get_all(header::SET_COOKIE) {
-                said.headers_mut().append(header::SET_COOKIE, cookie.clone());
-            }
-
-            return Ok(said);
+            return Ok(with_the_cookies_of(
+                &answer,
+                says_what_is_left(&inertia, STILL_REMEMBERED),
+            ));
         }
         if !(is_ours && has_a_session) {
             return Ok(answer);
@@ -1699,6 +1731,15 @@ impl<U: AdminUser> Middleware for Leaves<U> {
             .without_cookie(laravel::config().session.cookie.as_str())
             .without_cookie(code::REMEMBER_ME))
     }
+}
+
+/// `said` in place of `answer`, with what that gives the browser to keep or to forget.
+fn with_the_cookies_of(answer: &Response, mut said: Response) -> Response {
+    for cookie in answer.headers().get_all(header::SET_COOKIE) {
+        said.headers_mut().append(header::SET_COOKIE, cookie.clone());
+    }
+
+    said
 }
 
 fn says_what_is_left(inertia: &Inertia, message: &'static str) -> Response {

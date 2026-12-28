@@ -607,6 +607,9 @@ pub(crate) struct Rooms {
     pub(crate) managing: crate::access::Turns,
     /// The same among new passwords by a link for one person.
     pub(crate) links: crate::access::Turns,
+    /// The same among the sign-in events of one person that who listens is told of
+    /// ([`emit_later`](crate::http::emit_later)).
+    pub(crate) telling: crate::access::Turns,
     /// Links to set a new password: the ones asked for, and the mails on their way.
     pub(crate) lanes: crate::lost_password::Lanes,
     /// Whose turn it is among one person's changes that packages make for them
@@ -816,6 +819,14 @@ impl Rooms {
         self.a_connection_to_look().await
     }
 
+    /// The same for what listens to a sign-out or to a new password, which one event at a time is told to. It is a site's
+    /// own code and may be slow at the database, so it is counted before it begins.
+    pub(crate) async fn a_connection_to_listen(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+
+        one_of_each(&[&connections.but_of_people, &connections.together]).await
+    }
+
     /// The same for a look.
     pub(crate) async fn a_connection_to_look(&self) -> laravel::Result<MayHold> {
         let connections = self.connections()?;
@@ -839,6 +850,7 @@ impl Default for Rooms {
             turns: crate::access::Turns::of_saves(),
             managing: crate::access::Turns::of_saves(),
             links: crate::access::Turns::of_saves(),
+            telling: crate::access::Turns::of_saves(),
             lanes: crate::lost_password::Lanes::default(),
             saves: crate::access::Turns::of_saves(),
             looks: Arc::new(Semaphore::new(3)),

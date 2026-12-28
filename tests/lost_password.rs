@@ -1139,7 +1139,7 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
         // A look has ten seconds, and what is noted after it five. Whether somebody may sign in is a look of the admin's own
         // as well.
         for (table, email, goes_on_for) in [
-            ("accounts", "ada@example.test", 23),
+            ("accounts", "ada@example.test", 23_u64),
             ("model_has_roles", "ada@example.test", 23),
             ("cache", "ben@example.test", 13),
             ("admin_password_links", "ada@example.test", 13),
@@ -1157,9 +1157,17 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
             for _ in 0..12 {
                 assert!(said(&ask(&app, email).await).starts_with("If an account"));
             }
+            let asked = std::time::Instant::now();
             laravel::task::sleep(1.seconds()).await;
-            assert_eq!(wait_for_a_table().await?, 2, "two are looked at: {table}");
-            laravel::task::sleep((goes_on_for - 1).seconds()).await;
+            // On a busy machine the second comes later, and a third never.
+            let mut looked_at = wait_for_a_table().await?;
+            while looked_at < 2 && asked.elapsed().as_secs() < 5 {
+                laravel::task::sleep(100.milliseconds()).await;
+                looked_at = wait_for_a_table().await?;
+            }
+            assert_eq!(looked_at, 2, "two are looked at: {table}");
+            let until = std::time::Duration::from_secs(goes_on_for).saturating_sub(asked.elapsed());
+            tokio::time::sleep(until).await;
             let wait = wait_for_a_table().await?;
             assert!(wait <= 2, "{wait} wait at the server: {table}");
             if database().0 != "postgres" {

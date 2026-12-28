@@ -10,7 +10,9 @@ use common::*;
 use futures_util::StreamExt;
 use futures_util::future::{join, ready};
 use futures_util::stream::once;
+use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::db::{self, values};
+use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -121,8 +123,11 @@ impl Section for Renames {
 }
 
 fn served() -> Application {
-    base()
-        .with_env("APP_URL", HERE)
+    builds(base())
+}
+
+fn builds(base: ApplicationBuilder) -> Application {
+    base.with_env("APP_URL", HERE)
         .with_env("SESSION_DRIVER", "database")
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<Account>>();
@@ -320,4 +325,65 @@ async fn whoever_is_remembered_saves_what_they_wrote_after_their_session_ran_out
     }
 
     Ok(())
+}
+
+/// The sessions are kept in a database of their own, whose copy for reading is behind: it has the session still.
+#[laravel::test]
+async fn a_form_half_sent_isnt_made_where_the_sessions_are_kept_elsewhere() -> laravel::Result<()> {
+    let place = tempfile::tempdir()?;
+    let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
+    let (kept, behind) = (at("sessions.sqlite"), at("behind.sqlite"));
+    let app = builds(base().with_config(move |config, _| {
+        let mut sessions = ConnectionConfig::new(kept);
+        sessions.read = Some(Endpoint::new(behind.clone()));
+        // What the test writes itself is of no request.
+        sessions.sticky = false;
+        let connections = &mut config.database.connections;
+        connections.insert("sessions".into(), sessions);
+        connections.insert("behind".into(), ConnectionConfig::new(behind));
+        config.session.connection = Some("sessions".into());
+    }));
+    app.scope(async || {
+        for on in ["sessions", "behind"] {
+            db::connection(on)?
+                .query(
+                    "create table sessions (id varchar(255) primary key, user_id integer, ip_address varchar(45), user_agent text, \
+                     payload text not null, last_activity timestamp not null)",
+                )
+                .statement()
+                .await?;
+        }
+        account("Ada", true).await?;
+        let cy = account("Cy", false).await?;
+        for (path, name, ends) in [
+            ("/admin/by-now", "Cy by now", false),
+            ("/admin/by-now", "Cy, too late", true),
+            ("/admin/by-manage", "Cy by manage", false),
+            ("/admin/by-manage", "Cy, too late", true),
+        ] {
+            let here = enter(&app, "Ada").await;
+            let sessions = || Ok::<_, laravel::Error>(db::connection("sessions")?.table("sessions").use_write_connection());
+            for id in sessions()?.pluck::<String>("id").await? {
+                let row = values! { id: id, payload: "", last_activity: "2026-12-28 00:00:00" };
+                db::connection("behind")?
+                    .table("sessions")
+                    .insert_or_ignore(row)
+                    .await?;
+            }
+            let form = json!({ "name": name });
+            let answer = half_of(&app, ("POST", path), &form, &cookies(&here, &["laravel_session"]), async {
+                if ends {
+                    assert!(sessions()?.delete().await? > 0);
+                }
+
+                Ok(())
+            })
+            .await?;
+            assert_eq!(answer, if ends { 403 } else { 200 }, "{path}, ends: {ends}");
+            assert_eq!(Account::find_or_fail(cy.id).await?.name == name, !ends, "{path}");
+        }
+
+        Ok(())
+    })
+    .await
 }

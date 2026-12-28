@@ -5,18 +5,17 @@
 //! so has a connection, and one person in a few tabs would have all there are. So these ask for the account without waiting,
 //! a few times with nothing in their hands between them, and go on without it when it isn't to be had.
 
-use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use laravel::auth::Auth;
 use laravel::auth::events::{CredentialsValidated, CurrentDeviceLoggedOut, LoggedOut};
+use laravel::crypt::Encrypter;
 use laravel::hash::{self, MAX_PASSWORD_BYTES, Password};
 use laravel::session::Session;
 use laravel::time::ToSpan;
 use laravel_core::hash::check_login;
-use laravel_http::auth::{Provider, USER_ID_KEY};
+use laravel_http::auth::{Provider, USER_ID_KEY, signed};
 use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
 
@@ -36,15 +35,15 @@ const ASKED_AGAIN: Duration = Duration::from_millis(10);
 
 const TOKEN_LENGTH: usize = 60;
 
-/// Makes `change`, which holds an account alone, and `None` when that isn't to be had.
-async fn soon<T: Send + 'static, F>(change: impl Fn() -> F) -> laravel::Result<Option<T>>
+/// Makes `change`, which holds an account alone and has `seconds` at the database, and `None` when that isn't to be had.
+async fn soon<T: Send + 'static, F>(seconds: u16, change: impl Fn() -> F) -> laravel::Result<Option<T>>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
 {
     let began = Instant::now();
     let mut wait = ASKED_AGAIN;
     loop {
-        match change_within(TAKES, change()).await {
+        match change_within(seconds, change()).await {
             Err(error) if error.is::<Held>() => {
                 if began.elapsed() >= ASKED_FOR {
                     return Ok(None);
@@ -89,7 +88,7 @@ async fn hashed_anew<U: AdminUser>(
 ) -> laravel::Result<Option<U>> {
     let hash = hash::make(password).await?;
     let person = Person::of(&user).await?;
-    let written = soon(|| {
+    let written = soon(TAKES, || {
         let (users, before, person, hash) = (users.clone(), user.clone(), person.clone(), hash.clone());
 
         async move {
@@ -129,7 +128,7 @@ pub(crate) async fn sign_in<U: AdminUser>(auth: &Auth<U>, user: &U, remember: bo
         return Ok(remember);
     }
     let person = Person::of(user).await?;
-    let signed_in = soon(|| {
+    let signed_in = soon(TAKES, || {
         let (auth, user, person) = (auth.clone(), user.clone(), person.clone());
 
         async move {
@@ -150,58 +149,117 @@ pub(crate) async fn sign_in<U: AdminUser>(auth: &Auth<U>, user: &U, remember: bo
     Ok(false)
 }
 
-/// Whose session it was, as the database of the accounts says it: somebody's, or nobody's.
-pub(crate) type Whose<U> = JoinHandle<laravel::Result<Option<U>>>;
+/// What a sign-out that is to be over by `until` may still ask of the database, in whole seconds: [`TAKES`] at the most, so
+/// that what it asked for ends there with it.
+fn seconds_until(until: Instant) -> u16 {
+    let left = until.saturating_duration_since(Instant::now()).as_secs();
 
-/// Ends `session` before anything is waited for, and gives what says whose it was.
+    u16::try_from(left).unwrap_or(TAKES).clamp(1, TAKES)
+}
+
+/// Reads the account `id` for one that is to be over by `until`.
+async fn reads<U: AdminUser>(id: U::Id, until: Instant) -> laravel::Result<Option<U>> {
+    change_within(
+        seconds_until(until),
+        async move { provider::<U>().await?.find(&id).await },
+    )
+    .await
+}
+
+/// Whose session it was: somebody's, nobody's, or why nobody can say.
+pub(crate) enum Whose<U> {
+    /// The database is asked, by the id that the session had.
+    Asked(JoinHandle<laravel::Result<Option<U>>>),
+    /// The framework said it, of whoever has nothing but the cookie of "Remember Me".
+    Remembered(laravel::Result<Option<U>>),
+}
+
+/// The framework's mark of the password that somebody signed in with, beside [`USER_ID_KEY`] in the session.
+const FINGERPRINT: &str = "_auth.web.fingerprint";
+
+/// Ends `session` before anything is waited for, and gives what says whose it was. All of the sign-out is to be over by
+/// `until`.
 ///
-/// The framework's guard takes the account's id from the session when it is first asked, and waits for the database after
-/// that. So it is asked once, the session ends, and it goes on by itself.
-pub(crate) async fn ends<U: AdminUser>(auth: Auth<U>, session: &Session) -> laravel::Result<Whose<U>> {
-    let asked = async move { laravel::task::timeout(i64::from(TAKES).seconds(), auth.user()).await };
-    let mut asked = Box::pin(async move { asked.await.flatten() });
-    let said = if session.has(USER_ID_KEY) {
-        poll_fn(|context| Poll::Ready(asked.as_mut().poll(context))).await
-    } else {
+/// The framework's guard isn't asked where there is a session. It would tell the application that somebody is signed in and
+/// wait for whoever listens to that, and its statement has no limit at the server: enough of them that wait for a table fill
+/// it. So the id is taken from the session, and the account is read in a change with a limit.
+pub(crate) async fn ends<U: AdminUser>(
+    auth: Auth<U>,
+    session: &Session,
+    encrypter: &Encrypter,
+    until: Instant,
+) -> laravel::Result<Whose<U>> {
+    let Some(id) = session.get::<U::Id>(USER_ID_KEY) else {
         // Nobody is signed in by it. Whoever has the cookie of "Remember Me" is as the guard answers, which begins a new
         // session for them: that is the one to end.
-        Poll::Ready(asked.as_mut().await)
-    };
-    session.invalidate()?;
+        let said = laravel::task::timeout(i64::from(seconds_until(until)).seconds(), auth.user()).await;
+        session.invalidate()?;
 
-    Ok(laravel::task::spawn(async move {
-        match said {
-            Poll::Ready(user) => user,
-            Poll::Pending => asked.await,
+        return Ok(Whose::Remembered(said.flatten()));
+    };
+    let mark = session.get::<String>(FINGERPRINT);
+    session.invalidate()?;
+    let encrypter = encrypter.clone();
+
+    Ok(Whose::Asked(laravel::task::spawn(async move {
+        let mark = mark.ok_or_else(|| laravel::Error::msg("the session has no mark of a password beside its id"))?;
+        let Some(user) = reads::<U>(id, until).await? else {
+            return Ok(None);
+        };
+        // As the guard does: a session from before a new password is nobody's, so whoever has one of those left makes no
+        // browser of its owner's forget them.
+        let password = user.auth_password().map_or("", |hash| hash.as_str());
+        if signed(&encrypter, password.as_bytes(), &mark) {
+            return Ok(Some(user));
         }
-    }))
+        emit_later(&user, CurrentDeviceLoggedOut { user: user.clone() });
+
+        Ok(None)
+    })))
+}
+
+impl<U: AdminUser> Whose<U> {
+    /// Whose it was, as far as that is known by `until`. The log says why it isn't.
+    async fn said(self, until: Instant) -> Option<Option<U>> {
+        let (said, why) = match self {
+            Self::Asked(mut asked) => {
+                let said = match timeout_at(until.into(), &mut asked).await {
+                    Ok(said) => said.map_err(laravel::Error::from).flatten(),
+                    Err(late) => Err(late.into()),
+                };
+                asked.abort();
+
+                (said, "the database didn't say whose session it was")
+            }
+            Self::Remembered(said) => (
+                said,
+                "the browser had \"Remember Me\" and no session, and the database didn't say whose it is, or what listens to \
+                 a sign-in wasn't through in time",
+            ),
+        };
+
+        said.inspect_err(|_| {
+            tracing::warn!(
+                "Admin sign-out: {why}. Other browsers that remember a sign-in of theirs still do, and a copy of this one's \
+                 cookie of \"Remember Me\" works"
+            );
+        })
+        .map_err(laravel::report)
+        .ok()
+    }
 }
 
 /// Has the browsers that remember a sign-in of whoever signed out forget it, and tells who listens. `false` when it isn't
 /// sure by `until` that they do: nothing is tried after that, and whoever signed out is told what is left.
 pub(crate) async fn forgets<U: AdminUser>(whose: Whose<U>, until: Instant) -> bool {
-    let reads = whose.abort_handle();
-    let said = match timeout_at(until.into(), whose).await {
-        Ok(said) => said.map_err(laravel::Error::from).flatten(),
-        Err(late) => Err(late.into()),
-    };
-    reads.abort();
-    let user = match said {
-        Ok(Some(user)) => user,
-        Ok(None) => return true,
-        Err(error) => {
-            laravel::report(error);
-            tracing::warn!(
-                "Admin sign-out: the database didn't say whose session it was. Other browsers that remember a sign-in of \
-                 theirs still do"
-            );
-
-            return false;
-        }
+    let user = match whose.said(until).await {
+        Some(Some(user)) => user,
+        Some(None) => return true,
+        None => return false,
     };
     let person = user.auth_id().to_string();
     tracing::info!(user = %person, "Admin sign-out");
-    let is_forgotten = match timeout_at(until.into(), is_forgotten(&user)).await {
+    let is_forgotten = match timeout_at(until.into(), is_forgotten(&user, until)).await {
         Ok(Ok(is_forgotten)) => is_forgotten,
         Ok(Err(error)) => {
             laravel::report(error);
@@ -227,13 +285,13 @@ pub(crate) async fn forgets<U: AdminUser>(whose: Whose<U>, until: Instant) -> bo
 ///
 /// The token is all that is written while the account is held, and it is kept before anybody hears of it: what a listener of
 /// the application's does, and how long it takes, comes after that.
-async fn is_forgotten<U: AdminUser>(user: &U) -> laravel::Result<bool> {
+async fn is_forgotten<U: AdminUser>(user: &U, until: Instant) -> laravel::Result<bool> {
     if user.remember_token().is_none_or(str::is_empty) {
         // Nobody ever ticked "Remember Me" for this account, so no browser has anything to forget.
         return Ok(true);
     }
     let (users, person) = (provider::<U>().await?, Person::of(user).await?);
-    let written = soon(|| {
+    let written = soon(seconds_until(until), || {
         let (users, person, user) = (users.clone(), person.clone(), user.clone());
 
         async move {
@@ -249,7 +307,7 @@ async fn is_forgotten<U: AdminUser>(user: &U) -> laravel::Result<bool> {
         return Ok(true);
     }
     // What held the account may have been another sign-out of theirs, which had the same to write.
-    let now = users.find(&user.auth_id()).await?;
+    let now = reads::<U>(user.auth_id(), until).await?;
 
     Ok(now.is_none_or(|now| now.remember_token() != user.remember_token()))
 }

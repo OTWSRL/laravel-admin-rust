@@ -741,12 +741,15 @@ account. A browser in which they are signed in goes on until its own session end
 
 **Signing out goes the same way whatever state the application is in.** The session ends first, in the place it is kept in. Then
 the account gets its new token, in a short change of its own. Then whoever signed out is answered. Nobody is kept waiting by what
-holds the account, such as an import of the application's in one long transaction: it is asked for during half a second. None of it
-takes more than ten seconds, and nothing of it goes on after the answer. The account of somebody who never ticked "Remember Me" has
+holds the account, such as an import of the application's in one long transaction: it is asked for during half a second. All of it
+has ten seconds, and what it asked of the database by then ends there within a second or two more. It asks nothing of the cache, and
+the site's listeners hear of it afterwards, so neither can be in its way. The account of somebody who never ticked "Remember Me" has
 no token, and nothing is written on it. Whoever closes the page once the application has the request is signed out all the same, and
-an application that is told to stop does it first.
+an application that is told to stop does it first. One that is killed at that moment has ended nothing for whoever it didn't answer.
+(A form of the ordinary kind with its length in front, or one in parts, is read by the framework before anything else looks at it,
+for up to a minute. The admin's own button sends one that is there at once.)
 
-Six things stay open, and it is as well to know them:
+Eight things stay open, and it is as well to know them:
 
 - **Another tab that is loading as somebody signs out can sign that browser back in through "Remember Me".** The cookie it sent
   along counts for every request that comes before the token is written: until two to three milliseconds after the session ended (five
@@ -760,6 +763,13 @@ Six things stay open, and it is as well to know them:
   browser's "Remember Me" cookie still works.** It is the same when the database doesn't say within five seconds whose session it
   was. The page says so, and the log has a warning. Signing in and out again in a few minutes takes from all of them what they
   remember. **One that opened the site meanwhile has a session of its own by then, which goes on: only a new password ends that.**
+- **Somebody whose session ran out, and who is signed in by "Remember Me" alone, is signed in by the framework on the way out, and the
+  site's own code hears of that first.** Where what listens to `LoggedIn` or `UserAuthenticated` takes longer than five seconds, signing
+  out ends only that browser: other browsers with "Remember Me" stay signed in, and a stolen copy of its cookie still works. The page
+  says so. After three seconds, everything had ended.
+- **While something locks the whole table of the accounts, each sign-out of such a browser leaves a query waiting at the database until
+  the lock goes**, on PostgreSQL and MySQL. Enough of them can use up the connections the database has for everybody. A sign-out with a
+  session leaves none.
 - **A form that was half sent when its sender signed out can still be finished, up to thirty seconds after the sign-out**, with other
   words than it began with. With the sessions in the database, the admin's own screens refuse it, and so does a page of your own
   that asks `Access::now` before it changes something ("Where your own code asks again", under "Files").
@@ -768,7 +778,8 @@ Six things stay open, and it is as well to know them:
 - **A page of a package that doesn't ask again who is signed in can still finish a form that was half sent when somebody else removed
   its sender, gave them a new password or ended their session**, for up to thirty seconds. One that asks `Access::now` refuses it, as the
   admin's own screens for users, roles and settings do. Where the sessions are in Redis or in memory, nobody can ask whether one was
-  ended: there, that alone isn't noticed by any page.
+  ended: when somebody else ended it and did nothing more, a form that was half sent can still finish there for up to thirty seconds,
+  on the admin's own screens too.
 
 An application's own page that signs people out with the framework's `auth.logout()` is another matter: it waits for as long as the
 account is held, with a connection in its hands, and the session is there until then. Have its button send the form to the admin's
@@ -777,9 +788,11 @@ address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
 A listener hears the framework's `LoggedOut` when no browser remembers them any more, and `CurrentDeviceLoggedOut` when that isn't
 sure. **It hears of it after whoever signed out was answered**, in the background: what it does neither undoes a sign-out nor keeps
 anybody waiting. In each copy of the application one event is listened to at a time, so that a slow listener has one connection for
-all of them. One that takes longer than thirty seconds is given up, with an error in the log. A hundred events may be on their way,
-the one that is listened to among them. Whoever counts on a listener, such as one that writes an audit line, should know that it
-isn't told of every one: not of an event that finds a hundred there, nor of those that still wait when the application stops
+all of them. That is counted with those of the changes, so that the pages keep theirs, and it waits for one as they do. One that takes
+longer than thirty seconds, or finds no connection for as long, is given up, with an error in the log. One event of a person's is on
+its way at a time, with up to thirty behind it, and those of a hundred people. Whoever counts on a listener, such as one that writes
+an audit line, should know that it isn't told of every one: not of an event that finds no place, nor of those that still wait when the
+application stops
 (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes), and what it was at then isn't finished. Each of them is a warning in the
 log, "who listens wasn't told of a sign-in event, or not to the end", with the event's name and the user's id. A process that is
 killed says nothing. The `PasswordReset` of a link from a mail comes the same way.
@@ -1072,7 +1085,7 @@ keeps nobody else from it. Each change on its way holds one database connection,
 to users and roles, one of each person's, two saves of people's own profiles, two new passwords by a link and one of a settings screen at
 once. All of these, the looks through whole tables below and the two that find whose address was typed at "Lost your
 password?" together hold no more connections than the pool has but two (`DB_MAX_CONNECTIONS`, ten as it comes: so
-eight). What packages change for a request has a count of its own (`access.made_within`, below), and all of it together leaves
+eight), with the one that listeners of a sign-out or of a new password have. What packages change for a request has a count of its own (`access.made_within`, below), and all of it together leaves
 one connection to the pages from a pool of three on: whatever holds an account and a post at once, a page opens. In a pool of
 five or more one of those is always a look's, one a change's, and of the changes' one is only for users, roles and a password
 by a link, so that somebody can be removed while people's own saves hang. With six or more that is so whatever the saves of

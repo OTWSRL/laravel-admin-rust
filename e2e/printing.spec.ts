@@ -495,6 +495,26 @@ test('a sign-out in another tab takes a form with words in it as well', async ({
     await expect(page.getByLabel('Address')).toHaveValue('10.0.0.9');
 });
 
+test('a sign-out from the page that lets nobody in is heard in the other tabs too, answered or not', async ({ page, context }) => {
+    await signIn(page);
+    await addWithPin(page, named('Lodge'));
+    const edit = page.url();
+    const other = await context.newPage();
+    await other.goto('/admin');
+    // The page somebody has who may not enter the admin any more, but for its status: the test needs the session.
+    await other.route('**/admin/printers', async (route) => {
+        const answer = await route.fetch();
+        const said = await answer.json();
+        const props = { ...said.props, admin: { ...said.props.admin, user: null }, error: { status: 403, message: 'Forbidden' } };
+        await route.fulfill({ response: answer, json: { ...said, component: 'Error', props } });
+    });
+    await other.getByRole('link', { name: 'Printers', exact: true }).first().click();
+    await other.route('**/admin/logout', (route) => route.abort());
+    const asksAgain = page.waitForRequest((request) => request.isNavigationRequest() && request.url() === edit);
+    await other.getByRole('button', { name: 'log out' }).click();
+    await asksAgain;
+});
+
 test('what a press opened ends in time, also after the form was sent and refused', async ({ page }) => {
     await page.clock.install();
     await signIn(page);

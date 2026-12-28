@@ -11,7 +11,7 @@ set -eu
 unset CDPATH
 cd "$(dirname "$0")/.."
 database="${1:?usage: ./tests/links.sh sqlite|postgres|mysql|mariadb}"
-for port in 8765 8766; do
+for port in 8765 8766 8767; do
     if [ -n "$(lsof -nP -iTCP:$port -sTCP:LISTEN -t 2>/dev/null || true)" ]; then
         echo "Something listens on 127.0.0.1:$port already. This test starts its own copies there: stop that first." >&2
         exit 1

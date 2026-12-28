@@ -1,6 +1,7 @@
 import { Head, router, usePage } from '@inertiajs/react';
 import { Block } from '../kit';
 import { AdminLayout, AdminNotice } from '../layout';
+import { signedOut } from '../typed';
 import type { SharedProps } from '../types';
 
 interface Props {
@@ -19,7 +20,13 @@ export default function Panel({ src, draw, title, alone, options }: Props) {
     const { admin, errors } = usePage<SharedProps>().props;
     const { name, logo, root } = admin;
     const send = (method: 'post' | 'put', url: string, data: Record<string, string>, onFinish: () => void) =>
-        router[method](url, data, { preserveScroll: true, onFinish });
+        router[method](url, data, {
+            preserveScroll: true,
+            onFinish: () => {
+                if (url === `${root}/logout`) signedOut();
+                onFinish();
+            },
+        });
     // Cards are drawn anew when they change. A form keeps what was typed into it, and is told.
     const panel = <Block key={draw === 'sections' ? JSON.stringify(options) : undefined} src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
     const head = <Head title={`${title} · ${name}`} />;

@@ -5,12 +5,14 @@
 tests/links.sh starts the two copies on 127.0.0.1:8765 and 8766. Somebody signs out while something else holds their
 account, closes the page as they press, or presses with the token of a session that is over, over plain HTTP under a name.
 Their session has to be over on both copies, whoever signed out has to know what is left, and what they are told to do has
-to help. It exits 1 if anything is otherwise.
+to help. A third copy, which this script starts on 8767, is killed as they press: whoever it answered is signed out, and whoever
+it didn't was told nothing and signs out by pressing again. It exits 1 if anything is otherwise.
 """
 import http.client
 import http.cookiejar
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -19,7 +21,7 @@ import urllib.parse
 import urllib.request
 
 DATABASE = sys.argv[1]
-PORTS = [8765, 8766]
+PORTS = [8765, 8766, 8767]
 COPIES = [f"http://127.0.0.1:{port}" for port in PORTS]
 HERE = pathlib.Path(__file__).resolve().parent.parent
 PASSWORD = re.search(r"export const PASSWORD = '([^']+)'", (HERE / "playwright.config.ts").read_text()).group(1)
@@ -146,5 +148,42 @@ expect(raw(stale) == 403, "nor does one that doesn't say whose it is")
 expect(Browser(0, here.remembers()).is_in(), "so the browser is let in still")
 expect(raw(stale | {"Origin": "http://intranet.test"}) == 302, "a page of this site's does")
 expect(not Browser(0, here.remembers()).is_in(), "and the browser isn't remembered any more")
+
+print(f"A copy is killed as somebody signs out of it, on {DATABASE}")
+answered = 0
+for after in [1, 2, 3, 4, 5, 6, 8, 10, 15, 30]:
+    with socket.socket() as port:
+        assert port.connect_ex(("127.0.0.1", PORTS[2])) != 0, f"something listens on {PORTS[2]} already"
+    here = Browser(0).signs_in(remember=True)
+    copy = subprocess.Popen([HERE / "e2e/serve.sh", "copy", str(PORTS[2])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(200):
+            with socket.socket() as port:
+                if port.connect_ex(("127.0.0.1", PORTS[2])) == 0:
+                    break
+            time.sleep(0.05)
+        # The first request to a copy asks the cache whether it keeps a count, and is slower.
+        assert Browser(2, list(here.jar)).is_in(), "the third copy lets them in"
+        pressed = http.client.HTTPConnection("127.0.0.1", PORTS[2], timeout=5)
+        pressed.request("POST", "/admin/logout", body="", headers={
+            "Cookie": cookies(here.jar), "Origin": COPIES[2], "Sec-Fetch-Site": "same-origin"})
+        time.sleep(after / 1000)
+    finally:
+        copy.kill()
+        copy.wait()
+    try:
+        status = pressed.getresponse().status
+    except OSError:
+        status = None
+    pressed.close()
+    if status == 302:
+        answered += 1
+        expect(not as_before(here, 1) and not Browser(1, here.remembers()).is_in(), f"killed {after} ms after: answered, and signed out")
+        continue
+    expect(status is None, f"killed {after} ms after: no answer ({status})")
+    again = Browser(0, list(here.jar))
+    expect(again.send("/admin/logout", {}) == 302 or not again.is_in(), "they press again")
+    expect(not as_before(here, 1), "and are signed out")
+print(f"  {answered} of 10 were answered before it")
 
 sys.exit(1 if WRONG else 0)

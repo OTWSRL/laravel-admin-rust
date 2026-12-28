@@ -209,7 +209,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // Signing out is answered in front of what the application gave the admin to ask of
         // everyone: someone its rule turns away, with a second factor not yet given or an
         // account that is suspended, must still be able to end the session it turns away.
-        let leaving = http::leaving::<U>(&door);
+        let leaving = http::leaving::<U>(off);
         let pages = app.admin().pages();
         let previewed = app.admin().previewed();
         let largest = app.admin().largest_upload();
