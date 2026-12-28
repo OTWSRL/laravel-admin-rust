@@ -327,13 +327,20 @@ async fn whoever_is_remembered_saves_what_they_wrote_after_their_session_ran_out
     Ok(())
 }
 
-/// The sessions are kept in a database of their own, whose copy for reading is behind: it has the session still.
+/// The sessions are kept in a database of their own, whose copy for reading is behind: it has the session still. No
+/// transaction is around this test, as around the others: in one, every read goes where changes are written.
 #[laravel::test]
 async fn a_form_half_sent_isnt_made_where_the_sessions_are_kept_elsewhere() -> laravel::Result<()> {
     let place = tempfile::tempdir()?;
     let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
     let (kept, behind) = (at("sessions.sqlite"), at("behind.sqlite"));
-    let app = builds(base().with_config(move |config, _| {
+    let on_a_file = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", at("application.sqlite"))
+        .with_env("DB_MAX_CONNECTIONS", "1")
+        .with_migrations(migrations());
+    let app = builds(on_a_file.with_config(move |config, _| {
         let mut sessions = ConnectionConfig::new(kept);
         sessions.read = Some(Endpoint::new(behind.clone()));
         // What the test writes itself is of no request.
@@ -344,6 +351,7 @@ async fn a_form_half_sent_isnt_made_where_the_sessions_are_kept_elsewhere() -> l
         config.session.connection = Some("sessions".into());
     }));
     app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
         for on in ["sessions", "behind"] {
             db::connection(on)?
                 .query(

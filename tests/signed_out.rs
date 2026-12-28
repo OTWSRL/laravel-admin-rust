@@ -37,6 +37,9 @@ enum InTheWay {
     NothingToForget,
     AccountHeld,
     AccountsLocked,
+    /// The same where the copy that is asked has only so many connections, all of them free.
+    AccountHeldInAPoolOf(u32),
+    AccountsLockedInAPoolOf(u32),
     /// The accounts can be read, and whoever writes one waits.
     AccountsReadOnly,
     /// The session can be read, and what follows it can't be written.
@@ -78,6 +81,14 @@ AccountHeld: still remembered at once, the session over at once, the browser out
 a copy of the session out, a copy of Remember Me in, told CurrentDeviceLoggedOut
 AccountsLocked: still remembered after 5 s, the session over at once, the browser out, its tab in, other browsers in, \
 a copy of the session out, a copy of Remember Me in, told nothing
+AccountHeldInAPoolOf(1): still remembered at once, the session over at once, the browser out, its tab in, other browsers in, \
+a copy of the session out, a copy of Remember Me in, told CurrentDeviceLoggedOut
+AccountHeldInAPoolOf(2): still remembered at once, the session over at once, the browser out, its tab in, other browsers in, \
+a copy of the session out, a copy of Remember Me in, told CurrentDeviceLoggedOut
+AccountsLockedInAPoolOf(1): still remembered after 5 s, the session over at once, the browser out, its tab in, \
+other browsers in, a copy of the session out, a copy of Remember Me in, told nothing
+AccountsLockedInAPoolOf(2): still remembered after 5 s, the session over at once, the browser out, its tab in, \
+other browsers in, a copy of the session out, a copy of Remember Me in, told nothing
 AccountsReadOnly: still remembered after 5 s, the session over at once, the browser out, its tab in, other browsers in, \
 a copy of the session out, a copy of Remember Me in, told CurrentDeviceLoggedOut
 SessionsFull: not sure it is over at once, the session over at once, the browser out, its tab out, other browsers out, \
@@ -176,6 +187,11 @@ async fn served(name: &str, sessions: &str) -> laravel::Result<Application> {
 
 /// One more copy of the application on the database `name`, that keeps its counts in the store `cache`.
 fn a_copy(name: &str, sessions: &str, cache: &str) -> Application {
+    a_copy_with(name, sessions, cache, if on_a_server() { CONNECTIONS } else { 1 })
+}
+
+/// The same, with so many `connections`.
+fn a_copy_with(name: &str, sessions: &str, cache: &str, connections: u32) -> Application {
     let url = match database().1.rsplit_once('/') {
         Some((server, _)) if on_a_server() => format!("{server}/{name}"),
         _ => database().1,
@@ -191,10 +207,7 @@ fn a_copy(name: &str, sessions: &str, cache: &str) -> Application {
         .with_env("CACHE_STORE", cache)
         .with_env("DB_CONNECTION", database().0)
         .with_env("DATABASE_URL", url)
-        .with_env(
-            "DB_MAX_CONNECTIONS",
-            if on_a_server() { CONNECTIONS } else { 1 }.to_string(),
-        )
+        .with_env("DB_MAX_CONNECTIONS", connections.to_string())
         .with_migrations(migrations())
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<Account>>();
@@ -264,8 +277,10 @@ async fn stands(in_the_way: InTheWay, account: &Account) -> laravel::Result<Opti
         &*locks.leak()
     };
     let table = match in_the_way {
-        InTheWay::AccountHeld => None,
-        InTheWay::AccountsLocked | InTheWay::OnlyRememberedAndTheAccountsLocked => Some(locks("accounts")),
+        InTheWay::AccountHeld | InTheWay::AccountHeldInAPoolOf(_) => None,
+        InTheWay::AccountsLocked
+        | InTheWay::AccountsLockedInAPoolOf(_)
+        | InTheWay::OnlyRememberedAndTheAccountsLocked => Some(locks("accounts")),
         InTheWay::AccountsReadOnly if postgres => Some("lock table accounts in share mode"),
         InTheWay::AccountsReadOnly => Some("lock tables accounts read"),
         InTheWay::SessionsLocked => Some(locks("sessions")),
@@ -304,7 +319,8 @@ async fn stands(in_the_way: InTheWay, account: &Account) -> laravel::Result<Opti
 
 async fn is_out_of_the_way(in_the_way: InTheWay, holds: Option<db::Transaction<'static>>) -> laravel::Result<()> {
     if let Some(mut holds) = holds {
-        if database().0 != "postgres" && in_the_way != InTheWay::AccountHeld {
+        let locks_a_row = matches!(in_the_way, InTheWay::AccountHeld | InTheWay::AccountHeldInAPoolOf(_));
+        if database().0 != "postgres" && !locks_a_row {
             holds.scope(async |_| runs("unlock tables").await).await?;
         }
         holds.rollback().await?;
@@ -394,14 +410,14 @@ async fn signs_out(
 
         began.elapsed()
     };
-    let started_since;
-    let asked = if in_the_way == InTheWay::CacheAway {
-        started_since = a_copy("signed_out", "database", "database");
-
-        &started_since
-    } else {
-        app
+    let another = match in_the_way {
+        InTheWay::CacheAway => Some(a_copy("signed_out", "database", "database")),
+        InTheWay::AccountHeldInAPoolOf(connections) | InTheWay::AccountsLockedInAPoolOf(connections) => {
+            Some(a_copy_with("signed_out", "database", "memory", connections))
+        }
+        _ => None,
     };
+    let asked = another.as_ref().unwrap_or(app);
     let asks = asked.post("/admin/logout");
     let asks = if only_remembered {
         asks.cookie("remember_web", here.cookie("remember_web").expect("it is remembered"))
@@ -521,6 +537,10 @@ async fn who_holds_what_after_a_sign_out() -> laravel::Result<()> {
             InTheWay::NothingToForget,
             InTheWay::AccountHeld,
             InTheWay::AccountsLocked,
+            InTheWay::AccountHeldInAPoolOf(1),
+            InTheWay::AccountHeldInAPoolOf(2),
+            InTheWay::AccountsLockedInAPoolOf(1),
+            InTheWay::AccountsLockedInAPoolOf(2),
             InTheWay::AccountsReadOnly,
             InTheWay::SessionsFull,
             InTheWay::SessionsAway,
@@ -614,6 +634,64 @@ async fn all_of_a_sign_out_has_ten_seconds() -> laravel::Result<()> {
             assert_eq!(left_at_the_server().await?, 0, "{in_the_way:?}");
             is_out_of_the_way(in_the_way, accounts).await?;
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The session can't be ended for a moment. Nothing is written on the account before it is over, and nothing asks for a
+/// connection that the session's end may need.
+#[laravel::test]
+async fn the_account_is_not_asked_for_before_the_session_is_over() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out_first", "database").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let here = enters(&app, &ada, true).await;
+        let token = async || {
+            let of = db::table("accounts").filter(db::col("id").eq(ada.id));
+
+            of.value::<String>("remember_token").await
+        };
+        let before = token().await?;
+        let postgres = database().0 == "postgres";
+        let mut holds = db::begin().await?;
+        let locks = if postgres {
+            "lock table sessions in share mode"
+        } else {
+            "lock tables sessions read"
+        };
+        holds.scope(async |_| runs(locks).await).await?;
+
+        let asks = async { app.post("/admin/logout").with_cookies_from(&here).await };
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let meanwhile = token().await?;
+            // The one that holds the sessions, the one that waits for them, and the rest is free.
+            let mut free = Vec::new();
+            for _ in 2..CONNECTIONS {
+                let one = tokio::time::timeout(Duration::from_millis(500), db::begin()).await;
+                free.push(one.expect("the sign-out has one connection")?);
+            }
+            join_all(free.into_iter().map(db::Transaction::rollback)).await;
+            if !postgres {
+                holds.scope(async |_| runs("unlock tables").await).await?;
+            }
+            holds.rollback().await?;
+
+            Ok::<_, laravel::Error>(meanwhile)
+        };
+        let (answer, meanwhile) = join(asks, meanwhile).await;
+        assert_eq!(
+            meanwhile?, before,
+            "the account was written to while the session was there"
+        );
+        answer.assert_redirect_to("/admin/login");
+        assert_ne!(token().await?, before);
 
         Ok(())
     })

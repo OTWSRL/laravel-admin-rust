@@ -333,7 +333,7 @@ async fn a_session_ends_when_the_database_says_nothing() -> laravel::Result<()> 
             "the browser keeps its cookie: {:?}",
             answer.headers()
         );
-        assert_eq!(warned("the database didn't say whose session it was").len(), 1);
+        assert_eq!(warned("it isn't known whose session it was").len(), 1);
         runs("alter table accounts_away rename to accounts").await?;
 
         let session = here.cookie("laravel_session").expect("a session");
@@ -623,7 +623,7 @@ async fn a_session_ends_though_nobody_says_whose_it_is() -> laravel::Result<()> 
         holds.rollback().await?;
         assert_told(&answer, STILL_REMEMBERED);
         assert!(took < Duration::from_secs(8), "it took {took:?}");
-        assert_eq!(warned("the database didn't say whose session it was").len(), 1);
+        assert_eq!(warned("it isn't known whose session it was").len(), 1);
         assert!(!is_in(&app, &here).await);
 
         Ok(())
