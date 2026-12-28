@@ -1,0 +1,658 @@
+//! A change waits for its sender's account, or for the row it is about, and whoever holds that takes something from the
+//! sender meanwhile. Every screen of the admin's and every way a package can ask goes by what is so after the wait.
+//!
+//! It takes a database server: SQLite has one writer, and nothing waits for a row there.
+
+mod common;
+#[path = "common/post.rs"]
+mod post;
+#[path = "common/step.rs"]
+mod step;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use common::*;
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::config::database::ConnectionConfig;
+use laravel::db::{self, col, values};
+use laravel::foundation::ApplicationBuilder;
+use laravel::hash::PasswordHash;
+use laravel::model::{Users, create, model, update};
+use laravel::prelude::{Params, Request};
+use laravel::testing::TestRequest;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use otwdesign_admin::capability::{ACCESS_ADMIN, ADMINISTRATOR};
+use otwdesign_admin::{
+    About, Access, Act, AdminUser, Answer, Asks, Card, Field, Group, Invalid, NewUser, Person, RegistersAdmin, Section,
+    SettingsScreen, UserChanges, Values,
+};
+use post::Post;
+use serde_json::json;
+use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
+use step::{Browser, Step};
+
+// ── What goes meanwhile, and where it is asked ──────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meanwhile {
+    Nothing,
+    /// A way to prove oneself is set up, which the step's query finds.
+    AWay,
+    /// One that the step knows of by itself, with no query to find it by.
+    AWayTheStepKnows,
+    TheRole,
+    /// The right to enter the admin, taken from the role.
+    ARight,
+    TheSession,
+    ThePassword,
+    TheAccount,
+    /// Whom the admin edits is found by a column of theirs, by another table, or by what the application knows itself.
+    OutByAColumn,
+    OutByAnotherTable,
+    OutByItself,
+}
+
+const EACH: [Meanwhile; 11] = [
+    Meanwhile::Nothing,
+    Meanwhile::AWay,
+    Meanwhile::AWayTheStepKnows,
+    Meanwhile::TheRole,
+    Meanwhile::ARight,
+    Meanwhile::TheSession,
+    Meanwhile::ThePassword,
+    Meanwhile::TheAccount,
+    Meanwhile::OutByAColumn,
+    Meanwhile::OutByAnotherTable,
+    Meanwhile::OutByItself,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Door {
+    /// `made_held_within`.
+    Held,
+    /// `now`, once the change holds the row it is about.
+    BehindARow,
+    Manage,
+    OwnCard,
+    TheirCard,
+    Profile,
+    AddARole,
+    EditAUser,
+    DeleteAUser,
+    SendALink,
+    Settings,
+    ManagersSettings,
+}
+
+const OF_PACKAGES: &[Door] = &[
+    Door::Held,
+    Door::BehindARow,
+    Door::Manage,
+    Door::OwnCard,
+    Door::TheirCard,
+    Door::Settings,
+];
+const OF_THE_ADMIN: &[Door] = &[
+    Door::Profile,
+    Door::AddARole,
+    Door::EditAUser,
+    Door::DeleteAUser,
+    Door::SendALink,
+    Door::ManagersSettings,
+];
+
+/// What comes of the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Comes {
+    Made,
+    Refused,
+    /// The code is asked for first.
+    Asked,
+    /// Profile says in words that it changes nothing of somebody whom the admin doesn't edit, or who is gone.
+    Told,
+}
+
+impl Door {
+    /// What it comes to on a site whose admin `edits_everybody`, or only some.
+    fn comes(self, meanwhile: Meanwhile, edits_everybody: bool) -> Comes {
+        match meanwhile {
+            Meanwhile::Nothing => Comes::Made,
+            Meanwhile::AWay | Meanwhile::AWayTheStepKnows => Comes::Asked,
+            Meanwhile::OutByAColumn | Meanwhile::OutByAnotherTable | Meanwhile::OutByItself => match self {
+                _ if edits_everybody => Comes::Made,
+                // What is their own they may change all the same.
+                Self::OwnCard | Self::Settings => Comes::Made,
+                Self::Profile => Comes::Told,
+                _ => Comes::Refused,
+            },
+            Meanwhile::TheAccount if self == Self::Profile => Comes::Told,
+            _ => Comes::Refused,
+        }
+    }
+}
+
+// ── The site ────────────────────────────────────────────────────────────────────────────────
+
+/// Whom an application that keeps such a list to itself leaves out of the users of its admin.
+static LEFT_OUT: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
+
+/// A user of an application that finds those of its admin by another table, `left_out`, and by what it knows itself.
+macro_rules! teammate {
+    ($name:ident, $($where:tt)*) => {
+        #[model(table = "accounts" $($where)*)]
+        #[derive(Authenticatable)]
+        struct $name {
+            id: i64,
+            name: String,
+            email: String,
+            #[serde(skip)]
+            password: PasswordHash,
+            #[serde(skip)]
+            remember_token: Option<RememberToken>,
+            staff: bool,
+        }
+
+        impl AdminUser for $name {
+            fn admin_name(&self) -> String {
+                self.name.clone()
+            }
+
+            fn admin_email(&self) -> String {
+                self.email.clone()
+            }
+
+            async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+                create!($name {
+                    name: new.name,
+                    email: new.email,
+                    password: new.password,
+                    staff: false,
+                })
+                .await
+            }
+
+            async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+                update!(self {
+                    name: changes.name,
+                    email: changes.email
+                })
+                .await
+            }
+
+            async fn admin_delete(self) -> laravel::Result<()> {
+                self.delete().await
+            }
+
+            fn admin_users() -> db::Builder<Self> {
+                let known: Vec<i64> = LEFT_OUT.lock().unwrap().iter().copied().collect();
+                let out = db::table("left_out").select(["user_id"]);
+
+                Self::query().filter(Self::staff.eq(true) & !Self::id.is_in(out) & !Self::id.is_in(known))
+            }
+        }
+    };
+}
+
+teammate!(Teammate,);
+teammate!(Beyond, , connection = "people");
+
+/// How often something was changed by a package's card or a settings screen.
+#[derive(Clone, Default)]
+struct Changed(Arc<Mutex<usize>>);
+
+impl Changed {
+    fn once_more(&self) {
+        *self.0.lock().unwrap() += 1;
+    }
+
+    fn so_far(&self) -> usize {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct OwnWay(Changed);
+
+impl Section for OwnWay {
+    fn id(&self) -> &str {
+        "own_way"
+    }
+
+    fn title(&self) -> &str {
+        "Own way"
+    }
+
+    async fn show(&self, _: &About) -> laravel::Result<Option<Card>> {
+        Ok(Some(Card::new()))
+    }
+
+    fn asks(&self, _: &str) -> Asks {
+        Asks::Never
+    }
+
+    async fn act(&self, act: &Act) -> laravel::Result<Answer> {
+        let changed = self.0.clone();
+        act.change(async move {
+            changed.once_more();
+
+            Ok(())
+        })
+        .await?;
+
+        Ok(Answer::done("Done."))
+    }
+}
+
+struct Names {
+    changed: Changed,
+    of_managers: bool,
+}
+
+impl SettingsScreen for Names {
+    fn slug(&self) -> &str {
+        if self.of_managers { "managers-names" } else { "names" }
+    }
+
+    fn label(&self) -> &str {
+        "Names"
+    }
+
+    fn capability(&self) -> &str {
+        ACCESS_ADMIN
+    }
+
+    fn managers_only(&self) -> bool {
+        self.of_managers
+    }
+
+    fn asks(&self) -> Asks {
+        Asks::Never
+    }
+
+    async fn groups(&self, _: &Request) -> laravel::Result<Vec<Group>> {
+        Ok(vec![Group::new("Names").field(Field::text("name", "Name"))])
+    }
+
+    async fn load(&self) -> laravel::Result<Values> {
+        Ok(Values::new())
+    }
+
+    async fn save(&self, _: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        self.changed.once_more();
+
+        Ok(Ok(()))
+    }
+}
+
+/// A package renames somebody, and asks as the README says.
+async fn renames<U: AdminUser>(
+    Params((how, id)): Params<(String, i64)>,
+    request: Request,
+) -> laravel::Result<&'static str> {
+    let Some(access) = Access::of(&request) else {
+        laravel::abort!(403)
+    };
+    let row = db::table("accounts").filter(col("id").eq(id));
+    let rename = row.clone();
+    let rename = async move { rename.update(values! { name: "Renamed" }).await.map(drop) };
+    match how.as_str() {
+        "held" => access
+            .made_held_within::<U, _>(8, async |_, now| {
+                if !now.can(ACCESS_ADMIN).await? {
+                    laravel::abort!(403);
+                }
+
+                rename.await
+            })
+            .await?
+            .said(|(), _| ())?,
+        "behind-a-row" => access
+            .made_within(8, async |_| {
+                row.lock_for_update().value::<i64>("id").await?;
+                if !access.now::<U>().await?.can(ACCESS_ADMIN).await? {
+                    laravel::abort!(403);
+                }
+
+                rename.await
+            })
+            .await?
+            .said(|(), _| ())?,
+        _ => access.manage("edit_users", "a name", rename).await?,
+    }
+
+    Ok("Renamed.")
+}
+
+struct Site {
+    app: laravel::Application,
+    step: Step,
+    post: Post,
+    changed: Changed,
+    edits_everybody: bool,
+}
+
+/// A site on a server, with a database of its own called `name`.
+async fn site<U: AdminUser>(app: ApplicationBuilder, name: &str, edits_everybody: bool) -> laravel::Result<Site> {
+    on_a_database_of_its_own(name).await?;
+    let (step, post, changed) = (Step::default(), Post::default(), Changed::default());
+    let (asked, made) = (step.clone(), changed.clone());
+    let app = app
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        // In a test's own surroundings the admin leaves a transaction as it is, since that is the test's.
+        .with_env("APP_ENV", "staging")
+        .with_env("DB_CONNECTION", database().0)
+        .with_env("DATABASE_URL", on_the_server(name))
+        .with_env("DB_MAX_CONNECTIONS", "5")
+        .with_env("SESSION_DRIVER", "database")
+        .with_migrations(migrations())
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<U>());
+        })
+        .with_services(move |app| {
+            app.admin().sign_in_step(asked.clone());
+            app.admin().section(OwnWay(made.clone()));
+            for of_managers in [false, true] {
+                app.admin().settings(Names {
+                    changed: made.clone(),
+                    of_managers,
+                });
+            }
+            app.admin().routes(|route| {
+                route.post("/renames/{how}/{id}", renames::<U>);
+            });
+        });
+    let app = post::with_post(app, &post).create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let left_out = db::default_connection()?.query("create table left_out (user_id bigint not null primary key)");
+
+        left_out.statement().await
+    })
+    .await?;
+    step.state().in_a_table = true;
+
+    Ok(Site {
+        app,
+        step,
+        post,
+        changed,
+        edits_everybody,
+    })
+}
+
+// ── Each door, with each thing gone meanwhile ───────────────────────────────────────────────
+
+/// Holds the accounts `held` in a transaction, does there what comes `meanwhile` to the first of them, and lets go after
+/// a while. It says when it has them.
+async fn takes(step: Step, held: [i64; 2], meanwhile: Meanwhile, has_them: tokio::sync::oneshot::Sender<()>) {
+    let [id, _] = held;
+    let made = db::transaction(async |_| {
+        let both = db::table("accounts")
+            .filter(col("id").is_in(held))
+            .order_by(col("id").asc());
+        assert_eq!(both.lock_for_update().pluck::<i64>("id").await?.len(), 2);
+        let own = db::table("accounts").filter(col("id").eq(id));
+        match meanwhile {
+            Meanwhile::AWay => drop(account(&format!("Way of {id}"), false).await?),
+            Meanwhile::TheRole => {
+                let theirs = db::table("model_has_roles").filter(col("model_id").eq(id));
+                assert!(theirs.delete().await? > 0);
+            }
+            Meanwhile::ARight => {
+                let of_the = |table: &str, name: &str| db::table(table).filter(col("name").eq(name)).select(["id"]);
+                let hers = db::table("role_has_permissions")
+                    .filter(col("role_id").is_in(of_the("roles", ADMINISTRATOR)))
+                    .filter(col("permission_id").is_in(of_the("permissions", ACCESS_ADMIN)));
+                assert_eq!(hers.delete().await?, 1);
+            }
+            Meanwhile::TheSession => {
+                let theirs = db::table("sessions").filter(col("user_id").eq(id));
+                assert!(theirs.delete().await? > 0);
+            }
+            Meanwhile::ThePassword => drop(own.update(values! { password: "of-somebody-else" }).await?),
+            Meanwhile::TheAccount => drop(own.delete().await?),
+            Meanwhile::OutByAColumn => drop(own.update(values! { staff: false }).await?),
+            Meanwhile::OutByAnotherTable => {
+                db::table("left_out").insert(values! { user_id: id }).await?;
+            }
+            Meanwhile::Nothing | Meanwhile::AWayTheStepKnows | Meanwhile::OutByItself => {}
+        }
+        let _ = has_them.send(());
+        laravel::task::sleep(400.milliseconds()).await;
+        // Nothing tells the database of these, so they have to come while the change waits already.
+        match meanwhile {
+            Meanwhile::AWayTheStepKnows => drop(step.state().asked.insert(id.to_string())),
+            Meanwhile::OutByItself => drop(LEFT_OUT.lock().unwrap().insert(id)),
+            _ => {}
+        }
+
+        Ok::<_, laravel::Error>(())
+    });
+    made.await.expect("what came meanwhile was kept");
+}
+
+impl Door {
+    async fn request(self, app: &laravel::Application, hers: &mut Browser<'_>, cy: &Account) -> TestRequest {
+        let form = json!({ "values": { "name": "Renamed", "email": cy.email, "role": HELPER } });
+        let users = |action: &str| json!({ "action": action, "ids": [cy.id.to_string()] });
+
+        match self {
+            Self::Held => app.post(format!("/admin/renames/held/{}", cy.id)),
+            Self::BehindARow => app.post(format!("/admin/renames/behind-a-row/{}", cy.id)),
+            Self::Manage => app.post(format!("/admin/renames/manage/{}", cy.id)),
+            Self::OwnCard => app.post("/admin/profile/sections/own_way/remove").json(json!({})),
+            Self::TheirCard => app
+                .post(format!("/admin/users/{}/sections/own_way/remove", cy.id))
+                .json(json!({})),
+            Self::Profile => app
+                .put("/admin/profile")
+                .json(json!({ "values": { "name": "Renamed" } })),
+            Self::AddARole => app
+                .post("/admin/roles")
+                .json(json!({ "values": { "name": format!("role-{}", cy.id), "can_access_admin": "1" } })),
+            Self::EditAUser => app.put(format!("/admin/users/{}/edit", cy.id)).json(form),
+            Self::DeleteAUser => app.post("/admin/users/bulk").json(users("delete")),
+            Self::SendALink => app.post("/admin/users/bulk").json(users("send_reset")),
+            Self::Settings | Self::ManagersSettings => {
+                let of = if self == Self::Settings {
+                    "names"
+                } else {
+                    "managers-names"
+                };
+                let path = format!("/admin/settings/{of}");
+                let seen = hers.page(&path).await["props"]["options"]["seen"].clone();
+
+                app.put(&path).json(json!({ "values": { "name": "Cy" }, "seen": seen }))
+            }
+        }
+    }
+
+    /// Whether the change was made.
+    async fn is_made(self, site: &Site, (ada, cy): (&Account, &Account), before: usize) -> laravel::Result<bool> {
+        let is_renamed = async |id: i64| {
+            let there = Account::find(id).await?;
+
+            Ok::<_, laravel::Error>(there.is_some_and(|there| there.name == "Renamed"))
+        };
+
+        Ok(match self {
+            Self::Held | Self::BehindARow | Self::Manage | Self::EditAUser => is_renamed(cy.id).await?,
+            Self::Profile => is_renamed(ada.id).await?,
+            Self::OwnCard | Self::TheirCard | Self::Settings | Self::ManagersSettings => site.changed.so_far() > before,
+            Self::AddARole => {
+                let role = db::table("roles").filter(col("name").eq(format!("role-{}", cy.id)));
+
+                role.exists().await?
+            }
+            Self::DeleteAUser => Account::find(cy.id).await?.is_none(),
+            Self::SendALink => {
+                laravel::task::sleep(250.milliseconds()).await;
+
+                site.post.taken().iter().any(|letter| letter.to == cy.email)
+            }
+        })
+    }
+}
+
+/// The role of whoever a change is about: they may sign in to the admin.
+const HELPER: &str = "helper";
+
+/// Somebody whom each kind of site has among the users of its admin.
+async fn with_a_role<U: AdminUser + HasRoles>(name: &str, role: &str) -> laravel::Result<Account> {
+    let somebody = account(name, false).await?;
+    let row = db::table("accounts").filter(col("id").eq(somebody.id));
+    row.clone().update(values! { staff: true }).await?;
+    // Spatie keeps whose role it is by the model's name.
+    row.first::<U>().await?.expect("it is there").assign_role(role).await?;
+
+    Ok(somebody)
+}
+
+/// Goes through each of `doors` with each thing that may go while it waits.
+async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors: &[Door]) -> laravel::Result<()> {
+    let app = &site.app;
+    app.scope(async || {
+        role_with(HELPER, &[ACCESS_ADMIN]).await?;
+        let mut wrong = Vec::new();
+        for (n, (door, meanwhile)) in doors
+            .iter()
+            .flat_map(|door| EACH.map(|meanwhile| (*door, meanwhile)))
+            .enumerate()
+        {
+            let ada = with_a_role::<U>(&format!("Ada-{n}"), ADMINISTRATOR).await?;
+            let cy = with_a_role::<U>(&format!("Cy-{n}"), HELPER).await?;
+            let mut hers = Browser::new(app);
+            hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            let request = door
+                .request(app, &mut hers, &cy)
+                .await
+                .header("accept", "application/json");
+            site.step.state().knows_by_itself = meanwhile == Meanwhile::AWayTheStepKnows;
+            let before = site.changed.so_far();
+            site.post.taken();
+
+            let (has_them, had) = tokio::sync::oneshot::channel();
+            let holder = laravel::task::spawn(takes(site.step.clone(), [ada.id, cy.id], meanwhile, has_them));
+            had.await.expect("the accounts are held");
+            let began = Instant::now();
+            let answer = hers.send(request).await;
+            let (waited, status) = (began.elapsed(), answer.status().as_u16());
+            let said = (
+                answer.text(),
+                answer.header("location").map(str::to_owned),
+                ["errors", "admin.notice"].map(|key| answer.session(key).map(ToString::to_string)),
+            );
+            holder.await.expect("it ran to its end");
+
+            let comes = door.comes(meanwhile, site.edits_everybody);
+            let is_made = door.is_made(&site, (&ada, &cy), before).await?;
+            let is_so = match comes {
+                Comes::Made => is_made && status < 400,
+                Comes::Refused => !is_made && status == 403,
+                Comes::Asked => !is_made && status == 401,
+                Comes::Told => !is_made && status < 400,
+            };
+            if !is_so || waited.as_millis() < 200 {
+                wrong.push(format!(
+                    "{door:?}, {meanwhile:?}: made {is_made}, {status}, after {waited:?}, and not {comes:?}: {said:?}"
+                ));
+            }
+            if meanwhile == Meanwhile::ARight {
+                let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+                let role = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+                registrar.role(&role).await?.give_permission_to(ACCESS_ADMIN).await?;
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Two tests for one kind of site: what a package calls, and the admin's own screens.
+macro_rules! each_door_of {
+    ($kind:ident, $user:ty, $edits_everybody:literal, $builder:expr) => {
+        mod $kind {
+            use super::*;
+
+            async fn with(doors: &[Door], name: &str) -> laravel::Result<()> {
+                if !on_a_server() {
+                    return Ok(());
+                }
+                let builder: fn(&str) -> ApplicationBuilder = $builder;
+                let app = builder(name).with_auth(|auth, _| {
+                    auth.session::<Users<$user>>();
+                });
+                let site = site::<$user>(app, name, $edits_everybody).await?;
+
+                each_goes_by_what_is_so_then::<$user>(site, doors).await
+            }
+
+            #[laravel::test]
+            async fn a_package_s_change_goes_by_what_is_so_after_its_wait() -> laravel::Result<()> {
+                with(OF_PACKAGES, concat!("admin_waits_p_", stringify!($kind))).await
+            }
+
+            #[laravel::test]
+            async fn a_change_of_the_admin_s_goes_by_what_is_so_after_its_wait() -> laravel::Result<()> {
+                with(OF_THE_ADMIN, concat!("admin_waits_a_", stringify!($kind))).await
+            }
+        }
+    };
+}
+
+each_door_of!(plain, Account, true, |_| Application::configure());
+
+each_door_of!(found_by_another_table, Teammate, false, |_| Application::configure());
+
+each_door_of!(kept_on_another_connection, Beyond, false, |name| {
+    let people = on_the_server(name);
+
+    Application::configure().with_config(move |config, _| {
+        let mut people = ConnectionConfig::new(people);
+        people.max_connections = 5;
+        config.database.connections.insert("people".into(), people);
+    })
+});
+
+each_door_of!(where_spatie_reads_wildcards, Teammate, false, |_| {
+    Application::configure().with_config(|config, _| {
+        config.section_mut::<PermissionConfig>().enable_wildcard_permission = true;
+    })
+});
+
+each_door_of!(where_the_site_has_a_say_in_each_right, Teammate, false, |_| {
+    Application::configure().with_services(|app| {
+        app.singleton(|app| async move {
+            let config = app.config().section::<PermissionConfig>().clone();
+
+            Ok(PermissionRegistrar::new(config)?.before(|_| async move { Ok(None) }))
+        });
+    })
+});
+
+/// Every transaction of the site's begins at `level`, on whichever server.
+fn at_the_level(level: &'static str) -> ApplicationBuilder {
+    Application::configure().with_config(move |config, _| {
+        let set = if database().0 == "postgres" {
+            "characteristics as transaction"
+        } else {
+            "transaction"
+        };
+        let name = config.database.default.clone();
+        let own = config
+            .database
+            .connections
+            .remove(&name)
+            .expect("the site's connection");
+        let words = db::AssertSqlSafe(format!("set session {set} isolation level {level}"));
+        config.database.connections.insert(name, own.initialize(words));
+    })
+}
+
+each_door_of!(at_read_committed, Teammate, false, |_| at_the_level("read committed"));
+each_door_of!(at_repeatable_read, Teammate, false, |_| at_the_level("repeatable read"));
+each_door_of!(at_serializable, Teammate, false, |_| at_the_level("serializable"));

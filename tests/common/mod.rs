@@ -283,6 +283,14 @@ pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application
         .create())
 }
 
+/// The address of the database `name` on the server the tests are told of.
+pub fn on_the_server(name: &str) -> String {
+    let (_, url) = database();
+    let (server, _) = url.rsplit_once('/').expect("a server's address");
+
+    format!("{server}/{name}")
+}
+
 /// Whether the tests run on a database server, where ids keep counting from test to test.
 pub fn on_a_server() -> bool {
     database().0 != "sqlite"
