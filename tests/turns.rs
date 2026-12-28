@@ -10,13 +10,20 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use futures_util::future::{join, join_all};
+use laravel::auth::events::LoggedOut;
 use laravel::db;
+use laravel::event::Event;
+use laravel::http::UploadedFile;
+use laravel::http::client::Attachment;
 use laravel::prelude::*;
 use laravel::task::sleep;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::{Access, RegistersAdmin, made_within};
+use otwdesign_admin::{
+    Access, Action, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace, Uploads,
+    made_within,
+};
 use tokio::sync::oneshot;
 
 /// Whoever reads the log is the only one who writes to it: the tests share one.
@@ -25,6 +32,8 @@ static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// How long a change below takes, and what the application does after one of them, in milliseconds.
 const TAKES: i64 = 300;
 const FOLLOWS: i64 = 2_000;
+/// How long the application listens to a sign-out, with a connection.
+const LISTENS: i64 = 1_000;
 /// How long it may take, in seconds, and does where it takes long.
 const LONG: u16 = 13;
 
@@ -83,6 +92,11 @@ async fn saves(request: Request, what: String, under: Under) -> laravel::Result<
 
         return Ok(inside.unwrap_err().to_string());
     }
+    if what == "none" {
+        access.made_within(5, async |_| Ok(())).await?.said(|(), _| ())?;
+
+        return Ok(what);
+    }
     let person = access.user_id();
     if what == "together" {
         let one = async || {
@@ -100,6 +114,9 @@ async fn saves(request: Request, what: String, under: Under) -> laravel::Result<
         takes_a_while(&under, person).await?;
         if what == "long" {
             sleep((i64::from(LONG) - 1).seconds()).await;
+        }
+        if what == "slow" {
+            sleep(FOLLOWS.milliseconds()).await;
         }
         if what == "nested" {
             // As a listener does that has something of its own made meanwhile, and waits for it with this one's connection.
@@ -131,6 +148,58 @@ async fn saves(request: Request, what: String, under: Under) -> laravel::Result<
         .said(|what, kept| tracing::info!(what, kept, "Saves: one was made"))
 }
 
+/// Files that go to a store which takes its time, inside the transaction that records them, as Spatie's media library writes
+/// them. What is called `then-…` is recorded afterwards, in a change of its sender's, and what is called `on-…` goes there
+/// after its answer, in work that has the upload's place.
+struct Reels(Under);
+
+impl Resource for Reels {
+    fn slug(&self) -> &str {
+        "reels"
+    }
+
+    fn label(&self) -> &str {
+        "Reels"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "access_admin"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    fn uploads(&self) -> Option<Uploads> {
+        Some(Uploads::new(1_000))
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+
+    async fn upload(&self, request: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
+        let access = Access::of(request).expect("an address of the admin's");
+        if file.client_name().starts_with("on-") {
+            let (place, under) = (UploadPlace::of(request), self.0.clone());
+            let person = access.user_id().to_owned();
+            laravel::task::background(async move {
+                let _place = place;
+
+                db::transaction(async |_| takes_a_while(&under, &person).await).await
+            })?;
+
+            return Ok(Ok(Row::new(1)));
+        }
+        db::transaction(async |_| takes_a_while(&self.0, access.user_id()).await).await?;
+        if file.client_name().starts_with("then-") {
+            access.made_within(5, async |_| Ok(())).await?.said(|(), _| ())?;
+        }
+
+        Ok(Ok(Row::new(1).cell("name", file.client_name())))
+    }
+}
+
 async fn served(name: &str, connections: u32, under: &Under) -> laravel::Result<Application> {
     on_a_database_of_its_own(name).await?;
     let (connection, url) = database();
@@ -143,7 +212,7 @@ async fn served(name: &str, connections: u32, under: &Under) -> laravel::Result<
 
         format!("sqlite://{}?mode=rwc", folder.join(format!("{name}.sqlite")).display())
     };
-    let under = under.clone();
+    let (under, of_the_listener) = (under.clone(), under.clone());
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_ENV", "staging")
@@ -154,10 +223,27 @@ async fn served(name: &str, connections: u32, under: &Under) -> laravel::Result<
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<Account>>();
         })
+        .with_events(move |events, _| {
+            events.listen_at_dispatch(move |_: Event<LoggedOut<Account>>| {
+                let under = of_the_listener.clone();
+
+                async move {
+                    db::transaction(async |_| {
+                        under.begins("who listens");
+                        sleep(LISTENS.milliseconds()).await;
+                        under.ends("who listens");
+
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+        })
         .with_providers(|providers| {
             providers.add(otwdesign_admin::service_provider::<Account>());
         })
         .with_services(move |app| {
+            app.admin().resource(Reels(under.clone()));
             app.admin().routes(move |route| {
                 route.post(
                     "/saves/{what}",
@@ -545,6 +631,108 @@ async fn a_change_whose_turn_never_comes_leaves_a_line() -> laravel::Result<()> 
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(&format!("actor=\"{}\"", ada.id)), "{lines:?}");
         assert_eq!(under.most(), [1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A file on its way to a store keeps the connection it is recorded on, for as long as the store takes. Two people's two
+/// each, at the same moment, are taken in turns: the pages have a connection meanwhile, and so has a save. Whoever records
+/// a file in a change of their own afterwards has a turn for that too, in the smallest pool as well.
+#[laravel::test]
+async fn files_on_their_way_to_a_store_leave_the_pages_a_connection() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    for (connections, at_a_time) in [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (10, 4)] {
+        let under = Under::default();
+        let app = served("turns_files", connections, &under).await?;
+        app.scope(async || {
+            let mut sessions = Vec::new();
+            for name in ["Ada", "Ben", "Cleo"] {
+                account(name, true).await?;
+                sessions.push(enter(&app, name).await);
+            }
+            let upload = async |session: &TestResponse, name: &str| {
+                app.post("/admin/reels/upload")
+                    .with_cookies_from(session)
+                    .header("accept", "application/json")
+                    .header("sec-fetch-site", "same-origin")
+                    .attach("file", Attachment::from_data(vec![b'a'; 100], name))
+                    .await
+            };
+            let meanwhile = async {
+                sleep(100.milliseconds()).await;
+                let began = Instant::now();
+                let page = app.get("/admin/profile").with_cookies_from(&sessions[2]).await;
+                let page_took = began.elapsed();
+                page.assert_ok();
+                at_once(&app, &sessions[2], "none", 1).await.0[0].assert_ok();
+
+                (page_took, began.elapsed())
+            };
+            let files = [(0, "one"), (0, "then-two"), (1, "on-three"), (1, "then-four")];
+            let uploads = join_all(files.iter().map(|(whose, name)| upload(&sessions[*whose], name)));
+            let (sent, (page, save)) = join(uploads, meanwhile).await;
+            for answer in &sent {
+                assert_eq!(answer.status().as_u16(), 201, "of {connections}: {}", answer.text());
+            }
+            assert_eq!(under.most_together(), at_a_time, "of {connections}");
+            if connections > 2 {
+                let soon = Duration::from_millis(150);
+                assert!(page < soon, "a page waited, of {connections}: {page:?}");
+                assert!(save < soon, "a save waited, of {connections}: {save:?}");
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// What listens to a sign-out has its connection when one of the changes is through with its own, so that both together
+/// leave the pages one.
+#[laravel::test]
+async fn who_listens_to_a_sign_out_waits_for_a_connection_as_changes_do() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let under = Under::default();
+    let app = served("turns_listener", 3, &under).await?;
+    app.scope(async || {
+        for name in ["Ada", "Ben", "Cleo"] {
+            account(name, true).await?;
+        }
+        let (adas, bens, cleos) = (
+            enter(&app, "Ada").await,
+            enter(&app, "Ben").await,
+            enter(&app, "Cleo").await,
+        );
+        let changes = join(at_once(&app, &adas, "slow", 1), at_once(&app, &bens, "slow", 1));
+        let beside = async {
+            // The two changes have two of the three connections.
+            sleep(TAKES.milliseconds()).await;
+            app.post("/admin/logout")
+                .with_cookies_from(&cleos)
+                .await
+                .assert_redirect_to("/admin/login");
+            sleep(200.milliseconds()).await;
+            let began = Instant::now();
+            app.get("/admin/profile").with_cookies_from(&adas).await.assert_ok();
+
+            began.elapsed()
+        };
+        let (_, took) = join(changes, beside).await;
+        assert!(took < Duration::from_millis(400), "a page waited: {took:?}");
+
+        let began = Instant::now();
+        while !under.0.lock().unwrap().contains_key("who listens") {
+            assert!(began.elapsed() < Duration::from_secs(10), "nobody was told");
+            sleep(20.milliseconds()).await;
+        }
 
         Ok(())
     })

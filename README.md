@@ -1124,21 +1124,21 @@ need is made in one that ends there too:
 - `access.made_within(5, async |tx| { .. })` for the same made for a request, as a save on a package's own screen is
   (`Access::of(&request)`).
 
-These four aren't counted with a connection (see above). A listener of another change may make one of the first three.
+These aren't counted with the admin's own changes (see above). A listener of another change may make one of the first three.
 
 **Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
 its connections but three: one is for the pages, one for a change to users and roles, and one for a look or for what people
 save of their own. In a pool of five or less there is one for each but one. One person has three of them at the most and about
 half:
 
-| `DB_MAX_CONNECTIONS` | Changes for requests at once | Of these one person's |
-| --- | --- | --- |
-| 10, as it comes | 7 | 3 |
-| 6 | 3 | 2 |
-| 5 | 4 | 2 |
-| 4 | 3 | 1 |
-| 3 | 2 | 1 |
-| 1 or 2 | 1 | 1 |
+| `DB_MAX_CONNECTIONS` | Changes for requests at once | Of these one person's | Of these files on their way to a store |
+| --- | --- | --- | --- |
+| 10, as it comes | 7 | 3 | 4 |
+| 6 | 3 | 2 | 2 |
+| 5 | 4 | 2 | 2 |
+| 4 | 3 | 1 | 2 |
+| 3 | 2 | 1 | 1 |
+| 1 or 2 | 1 | 1 | 1, beside that one |
 
 The next waits for its turn without a connection, for as long as its request may still take, and then nothing is changed.
 Thirty of one person's wait, each with the form it came with in memory, and one more is refused at once: a form or a card
@@ -2135,6 +2135,15 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   and says so in its own README. A resource whose work on a file outlives the request carries the upload's place
   with it (`UploadPlace::of(request)`), so the file it still holds is still counted. A page made with
   `takes_files` is counted with the uploads, and what it takes is part of the sum where it is the largest.
+- **A file that has arrived goes to its store when it is its turn.** What keeps files may hold a database connection for as
+  long as the store takes, as Spatie's media library does, which writes the file inside the transaction that records it. So
+  a resource's `upload` is called for a few files at a time, and each counts as one of the changes that packages make for
+  people (the last column of the table beside `access.made_within`): however slow a store is, the pages have connections
+  from a pool of three on. The next file waits in the copy's temporary folder, without a connection, for as long as its
+  upload's five minutes last, and is then answered `429` with nothing of it taken. The turn goes with the upload's place, so work that
+  outlives the request has both. In it a resource makes its own change as anywhere, with `access.made_within` or
+  `made_within`. The handler of a page made with `takes_files` is the application's own and isn't counted: one that writes to
+  a slow store does it without a transaction open.
 - **Two people can hold all of a copy's places** as it comes: each has two, and a copy has four. For as long as
   their uploads are on their way, everyone else's uploads to that copy are told to come back. They are people who
   may add files there. The log says when every place of a copy is taken, not more than once a minute, with the

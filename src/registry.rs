@@ -252,6 +252,7 @@ impl Uploading {
                 Some(UploadPlace(Arc::new(Taken {
                     among: Arc::clone(&self.0),
                     person: person.to_owned(),
+                    may_hold: OnceLock::new(),
                 })))
             }
         };
@@ -326,6 +327,8 @@ impl Holders {
 struct Taken {
     among: Arc<Mutex<OnTheirWay>>,
     person: String,
+    /// Leave for the database connection that the file has while it goes to a store, once it is there whole.
+    may_hold: OnceLock<MayHold>,
 }
 
 impl Drop for Taken {
@@ -346,6 +349,9 @@ impl Drop for Taken {
 /// request is over, however it ends. A form sent to a page made with
 /// [`takes_files`](crate::takes_files) holds one of the same places.
 ///
+/// By the time a resource's [`upload`](crate::Resource::upload) is called the place is leave for one database connection
+/// too, for as long as the file takes to its store.
+///
 /// A resource whose [`upload`](crate::Resource::upload) carries the file into work that
 /// outlives the request, such as a task of its own that a sender who hangs up can't stop,
 /// carries the place with it, so that the file it still holds is still counted:
@@ -358,7 +364,7 @@ impl Drop for Taken {
 /// });
 /// ```
 #[derive(Debug, Clone)]
-pub struct UploadPlace(#[allow(dead_code)] Arc<Taken>);
+pub struct UploadPlace(Arc<Taken>);
 
 impl UploadPlace {
     /// The place the upload `request` holds. `None` on any request but an upload, or a form
@@ -366,6 +372,11 @@ impl UploadPlace {
     #[must_use]
     pub fn of(request: &laravel::prelude::Request) -> Option<Self> {
         request.extension::<Self>().cloned()
+    }
+
+    /// Has this leave for a connection too, until the place is given back.
+    pub(crate) fn may_hold(&self, leave: MayHold) {
+        let _ = self.0.may_hold.set(leave);
     }
 }
 
@@ -647,6 +658,11 @@ struct Connections {
     of_packages: Arc<Semaphore>,
     /// How many of those are one person's: about half, where there is more than one.
     of_one_person: usize,
+    /// Files on their way to a store, inside the transaction that records them. That lasts as long as the store takes, so
+    /// they are about half of what packages have at once. Where that is one, the file has it beside that one: whoever
+    /// records it in a change for its sender would wait for themselves.
+    files: Arc<Semaphore>,
+    files_are_of_packages: bool,
     /// All of these but changes of people, which so have a connection whatever the others wait for. In a small pool there
     /// is none to spare for that, and this and the next have no end.
     but_of_people: Arc<Semaphore>,
@@ -712,6 +728,8 @@ impl Connections {
             looks_are_among_all: pool != 3,
             addresses_are_among_all: pool > 3,
             of_packages: Arc::new(Semaphore::new(of_packages)),
+            files: Arc::new(Semaphore::new(of_packages.div_ceil(2))),
+            files_are_of_packages: of_packages > 1,
             of_one_person: if pool > ENOUGH {
                 of_packages.div_ceil(2)
             } else {
@@ -806,6 +824,22 @@ impl Rooms {
             .await?,
             _turn: turn,
         })
+    }
+
+    /// Waits for the connection that a file has on its way to a store.
+    pub(crate) async fn a_connection_for_a_file(&self) -> laravel::Result<MayHold> {
+        let connections = self.connections()?;
+        if !connections.files_are_of_packages {
+            return one_of_each(&[&connections.files]).await;
+        }
+
+        one_of_each(&[
+            &connections.files,
+            &connections.of_packages,
+            &connections.but_of_people,
+            &connections.together,
+        ])
+        .await
     }
 
     /// The same to find out whose an address is that somebody lost the password of.

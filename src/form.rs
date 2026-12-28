@@ -32,7 +32,7 @@ use crate::http::{NOTICE, PAGE_TIME, local, settings};
 use crate::library::Library;
 use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resource};
 use crate::on_site;
-use crate::registry::{Admin, Largest};
+use crate::registry::{Admin, Largest, UploadPlace};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
     Uploads, Values, fingerprint, for_the_page, is_key, say_unchecked, shown,
@@ -1877,6 +1877,14 @@ pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request
             ),
         ));
     }
+    // The file is here whole. What follows takes as long as its store does, with a connection held meanwhile: it is counted.
+    let Some(place) = UploadPlace::of(&request) else {
+        laravel::abort!(404);
+    };
+    let Some(leave) = arrived.a_connection_for_a_file().await? else {
+        return Ok(refused(429, BUSY).with_header(header::RETRY_AFTER, "1"));
+    };
+    place.may_hold(leave);
     Ok(match contained(resource.upload(&request, &file).await)? {
         Ok(Ok(row)) => answer(
             201,

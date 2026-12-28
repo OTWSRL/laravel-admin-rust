@@ -723,6 +723,17 @@ impl Access {
         turn
     }
 
+    /// Waits for the connection that a file of this request has on its way to a store, for as long as whoever sent it does.
+    pub(crate) async fn a_connection_for_a_file(&self) -> laravel::Result<Option<crate::registry::MayHold>> {
+        let admin = laravel::resolve::<crate::Admin>().await?;
+        let until = self.answer_by().unwrap_or_else(|| Instant::now() + SAVE_WAIT);
+
+        tokio::time::timeout_at(until, admin.rooms().a_connection_for_a_file())
+            .await
+            .ok()
+            .transpose()
+    }
+
     /// The same for a part of the request that is given up sooner.
     pub(crate) fn answers_by(&self, moment: Instant) {
         let mut answer_by = self.0.answer_by.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1889,17 +1900,39 @@ mod tests {
         }
     }
 
-    /// The two counts are of one pool. Whoever fills both, in whichever order, leaves the pages a connection. In a pool of
-    /// six or more neither takes the last from the other.
+    /// Files on their way to a store are some of what packages have at once. Whoever records one in a change for its sender
+    /// finds a turn for that beside all of them, in the smallest pool as well.
+    #[laravel::test]
+    async fn files_on_their_way_leave_a_turn_to_record_them() {
+        for (pool, files) in [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (8, 3), (10, 4), (20, 9)] {
+            let rooms = crate::registry::Rooms::beside(pool);
+            let soon = 20.milliseconds();
+            let mut had = Vec::new();
+            while let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_for_a_file()).await {
+                had.push(leave.expect("nobody closes a count"));
+            }
+            assert_eq!(had.len(), files, "of a pool of {pool}");
+            let turn = laravel::task::timeout(soon, rooms.a_turn_to_save("7")).await;
+            assert!(turn.is_ok_and(|turn| turn.is_ok()), "of a pool of {pool}");
+        }
+    }
+
+    /// The two counts are of one pool. Whoever fills both, in whichever order and with files on their way to a store among
+    /// them, leaves the pages a connection. In a pool of six or more neither takes the last from the other.
     #[laravel::test]
     async fn packages_changes_and_the_admins_own_together_leave_the_pages_a_connection() {
         for pool in 3..=12 {
-            for packages_first in [true, false] {
+            for (packages_first, with_files) in [(true, false), (true, true), (false, false), (false, true)] {
                 let rooms = crate::registry::Rooms::beside(pool);
                 let soon = 20.milliseconds();
-                let (mut packages, mut own) = (Vec::new(), Vec::new());
+                let (mut packages, mut files, mut own) = (Vec::new(), Vec::new(), Vec::new());
                 for round in if packages_first { [0, 1] } else { [1, 0] } {
                     if round == 0 {
+                        while with_files
+                            && let Ok(leave) = laravel::task::timeout(soon, rooms.a_connection_for_a_file()).await
+                        {
+                            files.push(leave.expect("nobody closes a count"));
+                        }
                         for person in 0..5 {
                             let person = person.to_string();
                             while let Ok(leave) = laravel::task::timeout(soon, rooms.a_turn_to_save(&person)).await {
@@ -1918,14 +1951,17 @@ mod tests {
                         }
                     }
                 }
-                let had = packages.len() + own.len();
+                let had = packages.len() + files.len() + own.len();
                 assert_eq!(
                     had,
                     usize::try_from(pool).unwrap() - 1,
-                    "of a pool of {pool}, {packages_first}"
+                    "of a pool of {pool}, {packages_first}, {with_files}"
                 );
                 if pool > 5 {
-                    assert!(!packages.is_empty(), "no package's change goes on in a pool of {pool}");
+                    assert!(
+                        packages.len() + files.len() > 0,
+                        "nothing of a package's goes on in a pool of {pool}"
+                    );
                     assert!(
                         !own.is_empty(),
                         "nothing of the admin's own goes on in a pool of {pool}"
@@ -1936,12 +1972,16 @@ mod tests {
     }
 
     /// However many saves of packages', saves of people's own and looks go on, in whichever order they came: in a pool of six
-    /// or more somebody can be removed meanwhile. Whatever the saves of packages wait for, a look finds a connection too.
+    /// or more somebody can be removed meanwhile. Whatever the saves of packages wait for, and however slow a store is, a look
+    /// finds a connection too.
     #[laravel::test]
     async fn whatever_goes_on_leaves_a_change_of_people_its_connection() {
         let soon = 20.milliseconds();
         for pool in 6..=12 {
-            for order in ["pol", "plo", "opl", "olp", "lpo", "lop"] {
+            for order in [
+                "pol", "plo", "opl", "olp", "lpo", "lop", "fpol", "fplo", "pflo", "plof", "ofpl", "lfpo", "flop",
+                "lopf",
+            ] {
                 let rooms = crate::registry::Rooms::beside(pool);
                 let mut had = Vec::new();
                 for kind in order.chars() {
@@ -1955,6 +1995,7 @@ mod tests {
                                     .await
                                     .map(|leave| Box::new(leave) as Box<dyn Any>),
                                 'o' => rooms.a_connection_of_ones_own().await.map(|leave| Box::new(leave) as _),
+                                'f' => rooms.a_connection_for_a_file().await.map(|leave| Box::new(leave) as _),
                                 _ => rooms.a_connection_to_look().await.map(|leave| Box::new(leave) as _),
                             }
                         })
@@ -1963,7 +2004,8 @@ mod tests {
                             had.push(leave.expect("nobody closes a count"));
                         }
                     }
-                    let goes_on = before == 0 || (order == "plo" && kind == 'l');
+                    let (earlier, _) = order.split_once(kind).expect("one of them");
+                    let goes_on = before == 0 || (kind == 'l' && !earlier.contains('o'));
                     assert!(
                         had.len() > before || !goes_on,
                         "nothing of {kind:?} goes on in a pool of {pool}, {order}"
