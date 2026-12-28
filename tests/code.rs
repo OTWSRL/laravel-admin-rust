@@ -1645,6 +1645,65 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
     .await
 }
 
+/// A package may keep what it was given when it asked, do something slow, and ask that again. It is the same session still:
+/// a way that was set up meanwhile is seen there too.
+#[laravel::test]
+async fn what_was_given_to_whoever_asked_again_knows_the_session_still() -> laravel::Result<()> {
+    let step = Step::default();
+    let asks = step.clone();
+    let app = with_step(&step)
+        .with_services(move |app| {
+            let step = asks.clone();
+            app.admin().routes(|route| {
+                route.post(
+                    "/twice/{how}",
+                    async move |Params(how): Params<String>, request: Request| {
+                        let Some(access) = Access::of(&request) else {
+                            laravel::abort!(403)
+                        };
+                        let first = access.now::<Account>().await?;
+                        if how != "alone" {
+                            step.state().asked.insert(access.user_id().to_owned());
+                            account(&format!("Way of {}", access.user_id()), false).await?;
+                        }
+                        match how.as_str() {
+                            "held" => first.now_held::<Account>().await.map(drop)?,
+                            "manage" => first.manage("edit_users", "a name", async { Ok(()) }).await?,
+                            _ => first.now::<Account>().await?.now::<Account>().await.map(drop)?,
+                        }
+
+                        Ok::<_, laravel::Error>("Changed.")
+                    },
+                );
+            });
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        step.state().has_a_query = true;
+        for how in ["alone", "looked", "held", "manage"] {
+            step.state().asked.clear();
+            db::table("accounts")
+                .filter(db::col("name").like("Way of %"))
+                .delete()
+                .await?;
+            let mut old = Browser::new(&app);
+            old.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            let answer = old.send(app.post(format!("/admin/twice/{how}"))).await;
+            if how == "alone" {
+                answer.assert_ok();
+                continue;
+            }
+            assert_eq!(answer.status().as_u16(), 302, "{how}: {}", answer.text());
+            answer.assert_redirect_to(CODE);
+            old.get("/admin").await.assert_redirect_to(CODE);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// The same people, on a connection of their own.
 #[model(table = "accounts", connection = "people")]
 #[derive(Authenticatable)]

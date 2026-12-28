@@ -76,8 +76,9 @@ struct Inner {
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
-    /// Set for a session the step after the password asked nothing of: a change has it asked again.
-    asked_nothing: Option<AskedNothing>,
+    /// Set for a session the step after the password asked nothing of: a change has it asked again. One for the whole
+    /// request, whoever asks: that a code is wanted is said to all of them.
+    asked_nothing: Option<Arc<AskedNothing>>,
 }
 
 /// What a request is let in by, which a change looks for again.
@@ -269,7 +270,7 @@ impl Access {
     }
 
     /// This access, for a request that `let_in_by` let in.
-    fn of_a_request(mut self, let_in_by: Option<LetInBy>, asked_nothing: Option<AskedNothing>) -> Self {
+    fn of_a_request(mut self, let_in_by: Option<LetInBy>, asked_nothing: Option<Arc<AskedNothing>>) -> Self {
         // Nobody else holds it yet: it was read a moment ago.
         if let Some(inner) = Arc::get_mut(&mut self.0) {
             inner.let_in_by = let_in_by;
@@ -282,7 +283,7 @@ impl Access {
     /// Whether a change of this request's was refused for want of a code. The session is asked for one
     /// from here on.
     pub(crate) fn wants_a_code(&self) -> bool {
-        self.0.asked_nothing.as_ref().is_some_and(AskedNothing::wants_a_code)
+        self.0.asked_nothing.as_ref().is_some_and(|asked| asked.wants_a_code())
     }
 
     /// Fails when the session hasn't typed the code that `user`, who was just read again, needs by
@@ -378,7 +379,7 @@ impl Access {
         let own = || self.on_its_session::<U, _>(U::admin_users().filter(U::META.key.eq(key.clone())));
         // A session the step asked nothing of goes on only while it still does. The step's query for that goes along, and
         // the step is asked where it has none, or finds something.
-        let step = self.0.asked_nothing.as_ref();
+        let step = self.0.asked_nothing.as_deref();
         let may_ask = step.and_then(|step| self.may_ask::<U>(step));
         let mut asks = step.filter(|_| may_ask.is_none());
         let mut actor = match may_ask {
@@ -397,7 +398,7 @@ impl Access {
         }
         let now = Self::for_user(&actor)
             .await?
-            .of_a_request(self.0.let_in_by.clone(), None);
+            .of_a_request(self.0.let_in_by.clone(), self.0.asked_nothing.clone());
         if !now.can(crate::capability::ACCESS_ADMIN).await? {
             laravel::abort!(403);
         }
@@ -1607,7 +1608,7 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
                 let let_in_by = let_in_by(&request, &user);
                 let asked = step
                     .filter(|_| matches!(stand, Stand::AskedNothing))
-                    .map(|step| AskedNothing::here(step, &request, &user))
+                    .map(|step| AskedNothing::here(step, &request, &user).map(Arc::new))
                     .transpose()?;
                 request.extensions_mut().insert(access.of_a_request(let_in_by, asked));
             }
