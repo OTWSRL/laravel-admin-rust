@@ -16,7 +16,10 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
-use otwdesign_admin::{Access, RegistersAdmin};
+use otwdesign_admin::{
+    About, Access, Act, Answer, Asks, Button, Card, Field, Group, Invalid, Person, RegistersAdmin, Section,
+    SettingsScreen, Values,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -42,6 +45,81 @@ async fn renames(request: Request, how: &str) -> laravel::Result<String> {
     Ok(String::new())
 }
 
+/// Renames whoever's name begins with "Cy", by the change the admin has open.
+async fn rename() -> laravel::Result<()> {
+    let row = db::table("accounts").filter(db::col("name").like("Cy%"));
+
+    row.update(values! { name: "Cy, renamed" }).await.map(drop)
+}
+
+/// A settings screen, for people who manage users or for whoever may see it.
+struct Names {
+    of_managers: bool,
+}
+
+impl SettingsScreen for Names {
+    fn slug(&self) -> &str {
+        if self.of_managers { "managers-names" } else { "names" }
+    }
+
+    fn label(&self) -> &str {
+        "Names"
+    }
+
+    fn capability(&self) -> &str {
+        "edit_users"
+    }
+
+    fn managers_only(&self) -> bool {
+        self.of_managers
+    }
+
+    fn asks(&self) -> Asks {
+        Asks::Never
+    }
+
+    async fn groups(&self, _: &Request) -> laravel::Result<Vec<Group>> {
+        Ok(vec![Group::new("Names").field(Field::text("name", "Name"))])
+    }
+
+    async fn load(&self) -> laravel::Result<Values> {
+        Ok(Values::new())
+    }
+
+    async fn save(&self, _: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        rename().await?;
+
+        Ok(Ok(()))
+    }
+}
+
+/// A section of Profile and of Edit User whose button changes something.
+struct Renames;
+
+impl Section for Renames {
+    fn id(&self) -> &str {
+        "renames"
+    }
+
+    fn title(&self) -> &str {
+        "Names"
+    }
+
+    async fn show(&self, _: &About) -> laravel::Result<Option<Card>> {
+        Ok(Some(Card::new().buttons([Button::new("rename", "Rename")])))
+    }
+
+    fn asks(&self, _: &str) -> Asks {
+        Asks::Never
+    }
+
+    async fn act(&self, act: &Act) -> laravel::Result<Answer> {
+        act.change(rename()).await?;
+
+        Ok(Answer::default())
+    }
+}
+
 fn served() -> Application {
     base()
         .with_env("APP_URL", HERE)
@@ -53,6 +131,9 @@ fn served() -> Application {
             providers.add(otwdesign_admin::service_provider::<Account>());
         })
         .with_services(|app| {
+            app.admin().settings(Names { of_managers: false });
+            app.admin().settings(Names { of_managers: true });
+            app.admin().section(Renames);
             app.admin().routes(|route| {
                 route.post("/by-manage", async |request: Request| renames(request, "manage").await);
                 route.post("/by-now", async |request: Request| renames(request, "now").await);
@@ -137,6 +218,18 @@ async fn a_form_half_sent_isnt_made_once_its_senders_session_ended(app: Applicat
     for (what, method, path) in [
         ("a role", "POST", "/admin/roles"),
         ("a deletion", "POST", "/admin/users/bulk"),
+        ("a settings screen", "PUT", "/admin/settings/names"),
+        ("a settings screen of managers", "PUT", "/admin/settings/managers-names"),
+        (
+            "a button on one's own profile",
+            "POST",
+            "/admin/profile/sections/renames/rename",
+        ),
+        (
+            "a button on somebody's",
+            "POST",
+            "/admin/users/{cy}/sections/renames/rename",
+        ),
         ("a package's change by a manager", "POST", "/admin/by-manage"),
         ("a package's own change", "POST", "/admin/by-now"),
     ] {
@@ -147,13 +240,19 @@ async fn a_form_half_sent_isnt_made_once_its_senders_session_ended(app: Applicat
             let form = match what {
                 "a role" => json!({ "values": { "name": role, "can_access_admin": "1" } }),
                 "a deletion" => json!({ "action": "delete", "ids": [cy.id.to_string()] }),
+                screen if screen.starts_with("a settings screen") => {
+                    let here = enter(&app, "Ada").await;
+                    let seen = inertia(&app, &here, path).await["props"]["options"]["seen"].clone();
+                    json!({ "values": { "name": "Cy" }, "seen": seen })
+                }
                 _ => json!({ "name": "Cy, renamed" }),
             };
+            let path = path.replace("{cy}", &cy.id.to_string());
             let here = enter(&app, "Ada").await;
             let sessions = db::table("sessions").filter(db::col("user_id").eq(ada.id));
             let answer = half_of(
                 &app,
-                (method, path),
+                (method, &path),
                 &form,
                 &cookies(&here, &["laravel_session"]),
                 async {
