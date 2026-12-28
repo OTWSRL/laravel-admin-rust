@@ -770,9 +770,9 @@ anybody waiting. In each copy of the application one event is listened to at a t
 all of them. One that takes longer than thirty seconds is given up, with an error in the log. A hundred events may be on their way,
 the one that is listened to among them. Whoever counts on a listener, such as one that writes an audit line, should know that it
 isn't told of every one: not of an event that finds a hundred there, nor of those that still wait when the application stops
-(`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes). Each of them is a warning in the log, "nobody who listens was told of a
-sign-in event", with the event's name and the user's id. A process that is killed says nothing. The `PasswordReset` of a link from
-a mail comes the same way.
+(`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes), and what it was at then isn't finished. Each of them is a warning in the
+log, "who listens wasn't told of a sign-in event, or not to the end", with the event's name and the user's id. A process that is
+killed says nothing. The `PasswordReset` of a link from a mail comes the same way.
 
 The first "Remember Me" of an account isn't kept while something holds that, and whoever ticked it is signed in for the
 session.

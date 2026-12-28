@@ -1380,7 +1380,7 @@ const LISTENS_FOR: i64 = 30;
 /// How many events may be on their way to who listens: the one that is listened to, and those behind it.
 const ON_THEIR_WAY: usize = 100;
 
-/// Says in the log that nobody who listens was told of an event, unless they were.
+/// Says in the log that who listens wasn't told all of an event, unless they were.
 struct Untold {
     event: &'static str,
     user: Option<String>,
@@ -1393,8 +1393,8 @@ impl Drop for Untold {
             tracing::warn!(
                 event,
                 user,
-                "Admin: nobody who listens was told of a sign-in event, because {ON_THEIR_WAY} are on their way already or \
-                 the application stops"
+                "Admin: who listens wasn't told of a sign-in event, or not to the end: {ON_THEIR_WAY} were on their way \
+                 already, the application stops, or a listener panicked"
             );
         }
     }
@@ -1708,10 +1708,11 @@ fn says_what_is_left(inertia: &Inertia, message: &'static str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, page).into_response()
 }
 
-/// `request` as one that was sent with nothing in it.
+/// `request` as one that was sent with nothing in it. It still says of what kind that is: a form with files is refused by
+/// that alone, here as anywhere.
 fn without_its_body(request: Request) -> Request {
     let (mut parts, _) = request.into_http().into_parts();
-    for says in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::TRANSFER_ENCODING] {
+    for says in [header::CONTENT_LENGTH, header::TRANSFER_ENCODING] {
         parts.headers.remove(says);
     }
 

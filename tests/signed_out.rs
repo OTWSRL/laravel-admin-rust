@@ -41,6 +41,7 @@ enum InTheWay {
     SessionsAway,
     SessionsLocked,
     AListenerThatFails,
+    AListenerThatPanics,
     AListenerThatHangs,
 }
 
@@ -64,6 +65,8 @@ SessionsLocked: not sure it is over after 10 s, the browser out, its tab in, oth
 a copy of the session in, a copy of Remember Me in, told nothing
 AListenerThatFails: the sign-in page at once, the session over at once, the browser out, its tab out, other browsers out, \
 a copy of the session out, a copy of Remember Me out, told LoggedOut
+AListenerThatPanics: the sign-in page at once, the session over at once, the browser out, its tab out, other browsers out, \
+a copy of the session out, a copy of Remember Me out, told LoggedOut
 AListenerThatHangs: the sign-in page at once, the session over at once, the browser out, its tab out, other browsers out, \
 a copy of the session out, a copy of Remember Me out, told LoggedOut
 ";
@@ -85,11 +88,13 @@ static GOES_ON: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const FAILS: usize = 1;
 const HANGS: usize = 2;
 const TAKES_ITS_TIME: usize = 3;
+const PANICS: usize = 4;
 
 async fn hears(what: &'static str) -> laravel::Result<()> {
     HEARD.lock().unwrap().push(what);
     match LISTENS.load(Ordering::SeqCst) {
         FAILS => db::table("no_such_table").count().await.map(drop),
+        PANICS => panic!("a listener of the application's"),
         HANGS => {
             GOES_ON.notified().await;
 
@@ -251,6 +256,7 @@ async fn signs_out(
     LISTENS.store(
         match in_the_way {
             InTheWay::AListenerThatFails => FAILS,
+            InTheWay::AListenerThatPanics => PANICS,
             InTheWay::AListenerThatHangs => HANGS,
             _ => 0,
         },
@@ -268,6 +274,10 @@ async fn signs_out(
                 .await
                 .expect("the sessions can be read")
         {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "{in_the_way:?}: the session is there still"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -381,6 +391,7 @@ async fn who_holds_what_after_a_sign_out() -> laravel::Result<()> {
             InTheWay::SessionsAway,
             InTheWay::SessionsLocked,
             InTheWay::AListenerThatFails,
+            InTheWay::AListenerThatPanics,
             InTheWay::AListenerThatHangs,
         ] {
             let who = if in_the_way == InTheWay::NothingToForget {
@@ -523,6 +534,48 @@ async fn many_sign_outs_at_once_leave_the_pages_their_connections() -> laravel::
     .await
 }
 
+/// The account is held for as long as it is asked for, and by then another sign-out wrote what this one had to: no browser
+/// remembers them, and the page says nothing else.
+#[laravel::test]
+async fn a_sign_out_that_another_was_quicker_than_is_one() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out_twice", "database").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let of = || db::table("accounts").filter(db::col("id").eq(ada.id));
+        let here = enters(&app, &ada, true).await;
+        let mut quicker = db::begin().await?;
+        quicker
+            .scope(async |_| of().update(values! { remember_token: "another's" }).await.map(drop))
+            .await?;
+        let asks = async { app.post("/admin/logout").with_cookies_from(&here).await };
+        // Something else waits for the account, and has it as soon as the other is through with it.
+        let mut next = db::begin().await?;
+        let holds = async {
+            next.scope(async |_| of().update(values! { staff: true }).await.map(drop))
+                .await?;
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+            next.rollback().await
+        };
+        let is_through = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            quicker.commit().await
+        };
+        let ((answer, held), through) = join(join(asks, holds), is_through).await;
+        through?;
+        held?;
+        answer.assert_redirect_to("/admin/login");
+
+        Ok(())
+    })
+    .await
+}
+
 /// What listens may never end. It is given up after as long as a request may take, and the next is told then. It asks nothing of
 /// a database, so one kind of them is enough.
 #[laravel::test]
@@ -558,11 +611,11 @@ async fn a_listener_that_hangs_is_given_up_and_the_line_behind_it_has_an_end() -
             leaves(here).await;
         }
         assert_eq!(
-            warned("nobody who listens was told of a sign-in event"),
+            warned("who listens wasn't told of a sign-in event, or not to the end"),
             Vec::<String>::new()
         );
         leaves(&browsers[100]).await;
-        let untold = warned("nobody who listens was told of a sign-in event");
+        let untold = warned("who listens wasn't told of a sign-in event, or not to the end");
         assert_eq!(untold.len(), 1, "{untold:?}");
         assert!(
             untold[0].contains("LoggedOut") && untold[0].contains(&format!("user=\"{}\"", ada.id)),
@@ -663,21 +716,24 @@ async fn signing_out_waits_for_no_form() -> laravel::Result<()> {
     let app = served("signed_out_form", "memory").await?;
     app.scope(async || {
         let ada = account("Ada", true).await?;
-        for (kind, begins) in [(JSON, "{\"a\":"), (PARTS, THE_FIRST_PART), (A_FORM, "a=")] {
+        for (kind, begins, status) in [
+            (JSON, "{\"a\":", 302),
+            (A_FORM, "a=", 302),
+            // One with files in it is refused by its kind, as at every address that takes none.
+            (PARTS, THE_FIRST_PART, 415),
+        ] {
             let here = enters(&app, &ada, false).await;
             let stranger = app.get("/admin/login").await;
             warned("");
             for browser in [&here, &stranger] {
                 let began = Instant::now();
                 let answer = signs_out_by(&app, kind, (begins, false), &OURS, cookies(browser, false)).await;
-                assert_eq!(answer, 302, "{kind}");
+                assert_eq!(answer, status, "{kind}");
                 assert!(began.elapsed() < Duration::from_secs(5), "{kind}");
             }
             assert_eq!(warned("Admin sign-out"), Vec::<String>::new());
-            app.get("/admin")
-                .with_cookies_from(&here)
-                .await
-                .assert_redirect_to("/admin/login");
+            let page = app.get("/admin").with_cookies_from(&here).await;
+            assert_eq!(page.status() == 302, status == 302, "{kind}");
         }
 
         Ok(())
