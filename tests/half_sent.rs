@@ -49,6 +49,12 @@ async fn renames(request: Request, how: &str) -> laravel::Result<String> {
             })
             .await?;
         }
+        "now held, in no transaction" => {
+            if !access.now_held::<Account>().await?.can("edit_users").await? {
+                laravel::abort!(403);
+            }
+            rename.await?;
+        }
         _ => {
             if !access.now::<Account>().await?.can("edit_users").await? {
                 laravel::abort!(403);
@@ -163,6 +169,9 @@ fn builds(base: ApplicationBuilder) -> Application {
             app.admin().routes(|route| {
                 route.post("/by-manage", async |request: Request| renames(request, "manage").await);
                 route.post("/by-now", async |request: Request| renames(request, "now").await);
+                route.post("/by-now-held-alone", async |request: Request| {
+                    renames(request, "now held, in no transaction").await
+                });
                 route.post("/by-now-held", async |request: Request| {
                     renames(request, "now held").await
                 });
@@ -508,8 +517,12 @@ async fn a_right_that_is_gone_makes_no_change_while_a_copy_still_has_it() -> lar
             for (path, is_gone) in [
                 ("/admin/by-now", false),
                 ("/admin/by-manage", false),
+                ("/admin/by-now-held", false),
+                ("/admin/by-now-held-alone", false),
                 ("/admin/by-now", true),
                 ("/admin/by-manage", true),
+                ("/admin/by-now-held", true),
+                ("/admin/by-now-held-alone", true),
             ] {
                 let here = enter(&app, "Ada").await;
                 let name = format!("Cy {path} {is_gone}");

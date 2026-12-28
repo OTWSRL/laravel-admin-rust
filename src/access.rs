@@ -377,6 +377,7 @@ impl Access {
     ///
     /// As [`now`](Self::now).
     pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
+        db::default_connection()?.use_write_connection_when_reading(true);
         let own = |key| U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
         let actor = match crate::users::key::<U>(self.user_id()) {
             Some(key) => own(key).first().await?,
