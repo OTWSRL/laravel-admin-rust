@@ -1550,7 +1550,7 @@ async fn a_package_renames<U: AdminUser>(
             .map(drop)
     };
     let renames = async || {
-        let now = if how == "held" {
+        let now = if how.ends_with("held") {
             access.now_held::<U>().await?
         } else {
             access.now::<U>().await?
@@ -1563,7 +1563,7 @@ async fn a_package_renames<U: AdminUser>(
     };
     match how.as_str() {
         // By the admin's own call for it.
-        "turn" => access
+        "turn" | "turn-held" => access
             .made_within(8, async |_| renames().await)
             .await?
             .said(|(), _| ())?,
@@ -1816,6 +1816,70 @@ async fn the_step_s_query_is_asked_where_the_users_are_kept_elsewhere() -> larav
     .await
 }
 
+/// A change that waits for its sender's account waits on the connection the users are on, and every page reads who is signed
+/// in there: with a small pool of its own that connection is what the changes have to leave something of.
+#[laravel::test]
+async fn whoever_waits_for_an_account_kept_elsewhere_keeps_no_page_waiting() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let name = "admin_people_apart";
+    let (_, url) = database();
+    let (server, _) = url.rsplit_once('/').expect("a server's address");
+    let people = format!("{server}/{name}");
+    let app = Application::configure()
+        .with_config(move |config, _| {
+            let mut people = laravel::config::database::ConnectionConfig::new(people);
+            people.max_connections = 2;
+            config.database.connections.insert("people".into(), people);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Apart>>();
+        });
+    let app = where_a_package_renames::<Apart>(app, name, &Step::default()).await?;
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let (ada, ben, cy) = (
+            account("Ada", false).await?,
+            account("Ben", false).await?,
+            account("Cy", false).await?,
+        );
+        let mut browsers = Vec::new();
+        for person in [&ada, &ada, &ben] {
+            let there = Apart::find(person.id).await?.expect("the same person there");
+            there.assign_role(ADMINISTRATOR).await?;
+            let mut theirs = Browser::new(&app);
+            theirs.sign_in(person, false).await.assert_redirect_to("/admin");
+            browsers.push(theirs);
+        }
+        let [mut one, mut other, mut bens] = <[Browser; 3]>::try_from(browsers).ok().expect("three");
+        let mut held = db::default_connection()?.begin().await?;
+        let own = held.scope(async |_| {
+            let own = db::table("accounts").filter(db::col("id").eq(ada.id));
+
+            own.lock_for_update().value::<i64>("id").await
+        });
+        assert_eq!(own.await?, Some(ada.id));
+        let path = format!("/admin/renames/turn-held/{}", cy.id);
+        let page = async {
+            laravel::task::sleep(300.milliseconds()).await;
+            let began = std::time::Instant::now();
+            bens.get("/admin").await.assert_ok();
+            let took = began.elapsed();
+            held.rollback().await?;
+
+            Ok::<_, laravel::Error>(took)
+        };
+        let (first, second, took) = tokio::join!(one.send(app.post(&path)), other.send(app.post(&path)), page);
+        first.assert_ok();
+        second.assert_ok();
+        assert!(took?.as_millis() < 500, "the page waited");
+
+        Ok(())
+    })
+    .await
+}
+
 /// A user of an application that finds those of its admin by another table.
 #[model(table = "accounts")]
 #[derive(Authenticatable)]
@@ -1879,6 +1943,43 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
     asked_after_a_wait::<Account>(app, "admin_waited", false).await
 }
 
+/// A version of the application that adds a column to its users is put beside one that is running, which goes on. PostgreSQL
+/// refuses a statement that asked for every column there was, once on each connection that has prepared it.
+#[laravel::test]
+async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = Application::configure().with_auth(|auth, _| {
+        auth.session::<laravel::model::Users<Account>>();
+    });
+    let step = Step::default();
+    let app = where_a_package_renames::<Account>(app, "admin_grows", &step).await?;
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let (ada, cy) = (account("Ada", true).await?, account("Cy", false).await?);
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        for grows in [false, true] {
+            if grows {
+                let more = db::default_connection()?.query("alter table accounts add column more int null");
+                more.statement().await?;
+            }
+            for how in ["looked", "held", "turn", "manager"] {
+                let path = format!("/admin/renames/{how}/{}", cy.id);
+                hers.send(app.post(path)).await.assert_ok();
+            }
+            let card = app.post("/admin/profile/sections/own_way/remove").json(json!({}));
+            hers.send(card).await.assert_ok();
+            let profile = app.put("/admin/profile").form([("values[name]", "Ada")]);
+            hers.send(profile).await.assert_redirect_to("/admin/profile");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// The same where the application finds the users of its admin by another table: a statement that waited has seen that one as it
 /// was before the wait, and so has every read after it.
 #[laravel::test]
@@ -1890,20 +1991,19 @@ async fn so_is_whoever_the_application_finds_by_another_table() -> laravel::Resu
     asked_after_a_wait::<Teammate>(app, "admin_waited_team", true).await
 }
 
-async fn asked_after_a_wait<U: AdminUser>(
+/// An application on a server with a database of its own, called `name`, where a package renames people and each
+/// has a card of their own.
+async fn where_a_package_renames<U: AdminUser>(
     app: laravel::foundation::ApplicationBuilder,
     name: &str,
-    keeps_out: bool,
-) -> laravel::Result<()> {
-    if !on_a_server() {
-        return Ok(());
-    }
+    step: &Step,
+) -> laravel::Result<Application> {
     on_a_database_of_its_own(name).await?;
     let (connection, url) = database();
     let (server, _) = url.rsplit_once('/').expect("a server's address");
-    let step = Step::default();
     let asked = step.clone();
-    let app = app
+
+    Ok(app
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", connection)
         .with_env("DATABASE_URL", format!("{server}/{name}"))
@@ -1919,7 +2019,19 @@ async fn asked_after_a_wait<U: AdminUser>(
                 route.post("/renames/{how}/{id}", a_package_renames::<U>);
             });
         })
-        .create();
+        .create())
+}
+
+async fn asked_after_a_wait<U: AdminUser>(
+    app: laravel::foundation::ApplicationBuilder,
+    name: &str,
+    keeps_out: bool,
+) -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let step = Step::default();
+    let app = where_a_package_renames::<U>(app, name, &step).await?;
     app.scope(async || {
         app.command("migrate --force").await.assert_exit_code(0);
         step.state().in_a_table = true;
@@ -1927,6 +2039,7 @@ async fn asked_after_a_wait<U: AdminUser>(
         let cases = [
             ("nothing", 200),
             ("a way", 401),
+            ("a way the step knows by itself", 401),
             ("the role", 403),
             ("the session", 403),
             ("she is kept out", if keeps_out { 403 } else { 200 }),
@@ -1949,8 +2062,10 @@ async fn asked_after_a_wait<U: AdminUser>(
                 .await?;
             let mut hers = Browser::new(&app);
             hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            step.state().knows_by_itself = meanwhile == "a way the step knows by itself";
             let (has_it, had) = tokio::sync::oneshot::channel();
             let id = ada.id;
+            let known = step.clone();
             let holder = laravel::task::spawn(async move {
                 let made = db::transaction(async |_| {
                     let own = db::table("accounts").filter(db::col("id").eq(id));
@@ -1973,6 +2088,10 @@ async fn asked_after_a_wait<U: AdminUser>(
                     }
                     let _ = has_it.send(());
                     laravel::task::sleep(600.milliseconds()).await;
+                    // Nothing tells the database of it, so it has to come while the change waits already.
+                    if meanwhile == "a way the step knows by itself" {
+                        known.state().asked.insert(id.to_string());
+                    }
 
                     Ok(())
                 });

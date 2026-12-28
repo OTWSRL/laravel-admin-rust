@@ -382,8 +382,7 @@ impl Access {
     pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
         db::default_connection()?.use_write_connection_when_reading(true);
         let step = self.0.asked_nothing.as_deref();
-        let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
-        let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, may_ask).await?;
+        let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, step).await?;
         if let Some(step) = step.filter(|_| finds) {
             step.still_nothing(&actor).await?;
         }
@@ -392,7 +391,7 @@ impl Access {
     }
 
     /// Holds the account of the person behind the request until the caller's transaction ends, and reads what they may
-    /// do now. The last of the three says whether `may_ask`, a step's query, finds something. It is a `403` for whoever
+    /// do now. The last of the three says whether the query of `step` finds something. It is a `403` for whoever
     /// is no longer who the request was let in as, or may not enter any more, or isn't one of `them`.
     ///
     /// A statement that waited for a row answers with what stood beside it before the wait, and on MySQL and MariaDB every
@@ -402,7 +401,7 @@ impl Access {
     async fn behind_its_own_row<U: AdminUser>(
         &self,
         them: OfThem,
-        may_ask: Option<db::Builder>,
+        step: Option<&AskedNothing>,
     ) -> laravel::Result<(U, Self, bool)> {
         let default = laravel::config().database.default.clone();
         let Some(key) = crate::users::key::<U>(self.user_id()) else {
@@ -434,6 +433,8 @@ impl Access {
             .into_iter()
             .flatten()
             .reduce(|one, other| one & other);
+        // Asked for once the account is held: a step that has no query for somebody says so of this moment.
+        let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
         let also = may_ask.map(|rows| !db::exists(rows));
         let both = [is_them.clone(), also.clone()].into_iter().flatten();
         let now = Self::for_user_only(&actor, both.reduce(|one, other| one & other)).await?;
@@ -1618,10 +1619,20 @@ fn users_are_on<U: AdminUser>() -> String {
 
 /// The users table itself, without what [`AdminUser::admin_users`] leaves out of it.
 pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
-    Ok(match U::META.connection {
+    let users = match U::META.connection {
         Some(connection) => db::connection(connection)?.table(U::META.table),
         None => db::table(U::META.table),
-    })
+    };
+
+    // The model's own columns, by name. PostgreSQL refuses a statement it has prepared for every column there is when one is
+    // added, once on each connection.
+    Ok(users.select(
+        U::META
+            .columns
+            .iter()
+            .map(|column| db::col(column.name))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Whose account a change may be sent from.

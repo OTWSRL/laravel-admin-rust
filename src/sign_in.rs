@@ -5,6 +5,8 @@
 //! asks, the count of wrong codes, and the door every other page is behind.
 //!
 //! ```ignore
+//! use laravel::db::{self, col};
+//!
 //! struct Watchword;
 //!
 //! impl SignInStep for Watchword {
@@ -83,6 +85,9 @@ pub trait SignInStep: Send + Sync + 'static {
     /// the query is taken to belong. Where it finds a row, `ways` is asked, and has the last word. Where it finds
     /// none, the change is made. So it leaves nobody out who has something set up. What it doesn't see, such as a role
     /// that needs a code from now on, is asked for within the quarter of an hour.
+    ///
+    /// It is called for each such change, and where one waits for the person's account, once that wait is over. So `None`
+    /// may be said from memory too: it counts for this moment.
     ///
     /// It has to be as quick as a look by a key: a package's change holds a place among all such changes meanwhile, and
     /// `ways` is asked in that place too. So a step whose codes are another service's keeps in a table of the site's whom

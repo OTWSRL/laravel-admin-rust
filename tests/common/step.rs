@@ -66,6 +66,8 @@ pub struct State {
     pub in_a_table: bool,
     /// Whether the table that query reads is gone.
     pub query_fails: bool,
+    /// Whether the step knows by itself whom it asks, and gives no query for anybody else.
+    pub knows_by_itself: bool,
 }
 
 /// A step kept in memory: an app and a mail.
@@ -164,6 +166,9 @@ impl SignInStep for Step {
         }
         if state.asked.contains(user_id) {
             return Some(db::table("accounts").filter(db::col("id").eq(user_id.parse::<i64>().ok()?)));
+        }
+        if state.knows_by_itself {
+            return None;
         }
 
         Some(way_of(user_id))
