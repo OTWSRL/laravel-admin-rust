@@ -769,7 +769,8 @@ Eight things stay open, and it is as well to know them:
   says so. After three seconds, everything had ended.
 - **While something locks the whole table of the accounts, each sign-out of such a browser leaves a query waiting at the database until
   the lock goes**, on PostgreSQL and MySQL. Enough of them can use up the connections the database has for everybody. A sign-out with a
-  session leaves none.
+  session leaves none, but it has a connection of its own for up to five seconds: with thirty of them at the same moment and a pool of ten,
+  everybody's pages waited for as long.
 - **A form that was half sent when its sender signed out can still be finished, up to thirty seconds after the sign-out**, with other
   words than it began with. With the sessions in the database, the admin's own screens refuse it, and so does a page of your own
   that asks `Access::now` before it changes something ("Where your own code asks again", under "Files").
