@@ -1227,9 +1227,19 @@ async fn what_is_noted_of_refused_mails_leaves_connections() -> laravel::Result<
             })
             .await?;
         post.state().mood = Mood::Fails;
-        laravel::task::sleep(1.seconds()).await;
-        let wait = laravel::task::timeout(2.seconds(), wait_for_a_table()).await;
-        assert_eq!(wait.expect("a connection for the rest")?, 2);
+        let waiting = async || {
+            let wait = laravel::task::timeout(2.seconds(), wait_for_a_table()).await;
+
+            wait.expect("a connection for the rest")
+        };
+        for _ in 0..100 {
+            if waiting().await? >= 2 {
+                break;
+            }
+            laravel::task::sleep(50.milliseconds()).await;
+        }
+        laravel::task::sleep(500.milliseconds()).await;
+        assert_eq!(waiting().await?, 2);
         if database().0 != "postgres" {
             holds.scope(async |_| runs("unlock tables").await).await?;
         }

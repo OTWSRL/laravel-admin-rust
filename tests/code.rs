@@ -5,6 +5,7 @@ mod common;
 #[path = "common/step.rs"]
 mod step;
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use common::*;
@@ -1550,11 +1551,7 @@ async fn a_package_renames<U: AdminUser>(
             .map(drop)
     };
     let renames = async || {
-        let now = if how.ends_with("held") {
-            access.now_held::<U>().await?
-        } else {
-            access.now::<U>().await?
-        };
+        let now = access.now::<U>().await?;
         if !now.can("list_users").await? {
             laravel::abort!(403);
         }
@@ -1563,7 +1560,17 @@ async fn a_package_renames<U: AdminUser>(
     };
     match how.as_str() {
         // By the admin's own call for it.
-        "turn" | "turn-held" => access
+        "held" => access
+            .made_held_within::<U, _>(8, async |_, now| {
+                if !now.can("list_users").await? {
+                    laravel::abort!(403);
+                }
+
+                update().await
+            })
+            .await?
+            .said(|(), _| ())?,
+        "turn" => access
             .made_within(8, async |_| renames().await)
             .await?
             .said(|(), _| ())?,
@@ -1697,7 +1704,10 @@ async fn what_was_given_to_whoever_asked_again_knows_the_session_still() -> lara
                             account(&format!("Way of {}", access.user_id()), false).await?;
                         }
                         match how.as_str() {
-                            "held" => first.now_held::<Account>().await.map(drop)?,
+                            "held" => first
+                                .made_held_within::<Account, _>(8, async |_, _| Ok(()))
+                                .await?
+                                .said(|(), _| ())?,
                             "manage" => first.manage("edit_users", "a name", async { Ok(()) }).await?,
                             _ => first.now::<Account>().await?.now::<Account>().await.map(drop)?,
                         }
@@ -1824,9 +1834,7 @@ async fn whoever_waits_for_an_account_kept_elsewhere_keeps_no_page_waiting() -> 
         return Ok(());
     }
     let name = "admin_people_apart";
-    let (_, url) = database();
-    let (server, _) = url.rsplit_once('/').expect("a server's address");
-    let people = format!("{server}/{name}");
+    let people = on_the_server(name);
     let app = Application::configure()
         .with_config(move |config, _| {
             let mut people = laravel::config::database::ConnectionConfig::new(people);
@@ -1860,7 +1868,7 @@ async fn whoever_waits_for_an_account_kept_elsewhere_keeps_no_page_waiting() -> 
             own.lock_for_update().value::<i64>("id").await
         });
         assert_eq!(own.await?, Some(ada.id));
-        let path = format!("/admin/renames/turn-held/{}", cy.id);
+        let path = format!("/admin/renames/held/{}", cy.id);
         let page = async {
             laravel::task::sleep(300.milliseconds()).await;
             let began = std::time::Instant::now();
@@ -1880,57 +1888,68 @@ async fn whoever_waits_for_an_account_kept_elsewhere_keeps_no_page_waiting() -> 
     .await
 }
 
-/// A user of an application that finds those of its admin by another table.
-#[model(table = "accounts")]
-#[derive(Authenticatable)]
-struct Teammate {
-    id: i64,
-    name: String,
-    email: String,
-    #[serde(skip)]
-    password: PasswordHash,
-    #[serde(skip)]
-    remember_token: Option<RememberToken>,
-    staff: bool,
+/// Whom an application that keeps such a list to itself leaves out of the users of its admin.
+static LEFT_OUT: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
+
+/// A user of an application that finds those of its admin by another table, `left_out`, and by what it knows itself.
+macro_rules! teammate {
+    ($name:ident, $($where:tt)*) => {
+        #[model(table = "accounts" $($where)*)]
+        #[derive(Authenticatable)]
+        struct $name {
+            id: i64,
+            name: String,
+            email: String,
+            #[serde(skip)]
+            password: PasswordHash,
+            #[serde(skip)]
+            remember_token: Option<RememberToken>,
+            staff: bool,
+        }
+
+        impl AdminUser for $name {
+            fn admin_name(&self) -> String {
+                self.name.clone()
+            }
+
+            fn admin_email(&self) -> String {
+                self.email.clone()
+            }
+
+            async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+                create!($name {
+                    name: new.name,
+                    email: new.email,
+                    password: new.password,
+                    staff: false,
+                })
+                .await
+            }
+
+            async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+                update!(self {
+                    name: changes.name,
+                    email: changes.email
+                })
+                .await
+            }
+
+            async fn admin_delete(self) -> laravel::Result<()> {
+                self.delete().await
+            }
+
+            fn admin_users() -> db::Builder<Self> {
+                let known: Vec<i64> = LEFT_OUT.lock().unwrap().iter().copied().collect();
+                let out = db::table("left_out").select(["user_id"]);
+
+                Self::query().filter(Self::staff.eq(true) & !Self::id.is_in(out) & !Self::id.is_in(known))
+            }
+        }
+    };
 }
 
-impl AdminUser for Teammate {
-    fn admin_name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn admin_email(&self) -> String {
-        self.email.clone()
-    }
-
-    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
-        create!(Teammate {
-            name: new.name,
-            email: new.email,
-            password: new.password,
-            staff: false,
-        })
-        .await
-    }
-
-    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
-        update!(self {
-            name: changes.name,
-            email: changes.email
-        })
-        .await
-    }
-
-    async fn admin_delete(self) -> laravel::Result<()> {
-        self.delete().await
-    }
-
-    fn admin_users() -> db::Builder<Self> {
-        let there_is_one = db::exists(db::table("roles").filter(db::col("name").eq(ADMINISTRATOR)));
-
-        Self::query().filter(Self::staff.eq(true) & there_is_one)
-    }
-}
+teammate!(Teammate,);
+teammate!(Beyond, , connection = "people");
 
 /// Whoever waits for their own account as they ask is told what is so once they have it: whatever was done by whoever held
 /// it counts, a way that was set up as much as a role that was taken or a session that was ended.
@@ -1991,6 +2010,34 @@ async fn so_is_whoever_the_application_finds_by_another_table() -> laravel::Resu
     asked_after_a_wait::<Teammate>(app, "admin_waited_team", true).await
 }
 
+/// And where they are on a connection of their own: the statement that waits there asks for the account alone as well.
+#[laravel::test]
+async fn so_is_whoever_is_kept_on_another_connection() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let name = "admin_waited_beyond";
+    let people = on_the_server(name);
+    let app = Application::configure()
+        .with_config(move |config, _| {
+            let people = laravel::config::database::ConnectionConfig::new(people);
+            config.database.connections.insert("people".into(), people);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Beyond>>();
+        });
+
+    asked_after_a_wait::<Beyond>(app, name, true).await
+}
+
+/// The address of the database `name` on the server the tests are told of.
+fn on_the_server(name: &str) -> String {
+    let (_, url) = database();
+    let (server, _) = url.rsplit_once('/').expect("a server's address");
+
+    format!("{server}/{name}")
+}
+
 /// An application on a server with a database of its own, called `name`, where a package renames people and each
 /// has a card of their own.
 async fn where_a_package_renames<U: AdminUser>(
@@ -1999,14 +2046,12 @@ async fn where_a_package_renames<U: AdminUser>(
     step: &Step,
 ) -> laravel::Result<Application> {
     on_a_database_of_its_own(name).await?;
-    let (connection, url) = database();
-    let (server, _) = url.rsplit_once('/').expect("a server's address");
     let asked = step.clone();
 
     Ok(app
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DB_CONNECTION", connection)
-        .with_env("DATABASE_URL", format!("{server}/{name}"))
+        .with_env("DB_CONNECTION", database().0)
+        .with_env("DATABASE_URL", on_the_server(name))
         .with_env("SESSION_DRIVER", "database")
         .with_migrations(migrations())
         .with_providers(|providers| {
@@ -2034,15 +2079,20 @@ async fn asked_after_a_wait<U: AdminUser>(
     let app = where_a_package_renames::<U>(app, name, &step).await?;
     app.scope(async || {
         app.command("migrate --force").await.assert_exit_code(0);
+        let list = db::default_connection()?.query("create table left_out (user_id bigint not null primary key)");
+        list.statement().await?;
         step.state().in_a_table = true;
         let cy = account("Cy", false).await?;
+        let kept_out = if keeps_out { 403 } else { 200 };
         let cases = [
             ("nothing", 200),
             ("a way", 401),
             ("a way the step knows by itself", 401),
             ("the role", 403),
             ("the session", 403),
-            ("she is kept out", if keeps_out { 403 } else { 200 }),
+            ("she is kept out", kept_out),
+            ("another table keeps her out", kept_out),
+            ("the application keeps her out by itself", kept_out),
         ];
         // A package's change, a manager's, one of what is the person's own, and their Profile.
         let each = ["held", "manager", "own", "profile"]
@@ -2084,13 +2134,18 @@ async fn asked_after_a_wait<U: AdminUser>(
                             let own = db::table("accounts").filter(db::col("id").eq(id));
                             own.update(db::values! { staff: false }).await?;
                         }
+                        "another table keeps her out" => {
+                            db::table("left_out").insert(db::values! { user_id: id }).await?;
+                        }
                         _ => {}
                     }
                     let _ = has_it.send(());
                     laravel::task::sleep(600.milliseconds()).await;
                     // Nothing tells the database of it, so it has to come while the change waits already.
-                    if meanwhile == "a way the step knows by itself" {
-                        known.state().asked.insert(id.to_string());
+                    match meanwhile {
+                        "a way the step knows by itself" => drop(known.state().asked.insert(id.to_string())),
+                        "the application keeps her out by itself" => drop(LEFT_OUT.lock().unwrap().insert(id)),
+                        _ => {}
                     }
 
                     Ok(())
@@ -2107,7 +2162,7 @@ async fn asked_after_a_wait<U: AdminUser>(
             };
             let answer = hers.send(request.header("accept", "application/json")).await;
             // What is hers she may change all the same, and Profile says in words that it changes nothing.
-            let is_kept_out = keeps_out && meanwhile == "she is kept out";
+            let is_kept_out = keeps_out && meanwhile.contains("her out") | (meanwhile == "she is kept out");
             let status = match how {
                 "own" if is_kept_out => 200,
                 "profile" if is_kept_out || status == 200 => 302,

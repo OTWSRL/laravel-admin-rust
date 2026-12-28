@@ -343,7 +343,8 @@ impl Access {
     /// what it first read, so a look that is not the transaction's first read sees the person
     /// as they were at that first read. There, do the slow part before the transaction begins
     /// and make this look its first read. A PostgreSQL that is set to `repeatable read` or `serializable`
-    /// does the same, but in the changes made with [`made_within`](Self::made_within).
+    /// does the same, but in the changes made with [`made_within`](Self::made_within). A change that begins with
+    /// the look, and holds the person's account from there on, is [`made_held_within`](Self::made_held_within).
     ///
     /// Whether the session is still stored is asked for the framework's `database` session driver, by
     /// reading where the framework's settings say that it keeps a session: in the statement that reads the
@@ -370,16 +371,10 @@ impl Access {
         self.look_again::<U>().await
     }
 
-    /// The same, and holds the person's account alone until the caller's transaction ends. It is for a change
-    /// of a row that is deleted with the account, and that nobody is to write while that goes on. It waits
-    /// for whatever holds the account, and what it says is so after that wait: where it is the first thing the
-    /// transaction reads on MySQL and MariaDB, and in [`made_within`](Self::made_within) on a PostgreSQL that is
-    /// set to `repeatable read` or `serializable`.
-    ///
-    /// # Errors
-    ///
-    /// As [`now`](Self::now).
-    pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
+    /// The same as the first thing of a change, which so holds the person's account alone to its end
+    /// ([`made_held_within`](Self::made_held_within)). It waits for whatever holds the account, and what it says is so after
+    /// that wait. Asked for later in a change it wouldn't be, on MySQL and MariaDB: they go on reading what they first read.
+    async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
         db::default_connection()?.use_write_connection_when_reading(true);
         let step = self.0.asked_nothing.as_deref();
         let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, step).await?;
@@ -407,17 +402,23 @@ impl Access {
         let Some(key) = crate::users::key::<U>(self.user_id()) else {
             laravel::abort!(403);
         };
-        let edited = || U::admin_users().filter(U::META.key.eq(key.clone()));
-        // On another connection the caller's transaction isn't open, and the account isn't held: it is read as it is.
-        let (actor, is_edited) = if users_are_on::<U>() != default && matches!(them, OfThem::Edited) {
-            (edited().lock_for_update().first().await?, None)
-        } else {
-            let own = everyone::<U>()?.filter(U::META.key.eq(key.clone()));
-            let is_edited = matches!(them, OfThem::Edited).then(|| db::exists(edited()));
-            (own.lock_for_update().first::<U>().await?, is_edited)
-        };
+        // On another connection the caller's transaction isn't open: the account is waited for there, and not held.
+        let own = everyone::<U>()?.filter(U::META.key.eq(key.clone()));
+        let actor = own.lock_for_update().first::<U>().await?;
         let Some(actor) = actor.filter(|actor| self.is_theirs_still(actor)) else {
             laravel::abort!(403);
+        };
+        // From here on nothing is taken that was made before the wait: the application's own words for whom the admin edits
+        // and a step's query may come from its memory.
+        let edited = matches!(them, OfThem::Edited).then(|| U::admin_users().filter(U::META.key.eq(key)));
+        let is_edited = match edited {
+            Some(rows) if users_are_on::<U>() != default => {
+                if !rows.use_write_connection().exists().await? {
+                    laravel::abort!(403);
+                }
+                None
+            }
+            rows => rows.map(db::exists),
         };
         let session = match self.session_row()? {
             Some((row, its_own)) if its_own == default => Some(db::exists(row)),
@@ -433,7 +434,6 @@ impl Access {
             .into_iter()
             .flatten()
             .reduce(|one, other| one & other);
-        // Asked for once the account is held: a step that has no query for somebody says so of this moment.
         let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
         let also = may_ask.map(|rows| !db::exists(rows));
         let both = [is_them.clone(), also.clone()].into_iter().flatten();
@@ -794,6 +794,43 @@ impl Access {
         let admin = laravel::resolve::<crate::Admin>().await?;
 
         self.made_in_turn(admin.rooms(), seconds, change).await
+    }
+
+    /// The same for a change that holds the account of the person behind the request, alone and from its first statement to its
+    /// end. `change` is given who they are by then, as [`now`](Self::now) says it.
+    ///
+    /// ```ignore
+    /// access
+    ///     .made_held_within::<User, _>(8, async |_, now| {
+    ///         if !now.can("write_notes").await? {
+    ///             laravel::abort!(403);
+    ///         }
+    ///
+    ///         keep(&note).await
+    ///     })
+    ///     .await?
+    ///     .said(|(), _| ())
+    /// ```
+    ///
+    /// It is for a row that is deleted with the account, and that nobody is to write while that goes on. It waits for
+    /// whatever holds the account, a manager's change or a new password, and what `change` is told is so after that wait: a
+    /// role that was taken, a session that was ended and a way that was set up count. Every other change of that person's
+    /// waits for this one, so do what is slow before it.
+    ///
+    /// # Errors
+    ///
+    /// As [`made_within`](Self::made_within), and as [`now`](Self::now) before `change` is asked for anything.
+    pub async fn made_held_within<U: AdminUser, T>(
+        &self,
+        seconds: u16,
+        change: impl AsyncFnOnce(&mut Transaction<'_>, Self) -> laravel::Result<T>,
+    ) -> laravel::Result<crate::Made<T>> {
+        self.made_within(seconds, async |tx| {
+            let now = self.now_held::<U>().await?;
+
+            change(tx, now).await
+        })
+        .await
     }
 
     async fn made_in_turn<T>(

@@ -1135,6 +1135,9 @@ need is made in one that ends there too:
   writes it, also when the database didn't say whether the change is kept.
 - `access.made_within(5, async |tx| { .. })` for the same made for a request, as a save on a package's own screen is
   (`Access::of(&request)`).
+- `access.made_held_within::<User, _>(5, async |tx, now| { .. })` for one of those that writes a row which is deleted with the
+  person's account, as what somebody typed and didn't save is: it holds the account from its first statement to its end, waits
+  for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`).
 
 These aren't counted with the admin's own changes (see above). A listener of another change may make one of the first three.
 
@@ -1179,7 +1182,7 @@ framework's own `db::transaction`: what comes after it is in none, and the chang
 other way round. On MySQL and MariaDB every statement that makes or changes a table does that too.
 
 They are about the application's default connection. What a change does on another connection is no part of it: not ended with
-it, and not undone. None of the last four is made inside another change or another transaction: it is refused with an error
+it, and not undone. None of the last five is made inside another change or another transaction: it is refused with an error
 that says so. Make it before that one or after it.
 
 How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
@@ -2100,8 +2103,8 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   Inside a transaction, what the look can see of a change made meanwhile is the database's to say. On MySQL and
   MariaDB, as they come, a transaction goes on reading what it first read, so a look that is not the
   transaction's first read sees the person as they were at that first read, however late it is asked: there, do
-  the slow part before the transaction begins and make the look its first read. That goes for `Access::now_held` too,
-  which holds the person's account: ask it before anything else is read. PostgreSQL does the same where somebody set it
+  the slow part before the transaction begins and make the look its first read. A change that has to hold the
+  person's account begins with the look by itself: `access.made_held_within`. PostgreSQL does the same where somebody set it
   to `repeatable read` or `serializable`, and counts from the transaction's first statement: a change made with
   `access.made_within` isn't such a transaction, whatever the site is set to, and one of your own `db::transaction` is.
 - **A second limit stands behind the refusal.** Every route under the admin's path that was not made for files
