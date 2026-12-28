@@ -397,7 +397,8 @@ this but five things: the first four, and that a page of its own that takes a fi
 - **A cache store whose settings name a driver of the application's own gets one warning in the log.** The admin can't tell whether every copy of the application shares such a store, and says by the store's name what it means if they don't: each copy gives a client its own five tries a minute. A store every copy shares needs nothing done. A driver registered under one of the framework's own names (`database`, `redis`) gets no such line: the settings don't show it.
 - **A refused sign-in at an address no account has leaves a line only while its client is within ten refused sign-ins at once (one more every six seconds), and one line a minute says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. A refused sign-in that names an account is always written, as in 0.1.0: the count of tries bounds those. The refusals, the count of tries and the `LoginFailed` event are as they were.
 - **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
-- **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is still to be `database`, `redis` or `file` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
+- **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is to be `database` or `redis` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
+- **On `SESSION_DRIVER=file` the admin answers `503` too.** The rest of the site goes on as it was, and the log names the setting at every start. The framework writes a session's file again at the end of a page that was on its way as its reader signed out, so signing out didn't end the session there. Before the update, set `SESSION_DRIVER` to `redis`, or to `database`. For `database`, add a migration of one line if the application has no table `sessions` yet (`laravel::session::table!();`, in a file such as `database/migrations/2027_01_01_000000_create_sessions_table.rs`), and run `cargo run -- migrate` before the start with the new setting: without the table every page of the site fails. Everybody signs in once more, and nothing else is touched. There is no switch that accepts files.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
 - **A change with a body over 64 kB from someone who is not signed in is answered `413`.** 0.1.0 read it and sent them to sign in. It matters to someone whose session ended while they wrote a long text: the save is refused by its length.
 - **Signing out is answered in front of the middleware an application gives the admin.** In 0.1.0 `POST {admin}/logout` passed through it like every other admin route, so someone it refused could not sign out there.
@@ -718,11 +719,13 @@ class name or a storage key.
 
 ## Security
 
-**Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, the
-admin is switched off: it answers `503` at every address it serves, with a line that says the admin is off, and
+**Sessions.** Signing out has to end the session, so on `SESSION_DRIVER=cookie`, the framework's default, and on
+`file` the admin is switched off: it answers `503` at every address it serves, with a line that says the admin is off, and
 every start says why in the log: a request leaves no line there. A cookie
 session lives in the browser alone, and a copy of the cookie keeps working until it expires or the password
-changes. Use `database`, `redis` or `file`. On `memory` signing out ends a session too, and each copy of the
+changes. A session in a file comes back: the framework writes the file at the end of a request, whether or not
+signing out took it away while the request was on its way. Use `database` or `redis`. `database` needs the framework's table
+`sessions`, which a migration of one line makes: `laravel::session::table!();`. On `memory` signing out ends a session too, and each copy of the
 application keeps its sessions for itself, gone when it starts again: the log says so, as a warning. A driver of
 the application's own (any other name in `SESSION_DRIVER`) is one the admin can't judge: it takes it for a store
 that forgets a session when it is told to, and the log says that it did. The application itself starts on the default, and the rest of it is
@@ -758,13 +761,14 @@ Six things stay open, and it is as well to know them:
   was. The page says so, and the log has a warning. Signing in and out again in a few minutes takes from all of them what they
   remember. **One that opened the site meanwhile has a session of its own by then, which goes on: only a new password ends that.**
 - **A form that was half sent when its sender signed out can still be finished, up to thirty seconds after the sign-out**, with other
-  words than it began with. A page of your own that asks `Access::now` before it changes something refuses it where the sessions
-  are in the database or in files ("Where your own code asks again", under "Files").
+  words than it began with. With the sessions in the database, the admin's own screens refuse it, and so does a page of your own
+  that asks `Access::now` before it changes something ("Where your own code asks again", under "Files").
 - **An upload that is on its way when its sender signs out is still saved where the sessions are in Redis or in memory, up to five
-  minutes after the sign-out.** With the sessions in the database or in files it is refused.
+  minutes after the sign-out.** With the sessions in the database it is refused.
 - **A page of a package that doesn't ask again who is signed in can still finish a form that was half sent when somebody else removed
   its sender, gave them a new password or ended their session**, for up to thirty seconds. One that asks `Access::now` refuses it, as the
-  admin's own screens for users, roles and settings do.
+  admin's own screens for users, roles and settings do. Where the sessions are in Redis or in memory, nobody can ask whether one was
+  ended: there, that alone isn't noticed by any page.
 
 An application's own page that signs people out with the framework's `auth.logout()` is another matter: it waits for as long as the
 account is held, with a connection in its hands, and the session is there until then. Have its button send the form to the admin's
@@ -2015,7 +2019,7 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   long as its sender makes it take, so the admin reads the user, their grants and their session again
   (`Access::now`) and hands the file to `upload` only for someone who may still enter the admin and still holds
   the capability: a role or a capability taken away meanwhile, a new password, a deleted account and an ended
-  session each end the upload with `403`. An ended session is noticed with `SESSION_DRIVER=database` and `file`.
+  session each end the upload with `403`. An ended session is noticed with `SESSION_DRIVER=database`.
   With `redis`, `memory`, `cookie` or a driver of your own the framework gives the admin no way to ask, and an
   upload that was on its way when its session was ended is still taken. What is asked is whether the session the
   request came in on is still stored, not whether it is still signed in as this person: the admin's sign-out and

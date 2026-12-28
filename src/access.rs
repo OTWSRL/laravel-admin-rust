@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use laravel::config::session::Driver;
 use laravel::container::Inject;
 use laravel::db::{self, Transaction, col};
 use laravel::http::{Middleware, Next};
@@ -61,9 +62,8 @@ struct Inner {
     asked: Mutex<BTreeMap<String, bool>>,
     /// Every role with what it holds, read the first time this request asks.
     roles: Mutex<Option<Arc<Vec<Known>>>>,
-    /// The session the request came in on. `None` for an access that was read for a user and
-    /// not for a request.
-    session: Option<String>,
+    /// What let the request in. `None` for an access that was read for a user and not for a request.
+    let_in_by: Option<LetInBy>,
     /// The roles of the user this request's form is about, beside the one the form shows: noted
     /// when the user is read, for the form's own words. They live as long as the request does.
     beside: Mutex<Vec<String>>,
@@ -78,6 +78,16 @@ struct Inner {
     manager: fn(Access) -> Pending<'static, Access>,
     /// Set for a session the step after the password asked nothing of: a change asks it again.
     asked_nothing: Option<AskedNothing>,
+}
+
+/// What a request is let in by, which a change looks for again.
+#[derive(Clone)]
+enum LetInBy {
+    /// The session its cookie names, by its id.
+    Session(String),
+    /// The cookie of "Remember Me" alone: [`mark`] of the token in it. The session that the framework begins in that request
+    /// is stored with the answer, so there is no other to look for until then.
+    Remembered(u64),
 }
 
 enum Grants {
@@ -248,7 +258,7 @@ impl Access {
             grants,
             asked: Mutex::default(),
             roles: Mutex::default(),
-            session: None,
+            let_in_by: None,
             beside: Mutex::default(),
             about: Mutex::default(),
             since: Instant::now(),
@@ -258,11 +268,11 @@ impl Access {
         })))
     }
 
-    /// This access, for a request that came in on the session `session`.
-    fn on_session(mut self, session: Option<String>, asked_nothing: Option<AskedNothing>) -> Self {
+    /// This access, for a request that `let_in_by` let in.
+    fn of_a_request(mut self, let_in_by: Option<LetInBy>, asked_nothing: Option<AskedNothing>) -> Self {
         // Nobody else holds it yet: it was read a moment ago.
         if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner.session = session;
+            inner.let_in_by = let_in_by;
             inner.asked_nothing = asked_nothing;
         }
 
@@ -322,43 +332,60 @@ impl Access {
     /// as they were at that first read. There, do the slow part before the transaction begins
     /// and make this look its first read.
     ///
-    /// Whether the session is still stored is asked for the framework's `database` and `file`
-    /// session drivers, by reading where the framework's settings say that driver keeps a
-    /// session. The framework gives no way to ask a session store itself, so with `redis`,
-    /// `memory`, `cookie` or a driver of the application's own, a session that was ended while
+    /// Whether the session is still stored is asked for the framework's `database` session driver, by
+    /// reading where the framework's settings say that it keeps a session: in the statement that reads the
+    /// user, where both are on one connection. The framework gives no way to ask a session store itself, so
+    /// with `redis`, `memory`, `cookie` or a driver of the application's own, a session that was ended while
     /// the request was on its way is not noticed here.
     ///
-    /// What is asked is whether the session the request came in on is still stored: its row or
-    /// its file. It is not asked whether that session is still signed in as this person. The
-    /// admin's sign-out and the framework's take the session away, and that is noticed. A
-    /// sign-out of the application's own that keeps the session and forgets the user in it is
-    /// not: an application with such a sign-out ends the session there as well.
+    /// What is asked is whether the session the request came in on is still stored. It is not
+    /// asked whether that session is still signed in as this person. The admin's sign-out and the
+    /// framework's take the session away, and that is noticed. A sign-out of the application's
+    /// own that keeps the session and forgets the user in it is not: an application with such a
+    /// sign-out ends the session there as well. A request that was signed in by the cookie of
+    /// "Remember Me" alone came in on no session: with every driver, it is asked whether that cookie would
+    /// still sign the person in.
     ///
     /// # Errors
     ///
     /// Fails with a `403` as said above, and when the user, their grants or the session can't be
     /// read.
     pub async fn now<U: AdminUser>(&self) -> laravel::Result<Self> {
+        // Asked where changes are written, since a copy for reading may not know yet.
+        self.read_again::<U>(|own| own.use_write_connection()).await
+    }
+
+    /// The same, and holds the person's account alone until the caller's transaction ends. It is for a change
+    /// of a row that is deleted with the account, and that nobody is to write while that goes on. It waits
+    /// for whatever holds the account.
+    ///
+    /// # Errors
+    ///
+    /// As [`now`](Self::now).
+    pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
+        self.read_again::<U>(|own| own.lock_for_update()).await
+    }
+
+    async fn read_again<U: AdminUser>(
+        &self,
+        how: impl FnOnce(db::Builder<U>) -> db::Builder<U>,
+    ) -> laravel::Result<Self> {
         let actor = match crate::users::key::<U>(self.user_id()) {
             Some(key) => {
-                // Asked where changes are written, since a copy for reading may not know yet.
-                let own = U::admin_users().filter(U::META.key.eq(key)).use_write_connection();
-                own.first().await?
+                let own = U::admin_users().filter(U::META.key.eq(key));
+                how(self.on_its_session::<U, _>(own)?).first().await?
             }
             None => None,
         };
         let Some(actor) = actor else {
             laravel::abort!(403);
         };
-        if password_mark(&actor) != self.0.password {
+        if !self.is_let_in_still(&actor).await? {
             laravel::abort!(403);
         }
-        if let Some(session) = &self.0.session
-            && !still_stored(session).await?
-        {
-            laravel::abort!(403);
-        }
-        let now = Self::for_user(&actor).await?.on_session(self.0.session.clone(), None);
+        let now = Self::for_user(&actor)
+            .await?
+            .of_a_request(self.0.let_in_by.clone(), None);
         if !now.can(crate::capability::ACCESS_ADMIN).await? {
             laravel::abort!(403);
         }
@@ -722,50 +749,64 @@ impl Access {
         self.0.password
     }
 
+    /// The row in which the framework's `database` driver keeps the session the request came in on, by its settings, and
+    /// whether it is on the connection of the users. Signing out, and a new password, take that row away. The store itself
+    /// can't be asked: the framework keeps it to itself. For any other driver there is none.
+    fn session_row<U: AdminUser>(&self) -> laravel::Result<Option<(db::Builder, bool)>> {
+        let config = laravel::config();
+        let (Some(LetInBy::Session(id)), Driver::Database) = (&self.0.let_in_by, &config.session.driver) else {
+            return Ok(None);
+        };
+        let named = |name: Option<&str>| name.unwrap_or(&config.database.default).to_owned();
+        let (its_own, users) = (named(config.session.connection.as_deref()), named(U::META.connection));
+        let row = db::connection(&its_own)?.table(config.session.table.as_str());
+
+        Ok(Some((row.filter(col("id").eq(id.clone())), its_own == users)))
+    }
+
+    /// `own`, which reads the person behind the request, and nobody where the session it came in on isn't stored any more.
+    /// So it costs no statement. As it is where that can't be asked there.
+    fn on_its_session<U: AdminUser, M>(&self, own: db::Builder<M>) -> laravel::Result<db::Builder<M>> {
+        Ok(match self.session_row::<U>()? {
+            Some((row, true)) => own.filter(db::exists(row)),
+            _ => own,
+        })
+    }
+
+    /// Whether what let the request in would let `actor`, who was just read by a statement of [`on_its_session`](Self::on_its_session),
+    /// in now. It costs a statement where the sessions are on another connection than the users.
+    async fn is_let_in_still<U: AdminUser>(&self, actor: &U) -> laravel::Result<bool> {
+        if password_mark(actor) != self.0.password {
+            return Ok(false);
+        }
+        if let Some(LetInBy::Remembered(token)) = &self.0.let_in_by {
+            return Ok(mark(actor.remember_token()) == *token);
+        }
+
+        match self.session_row::<U>()? {
+            // Asked where the store writes, since a copy for reading may not know yet.
+            Some((row, false)) => row.use_write_connection().exists().await,
+            _ => Ok(true),
+        }
+    }
+
     /// The name the admin shows for the signed-in user.
     pub(crate) fn user_name(&self) -> &str {
         &self.0.name
     }
 }
 
-/// Whether the session `id` is still where the framework's own store for it keeps sessions:
-/// its row in the session table for the `database` driver, its file for the `file` driver.
-/// Signing out, and a new password, take a session from there. For any other driver the answer
-/// is yes, unasked: see [`Access::now`].
-///
-/// The store itself can't be asked: the framework keeps it to itself. So this reads what the
-/// framework's settings name, the way its built-in stores do, and asks only whether the
-/// session is there, not how long it has been idle.
-async fn still_stored(id: &str) -> laravel::Result<bool> {
-    use laravel::config::session::Driver;
+/// What let `user` in with `request`: the session its cookie names, or else the token of "Remember Me", with which the
+/// framework began a new one.
+fn let_in_by<U: AdminUser>(request: &Request, user: &U) -> Option<LetInBy> {
+    let session = request.session().ok()?.id();
+    let named = request.cookie(&laravel::config().session.cookie);
 
-    let config = laravel::config();
-    match &config.session.driver {
-        Driver::Database | Driver::File if !names_a_session(id) => Ok(false),
-        Driver::Database => {
-            let connection = match &config.session.connection {
-                Some(name) => db::connection(name)?,
-                None => db::default_connection()?,
-            };
-            // Asked where the store writes, since a copy for reading may not know yet.
-            connection
-                .table(config.session.table.as_str())
-                .filter(col("id").eq(id.to_owned()))
-                .use_write_connection()
-                .exists()
-                .await
-        }
-        Driver::File => Ok(config.app.base_path.join(&config.session.files).join(id).is_file()),
-        _ => Ok(true),
-    }
-}
-
-/// Whether `id` can be a session's id: the framework makes one of forty letters and digits,
-/// and takes no other from a cookie. Anything else names no session, and is never made part
-/// of a file's path. The framework's own rule stands in front of this one, so no request
-/// arrives with another kind of id: this is the second look, for the day that rule changes.
-fn names_a_session(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    Some(if named.is_some_and(|named| named == session) {
+        LetInBy::Session(session)
+    } else {
+        LetInBy::Remembered(mark(user.remember_token()))
+    })
 }
 
 /// How many of `seconds` a change may still take when it is answered at `answer_by`, one of them left for the database
@@ -1374,10 +1415,15 @@ impl Drop for Standing {
 /// account again compares, so a request that was already on its way when the password was reset
 /// doesn't act for an account its session no longer belongs to.
 pub(crate) fn password_mark<U: AdminUser>(user: &U) -> u64 {
+    mark(user.auth_password().map(|hash| hash.as_str()))
+}
+
+/// A number that stands for `secret`, so that the request keeps no copy of it.
+fn mark(secret: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    user.auth_password().map(|hash| hash.as_str()).hash(&mut hasher);
+    secret.hash(&mut hasher);
 
     hasher.finish()
 }
@@ -1412,7 +1458,7 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     let actor = match crate::users::key::<U>(access.user_id()) {
         Some(key) => {
             let own = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
-            own.first().await?
+            access.on_its_session::<U, _>(own)?.first().await?
         }
         None => None,
     };
@@ -1432,7 +1478,7 @@ pub(crate) async fn actor_now<U: AdminUser>(access: &Access) -> laravel::Result<
     let actor = match crate::users::key::<U>(access.user_id()) {
         Some(key) => {
             let own = everyone::<U>()?.filter(U::META.key.eq(key)).lock_for_update();
-            own.first::<U>().await?
+            access.on_its_session::<U, _>(own)?.first::<U>().await?
         }
         None => None,
     };
@@ -1449,15 +1495,15 @@ pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
 }
 
 /// `actor`, just read for the account this request was let in as, and what it may do now. A
-/// `403` when it is gone, when its password is not the one the request was let in with, and when
-/// it may not enter the admin any more.
+/// `403` when it is gone or the session the request came in on is, when its password is not the one the
+/// request was let in with, and when it may not enter the admin any more.
 async fn as_let_in<U: AdminUser>(access: &Access, actor: Option<U>) -> laravel::Result<(U, Access)> {
     let Some(actor) = actor else {
         laravel::abort!(403);
     };
     // A password reset is how a session is taken from whoever holds it. A request that was let
     // in before the reset, and reads the account after it, comes from such a session.
-    if password_mark(&actor) != access.0.password {
+    if !access.is_let_in_still(&actor).await? {
         laravel::abort!(403);
     }
     let now = Access::for_user(&actor).await?;
@@ -1523,12 +1569,12 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         };
         match stand {
             Stand::Passed | Stand::AskedNothing => {
-                let session = request.session().ok().map(Session::id);
+                let let_in_by = let_in_by(&request, &user);
                 let asked = step
                     .filter(|_| matches!(stand, Stand::AskedNothing))
                     .map(|step| AskedNothing::here(step, &request, &user))
                     .transpose()?;
-                request.extensions_mut().insert(access.on_session(session, asked));
+                request.extensions_mut().insert(access.of_a_request(let_in_by, asked));
             }
             Stand::Waits => {
                 request.extensions_mut().insert(Waiting::ForACode);
@@ -1555,40 +1601,6 @@ mod tests {
     use spatie_permission::PermissionConfig;
 
     use super::*;
-
-    /// This reads the function and nothing else, and it is the one test that holds the guard:
-    /// taken out of `still_stored`, where it is used, the guard fails no test. No test through
-    /// the server can hold it, because nothing a client sends or an operator sets gets that
-    /// far. In the framework release this crate is held to (`laravel-rust-http` 0.5.0,
-    /// `session/middleware.rs` and `session/mod.rs`) a session's id is made in three places and
-    /// no other: the cookie's value, taken only when it is forty letters and digits; the
-    /// framework's own random letters and digits when it is not; and the same again when a
-    /// session is regenerated or invalidated. No public call sets an id, no setting names one,
-    /// and for a store of the application's own `still_stored` answers before it builds a path.
-    /// So the guard is a second layer, for the day the framework's rule changes, and this test
-    /// says what it has to refuse then.
-    #[test]
-    fn only_letters_and_digits_name_a_session() {
-        assert!(names_a_session(&"aZ9".repeat(13)));
-        assert!(names_a_session("a"));
-        for other in [
-            "",
-            ".",
-            "..",
-            "../sessions/x",
-            "a/b",
-            "a\\b",
-            "a b",
-            "a\0b",
-            "a\nb",
-            "a%2fb",
-            "\u{e4}",
-            "a-b",
-            "a.b",
-        ] {
-            assert!(!names_a_session(other), "{other:?}");
-        }
-    }
 
     #[test]
     fn only_a_keys_own_spelling_holds_what_the_key_holds() {
@@ -2127,7 +2139,7 @@ mod tests {
             grants: Grants::Asked,
             asked: Mutex::default(),
             roles: Mutex::default(),
-            session: None,
+            let_in_by: None,
             beside: Mutex::default(),
             about: Mutex::default(),
             since: Instant::now(),

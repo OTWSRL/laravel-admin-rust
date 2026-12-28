@@ -1,0 +1,224 @@
+//! A form that is half sent when its sender's session ends isn't made once the rest of it comes, with the sessions in the
+//! database: whoever ended the session, and whichever screen it is of.
+
+mod common;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+
+use common::*;
+use futures_util::StreamExt;
+use futures_util::future::{join, ready};
+use futures_util::stream::once;
+use laravel::db::{self, values};
+use laravel::prelude::*;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use laravel_http::axum::body::{Body, Bytes};
+use laravel_http::axum::extract::ConnectInfo;
+use otwdesign_admin::{Access, RegistersAdmin};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const HERE: &str = "http://here.test";
+
+/// A page of a package's, which reads what is sent and changes a row by the admin's calls.
+async fn renames(request: Request, how: &str) -> laravel::Result<String> {
+    let Some(access) = Access::of(&request) else {
+        laravel::abort!(403);
+    };
+    let sent: Value = request.json()?;
+    let name = sent["name"].as_str().unwrap_or_default().to_owned();
+    let row = db::table("accounts").filter(db::col("name").like("Cy%"));
+    let rename = async move { row.update(values! { name: name }).await.map(drop) };
+    match how {
+        "manage" => access.manage("edit_users", "a name", rename).await?,
+        _ => {
+            access.now::<Account>().await?;
+            rename.await?;
+        }
+    }
+
+    Ok(String::new())
+}
+
+fn served() -> Application {
+    base()
+        .with_env("APP_URL", HERE)
+        .with_env("SESSION_DRIVER", "database")
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.post("/by-manage", async |request: Request| renames(request, "manage").await);
+                route.post("/by-now", async |request: Request| renames(request, "now").await);
+            });
+        })
+        .create()
+}
+
+/// Sends the first half of `form`, does `meanwhile` once it is asked for the rest, and sends that. The status it is answered.
+async fn half_of(
+    app: &Application,
+    (method, path): (&str, &str),
+    form: &Value,
+    cookies: &str,
+    meanwhile: impl Future<Output = laravel::Result<()>>,
+) -> laravel::Result<u16> {
+    let form = form.to_string();
+    let (first, rest) = form.split_at(form.len() / 2);
+    let (first, rest) = (first.to_owned(), rest.to_owned());
+    let (asked, is_asked) = tokio::sync::oneshot::channel();
+    let (sends, is_sent) = tokio::sync::oneshot::channel();
+    let rest = async move {
+        let _ = asked.send(());
+        let _ = is_sent.await;
+
+        rest
+    };
+    let pieces = once(ready(first)).chain(once(rest));
+    let mut request = laravel_http::axum::http::Request::builder()
+        .method(method)
+        .uri(format!("{HERE}{path}"))
+        .header("host", "here.test")
+        .header("origin", HERE)
+        .header("sec-fetch-site", "same-origin")
+        .header("accept", "application/json")
+        .header("content-type", "application/json")
+        .header("cookie", cookies)
+        .body(Body::from_stream(
+            pieces.map(|piece| Ok::<_, Infallible>(Bytes::from(piece))),
+        ))
+        .expect("the request is well formed");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+    let answer = async {
+        app.clone()
+            .into_router()
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|never| match never {})
+            .status()
+            .as_u16()
+    };
+    let goes_on = async {
+        is_asked.await.expect("the form is read");
+        meanwhile.await?;
+        let _ = sends.send(());
+
+        Ok::<_, laravel::Error>(())
+    };
+    let (answer, went) = join(answer, goes_on).await;
+    went?;
+
+    Ok(answer)
+}
+
+fn cookies(answer: &TestResponse, names: &[&str]) -> String {
+    let set = answer.headers().get_all("set-cookie").iter();
+    let pairs = set.filter_map(|cookie| cookie.to_str().ok()?.split(';').next());
+
+    pairs
+        .filter(|pair| names.iter().any(|name| pair.starts_with(&format!("{name}="))))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Every kind of change: who may make it still makes it, and whoever's session ended meanwhile doesn't.
+#[laravel::test(app = served)]
+async fn a_form_half_sent_isnt_made_once_its_senders_session_ended(app: Application) -> laravel::Result<()> {
+    let ada = account("Ada", true).await?;
+    let mut number = 0;
+    for (what, method, path) in [
+        ("a role", "POST", "/admin/roles"),
+        ("a deletion", "POST", "/admin/users/bulk"),
+        ("a package's change by a manager", "POST", "/admin/by-manage"),
+        ("a package's own change", "POST", "/admin/by-now"),
+    ] {
+        for ends in [false, true] {
+            number += 1;
+            let cy = account(&format!("Cy{number}"), false).await?;
+            let role = format!("role-{number}");
+            let form = match what {
+                "a role" => json!({ "values": { "name": role, "can_access_admin": "1" } }),
+                "a deletion" => json!({ "action": "delete", "ids": [cy.id.to_string()] }),
+                _ => json!({ "name": "Cy, renamed" }),
+            };
+            let here = enter(&app, "Ada").await;
+            let sessions = db::table("sessions").filter(db::col("user_id").eq(ada.id));
+            let answer = half_of(
+                &app,
+                (method, path),
+                &form,
+                &cookies(&here, &["laravel_session"]),
+                async {
+                    if ends {
+                        assert!(sessions.delete().await? > 0);
+                    }
+
+                    Ok(())
+                },
+            )
+            .await?;
+            let is_made = match what {
+                "a role" => db::table("roles").filter(db::col("name").eq(role)).exists().await?,
+                "a deletion" => Account::find(cy.id).await?.is_none(),
+                _ => Account::find(cy.id).await?.is_some_and(|cy| cy.name == "Cy, renamed"),
+            };
+            assert_eq!(is_made, !ends, "{what}, ends: {ends}, {answer}");
+            assert_eq!(answer == 403, ends, "{what}: {answer}");
+            db::table("accounts")
+                .filter(db::col("name").like("Cy%"))
+                .delete()
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// The session of somebody with "Remember Me" ran out while they wrote. What they send signs them in again, and is made:
+/// their new session is stored with the answer, so nobody asks for it before that.
+#[laravel::test(app = served)]
+async fn whoever_is_remembered_saves_what_they_wrote_after_their_session_ran_out(
+    app: Application,
+) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let cy = account("Cy", false).await?;
+    for (path, form) in [
+        ("/admin/by-now", json!({ "name": "Cy by now" })),
+        ("/admin/by-manage", json!({ "name": "Cy by manage" })),
+    ] {
+        let form_of = [("email", "ada@example.test"), ("password", PASSWORD), ("remember", "1")];
+        let here = app.post("/admin/login").form(form_of).await;
+        here.assert_redirect_to("/admin");
+        db::table("sessions").delete().await?;
+        let cookies = cookies(&here, &["laravel_session", "remember_web"]);
+        let answer = half_of(&app, ("POST", path), &form, &cookies, ready(Ok(()))).await?;
+        assert_eq!(answer, 200, "{path}");
+        assert_eq!(Account::find_or_fail(cy.id).await?.name, form["name"].as_str().unwrap());
+
+        // Not once their cookie remembers nobody any more: they signed out in another browser meanwhile.
+        db::table("sessions").delete().await?;
+        let elsewhere = enter(&app, "Ada").await;
+        let form = json!({ "name": "Cy, too late" });
+        let answer = half_of(&app, ("POST", path), &form, &cookies, async {
+            app.post("/admin/logout")
+                .with_cookies_from(&elsewhere)
+                .await
+                .assert_status(302);
+
+            Ok(())
+        })
+        .await?;
+        assert_eq!(answer, 403, "{path}");
+        assert_ne!(Account::find_or_fail(cy.id).await?.name, "Cy, too late");
+    }
+
+    Ok(())
+}

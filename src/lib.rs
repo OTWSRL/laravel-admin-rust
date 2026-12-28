@@ -196,7 +196,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // One door for every stack: the cache store is asked by one asking at a time, and that it
         // keeps is remembered in one place.
         let counts = counts(app.config());
-        let off = !sessions_end(app.config()) || matches!(counts.kept, Kept::Nowhere);
+        let off = why_sessions_go_on(app.config()).is_some() || matches!(counts.kept, Kept::Nowhere);
         let steps = app.admin().steps();
         let (sections, screens) = (app.admin().sections(), app.admin().screens());
         let door = http::Door::new(
@@ -453,17 +453,16 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 settings.login.as_deref().unwrap_or_default()
             )));
         }
-        // Signing out has to end the session, and a cookie session can't be ended: a copy of the
-        // cookie keeps working until it expires or the password changes. On such sessions the
-        // admin answers nothing ([`http::stack`]). It can't refuse to start instead: the framework
+        // Signing out has to end the session. One in a cookie can't be ended: a copy of the
+        // cookie keeps working until it expires or the password changes. One in a file comes back:
+        // the framework writes the file at the end of a request, whether or not it was taken away
+        // meanwhile. On such sessions the admin answers nothing ([`http::stack`]). It can't refuse to start instead: the framework
         // boots every provider before it knows which command was asked for, so a refusal here
         // stops `key:generate` and `migrate` too, on the driver a new application starts with.
-        if !sessions_end(app.config()) {
+        if let Some(why) = why_sessions_go_on(app.config()) {
             tracing::error!(
                 "The admin is switched off: it answers `503` at every address it serves. It needs sessions that \
-                 signing out can end, and SESSION_DRIVER is `cookie`, the framework's default. Set SESSION_DRIVER \
-                 to `database`, `redis` or `file`. To run on cookie sessions anyway, and accept that a copied \
-                 cookie outlives sign-out, set ADMIN_COOKIE_SESSIONS=true."
+                 signing out can end, and {why}"
             );
         }
         // The tries at a password are counted in the application's cache store, and so are the
@@ -711,8 +710,21 @@ fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts) -> Vec<
     lines
 }
 
-/// Whether the admin may be served on the sessions the application is set up with: any that
-/// signing out can end, or cookie sessions once the application has said it accepts them.
-fn sessions_end(config: &Config) -> bool {
-    config.section::<Session>().driver != Driver::Cookie || config.section::<AdminConfig>().cookie_sessions
+/// Why signing out doesn't end the sessions the application is set up with, and what to do, or `None` where it does. The
+/// admin is served on any others, and on cookie sessions once the application has said that it accepts them.
+fn why_sessions_go_on(config: &Config) -> Option<&'static str> {
+    match config.section::<Session>().driver {
+        Driver::Cookie if !config.section::<AdminConfig>().cookie_sessions => Some(
+            "SESSION_DRIVER is `cookie`, the framework's default: a copy of the cookie outlives the sign-out. Set \
+             SESSION_DRIVER to `database` or `redis`. To run on cookie sessions anyway, and accept that, set \
+             ADMIN_COOKIE_SESSIONS=true.",
+        ),
+        Driver::File => Some(
+            "SESSION_DRIVER is `file`: a page that is on its way while its reader signs out writes the session's file \
+             again. Set SESSION_DRIVER to `redis`, or to `database`. That one keeps them in the table `sessions`: where \
+             there is none yet, add a migration of one line, `laravel::session::table!();`, and run `migrate` first. \
+             Everybody signs in once more.",
+        ),
+        _ => None,
+    }
 }

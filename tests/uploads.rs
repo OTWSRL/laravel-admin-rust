@@ -440,24 +440,6 @@ fn create_with_a_limit_on_every_body() -> Application {
         .create()
 }
 
-/// Where the application on file sessions keeps them.
-fn session_files() -> PathBuf {
-    temporary().join("sessions")
-}
-
-/// And on sessions kept in files.
-fn create_on_file_sessions() -> Application {
-    temporary();
-    let handed = Handed::default();
-    HANDED.with(|made| *made.borrow_mut() = Some(handed.clone()));
-    let _ = std::fs::remove_dir_all(session_files());
-
-    host(handed)
-        .with_env("SESSION_DRIVER", "file")
-        .with_config(|config, _| config.session.files = session_files())
-        .create()
-}
-
 async fn people() -> laravel::Result<()> {
     role_with("director", &["access_admin", "add_films", "add_stamps"]).await?;
     role_with("collector", &["access_admin", "add_stamps"]).await?;
@@ -1892,20 +1874,10 @@ async fn upload_while(app: &Application, number: usize, meanwhile: Meanwhile) ->
                 assert_eq!(changed, 1);
             }
             Meanwhile::AccountDeleted => named(&name).await?.delete().await?,
-            Meanwhile::SessionsEnded => match laravel::config().session.driver {
-                laravel::config::session::Driver::Database => {
-                    let ended = laravel::db::table("sessions").delete().await?;
-                    assert!(ended >= 1, "the session was a row");
-                }
-                laravel::config::session::Driver::File => {
-                    let files: Vec<_> = std::fs::read_dir(session_files())?.filter_map(Result::ok).collect();
-                    assert!(!files.is_empty(), "the session was a file");
-                    for file in files {
-                        std::fs::remove_file(file.path())?;
-                    }
-                }
-                _ => panic!("this application's sessions can't be seen ending"),
-            },
+            Meanwhile::SessionsEnded => {
+                let ended = laravel::db::table("sessions").delete().await?;
+                assert!(ended >= 1, "the session was a row");
+            }
         }
 
         Ok(())
@@ -1955,25 +1927,6 @@ async fn an_upload_is_handed_on_only_for_who_its_sender_still_is_when_it_has_arr
     }
     assert_eq!(handed().names().len(), 2, "{:?}", handed().names());
     assert_eq!(on_disk(), (0, 0));
-
-    Ok(())
-}
-
-/// The same where sessions are files: a session that was ended is a file that is gone.
-#[laravel::test(app = create_on_file_sessions)]
-async fn a_session_kept_in_a_file_and_ended_meanwhile_hands_nothing_on(app: Application) -> laravel::Result<()> {
-    let _one = alone().await;
-    people().await?;
-
-    let (through, handed_on) = upload_while(&app, 0, Meanwhile::Nothing).await?;
-    assert_eq!(through.status, 201, "{}", through.body);
-    assert!(handed_on);
-    let (refused, handed_on) = upload_while(&app, 1, Meanwhile::SessionsEnded).await?;
-    assert_eq!(refused.status, 403, "{}", refused.body);
-    assert!(!handed_on);
-    let (refused, handed_on) = upload_while(&app, 2, Meanwhile::RoleTakenAway).await?;
-    assert_eq!(refused.status, 403, "{}", refused.body);
-    assert!(!handed_on);
 
     Ok(())
 }
