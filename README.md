@@ -754,7 +754,9 @@ Eight things stay open, and it is as well to know them:
 - **Another tab that is loading as somebody signs out can sign that browser back in through "Remember Me".** The cookie it sent
   along counts for every request that comes before the token is written: until two to three milliseconds after the session ended (six
   and eight at the longest of 150 sign-outs each, on PostgreSQL 17 and MySQL 8.4), and as long as something holds the account. Logging out
-  once more ends that session.
+  once more ends that session. **A page that gives the session a new id does the same without "Remember Me"**, when it is on its way as
+  somebody signs out: signing in once more, typing a code, setting a new password, and a page of the site's own that calls
+  `session.regenerate()`. The framework stores the session under the new id once that page is through.
 - **When the place the sessions are kept in doesn't answer at that moment, even briefly, a stolen copy of the session's cookie works
   until it expires.** This browser is told to forget the session, so that whoever sits down there next isn't signed in, unless a
   tab that was loading brings it back. A page says that it isn't sure that the session is over, and the log has a warning.
@@ -790,9 +792,11 @@ A listener hears the framework's `LoggedOut` when no browser remembers them any 
 sure. **It hears of it after whoever signed out was answered**, in the background: what it does neither undoes a sign-out nor keeps
 anybody waiting. In each copy of the application one event is listened to at a time, so that a slow listener has one connection for
 all of them. That is counted with those of the changes, so that the pages keep theirs, and it waits for one as they do. One that takes
-longer than thirty seconds, or finds no connection for as long, is given up, with an error in the log. One event of a person's is on
-its way at a time, with up to thirty behind it, and those of a hundred people. Whoever counts on a listener, such as one that writes
-an audit line, should know that it isn't told of every one: not of an event that finds no place, nor of those that still wait when the
+longer than thirty seconds, or finds no connection for as long, is given up, with an error in the log. **What it asked of the database then
+goes on there until it is through**, beside the connections of the pool, and the next one may leave another: up to two a minute while
+something keeps the table that they write to. So have a listener make its change with `change_within(5, ..)`, which ends at the database
+too. One event of a person's is on its way at a time, with up to thirty behind it, and those of a hundred people. Whoever counts on
+a listener, such as one that writes an audit line, should know that it isn't told of every one: not of an event that finds no place, nor of those that still wait when the
 application stops
 (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes), and what it was at then isn't finished. Each of them is a warning in the
 log, "who listens wasn't told of a sign-in event, or not to the end", with the event's name and the user's id. A process that is
@@ -2059,11 +2063,16 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   records.insert(&stored).await?;                        // 3. the change, right behind the look
   ```
 
-  What is left is the time between the look and the change: someone whose right ends in that moment still has
-  this one change kept. Inside a transaction, what the look can see of a change made meanwhile is the
-  database's to say. On MySQL and MariaDB, as they come, a transaction goes on reading what it first read, so a
-  look that is not the transaction's first read sees the person as they were at that first read, however late
-  it is asked: there, do the slow part before the transaction begins and make the look its first read.
+  It is asked where changes are written, also where the reads go to a copy of the database (`DB_READ_HOSTS`), and
+  what this request reads after it is read there too. What is left is the time between the look and the change:
+  someone whose right ends in that moment still has this one change kept. Whoever got a new session id while their
+  form was on its way, as from signing in once more in another tab, is refused as well, though they are still signed
+  in: sent once more, the form is taken.
+
+  Inside a transaction, what the look can see of a change made meanwhile is the database's to say. On MySQL and
+  MariaDB, as they come, a transaction goes on reading what it first read, so a look that is not the
+  transaction's first read sees the person as they were at that first read, however late it is asked: there, do
+  the slow part before the transaction begins and make the look its first read.
 - **A second limit stands behind the refusal.** Every route under the admin's path that was not made for files
   also names 64 kB as the most the framework reads of a form with files, where the framework takes 16 MB unless
   a route says otherwise. With the refusal in front, no such form gets as far as a reader there.
