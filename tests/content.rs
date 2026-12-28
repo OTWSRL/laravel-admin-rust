@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use spatie_permission::PermissionRegistrar;
 
 /// Notes, each with an owner. Everyone who may enter sees them all, and opens only their own.
+/// What happens to whoever sends a note while it is saved, in place of a role that loses the capability.
+const A_NEW_PASSWORD: &str = "a new password";
+
 #[derive(Default, Clone)]
 struct Notes {
     notes: Arc<Mutex<Vec<(String, Values)>>>,
@@ -176,17 +179,20 @@ impl Resource for Notes {
                 laravel::abort!(403);
             };
             let was = arrived.writes_any_html().await?;
-            let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-            let role = registrar.find_role(role.as_str(), "web", None).await?;
-            registrar
-                .role(&role)
-                .await?
-                .revoke_permission_to("unfiltered_html")
-                .await?;
-            let Some(user) = Account::query().find(arrived.user_id().parse::<i64>()?).await? else {
-                laravel::abort!(403);
-            };
-            let now = Access::for_user(&user).await?;
+            if role == A_NEW_PASSWORD {
+                let id = arrived.user_id().parse::<i64>()?;
+                let row = laravel::db::table("accounts").filter(laravel::db::col("id").eq(id));
+                row.update(laravel::db::values! { password: "another-hash" }).await?;
+            } else {
+                let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+                let role = registrar.find_role(role.as_str(), "web", None).await?;
+                registrar
+                    .role(&role)
+                    .await?
+                    .revoke_permission_to("unfiltered_html")
+                    .await?;
+            }
+            let now = arrived.now::<Account>().await?;
             if was && !now.writes_any_html().await? {
                 laravel::abort!(403);
             }
@@ -730,6 +736,23 @@ async fn a_resource_can_ask_again_who_writes_any_html() -> laravel::Result<()> {
             let page = inertia(&app, &session, "/admin/notes/new").await;
             assert_eq!(page["props"]["unfiltered"], writes, "{name}");
         }
+
+        // Cat's password is another by the time her save is made: that save is nobody's any more, though whoever sent
+        // it still holds the capability.
+        account_as("Cat", "editor").await?;
+        let cats = enter(&app, "Cat").await;
+        add(&app, &cats, "Cat's", "<p>before</p>", "")
+            .await
+            .assert_redirect_to("/admin/notes");
+        *notes.taken_meanwhile.lock().unwrap() = Some(A_NEW_PASSWORD.to_owned());
+        app.put("/admin/notes/0/edit")
+            .with_cookies_from(&cats)
+            .form(note_form("Cat's", WRITTEN, ""))
+            .await
+            .assert_forbidden();
+        assert_eq!(notes.notes.lock().unwrap()[0].1["body"], "<p>before</p>");
+        *notes.taken_meanwhile.lock().unwrap() = None;
+        notes.notes.lock().unwrap().clear();
 
         // Bob's save arrives with a script, while he holds the capability. It is taken from his
         // role while the save waits: read again, he no longer writes any HTML, and the save,

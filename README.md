@@ -2991,8 +2991,9 @@ Who may save what follows WordPress:
       laravel::abort!(403);
   };
   let was = arrived.writes_any_html().await?;
-  // Inside the transaction, once the rows are held and the user is read again:
-  let now = Access::for_user(&user).await?;
+  // Inside the transaction, once the rows are held. `now` refuses whoever has signed out meanwhile, has a new
+  // password or needs a code now; `Access::for_user` asks for none of these.
+  let now = arrived.now::<User>().await?;
   if was && !now.writes_any_html().await? {
       laravel::abort!(403);
   }
