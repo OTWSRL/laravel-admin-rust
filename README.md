@@ -775,7 +775,9 @@ Eight things stay open, and it is as well to know them:
   everybody's pages waited for as long.
 - **A form that was half sent when its sender signed out can still be finished, up to thirty seconds after the sign-out**, with other
   words than it began with. With the sessions in the database, the admin's own screens refuse it, and so does a page of your own
-  that asks `Access::now` before it changes something ("Where your own code asks again", under "Files").
+  that asks `Access::now` before it changes something ("Where your own code asks again", under "Files"). A change of users or
+  roles that was asked about already and then waits for its row, because something else than the admin holds it, is still made
+  when the row is free, up to five seconds after the sign-out.
 - **An upload that is on its way when its sender signs out is still saved where the sessions are in Redis or in memory, up to five
   minutes after the sign-out.** With the sessions in the database it is refused.
 - **A page of a package that doesn't ask again who is signed in can still finish a form that was half sent when somebody else removed
