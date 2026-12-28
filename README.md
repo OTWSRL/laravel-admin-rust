@@ -735,43 +735,44 @@ session it is done from;
 a user's other sessions end when their password changes, and when their stored hash is made again
 (see "Sign-in"). It ends every browser that remembers a sign-in of theirs as well, with a new token on the account.
 
-**When signing out can't write that token**, since something else holds the account, such as an import of the application's in
-one long transaction, nobody waits for it. The session ends and this browser's cookies go all the same, and a page tells them
-that other browsers remember them still, and that signing in and out again in a few minutes ends that. So it is when the
-database doesn't say within five seconds whose session it is. Nothing is tried later, and the log has a warning. The account
-of somebody who never ticked "Remember Me" has no token, and nothing is written on it.
+**Signing out goes the same way whatever state the application is in.** The session ends first, in the place it is kept in. Then
+the account gets its new token, in a short change of its own. Then whoever signed out is answered. Nobody is kept waiting by what
+holds the account, such as an import of the application's in one long transaction: it is asked for during half a second. None of it
+takes more than ten seconds, and nothing of it goes on after the answer. The account of somebody who never ticked "Remember Me" has
+no token, and nothing is written on it. Whoever closes the page once the application has the request is signed out all the same, and
+an application that is told to stop does it first.
 
-Another tab of this browser may have a request on its way at that moment, with the cookie of "Remember Me", which is good
-until the token is written. In the admin it is a guest's all the same: the sign-out notes that cookie in the application's
-cache for ten minutes. Whoever signs in again gets another cookie, unless it is within the second of the sign-in before. Each
-copy of the application has to see the note, so it takes a cache that they share, as `database` or `redis` is. Where each has
-its own (`memory`, or `file` on a disk of its own), and where the cache gives no answer within a second, the tab signs the
-browser in again, and nobody is kept out for that. A page of the site's own, outside the admin, signs the browser in again by
-that cookie in any case, and the page they are told on says so.
+Four things stay open, and it is as well to know them:
 
-**A change that is on its way when its sender signs out** isn't made. A form can be left half sent, and finished after the
-sign-out with other words. So where a request has been on its way for half a second or longer, the admin asks whether its
-session is there still before it begins the change. That goes for the admin's own screens and for every change of a package's
-with `access.made_within`. An ordinary save is through sooner and asks nothing more. With `database` and `file` sessions the
-session itself is asked for. With `redis`, `memory` and a driver of the application's own, where that can't be done, the
-admin's sign-out notes it in the cache, as above, and the account's token says it, which changes with a sign-out in any
-browser of theirs: a slow save from another one is refused then too, and is sent again.
+- **Another tab that is loading as somebody signs out can sign that browser back in through "Remember Me".** The cookie it sent
+  along counts for every request that comes before the token is written: that is some milliseconds after the session ended, and
+  as long as something holds the account. Logging out once more ends that session.
+- **When the place the sessions are kept in doesn't answer at that moment, even briefly, a stolen copy of the session's cookie works
+  until it expires.** This browser is told to forget the session, so that whoever sits down there next isn't signed in, unless a
+  tab that was loading brings it back. A page says that it isn't sure that the session is over, and the log has a warning.
+  Logging out once more, if the admin still opens, ends the session, and so does a new password.
+- **While the site's own code holds the account, other browsers with "Remember Me" stay signed in, and a stolen copy of this
+  browser's "Remember Me" cookie still works.** It is the same when the database doesn't say within five seconds whose session it
+  was. The page says so, and the log has a warning. Signing in and out again in a few minutes ends all of them.
+- **A form that was half sent when its sender signed out can still be finished, up to thirty seconds after the sign-out**, with other
+  words than it began with. A page of your own that asks `Access::now` before it changes something refuses it where the sessions
+  are in the database or in files. Such a page also refuses what somebody half sent who was removed meanwhile, lost their role or
+  got a new password; the admin's own screens for users, roles and settings do, and one that doesn't ask takes it, for as long
+  ("Where your own code asks again", under "Files").
 
-**Where the sessions can't be asked**, since their database or their Redis is away or says nothing for ten seconds, the
-session can't be ended in time. This browser is told to forget it all the same, so that whoever sits down there next isn't
-signed in once the sessions are to be had again, and a page says what is so. A database that only says nothing for a while is
-waited for without anybody, for up to thirty seconds in all, and the session ends when it answers by then. A Redis that is
-stopped, or silent for five seconds, isn't: the framework gives up there. A session that wasn't ended is valid until it
-expires for whoever has a copy of its cookie, another tab that was loading can bring it back to this browser, and other
-browsers that remember them still do. The log has a warning. A new password ends such a session, with every other one of
-theirs.
+An application's own page that signs people out with the framework's `auth.logout()` is another matter: it waits for as long as the
+account is held, with a connection in its hands, and the session is there until then. Have its button send the form to the admin's
+address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
 
-Whoever closes the page just after they pressed is signed out all the same. An application's own page that signs people out with
-the framework's `auth.logout()` has none of this: it waits for as long as the account is held, with a connection in its hands.
-Have its button send the form to the admin's address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
-
-A listener hears the framework's `LoggedOut` once the token is written, and `CurrentDeviceLoggedOut` when the session ended
-without it. Both come in the background, after the fact: what a listener does neither undoes a sign-out nor keeps anybody waiting.
+A listener hears the framework's `LoggedOut` when no browser remembers them any more, and `CurrentDeviceLoggedOut` when that isn't
+sure. **It hears of it after whoever signed out was answered**, in the background: what it does neither undoes a sign-out nor keeps
+anybody waiting. In each copy of the application one event is listened to at a time, so that a slow listener has one connection for
+all of them. One that takes longer than thirty seconds is given up, with an error in the log. A hundred events may be on their way,
+the one that is listened to among them. Whoever counts on a listener, such as one that writes an audit line, should know that it
+isn't told of every one: not of an event that finds a hundred there, nor of those that still wait when the application stops
+(`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes). Each of them is a warning in the log, "nobody who listens was told of a
+sign-in event", with the event's name and the user's id. A process that is killed says nothing. The `PasswordReset` of a link from
+a mail comes the same way.
 
 The first "Remember Me" of an account isn't kept while something holds that, and whoever ticked it is signed in for the
 session.
