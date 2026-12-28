@@ -59,7 +59,8 @@ pub trait SignInStep: Send + Sync + 'static {
     /// request, so somebody who sets a way up, or whose role needs one from now on, isn't left
     /// out for the life of a session. Before that they are asked about again for whatever changes a
     /// user, a role, a setting or something of a person's own: inside that change, behind its
-    /// locks. No other admin page asks.
+    /// locks. No other admin page asks. A step that writes something here leaves it out there
+    /// (`laravel::db::in_transaction()`): a change with a time of its own fails inside another.
     ///
     /// Someone who has to pass a code and can't get one now is [`Ways::closed`], never
     /// [`Ways::none`].
