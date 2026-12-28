@@ -1,60 +1,114 @@
-//! A request that is still on its way when whoever sent it signs out changes nothing: it may have been left half sent, and
-//! its words chosen after that.
+//! What is left of a sign-in once its holder signed out, in each state a sign-out can find the application in.
 
 mod common;
 
-use std::time::Duration;
+use std::convert::Infallible;
+use std::fmt::Write;
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use common::*;
-use futures_util::future::join;
+use futures_util::StreamExt;
+use futures_util::future::{join, join_all, ready};
+use futures_util::stream::once;
+use laravel::auth::events::{CurrentDeviceLoggedOut, LoggedOut};
 use laravel::db::{self, values};
-
-use laravel::http::{Middleware, Next, Request, Response};
+use laravel::event::Event;
 use laravel::prelude::*;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{Access, RegistersAdmin};
+use laravel_http::axum::body::{Body, Bytes};
+use laravel_http::axum::extract::ConnectInfo;
+use tower::ServiceExt;
 
-/// Longer than a request is on its way without a question, and how long after its beginning somebody signs out.
-const ITS_REST_TAKES: Duration = Duration::from_millis(700);
-const SIGNS_OUT_AFTER: Duration = Duration::from_millis(300);
+const CONNECTIONS: u32 = 5;
 
-/// Where the rest of a request is waited for: in front of what the admin asks of whoever is signed in, or behind it.
-const LATE: &str = "x-late";
-const IN_FRONT: &str = "in front";
-const BEHIND: &str = "behind";
-/// The same for longer than a sign-out asks for an account that something holds.
-const BEHIND_FOR_LONG: &str = "behind for long";
-const FOR_LONG: Duration = Duration::from_millis(1_800);
+/// The log, and what listens, are one for all of them.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Clone)]
-struct ItsRest;
-
-impl Middleware for ItsRest {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        if request.header(LATE) == Some(IN_FRONT) {
-            tokio::time::sleep(ITS_REST_TAKES).await;
-        }
-
-        Ok(next.run(request).await)
-    }
+/// What stands in the way of a sign-out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InTheWay {
+    Nothing,
+    /// The same for somebody who never ticked "Remember Me".
+    NothingToForget,
+    AccountHeld,
+    AccountsLocked,
+    /// The session can be read, and what follows it can't be written.
+    SessionsFull,
+    SessionsAway,
+    SessionsLocked,
+    AListenerThatFails,
+    AListenerThatHangs,
 }
 
-/// A change of a package's to whoever sent it.
-async fn renames(request: Request) -> laravel::Result<&'static str> {
-    let access = Access::of(&request).expect("they are signed in");
-    match request.header(LATE) {
-        Some(BEHIND) => tokio::time::sleep(ITS_REST_TAKES).await,
-        Some(BEHIND_FOR_LONG) => tokio::time::sleep(FOR_LONG).await,
-        _ => (),
-    }
-    let of = db::table("accounts").filter(db::col("id").eq(access.user_id().parse::<i64>()?));
-    access
-        .made_within(5, async |_| of.update(values! { name: "Late" }).await)
-        .await?
-        .said(|_, _| ())?;
+/// Who holds what afterwards. The tab's request came with every cookie the browser had, after the page; what a request
+/// changes that was on its way meanwhile, and a tab that asks in the moment between the session's end and the token, are
+/// the README's to say.
+const LEFT: &str = "\
+Nothing: the sign-in page at once, the session over at once, the browser out, its tab out, other browsers out, \
+a copy of the session out, a copy of Remember Me out, told LoggedOut
+NothingToForget: the sign-in page at once, the session over at once, the browser out, its tab out, \
+a copy of the session out, told LoggedOut
+AccountHeld: still remembered at once, the session over at once, the browser out, its tab in, other browsers in, \
+a copy of the session out, a copy of Remember Me in, told CurrentDeviceLoggedOut
+AccountsLocked: still remembered after 5 s, the session over at once, the browser out, its tab in, other browsers in, \
+a copy of the session out, a copy of Remember Me in, told nothing
+SessionsFull: not sure it is over at once, the session over at once, the browser out, its tab out, other browsers out, \
+a copy of the session out, a copy of Remember Me out, told LoggedOut
+SessionsAway: not sure it is over at once, the browser out, its tab in, other browsers in, \
+a copy of the session in, a copy of Remember Me in, told nothing
+SessionsLocked: not sure it is over after 10 s, the browser out, its tab in, other browsers in, \
+a copy of the session in, a copy of Remember Me in, told nothing
+AListenerThatFails: the sign-in page at once, the session over at once, the browser out, its tab out, other browsers out, \
+a copy of the session out, a copy of Remember Me out, told LoggedOut
+AListenerThatHangs: the sign-in page at once, the session over at once, the browser out, its tab out, other browsers out, \
+a copy of the session out, a copy of Remember Me out, told LoggedOut
+";
 
-    Ok("done")
+/// The same for somebody who closes the page as they press: no page, and the rest as above.
+const LEFT_BEHIND: [InTheWay; 4] = [
+    InTheWay::Nothing,
+    InTheWay::AccountHeld,
+    InTheWay::AccountsLocked,
+    InTheWay::AListenerThatHangs,
+];
+
+/// What the listeners heard, how many are at it, and whether they fail, hang, or take their time at the database.
+static HEARD: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+static AT_IT: AtomicUsize = AtomicUsize::new(0);
+static AT_ONCE: AtomicUsize = AtomicUsize::new(0);
+static LISTENS: AtomicUsize = AtomicUsize::new(0);
+static GOES_ON: tokio::sync::Notify = tokio::sync::Notify::const_new();
+const FAILS: usize = 1;
+const HANGS: usize = 2;
+const TAKES_ITS_TIME: usize = 3;
+
+async fn hears(what: &'static str) -> laravel::Result<()> {
+    HEARD.lock().unwrap().push(what);
+    match LISTENS.load(Ordering::SeqCst) {
+        FAILS => db::table("no_such_table").count().await.map(drop),
+        HANGS => {
+            GOES_ON.notified().await;
+
+            Ok(())
+        }
+        TAKES_ITS_TIME => {
+            AT_ONCE.fetch_max(AT_IT.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let sleeps = if database().0 == "postgres" {
+                "select pg_sleep(0.15)"
+            } else {
+                "select sleep(0.15)"
+            };
+            let slept = runs(sleeps).await;
+            AT_IT.fetch_sub(1, Ordering::SeqCst);
+
+            slept
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn served(name: &str, sessions: &str) -> laravel::Result<Application> {
@@ -66,20 +120,26 @@ async fn served(name: &str, sessions: &str) -> laravel::Result<Application> {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_ENV", "staging")
+        .with_env("APP_URL", HERE)
         .with_env("SESSION_DRIVER", sessions)
         .with_env("DB_CONNECTION", database().0)
         .with_env("DATABASE_URL", url)
+        .with_env(
+            "DB_MAX_CONNECTIONS",
+            if on_a_server() { CONNECTIONS } else { 1 }.to_string(),
+        )
         .with_migrations(migrations())
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<Account>>();
         })
-        .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>().middleware(ItsRest));
-        })
-        .with_services(|app| {
-            app.admin().routes(|route| {
-                route.post("/renames", renames);
+        .with_events(|events, _| {
+            events.listen_at_dispatch(async |_: Event<LoggedOut<Account>>| hears("LoggedOut").await);
+            events.listen_at_dispatch(async |_: Event<CurrentDeviceLoggedOut<Account>>| {
+                hears("CurrentDeviceLoggedOut").await
             });
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
         })
         .create();
     app.scope(async || {
@@ -92,117 +152,594 @@ async fn served(name: &str, sessions: &str) -> laravel::Result<Application> {
     Ok(app)
 }
 
-/// The cookies a browser has of `answer`: all of them, or that of "Remember Me" alone.
-async fn sends(app: &Application, path: &str, late: &str, answer: &TestResponse, is_new: bool) -> TestResponse {
-    let request = if path.ends_with("renames") {
-        app.post(path)
-    } else {
-        app.put(path).form([("values[name]", "Late"), ("values[password]", "")])
-    };
-    let request = request.header(LATE, late);
-    if is_new {
-        let cookie = answer.cookie("remember_web").expect("it is remembered");
+async fn enters(app: &Application, account: &Account, remember: bool) -> TestResponse {
+    let form = [("email", &*account.email), ("password", PASSWORD)];
+    let ticks = remember.then_some(("remember", "1"));
+    let answer = app
+        .post("/admin/login")
+        .form(form.into_iter().chain(ticks).collect::<Vec<_>>())
+        .await;
+    answer.assert_redirect_to("/admin");
 
-        return request.cookie("remember_web", cookie).await;
-    }
-
-    request.with_cookies_from(answer).await
+    answer
 }
 
-/// Each way a request can come late, by each kind of place the sessions are in, and by the cookie of "Remember Me" alone.
-#[laravel::test]
-async fn whoever_signed_out_meanwhile_changes_nothing() -> laravel::Result<()> {
-    for sessions in ["database", "memory"] {
-        let app = served(&format!("signed_out_{sessions}"), sessions).await?;
-        app.scope(async || {
-            let ada = account("Ada", true).await?;
-            let is_called = async || Account::find_or_fail(ada.id).await.map(|ada| ada.name);
-            for (path, late) in [
-                ("/admin/profile", IN_FRONT),
-                ("/admin/renames", IN_FRONT),
-                ("/admin/renames", BEHIND),
-            ] {
-                for is_new in [false, true] {
-                    if is_new && path == "/admin/profile" {
-                        // Whoever is in by that cookie types their password again first.
-                        continue;
-                    }
-                    let what = format!("{sessions}, {path} {late}, by Remember Me alone: {is_new}");
-                    let remembered = async || {
-                        app.post("/admin/login")
-                            .form([("email", &*ada.email), ("password", PASSWORD), ("remember", "1")])
-                            .await
-                    };
-                    let here = remembered().await;
-                    let signs_out = async {
-                        tokio::time::sleep(SIGNS_OUT_AFTER).await;
+async fn runs(what: &'static str) -> laravel::Result<()> {
+    db::default_connection()?.query(what).unprepared().await.map(drop)
+}
 
-                        app.post("/admin/logout").with_cookies_from(&here).await
-                    };
-                    let (sent, out) = join(sends(&app, path, late, &here, is_new), signs_out).await;
-                    out.assert_redirect_to("/admin/login");
-                    assert_ne!(sent.status(), 200, "{what}");
-                    assert_eq!(is_called().await?, "Ada", "{what}: {}", sent.status());
+/// Holds what is `in_the_way` until it is let go of, in a transaction of the application's own where that does it.
+async fn stands(in_the_way: InTheWay, account: &Account) -> laravel::Result<Option<db::Transaction<'static>>> {
+    let postgres = database().0 == "postgres";
+    let locks = |table: &str| {
+        let locks = if postgres {
+            format!("lock table {table} in access exclusive mode")
+        } else {
+            format!("lock tables {table} write")
+        };
 
-                    // Nobody signs out: it is as late, and is made.
-                    let here = remembered().await;
-                    let sent = sends(&app, path, late, &here, is_new).await;
-                    assert_eq!(
-                        is_called().await?,
-                        "Late",
-                        "{what}: {} {:?}",
-                        sent.status(),
-                        sent.header("location")
-                    );
-                    let of = db::table("accounts").filter(db::col("id").eq(ada.id));
-                    of.update(values! { name: "Ada" }).await?;
-                }
-            }
+        &*locks.leak()
+    };
+    let table = match in_the_way {
+        InTheWay::AccountHeld => None,
+        InTheWay::AccountsLocked => Some(locks("accounts")),
+        InTheWay::SessionsLocked => Some(locks("sessions")),
+        InTheWay::SessionsAway => {
+            runs("alter table sessions rename to sessions_away").await?;
 
-            Ok::<_, laravel::Error>(())
+            return Ok(None);
+        }
+        InTheWay::SessionsFull => {
+            db::table("sessions")
+                .filter(db::col("user_id").is_null())
+                .delete()
+                .await?;
+            runs("alter table sessions add constraint full_up check (user_id is not null)").await?;
+
+            return Ok(None);
+        }
+        _ => return Ok(None),
+    };
+    let of = db::table("accounts").filter(db::col("id").eq(account.id));
+    let mut holds = db::begin().await?;
+    holds
+        .scope(async |_| match table {
+            Some(locks) => runs(locks).await,
+            None => of.update(values! { staff: true }).await.map(drop),
         })
         .await?;
-    }
 
-    Ok(())
+    Ok(Some(holds))
 }
 
-/// The same while something holds the account, so that its token stays as it is.
+async fn is_out_of_the_way(in_the_way: InTheWay, holds: Option<db::Transaction<'static>>) -> laravel::Result<()> {
+    if let Some(mut holds) = holds {
+        if database().0 != "postgres" && in_the_way != InTheWay::AccountHeld {
+            holds.scope(async |_| runs("unlock tables").await).await?;
+        }
+        holds.rollback().await?;
+    }
+    match in_the_way {
+        InTheWay::SessionsAway => runs("alter table sessions_away rename to sessions").await,
+        InTheWay::SessionsFull => runs("alter table sessions drop constraint full_up").await,
+        _ => Ok(()),
+    }
+}
+
+/// How long it took, to the second.
+fn after(took: Duration) -> String {
+    match took.as_millis() {
+        0..1_500 => "at once".to_owned(),
+        millis => format!("after {} s", millis / 1_000),
+    }
+}
+
+/// Signs somebody out while `in_the_way` stands there, and says who holds what once it doesn't.
+async fn signs_out(
+    app: &Application,
+    account: &Account,
+    in_the_way: InTheWay,
+    leaves: bool,
+) -> laravel::Result<String> {
+    let remember = in_the_way != InTheWay::NothingToForget;
+    let elsewhere = enters(app, account, remember).await;
+    // What makes one such cookie another is the second it is made in.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let here = enters(app, account, remember).await;
+    let session = here.cookie("laravel_session").expect("a session");
+    let holds = stands(in_the_way, account).await?;
+    LISTENS.store(
+        match in_the_way {
+            InTheWay::AListenerThatFails => FAILS,
+            InTheWay::AListenerThatHangs => HANGS,
+            _ => 0,
+        },
+        Ordering::SeqCst,
+    );
+    HEARD.lock().unwrap().clear();
+
+    let began = Instant::now();
+    let is_seen = !matches!(in_the_way, InTheWay::SessionsAway | InTheWay::SessionsLocked);
+    let ends = async {
+        while is_seen
+            && db::table("sessions")
+                .filter(db::col("id").eq(session.clone()))
+                .exists()
+                .await
+                .expect("the sessions can be read")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        began.elapsed()
+    };
+    let asks = app.post("/admin/logout").with_cookies_from(&here).into_future();
+    let (answer, over) = if leaves {
+        let answer = tokio::time::timeout(Duration::from_millis(1), asks).await;
+        assert!(answer.is_err(), "they are gone before it is answered");
+        let over = ends.await;
+        // As long as it goes on without them at the most.
+        tokio::time::sleep(Duration::from_secs(if in_the_way == InTheWay::AccountsLocked {
+            6
+        } else {
+            2
+        }))
+        .await;
+
+        (None, over)
+    } else {
+        let asks = async { (asks.await, began.elapsed()) };
+        let (answer, over) = join(asks, ends).await;
+
+        (Some(answer), over)
+    };
+    is_out_of_the_way(in_the_way, holds).await?;
+    let told = HEARD.lock().unwrap().join(", ");
+    LISTENS.store(0, Ordering::SeqCst);
+    GOES_ON.notify_waiters();
+
+    let mut left = String::new();
+    if let Some((answer, took)) = &answer {
+        let page = if answer.status() == 302 {
+            answer.assert_redirect_to("/admin/login");
+
+            "the sign-in page"
+        } else {
+            answer.assert_status(503);
+            match answer.text() {
+                text if text.contains("Your session in this browser is ended.") => "still remembered",
+                text if text.contains("it isn't sure that your session is over") => "not sure it is over",
+                text => panic!("{text}"),
+            }
+        };
+        write!(left, "{page} {}, ", after(*took)).expect("it is written");
+    }
+    if is_seen {
+        write!(left, "the session over {}, ", after(over)).expect("it is written");
+    }
+    let mut is_in = async |who: &str, cookies: Vec<(&str, Option<String>)>| {
+        let mut page = app.get("/admin");
+        for (name, cookie) in cookies {
+            if let Some(cookie) = cookie {
+                page = page.cookie(name, cookie);
+            }
+        }
+        let is_in = if page.await.status() == 200 { "in" } else { "out" };
+        write!(left, "{who} {is_in}, ").expect("it is written");
+    };
+    let remembered = || here.cookie("remember_web");
+    if let Some((answer, _)) = &answer {
+        // A cookie that the page says nothing of stays where it is.
+        let has = |name: &str| {
+            let has = answer.cookie(name).or_else(|| here.cookie(name));
+
+            has.filter(|cookie| !cookie.is_empty())
+        };
+        let browser = ["laravel_session", "remember_web"].map(|name| (name, has(name)));
+        is_in("the browser", browser.into()).await;
+    }
+    let tab = [
+        ("laravel_session", Some(session.clone())),
+        ("remember_web", remembered()),
+    ];
+    is_in("its tab", tab.into()).await;
+    if remember {
+        is_in(
+            "other browsers",
+            vec![("remember_web", elsewhere.cookie("remember_web"))],
+        )
+        .await;
+    }
+    is_in("a copy of the session", vec![("laravel_session", Some(session))]).await;
+    if remember {
+        is_in("a copy of Remember Me", vec![("remember_web", remembered())]).await;
+    }
+    write!(left, "told {}", if told.is_empty() { "nothing" } else { &told }).expect("it is written");
+
+    Ok(left)
+}
+
+/// Each state, by who holds what afterwards. The session ends first and in the same way wherever it can be reached; what a
+/// browser remembers ends when the account can be written to at that moment.
 #[laravel::test]
-async fn so_does_whoever_signed_out_while_the_account_was_held() -> laravel::Result<()> {
+async fn who_holds_what_after_a_sign_out() -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
-    for sessions in ["database", "memory"] {
-        let app = served(&format!("signed_out_held_{sessions}"), sessions).await?;
-        app.scope(async || {
-            let ada = account("Ada", true).await?;
-            for is_new in [false, true] {
-                let here = app
-                    .post("/admin/login")
-                    .form([("email", &*ada.email), ("password", PASSWORD), ("remember", "1")])
-                    .await;
-                let mut import = db::begin().await?;
-                let of = db::table("accounts").filter(db::col("id").eq(ada.id));
-                import.scope(async |_| of.update(values! { staff: true }).await).await?;
-                let signs_out = async {
-                    tokio::time::sleep(SIGNS_OUT_AFTER).await;
-                    let out = app.post("/admin/logout").with_cookies_from(&here).await;
-
-                    (import.commit().await, out)
-                };
-                let late = sends(&app, "/admin/renames", BEHIND_FOR_LONG, &here, is_new);
-                let (late, (committed, out)) = join(late, signs_out).await;
-                committed?;
-                out.assert_status(503);
-                assert_eq!(late.status(), 403, "{sessions}, by Remember Me alone: {is_new}");
-                assert_eq!(Account::find_or_fail(ada.id).await?.name, "Ada");
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out", "database").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let bea = account("Bea", true).await?;
+        let mut left = String::new();
+        for in_the_way in [
+            InTheWay::Nothing,
+            InTheWay::NothingToForget,
+            InTheWay::AccountHeld,
+            InTheWay::AccountsLocked,
+            InTheWay::SessionsFull,
+            InTheWay::SessionsAway,
+            InTheWay::SessionsLocked,
+            InTheWay::AListenerThatFails,
+            InTheWay::AListenerThatHangs,
+        ] {
+            let who = if in_the_way == InTheWay::NothingToForget {
+                &bea
+            } else {
+                &ada
+            };
+            let one = signs_out(&app, who, in_the_way, false).await?;
+            writeln!(left, "{in_the_way:?}: {one}").expect("it is written");
+            // Nothing of it holds a connection any more.
+            let mut free = Vec::new();
+            for _ in 0..CONNECTIONS {
+                let one = tokio::time::timeout(Duration::from_secs(1), db::begin()).await;
+                free.push(one.unwrap_or_else(|_| panic!("{in_the_way:?} keeps a connection"))?);
             }
+            join_all(free.into_iter().map(db::Transaction::rollback)).await;
+        }
+        assert_eq!(left, LEFT);
 
-            Ok::<_, laravel::Error>(())
-        })
-        .await?;
+        // Whoever closes the page as they press leaves the same.
+        for in_the_way in LEFT_BEHIND {
+            let one = signs_out(&app, &ada, in_the_way, true).await?;
+            let line = LEFT
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{in_the_way:?}: ")));
+            let line = line.expect("it is a state of the table");
+            let (_, rest) = line.split_once(", ").expect("the page comes first");
+            assert_eq!(one, rest.replace("the browser out, ", ""), "{in_the_way:?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The sessions answer late, and the accounts not at all. The ten seconds are for both: whoever signed out is answered then,
+/// and nothing of it holds a connection after that.
+#[laravel::test]
+async fn all_of_a_sign_out_has_ten_seconds() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
     }
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out_late", "database").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let here = enters(&app, &ada, true).await;
+        let accounts = stands(InTheWay::AccountsLocked, &ada).await?;
+        let sessions = stands(InTheWay::SessionsLocked, &ada).await?;
+        let asks = async {
+            let began = Instant::now();
+            let answer = app.post("/admin/logout").with_cookies_from(&here).await;
 
-    Ok(())
+            (answer, began.elapsed())
+        };
+        let lets_go = async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+
+            is_out_of_the_way(InTheWay::SessionsLocked, sessions).await
+        };
+        let ((answer, took), let_go) = join(asks, lets_go).await;
+        let_go?;
+        assert!((9_500..10_500).contains(&took.as_millis()), "{took:?}");
+        answer.assert_status(503);
+        let said = answer.text();
+        assert!(said.contains("Your session in this browser is ended."), "{said}");
+        // One of them holds the accounts.
+        let mut free = Vec::new();
+        for _ in 1..CONNECTIONS {
+            let one = tokio::time::timeout(Duration::from_secs(1), db::begin()).await;
+            free.push(one.expect("nothing of it keeps a connection")?);
+        }
+        join_all(free.into_iter().map(db::Transaction::rollback)).await;
+
+        is_out_of_the_way(InTheWay::AccountsLocked, accounts).await
+    })
+    .await
+}
+
+/// Somebody sends one sign-out many times at once, and what listens to it takes its time at the database: more of them than
+/// there are connections. One is listened to at a time, so that a stranger's page finds a connection. Whoever finds the
+/// account held by another of the same is told nothing that isn't so.
+#[laravel::test]
+async fn many_sign_outs_at_once_leave_the_pages_their_connections() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out_at_once", "database").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let many = 4 * CONNECTIONS;
+        for remember in [false, true] {
+            let mut tabs = Vec::new();
+            for _ in 0..many {
+                tabs.push(enters(&app, &ada, remember).await);
+            }
+            for (what, from) in [
+                ("one session", vec![&tabs[0]; many as usize]),
+                ("a session each", tabs.iter().skip(1).collect()),
+            ] {
+                HEARD.lock().unwrap().clear();
+                AT_ONCE.store(0, Ordering::SeqCst);
+                LISTENS.store(TAKES_ITS_TIME, Ordering::SeqCst);
+                let outs = join_all(
+                    from.iter()
+                        .map(|tab| async { app.post("/admin/logout").with_cookies_from(tab).await }),
+                );
+                let page = async {
+                    let mut slowest = Duration::ZERO;
+                    for _ in 0..10 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let began = Instant::now();
+                        app.get("/admin/login").await.assert_ok();
+                        slowest = slowest.max(began.elapsed());
+                    }
+
+                    slowest
+                };
+                let (answers, page) = join(outs, page).await;
+                for answer in answers {
+                    answer.assert_redirect_to("/admin/login");
+                }
+                assert!(page < Duration::from_millis(300), "{what}: a page took {page:?}");
+                while AT_IT.load(Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                LISTENS.store(0, Ordering::SeqCst);
+                assert_eq!(AT_ONCE.load(Ordering::SeqCst), 1, "{what}: how many listened at once");
+                if what == "a session each" {
+                    // The rest of them are quick now.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    assert_eq!(HEARD.lock().unwrap().len(), from.len(), "each is told of");
+                }
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// What listens may never end. It is given up after as long as a request may take, and the next is told then. It asks nothing of
+/// a database, so one kind of them is enough.
+#[laravel::test]
+async fn a_listener_that_hangs_is_given_up_and_the_line_behind_it_has_an_end() -> laravel::Result<()> {
+    if database().0 != "postgres" {
+        return Ok(());
+    }
+    let _alone = ALONE.lock().await;
+    keep_the_log();
+    let app = served("signed_out_hangs", "memory").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let mut browsers = Vec::new();
+        for _ in 0..102 {
+            browsers.push(enters(&app, &ada, false).await);
+        }
+        let leaves = async |here: &TestResponse| {
+            let began = Instant::now();
+            let answer = app.post("/admin/logout").with_cookies_from(here).await;
+            answer.assert_redirect_to("/admin/login");
+            assert!(began.elapsed() < Duration::from_secs(1), "nobody waits for it");
+        };
+        HEARD.lock().unwrap().clear();
+        warned("");
+        LISTENS.store(HANGS, Ordering::SeqCst);
+        leaves(&browsers[0]).await;
+        let hangs_since = Instant::now();
+        until(|| HEARD.lock().unwrap().len() == 1).await;
+        LISTENS.store(0, Ordering::SeqCst);
+
+        // Ninety-nine wait behind it, and the next one isn't told of: the log says whose it was.
+        for here in &browsers[1..100] {
+            leaves(here).await;
+        }
+        assert_eq!(
+            warned("nobody who listens was told of a sign-in event"),
+            Vec::<String>::new()
+        );
+        leaves(&browsers[100]).await;
+        let untold = warned("nobody who listens was told of a sign-in event");
+        assert_eq!(untold.len(), 1, "{untold:?}");
+        assert!(
+            untold[0].contains("LoggedOut") && untold[0].contains(&format!("user=\"{}\"", ada.id)),
+            "{untold:?}"
+        );
+
+        until(|| HEARD.lock().unwrap().len() == 100).await;
+        let gave_up = hangs_since.elapsed().as_secs();
+        assert!((29..35).contains(&gave_up), "{gave_up}");
+        assert_eq!(warned("took over 30 seconds, and was given up").len(), 1);
+        leaves(&browsers[101]).await;
+        until(|| HEARD.lock().unwrap().len() == 101).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// Waits until something is so, and no longer than it can take here.
+async fn until(is_so: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is_so() {
+        assert!(began.elapsed() < Duration::from_secs(40), "it never came to that");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The application's address, and what a browser says of a form that one of the site's own pages sends.
+const HERE: &str = "http://here.test";
+const OURS: [(&str, &str); 2] = [("origin", HERE), ("sec-fetch-site", "same-origin")];
+
+/// Signs out by a form whose rest never comes, or by one that is whole, and says what it is answered.
+async fn signs_out_by(
+    app: &Application,
+    kind: &str,
+    form: (&'static str, bool),
+    from: &[(&str, &str)],
+    cookies: String,
+) -> u16 {
+    let (begins, is_whole) = form;
+    let rest = async move {
+        if !is_whole {
+            std::future::pending::<()>().await;
+        }
+
+        ""
+    };
+    let pieces = once(ready(begins)).chain(once(rest));
+    let mut request = laravel_http::axum::http::Request::post(format!("{HERE}/admin/logout"))
+        .header("host", "here.test")
+        .header("content-type", kind)
+        .header("cookie", cookies);
+    for (name, says) in from {
+        request = request.header(*name, *says);
+    }
+    let mut request = request
+        .body(Body::from_stream(
+            pieces.map(|piece| Ok::<_, Infallible>(Bytes::from(piece))),
+        ))
+        .expect("the request is well formed");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+
+    app.clone()
+        .into_router()
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {})
+        .status()
+        .as_u16()
+}
+
+/// The cookies a browser sends after `answer`: all of them, or that of "Remember Me" alone.
+fn cookies(answer: &TestResponse, remembered_alone: bool) -> String {
+    let set = answer.headers().get_all("set-cookie").iter();
+    let pairs = set.filter_map(|cookie| cookie.to_str().ok()?.split(';').next());
+
+    pairs
+        .filter(|pair| !remembered_alone || pair.starts_with("remember_web="))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+const JSON: &str = "application/json";
+const A_FORM: &str = "application/x-www-form-urlencoded";
+/// The framework looks for this field before it reads a session, and goes on once it has it.
+const PARTS: &str = "multipart/form-data; boundary=xx";
+const THE_FIRST_PART: &str = "--xx\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPOST\r\n\
+                              --xx\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
+
+/// Signing out takes nothing of what is sent with it. A form that never ends keeps nobody signed in, and a stranger who
+/// sends one has no line in the log for it.
+#[laravel::test]
+async fn signing_out_waits_for_no_form() -> laravel::Result<()> {
+    let _alone = ALONE.lock().await;
+    keep_the_log();
+    let app = served("signed_out_form", "memory").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        for (kind, begins) in [(JSON, "{\"a\":"), (PARTS, THE_FIRST_PART), (A_FORM, "a=")] {
+            let here = enters(&app, &ada, false).await;
+            let stranger = app.get("/admin/login").await;
+            warned("");
+            for browser in [&here, &stranger] {
+                let began = Instant::now();
+                let answer = signs_out_by(&app, kind, (begins, false), &OURS, cookies(browser, false)).await;
+                assert_eq!(answer, 302, "{kind}");
+                assert!(began.elapsed() < Duration::from_secs(5), "{kind}");
+            }
+            assert_eq!(warned("Admin sign-out"), Vec::<String>::new());
+            app.get("/admin")
+                .with_cookies_from(&here)
+                .await
+                .assert_redirect_to("/admin/login");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A browser says where a form comes from. This site's own signs out, also where the session is over that its token is of;
+/// another site's signs nobody out, nor does one of which nothing is said.
+#[laravel::test]
+async fn a_sign_out_goes_by_where_the_browser_says_it_comes_from() -> laravel::Result<()> {
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out_from", "memory").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let elsewhere = [("origin", "http://elsewhere.test")];
+        for (from, is_out) in [(&OURS[..1], true), (&elsewhere, false), (&[], false)] {
+            let here = enters(&app, &ada, true).await;
+            // The first by the cookie of "Remember Me" alone, the second with a session.
+            for remembered_alone in [true, false] {
+                let cookies = cookies(&here, remembered_alone);
+                let answer = signs_out_by(&app, A_FORM, ("a=b", true), from, cookies).await;
+                assert_eq!(answer == 302, is_out, "{from:?}, {remembered_alone}: {answer}");
+            }
+            let page = app.get("/admin").with_cookies_from(&here).await;
+            assert_eq!(page.status() == 302, is_out, "{from:?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever has nothing but the cookie of "Remember Me" signs out by it: no browser remembers them after that, and the session
+/// that the framework began for them on the way is over.
+#[laravel::test]
+async fn whoever_is_only_remembered_signs_out() -> laravel::Result<()> {
+    let _alone = ALONE.lock().await;
+    let app = served("signed_out_remembered", "memory").await?;
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        for has_a_strangers_session in [false, true] {
+            let here = enters(&app, &ada, true).await;
+            let remembered = here.cookie("remember_web").expect("it is remembered");
+            let mut out = app.post("/admin/logout").cookie("remember_web", &remembered);
+            if has_a_strangers_session {
+                let strangers = app.get("/admin/login").await;
+                out = out.cookie(
+                    "laravel_session",
+                    strangers.cookie("laravel_session").expect("a session"),
+                );
+            }
+            let out = out.await;
+            out.assert_redirect_to("/admin/login");
+            let session = out.cookie("laravel_session").expect("a session");
+            let page = app.get("/admin").cookie("laravel_session", session).await;
+            page.assert_redirect_to("/admin/login");
+            let page = app.get("/admin").cookie("remember_web", &remembered).await;
+            page.assert_redirect_to("/admin/login");
+        }
+
+        Ok(())
+    })
+    .await
 }

@@ -139,7 +139,7 @@ const FORGOTTEN: &str = "the session couldn't be ended, or not within 10 seconds
 
 /// What whoever signs out is told when their account couldn't be written to, and when their session couldn't be ended.
 const STILL_REMEMBERED: &str = "Your session in this browser is ended. Your account couldn't be written to just now";
-const STILL_VALID: &str = "This browser was told to forget you, but your session couldn't be ended";
+const STILL_VALID: &str = "This browser was told to forget you, but it isn't sure that your session is over";
 
 fn assert_told(answer: &TestResponse, what: &str) {
     answer.assert_status(503);
@@ -225,175 +225,6 @@ async fn whoever_no_browser_remembers_signs_out_of_a_held_account() -> laravel::
         answer.assert_redirect_to("/admin/login");
         assert!(took < ASKED_FOR, "it took {took:?}");
         assert!(!is_in(&app, &here).await);
-
-        import.commit().await
-    })
-    .await
-}
-
-/// Another tab of a browser that signs out has a request on its way, with the cookies the browser had before. It is a guest's by
-/// then, though the account couldn't be written to and the cookie of "Remember Me" is good still.
-#[laravel::test]
-async fn another_tab_doesnt_sign_a_browser_in_that_signed_out() -> laravel::Result<()> {
-    if !on_a_server() {
-        return Ok(());
-    }
-    let _alone = ALONE.lock().await;
-    let app = served("signing_tabs").await?;
-    app.scope(async || {
-        let ada = account("Ada", true).await?;
-        let elsewhere = remembered(&app, &ada).await;
-        // What makes one such cookie another is the second it is made in.
-        sleep(1_100.milliseconds()).await;
-        let here = remembered(&app, &ada).await;
-        let import = holds(&ada).await?;
-        let told = app.post("/admin/logout").with_cookies_from(&here).await;
-        assert_told(&told, STILL_REMEMBERED);
-
-        let tabs = [
-            app.get("/admin"),
-            app.get("/admin/login"),
-            app.put("/admin/profile")
-                .form([("values[name]", "Late"), ("values[password]", "")]),
-        ];
-        for tab in tabs {
-            let answer = tab.with_cookies_from(&here).await;
-            assert!(answer.cookie("remember_web").is_none_or(|cookie| cookie.is_empty()));
-            assert!(!is_in(&app, &answer).await, "a tab's answer signs them in");
-        }
-        assert_eq!(Account::find_or_fail(ada.id).await?.name, "Ada");
-
-        // The others do what the page says of them, and so does whoever signs in here again.
-        let elsewhere = elsewhere.cookie("remember_web").expect("it is remembered");
-        assert!(is_let_in(&app, &elsewhere).await);
-        sleep(1_100.milliseconds()).await;
-        let again = remembered(&app, &ada).await;
-        assert!(is_let_in(&app, &again.cookie("remember_web").expect("it is remembered")).await);
-
-        import.commit().await
-    })
-    .await
-}
-
-/// The tab's request goes to another copy of the application. It knows of the sign-out where the copies share a cache. Where each
-/// has its own, and where the cache is away, nobody is kept out who would be let in without it.
-#[laravel::test]
-async fn every_copy_knows_who_signed_out_where_they_share_a_cache() -> laravel::Result<()> {
-    if !on_a_server() {
-        return Ok(());
-    }
-    let _alone = ALONE.lock().await;
-    for (cache, is_shared) in [("database", true), ("memory", false)] {
-        let name = format!("signing_copies_{cache}");
-        // They read each other's cookies: 32 bytes, all of them `A`.
-        let key = format!("base64:{}=", "QUFB".repeat(10) + "QUE");
-        let with = |app: ApplicationBuilder| app.with_envs([("CACHE_STORE", cache), ("APP_KEY", key.as_str())]);
-        let app = served_as(&name, "database", with).await?;
-        let other = a_copy(&name, "database", with);
-        let (here, elsewhere, ada) = app
-            .scope(async || {
-                let ada = account("Ada", true).await?;
-                let elsewhere = remembered(&app, &ada).await;
-                sleep(1_100.milliseconds()).await;
-                let here = remembered(&app, &ada).await;
-                let import = holds(&ada).await?;
-                let told = app.post("/admin/logout").with_cookies_from(&here).await;
-                assert_told(&told, STILL_REMEMBERED);
-                import.commit().await?;
-
-                Ok::<_, laravel::Error>((here, elsewhere, ada))
-            })
-            .await?;
-        other
-            .scope(async || {
-                let tab = other.get("/admin").with_cookies_from(&here).await;
-                assert_eq!(tab.status() == 200, !is_shared, "{cache}: {}", tab.status());
-
-                // The cache goes away: whoever is remembered comes in as without the note, and signs out.
-                let elsewhere = elsewhere.cookie("remember_web").expect("it is remembered");
-                if is_shared {
-                    runs("alter table cache rename to cache_away").await?;
-                }
-                let page = other.get("/admin").cookie("remember_web", &elsewhere).await;
-                assert_eq!(page.status(), 200, "{cache}: {:?}", page.header("location"));
-                let import = holds(&ada).await?;
-                let in_again = other.get("/admin").cookie("remember_web", &elsewhere).await;
-                let told = other.post("/admin/logout").with_cookies_from(&in_again).await;
-                assert_told(&told, STILL_REMEMBERED);
-                import.commit().await?;
-
-                Ok::<_, laravel::Error>(())
-            })
-            .await?;
-    }
-
-    Ok(())
-}
-
-/// How many statements wait for a table at the server.
-async fn wait_for_a_table() -> laravel::Result<i64> {
-    let waits = if database().0 == "postgres" {
-        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
-    } else {
-        "select count(*) from information_schema.processlist where db = database() and state like 'Waiting for%lock'"
-    };
-
-    Ok(db::default_connection()?.query(waits).scalar().await?.unwrap_or(0))
-}
-
-/// Something holds the cache's table while browsers that are remembered come, more of them than there are connections. What
-/// is given up here waits on at the server, so there is to be one of it at the most, and nobody's page finds no connection.
-#[laravel::test]
-async fn a_cache_that_is_held_costs_one_connection() -> laravel::Result<()> {
-    if !on_a_server() {
-        return Ok(());
-    }
-    let _alone = ALONE.lock().await;
-    let app = served_as("signing_cache_held", "database", |app| {
-        app.with_env("CACHE_STORE", "database")
-    })
-    .await?;
-    app.scope(async || {
-        let ada = account("Ada", true).await?;
-        let here = remembered(&app, &ada).await;
-        let cookie = here.cookie("remember_web").expect("it is remembered");
-        let on_postgres = database().0 == "postgres";
-        let mut import = db::begin().await?;
-        let table = if on_postgres {
-            "lock table cache in access exclusive mode"
-        } else {
-            "lock tables cache write"
-        };
-        import.scope(async |_| runs(table).await).await?;
-        warned("what came before this is another test's");
-        for _ in 0..3 {
-            let come = join_all((0..2 * CONNECTIONS).map(|_| is_let_in(&app, &cookie)));
-            let (came, took, page) = beside(&app, come).await;
-            assert!(
-                came.iter().all(|is_in| *is_in),
-                "nobody is kept out for a cache that says nothing"
-            );
-            assert!(
-                took < 2 * SOON && page < SOON,
-                "they took {took:?}, and somebody else's page {page:?}"
-            );
-        }
-        assert_eq!(wait_for_a_table().await?, 1, "one of thirty is asked for still");
-        assert_eq!(warned("the cache couldn't be asked who signed out").len(), 1);
-        if !on_postgres {
-            import.scope(async |_| runs("unlock tables").await).await?;
-        }
-        import.rollback().await?;
-
-        // It answers again, and is asked again.
-        sleep(200.milliseconds()).await;
-        let import = holds(&ada).await?;
-        let told = app.post("/admin/logout").with_cookies_from(&here).await;
-        assert_told(&told, STILL_REMEMBERED);
-        assert!(
-            !is_let_in(&app, &cookie).await,
-            "whoever signed out is out in their other tab too"
-        );
 
         import.commit().await
     })
@@ -751,13 +582,9 @@ async fn nobody_waits_long_to_be_signed_out() -> laravel::Result<()> {
         for one in taken {
             one.rollback().await?;
         }
-        // It went on without them, and ends the session as soon as there is a connection again.
-        let mut waits = 20;
-        while is_in(&app, &here).await {
-            waits -= 1;
-            assert!(waits > 0, "the session is valid still");
-            sleep(100.milliseconds()).await;
-        }
+        // Nothing of it goes on after that: the session is as it was, which they were told.
+        sleep(1.second()).await;
+        assert!(is_in(&app, &here).await, "it went on without them");
 
         Ok(())
     })

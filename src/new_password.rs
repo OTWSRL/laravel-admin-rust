@@ -153,7 +153,7 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
             let lanes = laravel::resolve::<Admin>().await?.rooms().lanes.clone();
             tell(lanes, written);
             // As the framework's own reset says it, for whoever listens.
-            emit_later(PasswordReset { user: written.clone() });
+            emit_later(written, PasswordReset { user: written.clone() });
         }
 
         Ok(set.is_some())
@@ -170,7 +170,7 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
         // No other browser remembers them by now: each did with the password before.
         Some(them) => {
             request.session()?.invalidate()?;
-            emit_later(LoggedOut { user: them });
+            emit_later(&them, LoggedOut { user: them.clone() });
         }
         None => {}
     }

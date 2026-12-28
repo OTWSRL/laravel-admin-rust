@@ -808,11 +808,11 @@ async fn a_refused_sign_in_runs_a_fixed_number_of_statements_with_the_counts_in_
     .await
 }
 
-/// Whoever ticked "Remember Me" brings that cookie with every request. Whether their browser signed out by it is asked of the
-/// cache once, by the request that opens a session with it, and no page after that asks for anything more.
+/// Whoever ticked "Remember Me" brings that cookie with every request. A page asks no more for it, and neither does the one that
+/// opens a session by it.
 #[laravel::test]
 async fn a_page_costs_no_more_with_remember_me() -> laravel::Result<()> {
-    let app = bare().with_env("CACHE_STORE", "database").create();
+    let app = bare().create();
     app.scope(async || {
         account("Ada", true).await?;
         let form = [("email", "ada@example.test"), ("password", PASSWORD), ("remember", "1")];
@@ -821,24 +821,28 @@ async fn a_page_costs_no_more_with_remember_me() -> laravel::Result<()> {
             .with_cookies_from(&signed_in)
             .await
             .assert_ok();
+        let session = signed_in.cookie("laravel_session").expect("a session");
         let remembered = signed_in.cookie("remember_web").expect("it is remembered");
 
         let queries = Queries::listen();
-        let of_the_cache = |ran: Vec<String>| {
-            ran.into_iter()
-                .filter(|query| query.contains("cache"))
-                .collect::<Vec<_>>()
-        };
-        app.get("/admin").with_cookies_from(&signed_in).await.assert_ok();
-        assert_eq!(of_the_cache(queries.take()), Vec::<String>::new());
-        let opened = app.get("/admin").cookie("remember_web", &remembered).await;
-        opened.assert_ok();
-        let asked = of_the_cache(queries.take());
-        assert_eq!(asked.len(), 1, "{asked:?}");
-        let session = opened.cookie("laravel_session").expect("a session");
-        let page = app.get("/admin").cookie("remember_web", &remembered);
-        page.cookie("laravel_session", session).await.assert_ok();
-        assert_eq!(of_the_cache(queries.take()), Vec::<String>::new());
+        let mut ran = Vec::new();
+        for (session, remembered) in [
+            (Some(&session), None),
+            (Some(&session), Some(&remembered)),
+            (None, Some(&remembered)),
+        ] {
+            let mut page = app.get("/admin");
+            if let Some(session) = session {
+                page = page.cookie("laravel_session", session);
+            }
+            if let Some(remembered) = remembered {
+                page = page.cookie("remember_web", remembered);
+            }
+            page.await.assert_ok();
+            ran.push(queries.take());
+        }
+        assert_eq!(ran[0], ran[1]);
+        assert_eq!(ran[0], ran[2]);
 
         Ok(())
     })
