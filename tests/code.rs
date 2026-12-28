@@ -1537,7 +1537,7 @@ async fn a_package_renames(
     let Some(access) = Access::of(&request) else {
         laravel::abort!(403)
     };
-    db::transaction(async |_| {
+    let renames = async || {
         let now = if how == "held" {
             access.now_held::<Account>().await?
         } else {
@@ -1552,8 +1552,22 @@ async fn a_package_renames(
             .await?;
 
         Ok(())
-    })
-    .await?;
+    };
+    match how.as_str() {
+        // By the admin's own call for it, and the same where the change takes its time before it asks.
+        "turn" => access
+            .made_within(8, async |_| renames().await)
+            .await?
+            .said(|(), _| ())?,
+        "late" => access
+            .made_within(8, async |_| {
+                laravel::task::sleep(2_200.milliseconds()).await;
+                renames().await
+            })
+            .await?
+            .said(|(), _| ())?,
+        _ => db::transaction(async |_| renames().await).await?,
+    }
 
     Ok("Renamed.")
 }
@@ -1582,7 +1596,7 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
         };
         for has_a_query in [true, false] {
             step.state().has_a_query = has_a_query;
-            for how in ["looked", "held"] {
+            for how in ["looked", "held", "turn"] {
                 let what = format!("{how}, a query: {has_a_query}");
                 let path = format!("/admin/renames/{how}/{}", cy.id);
                 for script in [true, false] {
@@ -1787,6 +1801,174 @@ async fn a_step_is_asked_itself_where_the_users_are_kept_elsewhere() -> laravel:
             .send(app.post("/admin/of-a-package"))
             .await
             .assert_redirect_to(CODE);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A step that gives no query for it is asked before a package's change is begun, while nothing is held for it: however
+/// long it takes, everybody else's changes go on.
+#[laravel::test]
+async fn a_slow_step_holds_up_nobody_elses_changes() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step)
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.post("/renames/{how}/{id}", a_package_renames);
+            });
+        })
+        .create();
+    app.scope(async || {
+        let (ada, bob) = (account("Ada", true).await?, account("Bob", true).await?);
+        let cy = account("Cy", false).await?;
+        let path = |how: &str| format!("/admin/renames/{how}/{}", cy.id);
+        let sends = |browser: &Browser, how: &str| {
+            let request = app.post(path(how)).header("accept", "application/json");
+
+            browser.cookies(request)
+        };
+        let (mut hers, mut his) = (Browser::new(&app), Browser::new(&app));
+        hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        // More of them than there are places for such changes.
+        let mut slow = Vec::new();
+        for n in 0..12 {
+            let one = account(&format!("Slow-{n}"), true).await?;
+            let mut theirs = Browser::new(&app);
+            theirs.sign_in(&one, false).await.assert_redirect_to("/admin");
+            slow.push(theirs);
+        }
+        step.clone().asks(&bob);
+        his.sign_in(&bob, false).await.assert_redirect_to(CODE);
+        his.type_code(RIGHT).await;
+
+        step.heard();
+        step.state().held = true;
+        let made = slow.iter().map(async |theirs| {
+            let answer = sends(theirs, "turn").await;
+
+            (answer.status().as_u16(), step.state().held)
+        });
+        let made = futures_util::future::join_all(made);
+        let others = async {
+            while step.state().log.len() < slow.len() {
+                laravel::task::sleep(1.milliseconds()).await;
+            }
+            step.heard();
+            for _ in 0..3 {
+                let answer = laravel::task::timeout(3.seconds(), sends(&his, "turn")).await;
+                let answer = answer.expect("nobody waits for somebody else's step");
+                assert_eq!(answer.status().as_u16(), 200, "{}", answer.text());
+            }
+            step.state().held = false;
+        };
+        let made = async { laravel::task::timeout(20.seconds(), futures_util::future::join(made, others)).await };
+        let (made, ()) = made.await.expect("each of them is asked about, whoever else is");
+        assert!(
+            made.iter().all(|one| *one == (200, false)),
+            "made once the step has answered: {made:?}"
+        );
+        assert_eq!(step.heard(), Vec::<String>::new(), "and it is asked once for a change");
+
+        // What it said counts for as long as a change takes to begin. One that comes to it later asks again.
+        sends(&hers, "late").await.assert_ok();
+        assert_eq!(step.heard().len(), 2, "asked before it, and again");
+
+        // A code is asked for before anything is begun.
+        step.clone().asks(&ada);
+        let answer = sends(&hers, "turn").await;
+        assert_eq!(answer.status().as_u16(), 401, "{}", answer.text());
+        assert_eq!(step.heard().len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever waits for their own account as they ask is told what is so once they have it: whatever was done by whoever held
+/// it counts, a way that was set up as much as a role that was taken or a session that was ended.
+#[laravel::test]
+async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    on_a_database_of_its_own("admin_waited").await?;
+    let (connection, url) = database();
+    let (server, _) = url.rsplit_once('/').expect("a server's address");
+    let step = Step::default();
+    let asked = step.clone();
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", connection)
+        .with_env("DATABASE_URL", format!("{server}/admin_waited"))
+        .with_env("SESSION_DRIVER", "database")
+        .with_migrations(migrations())
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+        })
+        .with_services(move |app| {
+            app.admin().sign_in_step(asked.clone());
+            app.admin().routes(|route| {
+                route.post("/renames/{how}/{id}", a_package_renames);
+            });
+        })
+        .create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        step.state().has_a_query = true;
+        let cy = account("Cy", false).await?;
+        for (n, (meanwhile, status)) in [
+            ("nothing", 200),
+            ("a way", 401),
+            ("the role", 403),
+            ("the session", 403),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ada = account(&format!("Ada-{n}"), true).await?;
+            let mut hers = Browser::new(&app);
+            hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            let (has_it, had) = tokio::sync::oneshot::channel();
+            if meanwhile == "a way" {
+                step.state().asked.insert(ada.id.to_string());
+            }
+            let id = ada.id;
+            let holder = laravel::task::spawn(async move {
+                let made = db::transaction(async |_| {
+                    let own = db::table("accounts").filter(db::col("id").eq(id));
+                    own.lock_for_update().value::<i64>("id").await?;
+                    match meanwhile {
+                        "a way" => drop(account(&format!("Way of {id}"), false).await?),
+                        "the role" => {
+                            let theirs = db::table("model_has_roles").filter(db::col("model_id").eq(id));
+                            assert_eq!(theirs.delete().await?, 1);
+                        }
+                        "the session" => {
+                            let theirs = db::table("sessions").filter(db::col("user_id").eq(id));
+                            assert!(theirs.delete().await? > 0);
+                        }
+                        _ => {}
+                    }
+                    let _ = has_it.send(());
+                    laravel::task::sleep(600.milliseconds()).await;
+
+                    Ok(())
+                });
+
+                made.await
+            });
+            had.await.expect("her account is held");
+            let began = std::time::Instant::now();
+            let request = app.post(format!("/admin/renames/held/{}", cy.id));
+            let answer = hers.send(request.header("accept", "application/json")).await;
+            assert!(began.elapsed().as_millis() > 300, "{meanwhile}: it didn't wait");
+            assert_eq!(answer.status().as_u16(), status, "{meanwhile}: {}", answer.text());
+            holder.await.expect("it ran")?;
+        }
 
         Ok(())
     })

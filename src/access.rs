@@ -367,6 +367,13 @@ impl Access {
     ///
     /// As [`now`](Self::now).
     pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
+        // The account first, by itself: a statement that waited for a row answers with what stood beside it before the
+        // wait, and whoever held this one may have set a way up, taken a role or ended the session.
+        if let Some(key) = crate::users::key::<U>(self.user_id()) {
+            let own = everyone::<U>()?.filter(U::META.key.eq(key));
+            own.lock_for_update().value::<i64>(U::META.key.name()).await?;
+        }
+
         self.read_again::<U>(|own| own.lock_for_update()).await
     }
 
@@ -380,7 +387,7 @@ impl Access {
         // A session the step asked nothing of goes on only while it still does. The step's query for that goes along, and
         // the step is asked where it has none, or finds something.
         let step = self.0.asked_nothing.as_deref();
-        let may_ask = step.and_then(|step| self.may_ask::<U>(step));
+        let may_ask = step.and_then(AskedNothing::may_ask);
         let mut asks = step.filter(|_| may_ask.is_none());
         let mut actor = match may_ask {
             Some(rows) => how(own()?.filter(!db::exists(rows))).first().await?,
@@ -728,7 +735,13 @@ impl Access {
     /// Waits for the turn of a change of a package's, for as long as whoever asked does.
     async fn a_turn(&self, rooms: &crate::registry::Rooms) -> laravel::Result<MaySave> {
         let until = self.answer_by().unwrap_or_else(|| Instant::now() + SAVE_WAIT);
-        let Ok(turn) = tokio::time::timeout_at(until, rooms.a_turn_to_save(self.user_id())).await else {
+        let first = async {
+            match &self.0.asked_nothing {
+                Some(asked) => asked.before_a_change().await,
+                None => Ok(()),
+            }
+        };
+        let Ok(turn) = tokio::time::timeout_at(until, rooms.a_turn_to_save(self.user_id(), first)).await else {
             tracing::error!(
                 actor = self.user_id(),
                 "Admin: a change was not begun, since the changes before it took all of the request's time"
@@ -798,15 +811,6 @@ impl Access {
             Some((row, true)) => own.filter(db::exists(row)),
             _ => own,
         })
-    }
-
-    /// The query of `step` for whether it may ask this person for a code by now, where the statement that reads them can
-    /// take it along: on the default connection, which is where a package's tables are.
-    fn may_ask<U: AdminUser>(&self, step: &AskedNothing) -> Option<db::Builder> {
-        let config = laravel::config();
-        let is_there = U::META.connection.is_none_or(|users| users == config.database.default);
-
-        is_there.then(|| step.may_ask(self.user_id())).flatten()
     }
 
     /// Whether what let the request in would let `actor`, who was just read by a statement of [`on_its_session`](Self::on_its_session),
@@ -1606,10 +1610,10 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         match stand {
             Stand::Passed | Stand::AskedNothing => {
                 let let_in_by = let_in_by(&request, &user);
-                let asked = step
-                    .filter(|_| matches!(stand, Stand::AskedNothing))
-                    .map(|step| AskedNothing::here(step, &request, &user).map(Arc::new))
-                    .transpose()?;
+                let asked = match step.filter(|_| matches!(stand, Stand::AskedNothing)) {
+                    Some(step) => Some(Arc::new(AskedNothing::here(step, &request, &user).await?)),
+                    None => None,
+                };
                 request.extensions_mut().insert(access.of_a_request(let_in_by, asked));
             }
             Stand::Waits => {
@@ -1633,7 +1637,7 @@ mod tests {
     use std::any::Any;
     use std::pin::pin;
 
-    use futures_util::future::poll_immediate;
+    use futures_util::future::{poll_immediate, ready};
     use spatie_permission::PermissionConfig;
 
     use super::*;
@@ -1914,7 +1918,9 @@ mod tests {
             for person in 0..5 {
                 let person = person.to_string();
                 let before = had.len();
-                while let Ok(leave) = laravel::task::timeout(20.milliseconds(), rooms.a_turn_to_save(&person)).await {
+                while let Ok(leave) =
+                    laravel::task::timeout(20.milliseconds(), rooms.a_turn_to_save(&person, ready(Ok(())))).await
+                {
                     had.push(leave.expect("nobody closes a count"));
                 }
                 let left = of_all - before;
@@ -1937,7 +1943,7 @@ mod tests {
                 had.push(leave.expect("nobody closes a count"));
             }
             assert_eq!(had.len(), files, "of a pool of {pool}");
-            let turn = laravel::task::timeout(soon, rooms.a_turn_to_save("7")).await;
+            let turn = laravel::task::timeout(soon, rooms.a_turn_to_save("7", ready(Ok(())))).await;
             assert!(turn.is_ok_and(|turn| turn.is_ok()), "of a pool of {pool}");
         }
     }
@@ -1960,7 +1966,9 @@ mod tests {
                         }
                         for person in 0..5 {
                             let person = person.to_string();
-                            while let Ok(leave) = laravel::task::timeout(soon, rooms.a_turn_to_save(&person)).await {
+                            while let Ok(leave) =
+                                laravel::task::timeout(soon, rooms.a_turn_to_save(&person, ready(Ok(())))).await
+                            {
                                 packages.push(leave.expect("nobody closes a count"));
                             }
                         }
@@ -2016,7 +2024,7 @@ mod tests {
                         while let Ok(leave) = laravel::task::timeout(soon, async {
                             match kind {
                                 'p' => rooms
-                                    .a_turn_to_save(&person)
+                                    .a_turn_to_save(&person, ready(Ok(())))
                                     .await
                                     .map(|leave| Box::new(leave) as Box<dyn Any>),
                                 'o' => rooms.a_connection_of_ones_own().await.map(|leave| Box::new(leave) as _),
@@ -2227,7 +2235,10 @@ mod tests {
             .create();
         app.scope(async || {
             let rooms = crate::registry::Rooms::beside(3);
-            let has_it = rooms.a_turn_to_save("7").await.expect("nobody was before it");
+            let has_it = rooms
+                .a_turn_to_save("7", ready(Ok(())))
+                .await
+                .expect("nobody was before it");
             let begun = Instant::now();
             let soon = asked_by("7", Some(begun + Duration::from_millis(300)));
             let waits = laravel::task::timeout(3.seconds(), soon.made_in_turn(&rooms, 8, async |_| Ok(())));

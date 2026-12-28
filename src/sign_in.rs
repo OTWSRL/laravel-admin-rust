@@ -79,7 +79,9 @@ pub trait SignInStep: Send + Sync + 'static {
     ///
     /// Without a query, as when a step leaves this out, `ways` itself is asked at every such change of somebody it
     /// answered "none" for. So it is where the users aren't on the application's default connection, which is where
-    /// the query is taken to belong.
+    /// the query is taken to belong. [`Access::made_within`](crate::Access::made_within) asks it before the change is begun,
+    /// with nothing held for it, and what it says then counts for two seconds. In a transaction of the package's own it
+    /// is asked inside, and whatever that holds waits with it.
     ///
     /// ```ignore
     /// fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {

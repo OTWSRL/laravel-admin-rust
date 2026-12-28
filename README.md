@@ -1544,11 +1544,12 @@ The rest is the admin's:
   step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query goes along
   in the statement that reads the person again, so it costs nobody a statement; `ways` is asked only where it finds
   something. A step without the query is asked for its `ways` at each such change instead, and so is every step where the
-  users aren't on the default connection. Where the query itself fails, as with its table missing, reading the person
-  fails with it: a `500` with the database's error in the log, and the change isn't made. What the query doesn't see,
-  such as a role that needs a code from now on, waits for the quarter of an hour at a package's change. Whoever is
-  sent to the code page by their Save loses what they typed since the last autosave, as at the Save of a session
-  that has ended.
+  users aren't on the default connection. `access.made_within` asks it before the change is begun, so a slow one holds up
+  nobody else's changes, and what it says then counts for two seconds. In a transaction of the package's own it is asked
+  inside. Where the query itself fails, as with its table missing, reading the person fails with it: a `500` with the
+  database's error in the log, and the change isn't made. What the query doesn't see, such as a role that needs a code
+  from now on, waits for the quarter of an hour at a package's change. Whoever is sent to the code page by their Save
+  loses what they typed since the last autosave, as at the Save of a session that has ended.
 
   ```rust
   fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
