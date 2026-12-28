@@ -8,16 +8,18 @@ mod step;
 use std::sync::Mutex;
 
 use common::*;
+use laravel::auth::Authenticatable;
 use laravel::auth::events::LoggedIn;
 use laravel::db;
 use laravel::event::Event;
-use laravel::model::update;
+use laravel::model::{model, update};
 use laravel::prelude::{Params, Request};
 use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::{
     About, Access, Act, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit, Ways,
+    capability,
 };
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -1637,6 +1639,90 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
         // And one that can't answer is no "nothing is asked".
         step.state().ways = Mood::Fails;
         assert_eq!(old.send(app.post(&path)).await.status().as_u16(), 503);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The same people, on a connection of their own.
+#[model(table = "accounts", connection = "people")]
+#[derive(Authenticatable)]
+struct Apart {
+    id: i64,
+    name: String,
+    email: String,
+    #[serde(skip)]
+    password: laravel::hash::PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<laravel::auth::RememberToken>,
+    staff: bool,
+}
+
+otwdesign_admin::admin_user!(Apart, new { staff: false });
+
+/// Where the users are on another connection than the packages' tables, the statement that reads them can't take the
+/// step's query along: the step itself is asked.
+#[laravel::test]
+async fn a_step_is_asked_itself_where_the_users_are_kept_elsewhere() -> laravel::Result<()> {
+    let place = tempfile::tempdir()?;
+    let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
+    let (step, people) = (Step::default(), at("people.sqlite"));
+    let asked = step.clone();
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", at("application.sqlite"))
+        .with_env("DB_MAX_CONNECTIONS", "1")
+        .with_migrations(migrations())
+        .with_config(move |config, _| {
+            let people = laravel::config::database::ConnectionConfig::new(people);
+            config.database.connections.insert("people".into(), people);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Apart>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Apart>());
+        })
+        .with_services(move |app| {
+            app.admin().sign_in_step(asked.clone());
+            app.admin().routes(|route| {
+                route.post("/of-a-package", async |request: Request| {
+                    let Some(access) = Access::of(&request) else {
+                        laravel::abort!(403)
+                    };
+                    access.now::<Apart>().await?;
+
+                    Ok::<_, laravel::Error>("Changed.")
+                });
+            });
+        })
+        .create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let copy = place.path().join("people.sqlite");
+        let ada = account("Ada", false).await?;
+        db::default_connection()?
+            .query("vacuum into ?")
+            .bind(copy.display().to_string())
+            .statement()
+            .await?;
+        db::table("accounts").delete().await?;
+        let there = Apart::find(ada.id).await?.expect("the same person there");
+        there.assign_role(capability::ADMINISTRATOR).await?;
+        step.state().has_a_query = true;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
+        step.heard();
+        browser.send(app.post("/admin/of-a-package")).await.assert_ok();
+        assert_eq!(step.heard().len(), 1);
+        step.clone().asks(&ada);
+        account(&format!("Way of {}", ada.id), false).await?;
+        browser
+            .send(app.post("/admin/of-a-package"))
+            .await
+            .assert_redirect_to(CODE);
 
         Ok(())
     })
