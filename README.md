@@ -792,15 +792,16 @@ A listener hears the framework's `LoggedOut` when no browser remembers them any 
 sure. **It hears of it after whoever signed out was answered**, in the background: what it does neither undoes a sign-out nor keeps
 anybody waiting. In each copy of the application one event is listened to at a time, so that a slow listener has one connection for
 all of them. That is counted with those of the changes, so that the pages keep theirs, and it waits for one as they do. One that takes
-longer than thirty seconds, or finds no connection for as long, is given up, with an error in the log. **What it asked of the database then
-goes on there until it is through**, beside the connections of the pool, and the next one may leave another: up to two a minute while
-something keeps the table that they write to. So have a listener make its change with `change_within(5, ..)`, which ends at the database
-too. One event of a person's is on its way at a time, with up to thirty behind it, and those of a hundred people. Whoever counts on
-a listener, such as one that writes an audit line, should know that it isn't told of every one: not of an event that finds no place, nor of those that still wait when the
-application stops
-(`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes), and what it was at then isn't finished. Each of them is a warning in the
-log, "who listens wasn't told of a sign-in event, or not to the end", with the event's name and the user's id. A process that is
-killed says nothing. The `PasswordReset` of a link from a mail comes the same way.
+longer than thirty seconds, or finds no connection for as long, is given up, with an error in the log. **What it asked of the
+database then goes on there until it is through**, beside the connections of the pool, and the next one may leave another: up to
+two a minute while something keeps the table that they write to. So have a listener make its change with `change_within(5, ..)`,
+which ends at the database too. A change that is given up so isn't made, and an audit line is lost with it: the error in the log
+is what is left of it. One event of a person's is on its way at a time, with up to thirty behind it, and those of a hundred
+people. Whoever counts on a listener, such as one that writes an audit line, should know that it isn't told of every one: not of
+an event that finds no place, nor of those that still wait when the application stops (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds
+as it comes), and what it was at then isn't finished. Each of them is a warning in the log, "who listens wasn't told of a sign-in
+event, or not to the end", with the event's name and the user's id. A process that is killed says nothing. The `PasswordReset` of
+a link from a mail comes the same way.
 
 The first "Remember Me" of an account isn't kept while something holds that, and whoever ticked it is signed in for the
 session.
