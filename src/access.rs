@@ -815,7 +815,8 @@ impl Access {
     /// It is for a row that is deleted with the account, and that nobody is to write while that goes on. It waits for
     /// whatever holds the account, a manager's change or a new password, and what `change` is told is so after that wait: a
     /// role that was taken, a session that was ended and a way that was set up count. Every other change of that person's
-    /// waits for this one, so do what is slow before it.
+    /// waits for this one, so do what is slow before it. Users on a connection of their own are waited for there and not held:
+    /// a change is on the default connection alone.
     ///
     /// # Errors
     ///

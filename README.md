@@ -1137,7 +1137,8 @@ need is made in one that ends there too:
   (`Access::of(&request)`).
 - `access.made_held_within::<User, _>(5, async |tx, now| { .. })` for one of those that writes a row which is deleted with the
   person's account, as what somebody typed and didn't save is: it holds the account from its first statement to its end, waits
-  for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`).
+  for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Users on a connection of their
+  own are waited for and not held.
 
 These aren't counted with the admin's own changes (see above). A listener of another change may make one of the first three.
 
