@@ -3,7 +3,8 @@
 //! It is a second door to what the Users screen edits, open to everyone who may enter the admin
 //! and only onto their own account. It asks everything that screen asks of the same change: a
 //! password typed lately, the same fields with the same rules, a form that still shows the
-//! account as it is, and a record of what was changed. It never reads a role or a capability.
+//! account as it is, and a record of what was changed. Of what somebody may do it asks what every change asks: whether
+//! they may still enter.
 //!
 //! It asks one thing more. That screen is a manager's; this one is everyone's, and a new password
 //! makes whoever sets it the account's owner for good. So a new password takes the current one,
@@ -13,7 +14,7 @@
 //! application may take as proof of who they are: someone who may only enter the admin doesn't
 //! get to name a new one unproved. A manager changes it on the Users screen.
 //!
-//! Nothing is read for it beyond what every admin page reads: the signed-in user is the one the
+//! Nothing is read for the page beyond what every admin page reads: the signed-in user is the one the
 //! request already carries.
 
 use laravel::auth::Auth;
@@ -21,7 +22,7 @@ use laravel::hash::Password;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
-use crate::access::{Access, Room, password_mark, to_the_end};
+use crate::access::{Access, Room, edited_now, to_the_end};
 use crate::behind::one_change;
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
@@ -124,8 +125,6 @@ enum Saved<U> {
         with_new_password: Option<U>,
     },
     Stale,
-    /// The account's password is no longer the one this request was let in with.
-    Evicted,
     /// The application keeps this account out of the users the admin changes.
     NotTheAdmins,
 }
@@ -188,24 +187,17 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     }
 
     let actor = me.auth_id().to_string();
+    let its_own = move || U::admin_users().filter(U::META.key.eq(key.clone()));
+    let own = its_own.clone();
     let saved = to_the_end(Room::Own(access.clone()), |allowed| async move {
         let saved = one_change(&allowed, async || {
             // The account as it is now, among the users the admin edits, and held: a manager's
             // change to the same account, on the Users screen, comes before this or after it, each
             // reading what the other wrote. Only this account's row is held, not the lock every
             // change to users and roles takes: someone who may only enter the admin doesn't get to
-            // make every manager wait.
-            let own = || U::admin_users().filter(U::META.key.eq(key.clone()));
-            let Some(user) = own().lock_for_update().first().await? else {
-                return Ok(Saved::NotTheAdmins);
-            };
-            // A password reset is how a session is taken from whoever holds it. A save that was let
-            // in before the reset and reads the account after it comes from such a session, and
-            // must not set the password back.
-            if password_mark(&user) != password_mark(&me) {
-                return Ok(Saved::Evicted);
-            }
-            access.step_goes_on(&user).await?;
+            // make every manager wait. A session that ended meanwhile, or whose password was
+            // reset, is refused there: it must not set the password back, or be signed in again.
+            let (user, _) = edited_now::<U>(&access).await?;
             // A form drawn before the account was changed elsewhere would save it as it was. This is
             // the one place that is asked: here the account has just been read, and is held.
             if seen
@@ -257,6 +249,13 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     })
     .await;
 
+    // Whoever isn't among those the admin edits is refused like anybody else, and told so in words.
+    let saved = match saved {
+        Err(refused) if refused.status() == 403 && !its_own().use_write_connection().exists().await? => {
+            Ok(Saved::NotTheAdmins)
+        }
+        saved => saved,
+    };
     let saved = match form::contained(saved)? {
         Ok(saved) => saved,
         Err(invalid) => return Ok(form::refuse(path, &invalid).into_response()),
@@ -264,7 +263,6 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     let with_new_password = match saved {
         Saved::Done { with_new_password } => with_new_password,
         Saved::Stale => return Ok(form::changed_since(&request, "Profile", path)?.into_response()),
-        Saved::Evicted => laravel::abort!(403),
         Saved::NotTheAdmins => {
             let kept_out = "Your account isn't one this admin changes, so nothing was saved.";
             request.session()?.flash(NOTICE, Notice::error(kept_out));

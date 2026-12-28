@@ -1592,6 +1592,12 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     Ok((actor, now))
 }
 
+/// The same for someone who changes their own account as the admin edits it: on Profile, which is there for whoever may
+/// enter.
+pub(crate) async fn edited_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
+    as_let_in::<U>(access, OfThem::Edited).await
+}
+
 /// The same for someone who changes what is their own, or settings: who they are and what they may do
 /// now, with their own row held until the transaction ends. It asks whether they may still enter, and not
 /// whether the admin edits their account: an application may keep an account out of its Users

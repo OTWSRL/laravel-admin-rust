@@ -1580,7 +1580,9 @@ The rest is the admin's:
 **When the step fails.** An error, or no answer in time (five seconds for `ways`, ten for `check`, twenty for `send`),
 lets nobody in: the page says that signing in can't be finished right now, the door answers `503`, and the reason is
 in the log. A code whose judging failed has used a try up. A code that couldn't be sent leaves the other ways open.
-**When it is slow**, the person waits, at a sign-in and at the code page; no other page asks it. **When two packages
+**When it is slow**, the person waits: at a sign-in, at the code page and, in a session it asked nothing of, at one page in
+a quarter of an hour and at such a change as is said above. Others wait then too: `ways` is asked behind what that change
+holds, a place among the packages' changes or the lock on users and roles. **When two packages
 add one**, the application doesn't start, and says which two.
 
 What is the step's own to see to: how often it sends, to an address and to a person, since whoever has a password can

@@ -1862,7 +1862,9 @@ impl AdminUser for Teammate {
     }
 
     fn admin_users() -> db::Builder<Self> {
-        Self::query().filter(db::exists(db::table("roles").filter(db::col("name").eq(ADMINISTRATOR))))
+        let there_is_one = db::exists(db::table("roles").filter(db::col("name").eq(ADMINISTRATOR)));
+
+        Self::query().filter(Self::staff.eq(true) & there_is_one)
     }
 }
 
@@ -1874,7 +1876,7 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
         auth.session::<laravel::model::Users<Account>>();
     });
 
-    asked_after_a_wait::<Account>(app, "admin_waited").await
+    asked_after_a_wait::<Account>(app, "admin_waited", false).await
 }
 
 /// The same where the application finds the users of its admin by another table: a statement that waited has seen that one as it
@@ -1885,12 +1887,13 @@ async fn so_is_whoever_the_application_finds_by_another_table() -> laravel::Resu
         auth.session::<laravel::model::Users<Teammate>>();
     });
 
-    asked_after_a_wait::<Teammate>(app, "admin_waited_team").await
+    asked_after_a_wait::<Teammate>(app, "admin_waited_team", true).await
 }
 
 async fn asked_after_a_wait<U: AdminUser>(
     app: laravel::foundation::ApplicationBuilder,
     name: &str,
+    keeps_out: bool,
 ) -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
@@ -1926,9 +1929,10 @@ async fn asked_after_a_wait<U: AdminUser>(
             ("a way", 401),
             ("the role", 403),
             ("the session", 403),
+            ("she is kept out", if keeps_out { 403 } else { 200 }),
         ];
-        // A package's change, a manager's, and one of what is the person's own.
-        let each = ["held", "manager", "own"]
+        // A package's change, a manager's, one of what is the person's own, and their Profile.
+        let each = ["held", "manager", "own", "profile"]
             .into_iter()
             .flat_map(|how| cases.map(|case| (how, case)));
         let mut wrong = Vec::new();
@@ -1961,6 +1965,10 @@ async fn asked_after_a_wait<U: AdminUser>(
                             let theirs = db::table("sessions").filter(db::col("user_id").eq(id));
                             assert!(theirs.delete().await? > 0);
                         }
+                        "she is kept out" => {
+                            let own = db::table("accounts").filter(db::col("id").eq(id));
+                            own.update(db::values! { staff: false }).await?;
+                        }
                         _ => {}
                     }
                     let _ = has_it.send(());
@@ -1973,18 +1981,27 @@ async fn asked_after_a_wait<U: AdminUser>(
             });
             had.await.expect("her account is held");
             let began = std::time::Instant::now();
-            let request = if how == "own" {
-                app.post("/admin/profile/sections/own_way/remove").json(json!({}))
-            } else {
-                app.post(format!("/admin/renames/{how}/{}", cy.id))
+            let request = match how {
+                "own" => app.post("/admin/profile/sections/own_way/remove").json(json!({})),
+                "profile" => app.put("/admin/profile").form([("values[name]", "Renamed")]),
+                _ => app.post(format!("/admin/renames/{how}/{}", cy.id)),
             };
             let answer = hers.send(request.header("accept", "application/json")).await;
+            // What is hers she may change all the same, and Profile says in words that it changes nothing.
+            let is_kept_out = keeps_out && meanwhile == "she is kept out";
+            let status = match how {
+                "own" if is_kept_out => 200,
+                "profile" if is_kept_out || status == 200 => 302,
+                _ => status,
+            };
             let what = format!("{how}, {meanwhile}");
             assert!(began.elapsed().as_millis() > 300, "{what}: it didn't wait");
             if answer.status().as_u16() != status {
                 wrong.push(format!("{what}: {} {}", answer.status().as_u16(), answer.text()));
             }
             holder.await.expect("it ran")?;
+            let is_renamed = Account::find_or_fail(ada.id).await?.name == "Renamed";
+            assert_eq!(is_renamed, how == "profile" && status == 302 && !is_kept_out, "{what}");
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
 

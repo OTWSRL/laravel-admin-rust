@@ -130,8 +130,9 @@ async fn a_page_runs_a_fixed_number_of_queries_however_much_there_is(app: Applic
 /// behind its lock, everything that decides it, so these are larger than a page's: what is
 /// pinned is that they stay what they are. Raising a number here is a decision, not a fix.
 const SAVES: [(&str, usize); 3] = [
-    // The person's own row, held, and the write. No lock on users and roles.
-    ("/admin/profile", 6),
+    // The person's own row, held, what they may do and whether their session is there still, and the write. No lock on
+    // users and roles.
+    ("/admin/profile", 7),
     ("/admin/users/{user}/edit", 22),
     ("/admin/roles/{role}/edit", 21),
 ];
