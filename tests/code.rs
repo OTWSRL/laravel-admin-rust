@@ -8,18 +8,20 @@ mod step;
 use std::sync::Mutex;
 
 use common::*;
-use laravel::auth::Authenticatable;
 use laravel::auth::events::LoggedIn;
+use laravel::auth::{Authenticatable, RememberToken};
 use laravel::db;
 use laravel::event::Event;
-use laravel::model::{model, update};
+use laravel::hash::PasswordHash;
+use laravel::model::{create, model, update};
 use laravel::prelude::{Params, Request};
 use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
+use otwdesign_admin::capability::ADMINISTRATOR;
 use otwdesign_admin::{
-    About, Access, Act, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit, Ways,
-    capability,
+    About, Access, Act, AdminUser, Answer, Asks, Card, Checked, NewUser, Person, RegistersAdmin, Section, SignInStep,
+    UserChanges, Visit, Ways, capability,
 };
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -1533,7 +1535,7 @@ async fn a_session_from_before_presses_no_button_of_a_section() -> laravel::Resu
 
 /// What a package changes, asked as the README says: right before it, inside a transaction or outside of one, and with the
 /// account held.
-async fn a_package_renames(
+async fn a_package_renames<U: AdminUser>(
     Params((how, id)): Params<(String, i64)>,
     request: Request,
 ) -> laravel::Result<&'static str> {
@@ -1549,9 +1551,9 @@ async fn a_package_renames(
     };
     let renames = async || {
         let now = if how == "held" {
-            access.now_held::<Account>().await?
+            access.now_held::<U>().await?
         } else {
-            access.now::<Account>().await?
+            access.now::<U>().await?
         };
         if !now.can("list_users").await? {
             laravel::abort!(403);
@@ -1584,7 +1586,7 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
     let app = with_step(&step)
         .with_services(|app| {
             app.admin().routes(|route| {
-                route.post("/renames/{how}/{id}", a_package_renames);
+                route.post("/renames/{how}/{id}", a_package_renames::<Account>);
             });
         })
         .create();
@@ -1814,35 +1816,104 @@ async fn the_step_s_query_is_asked_where_the_users_are_kept_elsewhere() -> larav
     .await
 }
 
+/// A user of an application that finds those of its admin by another table.
+#[model(table = "accounts")]
+#[derive(Authenticatable)]
+struct Teammate {
+    id: i64,
+    name: String,
+    email: String,
+    #[serde(skip)]
+    password: PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<RememberToken>,
+    staff: bool,
+}
+
+impl AdminUser for Teammate {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        create!(Teammate {
+            name: new.name,
+            email: new.email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_users() -> db::Builder<Self> {
+        Self::query().filter(db::exists(db::table("roles").filter(db::col("name").eq(ADMINISTRATOR))))
+    }
+}
+
 /// Whoever waits for their own account as they ask is told what is so once they have it: whatever was done by whoever held
 /// it counts, a way that was set up as much as a role that was taken or a session that was ended.
 #[laravel::test]
 async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> laravel::Result<()> {
+    let app = Application::configure().with_auth(|auth, _| {
+        auth.session::<laravel::model::Users<Account>>();
+    });
+
+    asked_after_a_wait::<Account>(app, "admin_waited").await
+}
+
+/// The same where the application finds the users of its admin by another table: a statement that waited has seen that one as it
+/// was before the wait, and so has every read after it.
+#[laravel::test]
+async fn so_is_whoever_the_application_finds_by_another_table() -> laravel::Result<()> {
+    let app = Application::configure().with_auth(|auth, _| {
+        auth.session::<laravel::model::Users<Teammate>>();
+    });
+
+    asked_after_a_wait::<Teammate>(app, "admin_waited_team").await
+}
+
+async fn asked_after_a_wait<U: AdminUser>(
+    app: laravel::foundation::ApplicationBuilder,
+    name: &str,
+) -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
-    on_a_database_of_its_own("admin_waited").await?;
+    on_a_database_of_its_own(name).await?;
     let (connection, url) = database();
     let (server, _) = url.rsplit_once('/').expect("a server's address");
     let step = Step::default();
     let asked = step.clone();
-    let app = Application::configure()
+    let app = app
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", connection)
-        .with_env("DATABASE_URL", format!("{server}/admin_waited"))
+        .with_env("DATABASE_URL", format!("{server}/{name}"))
         .with_env("SESSION_DRIVER", "database")
         .with_migrations(migrations())
-        .with_auth(|auth, _| {
-            auth.session::<laravel::model::Users<Account>>();
-        })
         .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>());
+            providers.add(otwdesign_admin::service_provider::<U>());
         })
         .with_services(move |app| {
             app.admin().sign_in_step(asked.clone());
             app.admin().section(OwnWay::default());
             app.admin().routes(|route| {
-                route.post("/renames/{how}/{id}", a_package_renames);
+                route.post("/renames/{how}/{id}", a_package_renames::<U>);
             });
         })
         .create();
@@ -1863,6 +1934,15 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
         let mut wrong = Vec::new();
         for (n, (how, (meanwhile, status))) in each.enumerate() {
             let ada = account(&format!("Ada-{n}"), true).await?;
+            // Spatie keeps whose role it is by the model's name.
+            let as_the_applications: Option<U> = db::table("accounts")
+                .filter(db::col("id").eq(ada.id))
+                .first::<U>()
+                .await?;
+            as_the_applications
+                .expect("she is there")
+                .assign_role(ADMINISTRATOR)
+                .await?;
             let mut hers = Browser::new(&app);
             hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
             let (has_it, had) = tokio::sync::oneshot::channel();
@@ -1875,7 +1955,7 @@ async fn whoever_waited_for_their_account_is_asked_by_what_came_of_it() -> larav
                         "a way" => drop(account(&format!("Way of {id}"), false).await?),
                         "the role" => {
                             let theirs = db::table("model_has_roles").filter(db::col("model_id").eq(id));
-                            assert_eq!(theirs.delete().await?, 1);
+                            assert!(theirs.delete().await? > 0);
                         }
                         "the session" => {
                             let theirs = db::table("sessions").filter(db::col("user_id").eq(id));

@@ -378,14 +378,9 @@ impl Access {
     /// As [`now`](Self::now).
     pub async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
         db::default_connection()?.use_write_connection_when_reading(true);
-        let own = |key| U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
-        let actor = match crate::users::key::<U>(self.user_id()) {
-            Some(key) => own(key).first().await?,
-            None => None,
-        };
         let step = self.0.asked_nothing.as_deref();
         let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
-        let (actor, now, finds) = self.behind_a_hold(actor, may_ask).await?;
+        let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, may_ask).await?;
         if let Some(step) = step.filter(|_| finds) {
             step.still_nothing(&actor).await?;
         }
@@ -393,24 +388,37 @@ impl Access {
         Ok(self.goes_on_as(now))
     }
 
-    /// What the person behind the request may do now, where the caller's transaction holds their account since the
-    /// statement before this, which read `actor`. The last of the three says whether `may_ask`, a step's query, finds
-    /// something. It is a `403` for whoever is no longer who the request was let in as, or may not enter any more.
+    /// Holds the account of the person behind the request until the caller's transaction ends, and reads what they may
+    /// do now. The last of the three says whether `may_ask`, a step's query, finds something. It is a `403` for whoever
+    /// is no longer who the request was let in as, or may not enter any more, or isn't one of `them`.
     ///
     /// A statement that waited for a row answers with what stood beside it before the wait, and on MySQL and MariaDB every
     /// read after it may do so too. Whoever held the account may have set a way up, taken a role or ended the session.
     /// So the one that waits asks for nothing but the account, and all the rest is asked by the one after it, which reads
     /// what the person holds: it costs no statement, and finds that they hold nothing where the session is gone.
-    async fn behind_a_hold<U: AdminUser>(
+    async fn behind_its_own_row<U: AdminUser>(
         &self,
-        actor: Option<U>,
+        them: OfThem,
         may_ask: Option<db::Builder>,
     ) -> laravel::Result<(U, Self, bool)> {
+        let default = laravel::config().database.default.clone();
+        let Some(key) = crate::users::key::<U>(self.user_id()) else {
+            laravel::abort!(403);
+        };
+        let edited = || U::admin_users().filter(U::META.key.eq(key.clone()));
+        // On another connection the caller's transaction isn't open, and the account isn't held: it is read as it is.
+        let (actor, is_edited) = if users_are_on::<U>() != default && matches!(them, OfThem::Edited) {
+            (edited().lock_for_update().first().await?, None)
+        } else {
+            let own = everyone::<U>()?.filter(U::META.key.eq(key.clone()));
+            let is_edited = matches!(them, OfThem::Edited).then(|| db::exists(edited()));
+            (own.lock_for_update().first::<U>().await?, is_edited)
+        };
         let Some(actor) = actor.filter(|actor| self.is_theirs_still(actor)) else {
             laravel::abort!(403);
         };
         let session = match self.session_row()? {
-            Some((row, its_own)) if its_own == laravel::config().database.default => Some(db::exists(row)),
+            Some((row, its_own)) if its_own == default => Some(db::exists(row)),
             Some((row, _)) => {
                 if !row.use_write_connection().exists().await? {
                     laravel::abort!(403);
@@ -419,14 +427,18 @@ impl Access {
             }
             None => None,
         };
+        let is_them = [is_edited, session]
+            .into_iter()
+            .flatten()
+            .reduce(|one, other| one & other);
         let also = may_ask.map(|rows| !db::exists(rows));
-        let both = [session.clone(), also.clone()].into_iter().flatten();
-        let now = Self::for_user_only(&actor, both.reduce(|session, also| session & also)).await?;
+        let both = [is_them.clone(), also.clone()].into_iter().flatten();
+        let now = Self::for_user_only(&actor, both.reduce(|one, other| one & other)).await?;
         if now.can(ACCESS_ADMIN).await? {
             return Ok((actor, now, false));
         }
         if also.is_some() {
-            let now = Self::for_user_only(&actor, session).await?;
+            let now = Self::for_user_only(&actor, is_them).await?;
             if now.can(ACCESS_ADMIN).await? {
                 return Ok((actor, now, true));
             }
@@ -1572,14 +1584,7 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     // that row without the lock above, so without this a password they set there, to take the
     // account back from whoever holds a session of it, could land between this look and the
     // change, and the change would be made all the same.
-    let actor = match crate::users::key::<U>(access.user_id()) {
-        Some(key) => {
-            let own = U::admin_users().filter(U::META.key.eq(key));
-            own.lock_for_update().first().await?
-        }
-        None => None,
-    };
-    let (actor, now) = as_let_in::<U>(access, actor).await?;
+    let (actor, now) = as_let_in::<U>(access, OfThem::Edited).await?;
     if !now.manages().await? {
         laravel::abort!(403);
     }
@@ -1592,15 +1597,7 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
 /// whether the admin edits their account: an application may keep an account out of its Users
 /// screen, and that one has a sign-in of its own to look after too.
 pub(crate) async fn actor_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
-    let actor = match crate::users::key::<U>(access.user_id()) {
-        Some(key) => {
-            let own = everyone::<U>()?.filter(U::META.key.eq(key));
-            own.lock_for_update().first::<U>().await?
-        }
-        None => None,
-    };
-
-    as_let_in::<U>(access, actor).await
+    as_let_in::<U>(access, OfThem::Everyone).await
 }
 
 /// The name of the connection the users are on.
@@ -1618,13 +1615,20 @@ pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
     })
 }
 
-/// `actor`, just read for the account this request was let in as, and what it may do now. A
-/// `403` when it is gone or the session the request came in on is, when its password is not the one the
-/// request was let in with, and when it may not enter the admin any more.
-async fn as_let_in<U: AdminUser>(access: &Access, actor: Option<U>) -> laravel::Result<(U, Access)> {
+/// Whose account a change may be sent from.
+enum OfThem {
+    /// Of those the admin edits ([`AdminUser::admin_users`]).
+    Edited,
+    Everyone,
+}
+
+/// The account this request was let in as, held, and what it may do now. A `403` when it is gone or the session the
+/// request came in on is, when its password is not the one the request was let in with, and when it may not enter the
+/// admin any more.
+async fn as_let_in<U: AdminUser>(access: &Access, them: OfThem) -> laravel::Result<(U, Access)> {
     // A password reset is how a session is taken from whoever holds it. A request that was let
     // in before the reset, and reads the account after it, comes from such a session.
-    let (actor, now, _) = access.behind_a_hold(actor, None).await?;
+    let (actor, now, _) = access.behind_its_own_row(them, None).await?;
     access.step_goes_on(&actor).await?;
 
     Ok((actor, now))
