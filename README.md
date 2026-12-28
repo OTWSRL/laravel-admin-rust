@@ -756,7 +756,9 @@ Eight things stay open, and it is as well to know them:
   and eight at the longest of 150 sign-outs each, on PostgreSQL 17 and MySQL 8.4), and as long as something holds the account. Logging out
   once more ends that session. **A page that gives the session a new id does the same without "Remember Me"**, when it is on its way as
   somebody signs out: signing in once more, typing a code, setting a new password, and a page of the site's own that calls
-  `session.regenerate()`. The framework stores the session under the new id once that page is through.
+  `session.regenerate()`. The framework stores the session under the new id once that page is through. **Whoever has a stolen copy
+  of the session can open such a page of the site's own before the sign-out as well**: the session is then theirs under the new id,
+  this browser is signed out at that moment, and signing out here doesn't end it. A new password ends it either way.
 - **When the place the sessions are kept in doesn't answer at that moment, even briefly, a stolen copy of the session's cookie works
   until it expires.** This browser is told to forget the session, so that whoever sits down there next isn't signed in, unless a
   tab that was loading brings it back. A page says that it isn't sure that the session is over, and the log has a warning.
