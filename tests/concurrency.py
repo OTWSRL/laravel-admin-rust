@@ -620,15 +620,17 @@ for _ in range(rounds):
         time.sleep(0.05)
     stood = waiting_for_a_lock()
     visitor = call(client(), "GET", "/admin/login")
+    # Whoever was refused is back at the form, and is told there that nothing was changed.
+    told = "nothing was changed by this one" in ada.open(urllib.request.Request(BASE + f"/admin/users/{GUS}/edit")).read().decode()
     let_go_at = time.monotonic()
     lock.let_go()
     for sender in senders:
         sender.join()
-    refused = [number for number, answer in answers.items() if answer == 503]
-    made = [number for number, answer in answers.items() if answer in (302, 303)]
+    refused = [number for number in answers if ended[number] < let_go_at]
+    made = [number for number in answers if ended[number] >= let_go_at]
     # Three waited and were made; nine were refused without waiting; nothing else happened.
-    wrong += len(made) != 3 or len(refused) != 9 or stood != 3 or visitor != 200
-    wrong += any(ended[number] >= let_go_at for number in refused) or any(ended[number] < let_go_at for number in made)
+    wrong += len(made) != 3 or len(refused) != 9 or stood != 3 or visitor != 200 or not told
+    wrong += any(answer not in (302, 303) for answer in answers.values())
     wrong += one(f"select name from accounts where id = {GUS}") not in [f"Gus {number}" for number in made]
 check("Twelve changes arrive while the lock is held: three wait and are made, nine are refused while it is "
       "still held, and a visitor is served meanwhile", wrong, rounds)
