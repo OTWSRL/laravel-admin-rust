@@ -1540,8 +1540,9 @@ The rest is the admin's:
   step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query goes along
   in the statement that reads the person again, so it costs nobody a statement; `ways` is asked only where it finds
   something. A step without the query is asked for its `ways` at each such change instead, and so is every step where the
-  users aren't on the default connection. What the query doesn't see, such as a role that needs a code from now on, waits
-  for the quarter of an hour at a package's change.
+  users aren't on the default connection. Where the query itself fails, as with its table missing, reading the person
+  fails with it: a `500` with the database's error in the log, and the change isn't made. What the query doesn't see,
+  such as a role that needs a code from now on, waits for the quarter of an hour at a package's change.
 
   ```rust
   fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {

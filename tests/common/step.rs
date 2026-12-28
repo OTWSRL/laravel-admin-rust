@@ -64,6 +64,8 @@ pub struct State {
     pub held: bool,
     /// Whether it gives a query for what somebody has set up: an account named "Way of " and their id.
     pub has_a_query: bool,
+    /// Whether the table that query reads is gone.
+    pub query_fails: bool,
 }
 
 /// A step kept in memory: an app and a mail.
@@ -149,9 +151,12 @@ impl SignInStep for Step {
     }
 
     fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
-        self.state()
+        let state = self.state();
+        let table = if state.query_fails { "no_such_table" } else { "accounts" };
+
+        state
             .has_a_query
-            .then(|| db::table("accounts").filter(db::col("name").eq(format!("Way of {user_id}"))))
+            .then(|| db::table(table).filter(db::col("name").eq(format!("Way of {user_id}"))))
     }
 
     async fn send(&self, _: &Person, way: &str, _: &Visit) -> laravel::Result<Sending> {

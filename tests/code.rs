@@ -1637,8 +1637,13 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
         old.send(app.post(&path)).await.assert_ok();
         assert_eq!(step.heard().len(), 1);
         // And one that can't answer is no "nothing is asked".
+        named_again().await?;
         step.state().ways = Mood::Fails;
         assert_eq!(old.send(app.post(&path)).await.status().as_u16(), 503);
+        // A query that fails is no "nobody has to" either.
+        step.state().query_fails = true;
+        assert_eq!(old.send(app.post(&path)).await.status().as_u16(), 500);
+        assert!(!is_renamed().await?);
 
         Ok(())
     })
