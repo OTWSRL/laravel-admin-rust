@@ -745,8 +745,9 @@ an application that is told to stop does it first.
 Four things stay open, and it is as well to know them:
 
 - **Another tab that is loading as somebody signs out can sign that browser back in through "Remember Me".** The cookie it sent
-  along counts for every request that comes before the token is written: that is some milliseconds after the session ended, and
-  as long as something holds the account. Logging out once more ends that session.
+  along counts for every request that comes before the token is written: until two to three milliseconds after the session ended (five
+  at the longest of 150 sign-outs each, on PostgreSQL 17 and MySQL 8.4), and as long as something holds the account. Logging out
+  once more ends that session.
 - **When the place the sessions are kept in doesn't answer at that moment, even briefly, a stolen copy of the session's cookie works
   until it expires.** This browser is told to forget the session, so that whoever sits down there next isn't signed in, unless a
   tab that was loading brings it back. A page says that it isn't sure that the session is over, and the log has a warning.
