@@ -20,9 +20,10 @@ use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use otwdesign_admin::{
     About, Access, Act, Answer, Asks, Button, Card, Field, Group, Invalid, Person, RegistersAdmin, Section,
-    SettingsScreen, Values,
+    SettingsScreen, Values, capability::ADMINISTRATOR,
 };
 use serde_json::{Value, json};
+use spatie_permission::HasRoles;
 use tower::ServiceExt;
 
 const HERE: &str = "http://here.test";
@@ -39,7 +40,9 @@ async fn renames(request: Request, how: &str) -> laravel::Result<String> {
     match how {
         "manage" => access.manage("edit_users", "a name", rename).await?,
         _ => {
-            access.now::<Account>().await?;
+            if !access.now::<Account>().await?.can("edit_users").await? {
+                laravel::abort!(403);
+            }
             rename.await?;
         }
     }
@@ -286,6 +289,36 @@ async fn a_form_half_sent_isnt_made_once_its_senders_session_ended(app: Applicat
     Ok(())
 }
 
+/// Whoever signs in once more in another tab has a session with another id. A form that was on its way then came in on one that
+/// is gone, as after a sign-out, and is refused. Sent once more it is made.
+#[laravel::test(app = served)]
+async fn a_form_on_its_way_as_the_session_gets_another_id_is_sent_once_more(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let cy = account("Cy", false).await?;
+    let form = json!({ "name": "Cy, renamed" });
+    let here = cookies(&enter(&app, "Ada").await, &["laravel_session"]);
+    let mut renewed = String::new();
+    let sent = half_of(&app, ("POST", "/admin/by-now"), &form, &here, async {
+        let again = app
+            .post("/admin/login")
+            .header("cookie", &here)
+            .form([("email", "ada@example.test"), ("password", PASSWORD)])
+            .await;
+        renewed = cookies(&again, &["laravel_session"]);
+
+        Ok(())
+    });
+    assert_eq!(sent.await?, 403);
+    assert_ne!(renewed, here);
+    assert_eq!(Account::find_or_fail(cy.id).await?.name, "Cy");
+
+    let sent = half_of(&app, ("POST", "/admin/by-now"), &form, &renewed, async { Ok(()) });
+    assert_eq!(sent.await?, 200);
+    assert_eq!(Account::find_or_fail(cy.id).await?.name, "Cy, renamed");
+
+    Ok(())
+}
+
 /// The session of somebody with "Remember Me" ran out while they wrote. What they send signs them in again, and is made:
 /// their new session is stored with the answer, so nobody asks for it before that.
 #[laravel::test(app = served)]
@@ -394,4 +427,86 @@ async fn a_form_half_sent_isnt_made_where_the_sessions_are_kept_elsewhere() -> l
         Ok(())
     })
     .await
+}
+
+/// A copy of the database for reading may not know yet that somebody's role is gone. What they may do is asked where it is
+/// written before a change, whether the admin answers by itself or Spatie is asked each time.
+#[laravel::test]
+async fn a_right_that_is_gone_makes_no_change_while_a_copy_still_has_it() -> laravel::Result<()> {
+    for spatie_is_asked in [false, true] {
+        let place = tempfile::tempdir()?;
+        let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
+        let on_a_file = || {
+            Application::configure()
+                .for_testing(env!("CARGO_MANIFEST_DIR"))
+                .with_env("DB_CONNECTION", "sqlite")
+                .with_env("DATABASE_URL", at("application.sqlite"))
+                .with_env("DB_MAX_CONNECTIONS", "1")
+                .with_migrations(migrations())
+                .with_config(move |config, _| {
+                    config
+                        .section_mut::<spatie_permission::PermissionConfig>()
+                        .enable_wildcard_permission = spatie_is_asked;
+                })
+        };
+        let copy = place.path().join("behind.sqlite");
+        let alone = builds(on_a_file());
+        let (ada, cy) = alone
+            .scope(async || {
+                alone.command("migrate --force").await.assert_exit_code(0);
+                let people = (account("Ada", true).await?, account("Cy", false).await?);
+                db::default_connection()?
+                    .query("vacuum into ?")
+                    .bind(copy.display().to_string())
+                    .statement()
+                    .await?;
+
+                Ok::<_, laravel::Error>(people)
+            })
+            .await?;
+        let read = at("behind.sqlite");
+        let app = builds(on_a_file().with_config(move |config, _| {
+            let named = config.database.default.clone();
+            let connection = config.database.connections.get_mut(&named).expect("the connection");
+            connection.read = Some(Endpoint::new(read));
+        }));
+        app.scope(async || {
+            for (path, is_gone) in [
+                ("/admin/by-now", false),
+                ("/admin/by-manage", false),
+                ("/admin/by-now", true),
+                ("/admin/by-manage", true),
+            ] {
+                let here = enter(&app, "Ada").await;
+                let name = format!("Cy {path} {is_gone}");
+                let form = json!({ "name": name });
+                let answer = half_of(
+                    &app,
+                    ("POST", path),
+                    &form,
+                    &cookies(&here, &["laravel_session"]),
+                    async {
+                        if is_gone {
+                            ada.remove_role(ADMINISTRATOR).await?;
+                        }
+
+                        Ok(())
+                    },
+                )
+                .await?;
+                let why = format!("{path}, gone: {is_gone}, Spatie is asked: {spatie_is_asked}");
+                assert_eq!(answer, if is_gone { 403 } else { 200 }, "{why}");
+                let now = Account::query().use_write_connection().find_or_fail(cy.id).await?.name;
+                assert_eq!(now == name, !is_gone, "{why}");
+                if is_gone {
+                    ada.assign_role(ADMINISTRATOR).await?;
+                }
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
 }

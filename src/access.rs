@@ -346,6 +346,9 @@ impl Access {
     /// "Remember Me" alone came in on no session: with every driver, it is asked whether that cookie would
     /// still sign the person in.
     ///
+    /// All of it is asked where changes are written, with `DB_READ_HOSTS` too, since a copy for reading may not know
+    /// yet that somebody's role is gone. The rest of the request reads there as well, as it does after a write.
+    ///
     /// # Errors
     ///
     /// Fails with a `403` as said above, and when the user, their grants or the session can't be
@@ -370,6 +373,8 @@ impl Access {
         &self,
         how: impl FnOnce(db::Builder<U>) -> db::Builder<U>,
     ) -> laravel::Result<Self> {
+        // What they may do is Spatie's to say, and its own reads take no word on where to ask. They are on this connection.
+        db::default_connection()?.use_write_connection_when_reading(true);
         let actor = match crate::users::key::<U>(self.user_id()) {
             Some(key) => {
                 let own = U::admin_users().filter(U::META.key.eq(key));
