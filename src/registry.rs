@@ -603,6 +603,10 @@ pub(crate) struct Rooms {
     pub(crate) by_link: Arc<Semaphore>,
     /// Whose turn it is among one person's saves of their own profile, or of settings.
     pub(crate) turns: crate::access::Turns,
+    /// Whose turn it is among one manager's changes to users and roles.
+    pub(crate) managing: crate::access::Turns,
+    /// The same among new passwords by a link for one person.
+    pub(crate) links: crate::access::Turns,
     /// Links to set a new password: the ones asked for, and the mails on their way.
     pub(crate) lanes: crate::lost_password::Lanes,
     /// Whose turn it is among one person's changes that packages make for them
@@ -833,6 +837,8 @@ impl Default for Rooms {
             settings: Arc::new(Semaphore::new(1)),
             by_link: Arc::new(Semaphore::new(2)),
             turns: crate::access::Turns::of_saves(),
+            managing: crate::access::Turns::of_saves(),
+            links: crate::access::Turns::of_saves(),
             lanes: crate::lost_password::Lanes::default(),
             saves: crate::access::Turns::of_saves(),
             looks: Arc::new(Semaphore::new(3)),

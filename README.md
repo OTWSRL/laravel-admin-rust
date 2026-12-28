@@ -733,7 +733,8 @@ minutes it also counts as having typed the password that the Users and Roles scr
 out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the
 session it is done from;
 a user's other sessions end when their password changes, and when their stored hash is made again
-(see "Sign-in"). It ends every browser that remembers a sign-in of theirs as well, with a new token on the account.
+(see "Sign-in"). It also takes from every browser what it remembers of a sign-in of theirs, with a new token on the
+account. A browser in which they are signed in goes on until its own session ends; a new password ends those too.
 
 **Signing out goes the same way whatever state the application is in.** The session ends first, in the place it is kept in. Then
 the account gets its new token, in a short change of its own. Then whoever signed out is answered. Nobody is kept waiting by what
@@ -742,7 +743,7 @@ takes more than ten seconds, and nothing of it goes on after the answer. The acc
 no token, and nothing is written on it. Whoever closes the page once the application has the request is signed out all the same, and
 an application that is told to stop does it first.
 
-Four things stay open, and it is as well to know them:
+Six things stay open, and it is as well to know them:
 
 - **Another tab that is loading as somebody signs out can sign that browser back in through "Remember Me".** The cookie it sent
   along counts for every request that comes before the token is written: until two to three milliseconds after the session ended (five
@@ -754,12 +755,16 @@ Four things stay open, and it is as well to know them:
   Logging out once more, if the admin still opens, ends the session, and so does a new password.
 - **While the site's own code holds the account, other browsers with "Remember Me" stay signed in, and a stolen copy of this
   browser's "Remember Me" cookie still works.** It is the same when the database doesn't say within five seconds whose session it
-  was. The page says so, and the log has a warning. Signing in and out again in a few minutes ends all of them.
+  was. The page says so, and the log has a warning. Signing in and out again in a few minutes takes from all of them what they
+  remember. **One that opened the site meanwhile has a session of its own by then, which goes on: only a new password ends that.**
 - **A form that was half sent when its sender signed out can still be finished, up to thirty seconds after the sign-out**, with other
   words than it began with. A page of your own that asks `Access::now` before it changes something refuses it where the sessions
-  are in the database or in files. Such a page also refuses what somebody half sent who was removed meanwhile, lost their role or
-  got a new password; the admin's own screens for users, roles and settings do, and one that doesn't ask takes it, for as long
-  ("Where your own code asks again", under "Files").
+  are in the database or in files ("Where your own code asks again", under "Files").
+- **An upload that is on its way when its sender signs out is still saved where the sessions are in Redis or in memory, up to five
+  minutes after the sign-out.** With the sessions in the database or in files it is refused.
+- **A page of a package that doesn't ask again who is signed in can still finish a form that was half sent when somebody else removed
+  its sender, gave them a new password or ended their session**, for up to thirty seconds. One that asks `Access::now` refuses it, as the
+  admin's own screens for users, roles and settings do.
 
 An application's own page that signs people out with the framework's `auth.logout()` is another matter: it waits for as long as the
 account is held, with a connection in its hands, and the session is there until then. Have its button send the form to the admin's
@@ -947,7 +952,8 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
 - **On MySQL a single statement that writes and computes for long holds the lock until it is through.** That server has a limit for
   what only reads, and none for this one. It takes such a statement in what the application or a package does as somebody is
   changed or deleted: `update … set total = slow_function(..)`, say, one that goes through millions of rows, or a stored procedure
-  that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds, and at once that there is no room when three wait already in this copy;
+  that is called and goes on, whatever it does. Whoever waits for the lock meanwhile is answered `504` after fifteen seconds. While three wait in this copy, or one of the same
+  person's, another is told after five seconds that there is no room;
   nothing of theirs is made, and they may send it again. End it by hand (`show processlist`, `kill`) where it doesn't end.
   Put work like that in a job. MariaDB has a limit for it, as PostgreSQL has, but for a called procedure that pauses or polls
   (`do sleep(..)`, `do get_lock(..)`): the limit ends the pause it falls into, and the procedure goes on until it is through.
@@ -1059,7 +1065,7 @@ their source and documentation, and wasn't waited for.)
 
 Users who are deleted together are deleted one after another, each as a change of their own, so one of whom it fails
 keeps nobody else from it. Each change on its way holds one database connection, so only a few are let in: three changes
-to users and roles, two saves of people's own profiles, two new passwords by a link and one of a settings screen at
+to users and roles, one of each person's, two saves of people's own profiles, two new passwords by a link and one of a settings screen at
 once. All of these, the looks through whole tables below and the two that find whose address was typed at "Lost your
 password?" together hold no more connections than the pool has but two (`DB_MAX_CONNECTIONS`, ten as it comes: so
 eight). What packages change for a request has a count of its own (`access.made_within`, below), and all of it together leaves
@@ -1072,11 +1078,11 @@ or more**, and the log says so where it has fewer. In one of three or four there
 one for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
 of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
 every page waits for them too.
-A change to users or roles takes one of its three places only for someone who manages users and roles,
-which is asked before the place is taken; one that finds no room is refused at once and has changed nothing.
-Anyone who may enter the admin saves their own profile, so those two places are shared out, and so is the one of the
-settings screens: one person's saves go one after another, and the one whose turn it is waits for a place in the order
-it arrived, holding no connection. A save that has waited five seconds for its turn and a place is refused and
+A change to users or roles takes one of its three places only for someone who manages users and roles, which is asked before
+the place is taken. One person's go one after another, so whoever has one manager's session and sends change after change keeps
+one place, and another manager can take the account away meanwhile. Anyone who may enter the admin saves their own profile, so those two places are shared out in the same way, and so is the one of the
+settings screens. The one whose turn it is waits for a place in the order
+it arrived, holding no connection. A new password by a link waits in a line of its own, not behind that person's saves. A change that has waited five seconds for its turn and a place is refused and
 has changed nothing, and so is one that finds thirty of its person's waiting. A form that is refused for want of room comes
 back with what was typed and a message that says that nothing was changed; anything else, such as a deletion from a list, is a
 `503`. The log has a warning for it, and one or two for all that one person has waiting. Someone who sends saves without end is one

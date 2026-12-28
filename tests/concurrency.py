@@ -593,30 +593,31 @@ set_role(GUS, None)
 wrong, rounds = 0, 1
 for _ in range(rounds):
     put_back(GUS)
-    set_role(ADA, "administrator"), set_role(GUS, None)
-    ada = login(PEOPLE[ADA][1])
+    set_role(ADA, "administrator"), set_role(CARA, "administrator"), set_role(GUS, None)
+    ada, cara = login(PEOPLE[ADA][1]), login(PEOPLE[CARA][1])
     # The lock on users and roles is held for a while, as by a change that takes long or by something outside
     # the admin. Changes that arrive meanwhile wait for it, and each waiting one holds a database connection.
-    # Only a few may wait: the rest are told at once that there is no room, and have changed nothing. So the
-    # application keeps connections for everyone else, and a visitor's page comes as quickly as ever.
+    # One of each person's may: the rest are told after five seconds that there is no room, and have changed
+    # nothing. So whoever sends many keeps no other manager out, the application keeps connections for everyone
+    # else, and a visitor's page comes as quickly as ever.
     answers, ended = {}, {}
     lock = held("select 1")
 
     def send(number):
-        answers[number] = call(ada, "PUT", f"/admin/users/{GUS}/edit", {
+        answers[number] = call(cara if number == 12 else ada, "PUT", f"/admin/users/{GUS}/edit", {
             "values[name]": f"Gus {number}", "values[email]": PEOPLE[GUS][1], "values[password]": "",
             "values[role]": "editor",
         })
         ended[number] = time.monotonic()
 
-    senders = [threading.Thread(target=send, args=(number,)) for number in range(12)]
+    senders = [threading.Thread(target=send, args=(number,)) for number in range(13)]
     for sender in senders:
         sender.start()
-    # "At once" and "meanwhile" are not seconds here: while the lock is still held, the server counts
-    # three sessions waiting for it, nine changes have their answer, and a visitor's page is asked for
-    # and answered. Only then is the lock let go.
+    # "Meanwhile" is not seconds here: while the lock is still held, the server counts two sessions waiting
+    # for it, eleven changes have their answer, and a visitor's page is asked for and answered. Only then is the
+    # lock let go.
     until = time.monotonic() + 60
-    while (waiting_for_a_lock() < 3 or len(ended) < 9) and time.monotonic() < until:
+    while (waiting_for_a_lock() < 2 or len(ended) < 11) and time.monotonic() < until:
         time.sleep(0.05)
     stood = waiting_for_a_lock()
     visitor = call(client(), "GET", "/admin/login")
@@ -628,12 +629,12 @@ for _ in range(rounds):
         sender.join()
     refused = [number for number in answers if ended[number] < let_go_at]
     made = [number for number in answers if ended[number] >= let_go_at]
-    # Three waited and were made; nine were refused without waiting; nothing else happened.
-    wrong += len(made) != 3 or len(refused) != 9 or stood != 3 or visitor != 200 or not told
+    # One of each waited at the server and was made; the rest were refused; nothing else happened.
+    wrong += len(made) != 2 or 12 not in made or len(refused) != 11 or stood != 2 or visitor != 200 or not told
     wrong += any(answer not in (302, 303) for answer in answers.values())
     wrong += one(f"select name from accounts where id = {GUS}") not in [f"Gus {number}" for number in made]
-check("Twelve changes arrive while the lock is held: three wait and are made, nine are refused while it is "
-      "still held, and a visitor is served meanwhile", wrong, rounds)
+check("Twelve changes of one manager and one of another arrive while the lock is held: one of each waits and is made, "
+      "the rest are refused while it is still held, and a visitor is served meanwhile", wrong, rounds)
 sql(f"update accounts set name = '{PEOPLE[GUS][0]}' where id = {GUS}")
 set_role(GUS, None)
 

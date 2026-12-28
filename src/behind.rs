@@ -867,7 +867,8 @@ impl<T> Drop for Heard<T> {
 /// command, in a job. What locks rows has to end, and a limit on the wait alone doesn't end it: a statement
 /// that nobody waits for any more still runs at the database server, and holds what its transaction
 /// holds. This one tells the server, which ends it by itself. Where the admin asks who is asking, use
-/// [`Access::manage`](crate::Access::manage) or [`Act::change`](crate::Act::change), which end in the same way.
+/// [`Access::manage`](crate::Access::manage) or [`Act::change`](crate::Act::change), and for what else a signed-in person
+/// sends [`Access::made_within`](crate::Access::made_within): they end in the same way, and are counted.
 ///
 /// It is about the application's default connection. What `change` does on another connection is not part of
 /// it: not ended with it, and not undone.
@@ -897,10 +898,11 @@ pub async fn change_within<T: Send + 'static>(
 /// called in.
 ///
 /// It is for a package that has given its changes a task of their own already, to log what was done or to try again
-/// what the database ended, and `change` may borrow from that task. In a handler use [`change_within`]: a handler ends
-/// with its client, in the middle of a statement if need be. This change is undone then, and where the database was
-/// keeping it already nobody says what became of it. A change that leaves a line in the log is made with
-/// [`made_within`].
+/// what the database ended, and `change` may borrow from that task. In a handler use
+/// [`Access::made_within`](crate::Access::made_within), which counts the changes that are on their way: nobody counts this
+/// one, nor [`change_within`]'s, and people who send many could keep every connection. A handler also ends with its client,
+/// in the middle of a statement if need be. This change is undone then, and where the database was keeping it already nobody
+/// says what became of it. A change that leaves a line in the log is made with [`made_within`].
 ///
 /// # Errors
 ///

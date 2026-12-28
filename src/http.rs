@@ -1736,7 +1736,8 @@ fn brings_a_session(request: &Request) -> laravel::Result<bool> {
 const STILL_REMEMBERED: &str = "Your session in this browser is ended. Your account couldn't be written to just now, so \
                                 browsers that remember you may do so still: others, a copy of this one's cookies, and this one \
                                 too if a page of the site was loading in another tab. Sign in and out again in a few minutes \
-                                and none remembers you.";
+                                and none remembers you. One that opened the site meanwhile stays signed in: only a new \
+                                password ends that.";
 const STILL_VALID: &str = "This browser was told to forget you, but it isn't sure that your session is over: what keeps it \
                            can't be reached just now. A page that was loading in another tab may bring it back. So close the \
                            other tabs, open the admin again in a few minutes, and log out again if it opens. Whoever has a copy \
