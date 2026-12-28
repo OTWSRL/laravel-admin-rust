@@ -1105,6 +1105,8 @@ or more**, and the log says so where it has fewer. In one of three or four there
 one for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
 of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
 every page waits for them too.
+Where the users are on a connection of their own, the smaller of the two pools is the one all of this is counted by, here and in
+the tables: whoever waits for somebody's account waits on that connection, and every page reads who is signed in there.
 A change to users or roles takes one of its three places only for someone who manages users and roles, which is asked before
 the place is taken. One person's go one after another, so whoever has one manager's session and sends change after change keeps
 one place, and another manager can take the account away meanwhile. Anyone who may enter the admin saves their own profile, so those two places are shared out in the same way, and so is the one of the
@@ -1485,6 +1487,7 @@ The example site has a user of each that is nobody's idea of what they are for: 
 ### A step after the password
 
 ```rust
+use laravel::db::{self, col};
 use otwdesign_admin::{Checked, Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
 
 struct Watchword;
@@ -1731,6 +1734,7 @@ have one id**, the application doesn't start, and says which two titles.
 ### A settings screen
 
 ```rust
+use laravel::prelude::Request;
 use otwdesign_admin::{Field, Group, Invalid, Person, RegistersAdmin, SettingsScreen, Values, When, role_choices};
 
 struct Reminders;
