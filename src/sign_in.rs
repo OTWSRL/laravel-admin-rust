@@ -59,12 +59,40 @@ pub trait SignInStep: Send + Sync + 'static {
     /// request, so somebody who sets a way up, or whose role needs one from now on, isn't left
     /// out for the life of a session. Before that they are asked about again for whatever changes a
     /// user, a role, a setting or something of a person's own: inside that change, behind its
-    /// locks. No other admin page asks. A step that writes something here leaves it out there
+    /// locks. So they are for a package's change, where [`may_ask`](Self::may_ask) finds something. No other admin
+    /// page asks. A step that writes something here leaves it out there
     /// (`laravel::db::in_transaction()`): a change with a time of its own fails inside another.
     ///
     /// Someone who has to pass a code and can't get one now is [`Ways::closed`], never
     /// [`Ways::none`].
     fn ways(&self, person: &Person, visit: &Visit) -> impl Future<Output = laravel::Result<Ways>> + Send;
+
+    /// A query that finds a row wherever this step may ask the person with the key `user_id` for a code, or `None`
+    /// where no query knows.
+    ///
+    /// It is for a session [`ways`](Self::ways) answered "none" for, whose person has set something up since, or has
+    /// had this browser forgotten. When a package asks again who is there ([`Access::now`](crate::Access::now)), as
+    /// posts and files do before each change, the query goes along in the statement that reads the person: it costs
+    /// nobody a statement of its own. Where it finds a row, `ways` is asked, and has the last word. Where it finds
+    /// none, the change is made. So it leaves nobody out who has something set up. What it doesn't see, such as a role
+    /// that needs a code from now on, is asked for within the quarter of an hour.
+    ///
+    /// Without a query, as when a step leaves this out, `ways` itself is asked at every such change of somebody it
+    /// answered "none" for. So it is where the users aren't on the application's default connection, which is where
+    /// the query is taken to belong.
+    ///
+    /// ```ignore
+    /// fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
+    ///     let user: i64 = user_id.parse().ok()?;
+    ///
+    ///     Some(db::table("watchwords").filter(col("user_id").eq(user)))
+    /// }
+    /// ```
+    fn may_ask(&self, user_id: &str, visit: &Visit) -> Option<db::Builder> {
+        let _ = (user_id, visit);
+
+        None
+    }
 
     /// Sends a code by `way`, one of the ways [`ways`](Self::ways) gave that
     /// [sends](Way::sends). How often a code may be sent, to an address and to a person, is the
@@ -596,6 +624,7 @@ pub(crate) type Pending<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>>
 pub(crate) trait AnyStep: Send + Sync {
     fn name(&self) -> &str;
     fn ways<'a>(&'a self, person: &'a Person, visit: &'a Visit) -> Pending<'a, Ways>;
+    fn may_ask(&self, user_id: &str, visit: &Visit) -> Option<db::Builder>;
     fn send<'a>(&'a self, person: &'a Person, way: &'a str, visit: &'a Visit) -> Pending<'a, Sending>;
     fn check<'a>(&'a self, person: &'a Person, way: &'a str, code: &'a str, visit: &'a Visit) -> Pending<'a, Checked>;
     fn remember<'a>(&'a self, person: &'a Person, browser: &'a str, days: u16) -> Pending<'a, ()>;
@@ -609,6 +638,10 @@ impl<S: SignInStep> AnyStep for S {
 
     fn ways<'a>(&'a self, person: &'a Person, visit: &'a Visit) -> Pending<'a, Ways> {
         Box::pin(SignInStep::ways(self, person, visit))
+    }
+
+    fn may_ask(&self, user_id: &str, visit: &Visit) -> Option<db::Builder> {
+        SignInStep::may_ask(self, user_id, visit)
     }
 
     fn send<'a>(&'a self, person: &'a Person, way: &'a str, visit: &'a Visit) -> Pending<'a, Sending> {

@@ -883,6 +883,11 @@ impl AskedNothing {
         })
     }
 
+    /// The step's own query for whether it may ask the person with the key `user_id` for a code by now.
+    pub(crate) fn may_ask(&self, user_id: &str) -> Option<laravel::db::Builder> {
+        self.step.may_ask(user_id, &self.visit)
+    }
+
     /// Fails unless the step still asks nothing of `user`, who was just read again.
     pub(crate) async fn still_nothing<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
         match ways(&*self.step, &Person::of(user).await?, &self.visit).await {

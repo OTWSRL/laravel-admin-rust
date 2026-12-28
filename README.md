@@ -1535,6 +1535,20 @@ The rest is the admin's:
   session again, behind the change's own locks: a session from before somebody set a way up changes nothing without a
   code. A page is sent to the code page, a script gets a `401`, and a step that can't answer is a `503`. That is the step's
   own statements, for a session it asked nothing of, on a change.
+- **Before a package's change** (`Access::now`, so posts, pages and files too) such a session is asked about as well. A
+  step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query goes along
+  in the statement that reads the person again, so it costs nobody a statement; `ways` is asked only where it finds
+  something. A step without the query is asked for its `ways` at each such change instead, and so is every step where the
+  users aren't on the default connection. What the query doesn't see, such as a role that needs a code from now on, waits
+  for the quarter of an hour at a package's change.
+
+  ```rust
+  fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
+      let user: i64 = user_id.parse().ok()?;
+
+      Some(db::table("watchwords").filter(col("user_id").eq(user)))
+  }
+  ```
 - **Remember Me** at the admin's sign-in page remembers the pass with the sign-in: beside the framework's cookie
   stands one of the admin's own (`admin_passed`), made of that cookie, the account's password, its remember token and
   the step's `mark`. It counts only beside that very cookie, and ends with it, with a new password, with signing out and

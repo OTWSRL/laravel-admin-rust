@@ -9,13 +9,15 @@ use std::sync::Mutex;
 
 use common::*;
 use laravel::auth::events::LoggedIn;
+use laravel::db;
 use laravel::event::Event;
 use laravel::model::update;
+use laravel::prelude::{Params, Request};
 use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::{
-    About, Act, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit, Ways,
+    About, Access, Act, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit, Ways,
 };
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -1518,6 +1520,123 @@ async fn a_session_from_before_presses_no_button_of_a_section() -> laravel::Resu
             old.send(app.post(path).json(json!({}))).await.assert_ok();
             assert!(step.heard().is_empty(), "nobody who passed is asked about again");
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// What a package changes, asked as the README says: right before it, inside a transaction or outside of one, and with the
+/// account held.
+async fn a_package_renames(
+    Params((how, id)): Params<(String, i64)>,
+    request: Request,
+) -> laravel::Result<&'static str> {
+    let Some(access) = Access::of(&request) else {
+        laravel::abort!(403)
+    };
+    db::transaction(async |_| {
+        let now = if how == "held" {
+            access.now_held::<Account>().await?
+        } else {
+            access.now::<Account>().await?
+        };
+        if !now.can("list_users").await? {
+            laravel::abort!(403);
+        }
+        db::table("accounts")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { name: "Renamed" })
+            .await?;
+
+        Ok(())
+    })
+    .await?;
+
+    Ok("Renamed.")
+}
+
+/// A package's change from a session that is older than the way somebody set up: it is asked for a code as well. With a
+/// query of the step's for what is set up, that costs nobody a statement, and the step isn't asked until there is something.
+#[laravel::test]
+async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result<()> {
+    let step = Step::default();
+    let app = with_step(&step)
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.post("/renames/{how}/{id}", a_package_renames);
+            });
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        let cy = account("Cy", false).await?;
+        let way = format!("Way of {}", ada.id);
+        let is_renamed = async || Account::find(cy.id).await.map(|cy| cy.unwrap().name == "Renamed");
+        let named_again = async || {
+            let theirs = db::table("accounts").filter(db::col("id").eq(cy.id));
+
+            theirs.update(db::values! { name: "Cy" }).await
+        };
+        for has_a_query in [true, false] {
+            step.state().has_a_query = has_a_query;
+            for how in ["looked", "held"] {
+                let what = format!("{how}, a query: {has_a_query}");
+                let path = format!("/admin/renames/{how}/{}", cy.id);
+                for script in [true, false] {
+                    step.state().asked.clear();
+                    db::table("accounts")
+                        .filter(db::col("name").eq(way.as_str()))
+                        .delete()
+                        .await?;
+                    named_again().await?;
+                    let mut old = Browser::new(&app);
+                    old.sign_in(&ada, false).await.assert_redirect_to("/admin");
+                    let request = || {
+                        let request = app.post(&path);
+                        if script {
+                            request.header("accept", "application/json")
+                        } else {
+                            request
+                        }
+                    };
+                    step.heard();
+                    old.send(request()).await.assert_ok();
+                    assert!(is_renamed().await?, "{what}");
+                    assert_eq!(step.heard().is_empty(), has_a_query, "{what}");
+
+                    named_again().await?;
+                    step.clone().asks(&ada);
+                    account(&way, false).await?;
+                    let answer = old.send(request()).await;
+                    if script {
+                        assert_eq!(answer.status().as_u16(), 401, "{what}: {}", answer.text());
+                    } else {
+                        answer.assert_redirect_to(CODE);
+                    }
+                    assert!(!is_renamed().await?, "{what}");
+                    assert_eq!(step.heard().len(), 1, "{what}");
+                    // From then on every door asks, once a page was sent to where the code is typed.
+                    old.get("/admin").await.assert_redirect_to(CODE);
+                    old.type_code(RIGHT).await;
+                    step.heard();
+                    old.send(request()).await.assert_ok();
+                    assert!(step.heard().is_empty(), "nobody who passed is asked about again");
+                }
+            }
+        }
+        // What is set up may be a way the site switched off: the step is asked, and asks nothing.
+        step.state().has_a_query = true;
+        step.state().asked.clear();
+        let mut old = Browser::new(&app);
+        old.sign_in(&ada, false).await;
+        step.heard();
+        let path = format!("/admin/renames/looked/{}", cy.id);
+        old.send(app.post(&path)).await.assert_ok();
+        assert_eq!(step.heard().len(), 1);
+        // And one that can't answer is no "nothing is asked".
+        step.state().ways = Mood::Fails;
+        assert_eq!(old.send(app.post(&path)).await.status().as_u16(), 503);
 
         Ok(())
     })

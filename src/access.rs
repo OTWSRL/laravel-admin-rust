@@ -76,7 +76,7 @@ struct Inner {
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
-    /// Set for a session the step after the password asked nothing of: a change asks it again.
+    /// Set for a session the step after the password asked nothing of: a change has it asked again.
     asked_nothing: Option<AskedNothing>,
 }
 
@@ -369,19 +369,26 @@ impl Access {
         self.read_again::<U>(|own| own.lock_for_update()).await
     }
 
-    async fn read_again<U: AdminUser>(
-        &self,
-        how: impl FnOnce(db::Builder<U>) -> db::Builder<U>,
-    ) -> laravel::Result<Self> {
+    async fn read_again<U: AdminUser>(&self, how: impl Fn(db::Builder<U>) -> db::Builder<U>) -> laravel::Result<Self> {
         // What they may do is Spatie's to say, and its own reads take no word on where to ask. They are on this connection.
         db::default_connection()?.use_write_connection_when_reading(true);
-        let actor = match crate::users::key::<U>(self.user_id()) {
-            Some(key) => {
-                let own = U::admin_users().filter(U::META.key.eq(key));
-                how(self.on_its_session::<U, _>(own)?).first().await?
-            }
-            None => None,
+        let Some(key) = crate::users::key::<U>(self.user_id()) else {
+            laravel::abort!(403);
         };
+        let own = || self.on_its_session::<U, _>(U::admin_users().filter(U::META.key.eq(key.clone())));
+        // A session the step asked nothing of goes on only while it still does. The step's query for that goes along, and
+        // the step is asked where it has none, or finds something.
+        let step = self.0.asked_nothing.as_ref();
+        let may_ask = step.and_then(|step| self.may_ask::<U>(step));
+        let mut asks = step.filter(|_| may_ask.is_none());
+        let mut actor = match may_ask {
+            Some(rows) => how(own()?.filter(!db::exists(rows))).first().await?,
+            None => how(own()?).first().await?,
+        };
+        if actor.is_none() && asks.is_none() && step.is_some() {
+            asks = step;
+            actor = how(own()?).first().await?;
+        }
         let Some(actor) = actor else {
             laravel::abort!(403);
         };
@@ -393,6 +400,9 @@ impl Access {
             .of_a_request(self.0.let_in_by.clone(), None);
         if !now.can(crate::capability::ACCESS_ADMIN).await? {
             laravel::abort!(403);
+        }
+        if let Some(step) = asks {
+            step.still_nothing(&actor).await?;
         }
         // It is the same request still.
         if let Some(answer_by) = self.answer_by() {
@@ -787,6 +797,15 @@ impl Access {
             Some((row, true)) => own.filter(db::exists(row)),
             _ => own,
         })
+    }
+
+    /// The query of `step` for whether it may ask this person for a code by now, where the statement that reads them can
+    /// take it along: on the default connection, which is where a package's tables are.
+    fn may_ask<U: AdminUser>(&self, step: &AskedNothing) -> Option<db::Builder> {
+        let config = laravel::config();
+        let is_there = U::META.connection.is_none_or(|users| users == config.database.default);
+
+        is_there.then(|| step.may_ask(self.user_id())).flatten()
     }
 
     /// Whether what let the request in would let `actor`, who was just read by a statement of [`on_its_session`](Self::on_its_session),
