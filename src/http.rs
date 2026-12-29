@@ -1803,14 +1803,19 @@ fn says_what_is_left(inertia: &Inertia, message: &'static str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, page).into_response()
 }
 
-/// `request` as one that was sent with nothing in it, and what was. It still says of what kind that is: a form with files is
-/// refused by that alone, here as anywhere.
+/// `request` as one that was sent with nothing in it, and the form it came with. It still says of what kind that is: a form
+/// with files is refused by that alone, here as anywhere, and is not handed on, so that nothing of it is read.
 fn without_its_body(request: Request) -> (Request, Body) {
     let (mut parts, form) = request.into_http().into_parts();
     for says in [header::CONTENT_LENGTH, header::TRANSFER_ENCODING] {
         parts.headers.remove(says);
     }
 
+    let form = if crate::form::says_multipart(&parts.headers) {
+        Body::empty()
+    } else {
+        form
+    };
     let request = Request::from_http(axum::http::Request::from_parts(parts, Body::empty()));
 
     (request, form)

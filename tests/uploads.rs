@@ -2562,6 +2562,59 @@ async fn an_address_that_takes_no_file_takes_no_form_with_a_file_whoever_sends_i
     Ok(())
 }
 
+/// A sign-out asks nothing of the form that comes with it. The page's own is read to its end all
+/// the same, since a browser that is still sending when the connection ends may lose the answer.
+/// One with a file in it is refused by its kind, as at every address that takes none: nothing of
+/// it is read, however small it is and whoever sends it, and it signs nobody out.
+#[laravel::test(app = create)]
+async fn a_sign_out_reads_the_pages_own_form_and_nothing_of_one_with_a_file(app: Application) -> laravel::Result<()> {
+    let _one = alone().await;
+    people().await?;
+    let guest = app.get("/admin/login").await;
+    let dees = enter(&app, "Dee").await;
+    let from_here = |wire: Wire| wire.header("sec-fetch-site", "same-origin");
+    let the_pages = || Form {
+        pieces: ["{", "}"].map(Bytes::from).to_vec(),
+        length: 2,
+    };
+
+    for (who, session) in [("a visitor", &guest), ("someone signed in", &dees)] {
+        for file in [10, 63_000, 9_000_000] {
+            for kind in [
+                "multipart/form-data; boundary=the-tests-own-boundary",
+                "Multipart/Mixed",
+            ] {
+                for declared in [true, false] {
+                    let mut wire = from_here(Wire::post("/admin/logout", form(file)).without("content-type"))
+                        .header("content-type", kind)
+                        .cookies(session);
+                    wire.declared = declared;
+                    let what = format!("{who}, a file of {file}, {kind}, its length declared: {declared}");
+                    let refused = send(&app, wire).await;
+                    // What declares more than the framework takes at all is the framework's to refuse.
+                    if declared && file == 9_000_000 {
+                        refused.assert_unread(&what);
+                        assert_eq!(refused.status, 413, "{what}");
+                    } else {
+                        assert_takes_no_files(&refused, &what);
+                    }
+                    assert_eq!(on_disk(), (0, 0), "{what}");
+                }
+            }
+        }
+    }
+    app.get("/admin").with_cookies_from(&dees).await.assert_ok();
+
+    let page = Wire::post("/admin/logout", the_pages())
+        .without("content-type")
+        .header("content-type", "application/json");
+    let left = send(&app, from_here(page).cookies(&dees)).await;
+    assert_eq!((left.status, left.pulled), (302, 2), "{}", left.body);
+    assert_eq!(app.get("/admin").with_cookies_from(&dees).await.status(), 302);
+
+    Ok(())
+}
+
 /// A form refused at an address that takes none is refused in front of the session: nothing is
 /// stored for whoever sent it, and the answer sets no cookie. It still carries the admin's
 /// headers.
