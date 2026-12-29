@@ -15,7 +15,6 @@ use std::time::Instant;
 
 use common::*;
 use laravel::auth::{Authenticatable, RememberToken};
-use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
@@ -35,7 +34,7 @@ use post::Post;
 use serde_json::json;
 use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
 use step::{Browser, Step};
-use tokio::sync::oneshot::{Receiver, Sender, channel};
+use tokio::sync::oneshot::{Sender, channel};
 
 // ── What goes meanwhile, and where it is asked ──────────────────────────────────────────────
 
@@ -131,8 +130,6 @@ enum Comes {
     Asked,
     /// Profile says in words that it changes nothing of somebody whom the admin doesn't edit, or who is gone.
     Told,
-    /// Nobody waits: it is said at once that something else has the account.
-    Held,
     /// Whom it is about isn't there: a `404`, or that nobody was deleted.
     NotThere,
 }
@@ -216,17 +213,6 @@ impl Door {
             _ => Comes::Refused,
         }
     }
-
-    /// The same where the users are on a connection of their own. Nobody waits there: a change goes by what is kept as it is
-    /// made, and one that is about to write an account is refused while something else has that.
-    fn comes_elsewhere(self, has: Has, meanwhile: Meanwhile) -> Comes {
-        match (self, has) {
-            // This row is on the application's own connection, and is waited for.
-            (Self::BehindARow, _) => self.comes(has, meanwhile, false),
-            (Self::Profile, _) | (_, Has::Theirs | Has::TheirsAndTheyGo) => Comes::Held,
-            _ => Comes::Made,
-        }
-    }
 }
 
 // ── The site ────────────────────────────────────────────────────────────────────────────────
@@ -249,64 +235,57 @@ fn whom_it_leaves_out() -> Vec<i64> {
 }
 
 /// A user of an application that finds those of its admin by another table, `left_out`, and by what it knows itself.
-macro_rules! teammate {
-    ($name:ident, $($where:tt)*) => {
-        #[model(table = "accounts" $($where)*)]
-        #[derive(Authenticatable)]
-        struct $name {
-            id: i64,
-            name: String,
-            email: String,
-            #[serde(skip)]
-            password: PasswordHash,
-            #[serde(skip)]
-            remember_token: Option<RememberToken>,
-            staff: bool,
-        }
-
-        impl AdminUser for $name {
-            fn admin_name(&self) -> String {
-                self.name.clone()
-            }
-
-            fn admin_email(&self) -> String {
-                self.email.clone()
-            }
-
-            async fn admin_create(new: NewUser) -> laravel::Result<Self> {
-                create!($name {
-                    name: new.name,
-                    email: new.email,
-                    password: new.password,
-                    staff: false,
-                })
-                .await
-            }
-
-            async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
-                update!(self {
-                    name: changes.name,
-                    email: changes.email
-                })
-                .await
-            }
-
-            async fn admin_delete(self) -> laravel::Result<()> {
-                self.delete().await
-            }
-
-            fn admin_users() -> db::Builder<Self> {
-                let known = whom_it_leaves_out();
-                let out = db::table("left_out").select(["user_id"]);
-
-                Self::query().filter(Self::staff.eq(true) & !Self::id.is_in(out) & !Self::id.is_in(known))
-            }
-        }
-    };
+#[model(table = "accounts")]
+#[derive(Authenticatable)]
+struct Teammate {
+    id: i64,
+    name: String,
+    email: String,
+    #[serde(skip)]
+    password: PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<RememberToken>,
+    staff: bool,
 }
 
-teammate!(Teammate,);
-teammate!(Beyond, , connection = "people");
+impl AdminUser for Teammate {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        create!(Teammate {
+            name: new.name,
+            email: new.email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_users() -> db::Builder<Self> {
+        let known = whom_it_leaves_out();
+        let out = db::table("left_out").select(["user_id"]);
+
+        Self::query().filter(Self::staff.eq(true) & !Self::id.is_in(out) & !Self::id.is_in(known))
+    }
+}
 
 /// How often something was changed by a package's card or a settings screen.
 #[derive(Clone, Default)]
@@ -503,7 +482,7 @@ async fn takes(
     row: db::Builder,
     (id, other): (i64, i64),
     (door, meanwhile): (Door, Meanwhile),
-    (has_it, answered): (Sender<()>, Receiver<()>),
+    has_it: Sender<()>,
 ) {
     let made = db::transaction(async |_| {
         assert!(row.lock_for_update().value::<i64>("id").await?.is_some());
@@ -521,8 +500,6 @@ async fn takes(
             }
             _ => {}
         }
-        // Nothing is sent where the change is to be answered while the row is held.
-        let _ = answered.await;
 
         Ok::<_, laravel::Error>(())
     });
@@ -562,11 +539,31 @@ async fn comes_to(id: i64, door: Door, meanwhile: Meanwhile) -> laravel::Result<
     Ok(())
 }
 
+/// Waits until the change holds the account `id`, however long the application takes to get there.
+async fn is_had(id: i64) {
+    let row = db::table("accounts")
+        .filter(col("id").eq(id))
+        .lock_for_update()
+        .no_wait();
+    let since = Instant::now();
+    while db::transaction(async |_| row.clone().value::<i64>("id").await)
+        .await
+        .is_ok()
+    {
+        assert!(since.elapsed().as_secs() < 10, "the change never held the account");
+        laravel::task::sleep(5.milliseconds()).await;
+    }
+}
+
 /// The same of the sender's own account, in a transaction of its own while the change waits for the row of `other`. It says
 /// whether the change was kept already when this had the row and wasn't kept itself: somebody else was asked, who sees what
 /// is kept and nothing more.
 async fn comes_to_the_senders((id, other): (i64, i64), door: Door, meanwhile: Meanwhile) -> bool {
-    laravel::task::sleep(150.milliseconds()).await;
+    if door.holds_two() {
+        is_had(id).await;
+    } else {
+        laravel::task::sleep(150.milliseconds()).await;
+    }
     let came = db::transaction(async |_| {
         comes_to(id, door, meanwhile).await?;
 
@@ -719,12 +716,9 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
         let all = held_by_role(ADMINISTRATOR).await?;
         role_with(CHIEF, &all.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         let mut wrong = Vec::new();
-        let elsewhere = U::META.connection.is_some();
         let each = doors.iter().flat_map(|door| door.waits_for().iter().map(|has| (*door, *has)));
         let each = each.flat_map(|(door, has)| EACH.map(|meanwhile| (door, has, meanwhile)));
         let each = each.filter(|(door, has, meanwhile)| door.may_come(*has, *meanwhile));
-        // Nobody waits for an account elsewhere, so nothing comes while they do.
-        let each = each.filter(|(_, _, meanwhile)| !elsewhere || *meanwhile != Meanwhile::TheOtherIsWritten);
         for (n, (door, has, meanwhile)) in each.enumerate() {
             // A change holds the accounts by their ids, the lowest first. So whoever it is about is the older one where the
             // sender's own is to change while the change waits for the other.
@@ -749,11 +743,7 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
             let before = site.changed.so_far();
             site.post.taken();
 
-            let comes = if elsewhere {
-                door.comes_elsewhere(has, meanwhile)
-            } else {
-                door.comes(has, meanwhile, site.edits_everybody)
-            };
+            let comes = door.comes(has, meanwhile, site.edits_everybody);
             let account = |id: i64| db::table("accounts").filter(col("id").eq(id));
             let (row, whose) = match has {
                 Has::TheSenders => (account(ada.id), ada.id),
@@ -762,15 +752,11 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
             };
             // What changes the sender's own row can't be done where another is held: whoever holds two is waited for twice.
             let beside = meanwhile.is_on_their_row() && has == Has::Theirs;
-            let ((has_it, had), (is_answered, answered)) = (channel(), channel());
+            let (has_it, had) = channel();
             let held = if beside { Meanwhile::Nothing } else { meanwhile };
-            let holder = laravel::task::spawn(takes(site.step.clone(), row, (whose, cy.id), (door, held), (has_it, answered)));
+            let holder = laravel::task::spawn(takes(site.step.clone(), row, (whose, cy.id), (door, held), has_it));
             had.await.expect("the row is held");
             let comes_beside = beside.then(|| laravel::task::spawn(comes_to_the_senders((whose, cy.id), door, meanwhile)));
-            // Whoever is to wait is let go of, and whoever isn't has to be answered while the row is held. But for a session
-            // that is ended there: whatever comes of a request, its session is written at its end, and waits for that.
-            let at_once = comes == Comes::Held && meanwhile != Meanwhile::TheSession;
-            let is_answered = at_once.then_some(is_answered);
             let began = Instant::now();
             let answer = hers.send(request).await;
             let (waited, status) = (began.elapsed(), answer.status().as_u16());
@@ -779,7 +765,6 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
                 answer.header("location").map(str::to_owned),
                 ["errors", "admin.notice"].map(|key| answer.session(key).map(ToString::to_string)),
             );
-            drop(is_answered);
             holder.await.expect("it ran to its end");
             let was_first = match comes_beside {
                 Some(came) => came.await.expect("it ran to its end"),
@@ -799,12 +784,8 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
                     !is_made && format!("{said:?}").contains("No users were deleted")
                 }
                 Comes::NotThere => !is_made && status == 404,
-                Comes::Held => !is_made && (status == 503 || format!("{said:?}").contains("isn't through yet")),
             };
-            // Nobody waits for a user kept elsewhere, but for what else the same transaction holds.
-            let has_waited = waited.as_millis() >= 200;
-            let in_time = if at_once { !has_waited } else { has_waited || elsewhere };
-            if !is_so || !in_time {
+            if !is_so || waited.as_millis() < 200 {
                 wrong.push(format!(
                     "{door:?}, {has:?}, {meanwhile:?}: made {is_made} (first: {was_first}), {status}, after {waited:?}, and not {comes:?}: {said:?}"
                 ));
@@ -832,8 +813,7 @@ macro_rules! each_door_of {
                 if !on_a_server() {
                     return Ok(());
                 }
-                let builder: fn(&str) -> ApplicationBuilder = $builder;
-                let app = builder(name).with_auth(|auth, _| {
+                let app = $builder.with_auth(|auth, _| {
                     auth.session::<Users<$user>>();
                 });
                 let site = site::<$user>(app, name, $edits_everybody).await?;
@@ -854,27 +834,17 @@ macro_rules! each_door_of {
     };
 }
 
-each_door_of!(plain, Account, true, |_| Application::configure());
+each_door_of!(plain, Account, true, Application::configure());
 
-each_door_of!(found_by_another_table, Teammate, false, |_| Application::configure());
+each_door_of!(found_by_another_table, Teammate, false, Application::configure());
 
-each_door_of!(kept_on_another_connection, Beyond, false, |name| {
-    let people = on_the_server(name);
-
-    Application::configure().with_config(move |config, _| {
-        let mut people = ConnectionConfig::new(people);
-        people.max_connections = 5;
-        config.database.connections.insert("people".into(), people);
-    })
-});
-
-each_door_of!(where_spatie_reads_wildcards, Teammate, false, |_| {
+each_door_of!(where_spatie_reads_wildcards, Teammate, false, {
     Application::configure().with_config(|config, _| {
         config.section_mut::<PermissionConfig>().enable_wildcard_permission = true;
     })
 });
 
-each_door_of!(where_the_site_has_a_say_in_each_right, Teammate, false, |_| {
+each_door_of!(where_the_site_has_a_say_in_each_right, Teammate, false, {
     Application::configure().with_services(|app| {
         app.singleton(|app| async move {
             let config = app.config().section::<PermissionConfig>().clone();
@@ -903,6 +873,6 @@ fn at_the_level(level: &'static str) -> ApplicationBuilder {
     })
 }
 
-each_door_of!(at_read_committed, Teammate, false, |_| at_the_level("read committed"));
-each_door_of!(at_repeatable_read, Teammate, false, |_| at_the_level("repeatable read"));
-each_door_of!(at_serializable, Teammate, false, |_| at_the_level("serializable"));
+each_door_of!(at_read_committed, Teammate, false, at_the_level("read committed"));
+each_door_of!(at_repeatable_read, Teammate, false, at_the_level("repeatable read"));
+each_door_of!(at_serializable, Teammate, false, at_the_level("serializable"));

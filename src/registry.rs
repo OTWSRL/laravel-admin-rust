@@ -117,6 +117,8 @@ pub struct Admin {
     mail_lines: BTreeSet<&'static str>,
     /// The admin's own `log` driver, as long as it is the one that is used.
     log: Weak<()>,
+    /// Why the users are where the admin can't be served, if they are.
+    elsewhere: Option<String>,
 }
 
 /// What packages say of the mail drivers they registered, by the driver's name.
@@ -632,8 +634,6 @@ pub(crate) struct Rooms {
     pub(crate) looking: crate::access::Turns,
     /// How many of all these hold a connection at once.
     connections: Arc<OnceLock<Connections>>,
-    /// The connection of the database that the users are on, where that isn't the application's own.
-    users_are_on: Option<&'static str>,
 }
 
 /// How many of the application's connections what takes long may hold at once: `all`, and of those not quite as many of
@@ -749,9 +749,9 @@ impl Connections {
         if pool < ENOUGH {
             tracing::warn!(
                 pool,
-                "Admin: this copy of the application has few database connections (`DB_MAX_CONNECTIONS`, or `max_connections` \
-                 of the connection the users are on). With fewer than {ENOUGH} a slow search or a change that waits keeps \
-                 other searches, changes and the list of users waiting, and with a single one every page"
+                "Admin: this copy of the application has few database connections (`DB_MAX_CONNECTIONS`). With fewer than \
+                 {ENOUGH} a slow search or a change that waits keeps other searches, changes and the list of users \
+                 waiting, and with a single one every page"
             );
         }
 
@@ -774,16 +774,8 @@ impl Rooms {
             return Ok(connections);
         }
         let pool = db::default_connection()?.configuration().max_connections;
-        // Each change asks for somebody's account on the connection the users are on, and every page reads them there. So
-        // the smaller of the two is what there is to share.
-        let theirs = match self.users_are_on {
-            Some(name) => db::connection(name)?.configuration().max_connections,
-            None => pool,
-        };
 
-        Ok(self
-            .connections
-            .get_or_init(|| Connections::of_the_application(pool.min(theirs))))
+        Ok(self.connections.get_or_init(|| Connections::of_the_application(pool)))
     }
 
     /// Waits for one of the connections there are for everything of the admin's own that may hold one for long: what is
@@ -900,7 +892,6 @@ impl Default for Rooms {
             looks: Arc::new(Semaphore::new(3)),
             looking: crate::access::Turns::of_looks(),
             connections: Arc::default(),
-            users_are_on: None,
         }
     }
 }
@@ -931,9 +922,14 @@ impl Pages {
 }
 
 impl Admin {
-    /// Says which connection the users are on, `None` for the application's own.
-    pub(crate) fn users_are_on(&mut self, connection: Option<&'static str>) {
-        self.rooms.users_are_on = connection;
+    /// Notes why the admin can't be served with the users where they are, `None` where it can.
+    pub(crate) fn users_are_elsewhere(&mut self, why: Option<String>) {
+        self.elsewhere = why;
+    }
+
+    /// Why the admin can't be served with the users where they are, and what to do.
+    pub(crate) fn why_users_are_elsewhere(&self) -> Option<&str> {
+        self.elsewhere.as_deref()
     }
 
     /// The places changes take while they are on their way.
@@ -1671,43 +1667,7 @@ impl RegistersAdmin for Registrar {
 
 #[cfg(test)]
 mod tests {
-    use laravel::config::database::ConnectionConfig;
-
     use super::*;
-
-    /// The changes at once that a pool of the application's own, and one of the connection the users are on, have turns for.
-    async fn at_once(own: u32, theirs: Option<u32>) -> laravel::Result<usize> {
-        laravel::Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env("DB_CONNECTION", "sqlite")
-            .with_env("DATABASE_URL", "sqlite::memory:")
-            .with_env("DB_MAX_CONNECTIONS", own.to_string())
-            .with_config(move |config, _| {
-                let mut people = ConnectionConfig::new("sqlite::memory:");
-                people.max_connections = theirs.unwrap_or(3);
-                config.database.connections.insert("people".into(), people);
-            })
-            .create()
-            .scope(async || {
-                let mut admin = Admin::default();
-                admin.users_are_on(theirs.map(|_| "people"));
-
-                Ok(admin.rooms().connections()?.of_packages.available_permits())
-            })
-            .await
-    }
-
-    /// Whoever changes something asks for an account on the connection the users are on, and so does every page.
-    #[laravel::test]
-    async fn the_smaller_pool_is_what_there_is_to_share() -> laravel::Result<()> {
-        assert_eq!(at_once(10, None).await?, 7);
-        assert_eq!(at_once(10, Some(10)).await?, 7);
-        assert_eq!(at_once(10, Some(5)).await?, 4);
-        assert_eq!(at_once(10, Some(2)).await?, 1);
-        assert_eq!(at_once(5, Some(20)).await?, 4);
-
-        Ok(())
-    }
 
     /// The menu of someone who holds `held`, each item as its label, its path and what it is under.
     fn seen_by(admin: &Admin, held: &[&str]) -> Vec<String> {

@@ -44,7 +44,7 @@ use laravel::db::{self, col};
 use serde::Serialize;
 use spatie_permission::{Role, RoleModel, Subject};
 
-use crate::access::registrar;
+use crate::access::{registrar, users_table};
 use crate::registry::Added;
 use crate::user::{AdminUser, IntegerKey};
 
@@ -389,24 +389,15 @@ enum Holds {
     Alone,
 }
 
-/// Fails with [`Held`] while something else has the account `id`, wherever the users are. It takes no place in line, so whatever
-/// has the row again and again keeps it from ever being free; and PostgreSQL and MySQL wait here for whatever has the whole table.
-pub(crate) async fn is_free<U: AdminUser>(id: String) -> laravel::Result<()> {
-    is_a_user::<U>(id, Holds::Alone).await.map(drop)
-}
-
+/// Whether `id` is in the users table still, held as `holds` says. It takes no place in line, so whatever has the row again
+/// and again keeps it from ever being free; and PostgreSQL and MySQL wait here for whatever has the whole table.
 async fn is_a_user<U: AdminUser>(id: String, holds: Holds) -> laravel::Result<bool> {
     let Some(key) = <U::Key as IntegerKey>::spelled(&id) else {
         return Ok(false);
     };
 
     // The table itself, and not `admin_users`: whom the application leaves out there signs in as well.
-    let users = match U::META.connection {
-        Some(connection) => db::connection(connection)?.table(U::META.table),
-        None => db::table(U::META.table),
-    };
-
-    let there = users.filter(U::META.key.eq(key)).use_write_connection();
+    let there = users_table::<U>()?.filter(U::META.key.eq(key)).use_write_connection();
     let there = match holds {
         Holds::WithOthers => there.shared_lock(),
         Holds::Alone => there.lock_for_update(),

@@ -382,9 +382,6 @@ while IFS='|' read -r name url sql <&3; do
     step "Browser tests on $name"
     if here; then E2E_DATABASE="$name" npx playwright test; fi
 
-    step "Browser tests on $name, its people on a connection of their own"
-    if here; then E2E_DATABASE="$name" E2E_PEOPLE=apart E2E_SQL="$sql" npx playwright test; fi
-
     step "Two administrators at once on $name"
     here || continue
     if ! port_is_free; then

@@ -8,19 +8,16 @@ mod step;
 use std::sync::Mutex;
 
 use common::*;
-use laravel::auth::Authenticatable;
 use laravel::auth::events::LoggedIn;
 use laravel::db;
 use laravel::event::Event;
-use laravel::model::{model, update};
+use laravel::model::update;
 use laravel::prelude::{Params, Request};
 use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::capability::ADMINISTRATOR;
 use otwdesign_admin::{
-    About, Access, Act, AdminUser, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit,
-    Ways, capability,
+    About, Access, Act, Answer, Asks, Card, Checked, Person, RegistersAdmin, Section, SignInStep, Visit, Ways,
 };
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -1534,7 +1531,7 @@ async fn a_session_from_before_presses_no_button_of_a_section() -> laravel::Resu
 
 /// What a package changes, asked as the README says: right before it, inside a transaction or outside of one, and with the
 /// account held.
-async fn a_package_renames<U: AdminUser>(
+async fn a_package_renames(
     Params((how, id)): Params<(String, i64)>,
     request: Request,
 ) -> laravel::Result<&'static str> {
@@ -1549,7 +1546,7 @@ async fn a_package_renames<U: AdminUser>(
             .map(drop)
     };
     let renames = async || {
-        let now = access.now::<U>().await?;
+        let now = access.now::<Account>().await?;
         if !now.can("list_users").await? {
             laravel::abort!(403);
         }
@@ -1559,7 +1556,7 @@ async fn a_package_renames<U: AdminUser>(
     match how.as_str() {
         // By the admin's own call for it.
         "held" => access
-            .made_held_within::<U, _>(8, async |_, now| {
+            .made_held_within::<Account, _>(8, async |_, now| {
                 if !now.can("list_users").await? {
                     laravel::abort!(403);
                 }
@@ -1591,7 +1588,7 @@ async fn a_session_from_before_makes_no_change_of_a_package() -> laravel::Result
     let app = with_step(&step)
         .with_services(|app| {
             app.admin().routes(|route| {
-                route.post("/renames/{how}/{id}", a_package_renames::<Account>);
+                route.post("/renames/{how}/{id}", a_package_renames);
             });
         })
         .create();
@@ -1741,156 +1738,6 @@ async fn what_was_given_to_whoever_asked_again_knows_the_session_still() -> lara
     .await
 }
 
-/// The same people, on a connection of their own.
-#[model(table = "accounts", connection = "people")]
-#[derive(Authenticatable)]
-struct Apart {
-    id: i64,
-    name: String,
-    email: String,
-    #[serde(skip)]
-    password: laravel::hash::PasswordHash,
-    #[serde(skip)]
-    remember_token: Option<laravel::auth::RememberToken>,
-    staff: bool,
-}
-
-otwdesign_admin::admin_user!(Apart, new { staff: false });
-
-/// Where the users are on another connection than the packages' tables, the statement that reads them can't take the
-/// step's query along: it is asked by itself.
-#[laravel::test]
-async fn the_step_s_query_is_asked_where_the_users_are_kept_elsewhere() -> laravel::Result<()> {
-    let place = tempfile::tempdir()?;
-    let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
-    let (step, people) = (Step::default(), at("people.sqlite"));
-    let asked = step.clone();
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", at("application.sqlite"))
-        .with_env("DB_MAX_CONNECTIONS", "1")
-        .with_migrations(migrations())
-        .with_config(move |config, _| {
-            let people = laravel::config::database::ConnectionConfig::new(people);
-            config.database.connections.insert("people".into(), people);
-        })
-        .with_auth(|auth, _| {
-            auth.session::<laravel::model::Users<Apart>>();
-        })
-        .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Apart>());
-        })
-        .with_services(move |app| {
-            app.admin().sign_in_step(asked.clone());
-            app.admin().routes(|route| {
-                route.post("/of-a-package", async |request: Request| {
-                    let Some(access) = Access::of(&request) else {
-                        laravel::abort!(403)
-                    };
-                    access.now::<Apart>().await?;
-
-                    Ok::<_, laravel::Error>("Changed.")
-                });
-            });
-        })
-        .create();
-    app.scope(async || {
-        app.command("migrate --force").await.assert_exit_code(0);
-        let copy = place.path().join("people.sqlite");
-        let ada = account("Ada", false).await?;
-        db::default_connection()?
-            .query("vacuum into ?")
-            .bind(copy.display().to_string())
-            .statement()
-            .await?;
-        db::table("accounts").delete().await?;
-        let there = Apart::find(ada.id).await?.expect("the same person there");
-        there.assign_role(capability::ADMINISTRATOR).await?;
-        step.state().in_a_table = true;
-        let mut browser = Browser::new(&app);
-        browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
-        step.heard();
-        browser.send(app.post("/admin/of-a-package")).await.assert_ok();
-        assert_eq!(step.heard(), Vec::<String>::new());
-        account(&format!("Way of {}", ada.id), false).await?;
-        browser
-            .send(app.post("/admin/of-a-package"))
-            .await
-            .assert_redirect_to(CODE);
-
-        Ok(())
-    })
-    .await
-}
-
-/// A change could tell only the application's own connection how long to wait, and every page reads who is signed in on the
-/// one the users are on. So nobody waits for an account there: while something else holds it, a package's change goes by what
-/// is kept, and no statement of it is left at the server.
-#[laravel::test]
-async fn nobody_waits_for_an_account_kept_elsewhere() -> laravel::Result<()> {
-    if !on_a_server() {
-        return Ok(());
-    }
-    let name = "admin_people_apart";
-    let people = on_the_server(name);
-    let app = Application::configure()
-        .with_config(move |config, _| {
-            let mut people = laravel::config::database::ConnectionConfig::new(people);
-            people.max_connections = 2;
-            config.database.connections.insert("people".into(), people);
-        })
-        .with_auth(|auth, _| {
-            auth.session::<laravel::model::Users<Apart>>();
-        });
-    let app = where_a_package_renames::<Apart>(app, name, &Step::default()).await?;
-    app.scope(async || {
-        app.command("migrate --force").await.assert_exit_code(0);
-        let (ada, ben, cy) = (
-            account("Ada", false).await?,
-            account("Ben", false).await?,
-            account("Cy", false).await?,
-        );
-        let mut browsers = Vec::new();
-        for person in [&ada, &ada, &ben] {
-            let there = Apart::find(person.id).await?.expect("the same person there");
-            there.assign_role(ADMINISTRATOR).await?;
-            let mut theirs = Browser::new(&app);
-            theirs.sign_in(person, false).await.assert_redirect_to("/admin");
-            browsers.push(theirs);
-        }
-        let [mut one, mut other, mut bens] = <[Browser; 3]>::try_from(browsers).ok().expect("three");
-        let mut held = db::default_connection()?.begin().await?;
-        let own = held.scope(async |_| {
-            let own = db::table("accounts").filter(db::col("id").eq(ada.id));
-
-            own.lock_for_update().value::<i64>("id").await
-        });
-        assert_eq!(own.await?, Some(ada.id));
-        let path = format!("/admin/renames/held/{}", cy.id);
-        let page = async {
-            laravel::task::sleep(300.milliseconds()).await;
-            let began = std::time::Instant::now();
-            bens.get("/admin").await.assert_ok();
-
-            began.elapsed()
-        };
-        let sends = async |hers: &mut Browser<'_>| {
-            let began = std::time::Instant::now();
-            let answer = hers.send(app.post(&path)).await;
-
-            (answer.status().as_u16(), began.elapsed().as_millis() < 1500)
-        };
-        let (first, second, took) = tokio::join!(sends(&mut one), sends(&mut other), page);
-        assert_eq!((first, second), ((200, true), (200, true)));
-        assert!(took.as_millis() < 500, "the page waited");
-        held.rollback().await?;
-
-        Ok(())
-    })
-    .await
-}
-
 /// A version of the application that adds a column to its users is put beside one that is running, which goes on. PostgreSQL
 /// refuses a statement that asked for every column there was, once on each connection that has prepared it.
 #[laravel::test]
@@ -1902,7 +1749,7 @@ async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<(
         auth.session::<laravel::model::Users<Account>>();
     });
     let step = Step::default();
-    let app = where_a_package_renames::<Account>(app, "admin_grows", &step).await?;
+    let app = where_a_package_renames(app, "admin_grows", &step).await?;
     app.scope(async || {
         app.command("migrate --force").await.assert_exit_code(0);
         let (ada, cy) = (account("Ada", true).await?, account("Cy", false).await?);
@@ -1930,7 +1777,7 @@ async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<(
 
 /// An application on a server with a database of its own, called `name`, where a package renames people and each
 /// has a card of their own.
-async fn where_a_package_renames<U: AdminUser>(
+async fn where_a_package_renames(
     app: laravel::foundation::ApplicationBuilder,
     name: &str,
     step: &Step,
@@ -1945,13 +1792,13 @@ async fn where_a_package_renames<U: AdminUser>(
         .with_env("SESSION_DRIVER", "database")
         .with_migrations(migrations())
         .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<U>());
+            providers.add(otwdesign_admin::service_provider::<Account>());
         })
         .with_services(move |app| {
             app.admin().sign_in_step(asked.clone());
             app.admin().section(OwnWay::default());
             app.admin().routes(|route| {
-                route.post("/renames/{how}/{id}", a_package_renames::<U>);
+                route.post("/renames/{how}/{id}", a_package_renames);
             });
         })
         .create())

@@ -8,9 +8,7 @@ use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{
-    Access, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_be_held, to_the_end,
-};
+use crate::access::{Access, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_the_end};
 use crate::behind::{one_after_another, one_change};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
@@ -151,7 +149,7 @@ async fn found<U: AdminUser>(id: &str, hold: bool) -> laravel::Result<Option<Per
         return Ok(None);
     };
     let user = U::admin_users().filter(U::META.key.eq(key));
-    let user = if hold { to_be_held::<U, _>(user) } else { user };
+    let user = if hold { user.lock_for_update() } else { user };
 
     Ok(people(user).await?.pop().filter(|person| person.id() == id))
 }
@@ -953,7 +951,7 @@ async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]
             return Ok(One::LastManager);
         }
     }
-    let theirs = to_be_held::<U, _>(U::admin_users().filter(U::META.key.eq(key)));
+    let theirs = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
     let Some(person) = people(theirs).await?.into_iter().next() else {
         return Ok(One::NotThere);
     };

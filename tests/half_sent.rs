@@ -471,47 +471,63 @@ async fn a_form_half_sent_isnt_made_where_the_sessions_are_kept_elsewhere() -> l
     .await
 }
 
+/// An application whose database is a file, which reads from a copy that was made when Ada was an administrator of the staff
+/// and Cy nobody, and hears of nothing since. With those two.
+async fn beside_its_copy<U: AdminUser + HasRoles>(
+    place: &tempfile::TempDir,
+    spatie_is_asked: bool,
+    builds: impl Fn(ApplicationBuilder) -> Application,
+) -> laravel::Result<(Application, Account, Account)> {
+    let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
+    let on_a_file = || {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("DB_CONNECTION", "sqlite")
+            .with_env("DATABASE_URL", at("application.sqlite"))
+            .with_env("DB_MAX_CONNECTIONS", "1")
+            .with_migrations(migrations())
+            .with_config(move |config, _| {
+                config
+                    .section_mut::<spatie_permission::PermissionConfig>()
+                    .enable_wildcard_permission = spatie_is_asked;
+            })
+    };
+    let copy = place.path().join("behind.sqlite");
+    let alone = builds(on_a_file());
+    let (ada, cy) = alone
+        .scope(async || {
+            alone.command("migrate --force").await.assert_exit_code(0);
+            let (ada, cy) = (account("Ada", true).await?, account("Cy", false).await?);
+            // Spatie keeps whose role it is by the model's name.
+            let row = db::table("accounts").filter(db::col("id").eq(ada.id));
+            let ada_there = row.first::<U>().await?.expect("Ada");
+            ada_there.assign_role(ADMINISTRATOR).await?;
+            db::default_connection()?
+                .query("vacuum into ?")
+                .bind(copy.display().to_string())
+                .statement()
+                .await?;
+
+            Ok::<_, laravel::Error>((ada, cy))
+        })
+        .await?;
+    let read = at("behind.sqlite");
+    let app = builds(on_a_file().with_config(move |config, _| {
+        let named = config.database.default.clone();
+        let connection = config.database.connections.get_mut(&named).expect("the connection");
+        connection.read = Some(Endpoint::new(read));
+    }));
+
+    Ok((app, ada, cy))
+}
+
 /// A copy of the database for reading may not know yet that somebody's role is gone. What they may do is asked where it is
 /// written before a change, whether the admin answers by itself or Spatie is asked each time.
 #[laravel::test]
 async fn a_right_that_is_gone_makes_no_change_while_a_copy_still_has_it() -> laravel::Result<()> {
     for spatie_is_asked in [false, true] {
         let place = tempfile::tempdir()?;
-        let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
-        let on_a_file = || {
-            Application::configure()
-                .for_testing(env!("CARGO_MANIFEST_DIR"))
-                .with_env("DB_CONNECTION", "sqlite")
-                .with_env("DATABASE_URL", at("application.sqlite"))
-                .with_env("DB_MAX_CONNECTIONS", "1")
-                .with_migrations(migrations())
-                .with_config(move |config, _| {
-                    config
-                        .section_mut::<spatie_permission::PermissionConfig>()
-                        .enable_wildcard_permission = spatie_is_asked;
-                })
-        };
-        let copy = place.path().join("behind.sqlite");
-        let alone = builds(on_a_file());
-        let (ada, cy) = alone
-            .scope(async || {
-                alone.command("migrate --force").await.assert_exit_code(0);
-                let people = (account("Ada", true).await?, account("Cy", false).await?);
-                db::default_connection()?
-                    .query("vacuum into ?")
-                    .bind(copy.display().to_string())
-                    .statement()
-                    .await?;
-
-                Ok::<_, laravel::Error>(people)
-            })
-            .await?;
-        let read = at("behind.sqlite");
-        let app = builds(on_a_file().with_config(move |config, _| {
-            let named = config.database.default.clone();
-            let connection = config.database.connections.get_mut(&named).expect("the connection");
-            connection.read = Some(Endpoint::new(read));
-        }));
+        let (app, ada, cy) = beside_its_copy::<Account>(&place, spatie_is_asked, builds).await?;
         app.scope(async || {
             for (path, is_gone) in [
                 ("/admin/by-now", false),
@@ -555,10 +571,10 @@ async fn a_right_that_is_gone_makes_no_change_while_a_copy_still_has_it() -> lar
     Ok(())
 }
 
-/// The people of an application that keeps them on a connection of their own, and lets its admin edit those of its staff.
-#[model(table = "accounts", connection = "people")]
+/// A user of an application whose admin edits those of its staff.
+#[model(table = "accounts")]
 #[derive(Authenticatable)]
-struct Apart {
+struct Colleague {
     id: i64,
     name: String,
     email: String,
@@ -569,7 +585,7 @@ struct Apart {
     staff: bool,
 }
 
-impl AdminUser for Apart {
+impl AdminUser for Colleague {
     fn admin_name(&self) -> String {
         self.name.clone()
     }
@@ -595,69 +611,41 @@ impl AdminUser for Apart {
     }
 }
 
-/// The people are on a connection of their own, whose copy for reading doesn't know yet that somebody isn't of the staff any
-/// more. No change of theirs is made, and Profile says what it says to whoever isn't among those the admin edits.
+/// The copy for reading doesn't know yet that somebody isn't of the staff any more. No change of theirs is made, and Profile
+/// says what it says to whoever isn't among those the admin edits.
 #[laravel::test]
 async fn whom_the_admin_edits_is_asked_where_that_is_written() -> laravel::Result<()> {
     let place = tempfile::tempdir()?;
-    let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
-    let (people, behind) = (at("people.sqlite"), at("behind.sqlite"));
-    let on_files = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", at("application.sqlite"))
-        .with_env("DB_MAX_CONNECTIONS", "1")
-        .with_migrations(migrations());
-    let on_files = on_files.with_config(move |config, _| {
-        let mut people = ConnectionConfig::new(people);
-        people.read = Some(Endpoint::new(behind));
-        // What the test writes itself is of no request.
-        people.sticky = false;
-        config.database.connections.insert("people".into(), people);
-    });
-    let app = builds_for::<Apart>(on_files.with_auth(|auth, _| {
-        auth.session::<Users<Apart>>();
-    }));
+    let (app, ada, cy) = beside_its_copy::<Colleague>(&place, false, |base| {
+        builds_for::<Colleague>(base.with_auth(|auth, _| {
+            auth.session::<Users<Colleague>>();
+        }))
+    })
+    .await?;
     app.scope(async || {
-        app.command("migrate --force").await.assert_exit_code(0);
-        let (ada, cy) = (account("Ada", true).await?, account("Cy", false).await?);
-        for copy in ["people.sqlite", "behind.sqlite"] {
-            db::default_connection()?
-                .query("vacuum into ?")
-                .bind(place.path().join(copy).display().to_string())
-                .statement()
-                .await?;
-        }
-        let there = Apart::query().use_write_connection().find_or_fail(ada.id).await?;
-        there.assign_role(ADMINISTRATOR).await?;
-        let staff = db::connection("people")?
-            .table("accounts")
-            .filter(db::col("id").eq(ada.id));
-        for (method, path, left) in [
-            ("POST", "/admin/by-now", 403),
-            ("POST", "/admin/by-now-held", 403),
-            ("PUT", "/admin/profile", 302),
+        let there = async |id: i64| Colleague::query().use_write_connection().find_or_fail(id).await;
+        let staff = db::table("accounts").filter(db::col("id").eq(ada.id));
+        for (method, path, changes, left) in [
+            ("POST", "/admin/by-now", cy.id, 403),
+            ("POST", "/admin/by-now-held", cy.id, 403),
+            ("PUT", "/admin/profile", ada.id, 302),
         ] {
             for leaves in [false, true] {
-                if !leaves && path == "/admin/profile" {
-                    // Two connections write here, and there is one writer to a file of SQLite's.
-                    continue;
-                }
                 let here = enter(&app, "Ada").await;
-                let name = format!("Cy {path} {leaves}");
-                let form = json!({ "name": name, "values": { "name": "Ada, renamed" } });
+                let name = if changes == cy.id { "Cy" } else { "Ada" };
+                let name = format!("{name} {path} {leaves}");
+                let form = json!({ "name": name, "values": { "name": name } });
                 let cookies = cookies(&here, &["laravel_session"]);
                 let answer = half_of(&app, (method, path), &form, &cookies, async {
                     staff.clone().update(values! { staff: !leaves }).await.map(drop)
                 })
                 .await?;
-                assert_eq!(answer, if leaves { left } else { 200 }, "{path}, leaves: {leaves}");
-                assert_eq!(Account::find_or_fail(cy.id).await?.name == name, !leaves, "{path}");
+                let made = if path == "/admin/profile" { 302 } else { 200 };
+                assert_eq!(answer, if leaves { left } else { made }, "{path}, leaves: {leaves}");
+                assert_eq!(there(changes).await?.name == name, !leaves, "{path}, leaves: {leaves}");
                 staff.clone().update(values! { staff: true }).await?;
             }
         }
-        let there = Apart::query().use_write_connection().find_or_fail(ada.id).await?;
-        assert_eq!(there.name, "Ada");
 
         Ok(())
     })

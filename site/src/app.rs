@@ -29,11 +29,6 @@ pub fn configure() -> ApplicationBuilder {
             config
                 .mail
                 .add_mailer(outbox::MAILER, MailerConfig::custom(outbox::MAILER));
-            if cfg!(feature = "people-apart") {
-                let connections = &mut config.database.connections;
-                let people = connections[&config.database.default].clone();
-                connections.insert("people".into(), people);
-            }
         })
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();

@@ -18,6 +18,7 @@ use crate::behind::{NotKnown, one_after_another};
 use crate::capability::ADMINISTRATOR;
 use crate::form::clean;
 use crate::install::marked;
+use crate::registry::Admin;
 use crate::resource::Invalid;
 use crate::user::{AdminUser, NewUser};
 use crate::users::{email, forget_grants, identity_fields, name, password};
@@ -136,6 +137,10 @@ impl std::error::Error for TakenBack {}
 
 impl<U: AdminUser> Command for FirstAdmin<U> {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        if let Some(why) = laravel::resolve::<Admin>().await?.why_users_are_elsewhere() {
+            console.error(format!("Nothing was changed. {why}"));
+            return Ok(1);
+        }
         // The roles under the admin's names are the admin's own once its installer has left its
         // mark. Until then a role named `administrator` is the application's, holds whatever
         // the application gave it, and is not this command's to hand to anyone.

@@ -238,6 +238,9 @@ async fn run(
     adopt_existing: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
+    if let Some(why) = laravel::resolve::<Admin>().await?.why_users_are_elsewhere() {
+        return Err(laravel::Error::msg(format!("Nothing was changed. {why}")));
+    }
     if !db::default_connection()?.schema().has_table(Role::META.table).await? {
         return Err(laravel::Error::msg(
             "Spatie's permission tables are missing. Add a migration that calls \

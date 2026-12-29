@@ -134,8 +134,12 @@ The Users screen relies on three things in the application:
 - Laravel's session guard, which signs each session with the user's password hash: a new password ends that user's
   sessions.
 
-**In this version, keep the users on the application's own connection.** The admin runs with a user model that names another
-one, but what it does to such accounts has open points ("With the users on a connection of their own", under "Security").
+**The users are on the application's own database connection.** The admin makes each change of a user, a role or a password in
+one transaction, which is open on one connection alone, also where two of them lead to the same database. So with a user
+model that names another (`#[model(connection = "people")]`) the admin answers `503` at every address of its own, and says at
+every start which model it is and what to do. `admin:install` and `admin:first-admin` say the same and change nothing.
+`migrate` runs, and so does the rest of the site. A model that names the application's own connection by its name is fine. How
+a site comes from there: "Upgrading from 0.2".
 
 The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key (`i16`,
 `i32`, `i64`, `u16`, `u32` or `u64`): Spatie's own tables keep a user's key as a number. A model whose key is text,
@@ -411,6 +415,24 @@ copy's own loses it. It mails whomever its provider finds, asked or not whether 
 whether an address has an account, sends as often as it is asked, puts the key in the address and moves it to a cookie,
 and takes a user name as well. Its link works for a day too.
 
+## Upgrading from 0.2
+
+- **The users are on the application's own database connection.** 0.2 also ran with a user model that names another one, and
+  did only a part there of what it promises. Now every address of the admin's answers `503` on such an application, and the log
+  says why at every start. The rest of the site goes on, and `migrate` runs. There is no switch that accepts it. An application
+  whose user model names no connection, or the application's own by its name, has nothing to do. Another does this before the
+  new version answers:
+  - Where both connections lead to the same database, take `connection = ".."` off the user model. No row is moved.
+  - Where the users' table is in another database, move it into the application's own, with each row's key as it is: roles,
+    sessions and links name people by it. With the site stopped, `pg_dump --table=users <theirs> | psql <own>` does it on
+    PostgreSQL, `mysqldump <theirs> users | mysql <own>` on MySQL, and `mariadb-dump <theirs> users | mariadb <own>` on
+    MariaDB. Each brings the unique index on the address along, and the number that the next user gets. Where the
+    application's own database has a table of that name already, look first whose rows are in it: PostgreSQL adds to it, with a
+    few errors that say it is there, and the other two put the copy in its place. Then take `connection = ".."` off the model.
+    Everybody signs in with the password they have.
+
+  Look at Users after it: a change that failed on 0.2 can have left somebody there without a role.
+
 ## Upgrading from 0.1
 
 What changes for an application that ran 0.1.0 or 0.1.1. Everything else works as it did, and a resource of its own that
@@ -578,8 +600,7 @@ A password reset is how a session is taken from someone who shouldn't hold it. A
 after its password was reset, on Profile or by a manager on Users and Roles, finds the account is no longer the
 one it was let in as, and changes nothing. A manager's change first holds the manager's own row, then that of whoever
 it is about, and keeps them while it is made, so a reset of the manager's own password comes before the change, which is
-then refused, or after it (with the users on the application's own connection; see "Security" for another). The rest is looked at
-once the change has those rows: it is refused when the role that let it
+then refused, or after it. The rest is looked at once the change has those rows: it is refused when the role that let it
 in was taken away while it waited, a person's own Profile save as well, and, with the sessions in the database, when the
 session was signed out or ended by a manager. What a change waits for after that look isn't followed by another, so what
 its sender lost in that time doesn't stop it: the role itself at Edit a role and at Delete roles, the role that is given
@@ -852,39 +873,6 @@ An application's own page that signs people out with the framework's `auth.logou
 account is held, with a connection in its hands, and the session is there until then. Have its button send the form to the admin's
 address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
 
-**With the users on a connection of their own** (a user model that names another than the application's) these points stay open in
-this version. Keep the users on the application's own connection. There, two of them are left in a smaller form: the first on
-PostgreSQL alone ("What the servers do beside that, and don't", below), and the sixth for a role or a session, not for a password
-("The Profile screen"). The others aren't so there.
-
-- **A change of somebody's account can be refused again and again while rows that refer to them are being added.** Profile, Edit
-  User, a deletion, a new password by a link and a button on somebody's card take no place in line there: each is refused at once
-  when anything has the account at that moment, and says that nothing was changed. On a site that adds such rows often, it can take many
-  tries to set a password, to take a role away or to delete somebody. Until it is made, whoever is signed in as that person
-  stays signed in. If it can't wait, end their sessions at the database with the statement under "What the servers do beside
-  that, and don't": it is made there too, on every server.
-- **While something has the whole table of the accounts, changes leave statements waiting at the server, on PostgreSQL and MySQL**,
-  more of them than the pool has connections, until the table is free. Enough of them can use up the connections that server has for
-  everybody. Make backups that don't lock tables (`mysqldump --single-transaction`), build an index with `concurrently` on PostgreSQL,
-  and change the table while nobody works in the admin. On MariaDB such a change is refused at once.
-- **A `504` that says that nothing was changed isn't always true there.** Where something else is adding the same address at that
-  moment and then takes it back, the account is added or changed all the same, without the role that was to go with it. Look at Users
-  before you send it again.
-- **When a change fails after the account was written, the account stays as it was written.** A user can be there without a role, a
-  name or a password can be the new one, an account can be gone while its role is still noted for its number. That is so after a
-  `500` at Add a user, Edit User and Delete users. Look at Users, and set right what is there.
-- **One link to a new password that is used twice at the same moment, in an application of several copies, sets two passwords**, and
-  both are told that theirs is set. The later one is the one that works. Whoever can't sign in with theirs asks for a new link.
-- **A change can be made although its sender lost the right to it meanwhile**: their role, their session or their password, when it
-  has to wait once more after the admin asked who sends it. A package's row that refers to the account, such as a signature, waits
-  in that way.
-- **Edit User can say "User updated." of an account that was deleted at that moment**, and what somebody typed and didn't save
-  can stay after they were deleted. Nobody is shown it.
-- **What is asked and written on that connection runs at its own level.** At `serializable`, PostgreSQL ends one of two changes of one
-  account now and then, which is answered `500`.
-- **Where that connection is another database, nobody can sign in**: the sign-in page asks for the users' table in the application's
-  own database as well, and answers `500` where there is none.
-
 A listener hears the framework's `LoggedOut` when no browser remembers them any more, and `CurrentDeviceLoggedOut` when that isn't
 sure. **It hears of it after whoever signed out was answered**, in the background: what it does neither undoes a sign-out nor keeps
 anybody waiting. In each copy of the application one event is listened to at a time, so that a slow listener has one connection for
@@ -1050,9 +1038,9 @@ waits for a lock then is not made. (A second signal ends the process at once.) C
 behind one lock, and such a change has fifteen seconds in all, the wait for that lock and for whatever something outside
 the admin holds (an application's slow transaction, a migration) included. A change that has the lock
 has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
-is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later (with the
-users on the application's own connection); the log says so. A request is answered for good at its own limit, so a change also
-ends before that: one that finds no time left isn't begun.
+is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log says
+so. A request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't
+begun.
 
 The database server holds a limit too, since what a change is at goes on there when it is given up, or when this process can't see
 to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
@@ -1217,14 +1205,6 @@ or more**, and the log says so where it has fewer. In one of three or four there
 one for looks: a slow search keeps other searches and the list of users waiting, which are a `503` after ten seconds. In one
 of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
 every page waits for them too.
-Where the users are on a connection of their own, the smaller of the two pools is the one all of this is counted by, here and in
-the tables: each change asks for somebody's account on that connection, and every page reads who is signed in there. A change is
-one transaction on the application's own connection, so it doesn't hold an account on another: it goes by what is
-kept there at that moment. What writes an account there (Profile, Edit User, a deletion, a new password by a link) or is
-about somebody else (a button on their card) is refused at once, and says so, while something else has that account's row: a change
-of your own that isn't through yet, or a transaction that has added a row which refers to it. Something that has the whole table is
-still waited for, and so is an address that something else is adding: see "With the users on a connection of their own", under
-"Security".
 A change to users or roles takes one of its three places only for someone who manages users and roles, which is asked before
 the place is taken. One person's go one after another, so whoever has one manager's session and sends change after change keeps
 one place, and another manager can take the account away meanwhile. Anyone who may enter the admin saves their own profile, so those two places are shared out in the same way, and so is the one of the
@@ -1255,10 +1235,8 @@ need is made in one that ends there too:
   (`Access::of(&request)`).
 - `access.made_held_within::<User, _>(5, async |tx, now| { .. })` for one of those that writes a row which is deleted with the
   person's account, as what somebody typed and didn't save is: it holds the account from its first statement to its end, waits
-  for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Users on a connection of their
-  own are not held: `now` is what is kept there at that moment, a row of yours that refers to the account waits for it after
-  that, and what somebody typed can stay after they were deleted. Where such a change writes somebody else's
-  account too, it waits for that one while it holds its sender's. If that person is changing the sender's at the same moment, by
+  for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Where such a change writes
+  somebody else's account too, it waits for that one while it holds its sender's. If that person is changing the sender's at the same moment, by
   such a change or as a manager on Users, each waits for the other: the database ends one of the two, which is answered `500`
   with nothing of it made, and it may be sent again.
 
@@ -3644,8 +3622,7 @@ and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept wh
 `e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, and `e2e/leaving.spec.ts`
 with a form that is answered before anybody read it. The whole script
 runs those ten in Firefox and WebKit as well (by hand, with each file's path:
-`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`), and on each server
-`e2e/held.spec.ts` on another build of the example, whose people are on a connection of their own (`E2E_PEOPLE=apart`). It
+`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 

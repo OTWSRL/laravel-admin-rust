@@ -54,7 +54,7 @@ use laravel::time::ToSpan;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::access::{Access, Room, actor_now, manager_of, to_be_held, to_the_end};
+use crate::access::{Access, Room, actor_now, manager_of, to_the_end};
 use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another, one_change};
 use crate::capability::EDIT_USERS;
 use crate::confirm::{self, Typed};
@@ -544,7 +544,7 @@ impl<U: AdminUser> Holds for Managed<U> {
                 laravel::abort!(404);
             };
             manager_of::<U>(&self.access, Some(key.clone())).await?;
-            let person = to_be_held::<U, _>(U::admin_users().filter(U::META.key.eq(key)));
+            let person = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
             if person.first().await?.is_none() {
                 laravel::abort!(404);
             }

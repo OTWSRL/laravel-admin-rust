@@ -156,8 +156,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         let root = settings.root();
 
         mail::write_the_log(app);
+        let elsewhere = why_users_are_elsewhere::<U>(app.config());
+        let is_beside = elsewhere.is_none();
         let admin = app.admin();
-        admin.users_are_on(U::META.connection);
+        admin.users_are_elsewhere(elsewhere);
         admin.mail_line(lost_password::LINE);
         admin.capability(capability::ACCESS_ADMIN, "Enter the admin").roles([
             capability::EDITOR,
@@ -197,7 +199,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         // One door for every stack: the cache store is asked by one asking at a time, and that it
         // keeps is remembered in one place.
         let counts = counts(app.config());
-        let off = why_sessions_go_on(app.config()).is_some() || matches!(counts.kept, Kept::Nowhere);
+        let off = !is_beside || why_sessions_go_on(app.config()).is_some() || matches!(counts.kept, Kept::Nowhere);
         let steps = app.admin().steps();
         let (sections, screens) = (app.admin().sections(), app.admin().screens());
         let door = http::Door::new(
@@ -480,7 +482,11 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 counts.named()
             );
         }
-        if let Some(problem) = app.resolve::<Admin>().await?.problems().into_iter().next() {
+        let admin = app.resolve::<Admin>().await?;
+        if let Some(why) = admin.why_users_are_elsewhere() {
+            tracing::error!("The admin is switched off: it answers `503` at every address it serves. {why}");
+        }
+        if let Some(problem) = admin.problems().into_iter().next() {
             return Err(laravel::Error::msg(problem));
         }
 
@@ -716,6 +722,24 @@ fn first_lines(config: &Config, settings: &AdminConfig, counts: &Counts, two_fac
     }
 
     lines
+}
+
+/// Why the admin can't be served with the users where they are, and what to do, or `None` where they are on the
+/// application's own connection, whether the model names that or none.
+///
+/// It goes by the name. Two connections that lead to one database are two transactions all the same: what one of them holds
+/// the other waits for, and what one undoes the other has kept.
+fn why_users_are_elsewhere<U: AdminUser>(config: &Config) -> Option<String> {
+    let own = config.database.default.as_str();
+    let theirs = U::META.connection.filter(|theirs| *theirs != own)?;
+
+    Some(format!(
+        "It needs the users on the application's own database connection, `{own}`, and the user model `{}` names another, \
+         `{theirs}`. The admin makes each change of a user, a role or a password in one transaction, which is open on one \
+         connection alone, also where both lead to the same database. Take `connection = \"{theirs}\"` off the model. Where \
+         the users' table isn't in the database of `{own}` yet, move it there first.",
+        std::any::type_name::<U>()
+    ))
 }
 
 /// Why signing out doesn't end the sessions the application is set up with, and what to do, or `None` where it does. The

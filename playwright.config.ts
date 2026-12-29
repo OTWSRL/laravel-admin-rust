@@ -39,9 +39,6 @@ export default defineConfig({
     testDir: 'e2e',
     // Before the first test: the one listener on the port is the application `webServer` started.
     globalSetup: './e2e/site-listens.ts',
-    // With E2E_PEOPLE=apart the example is another build, whose people are on a connection of their own: that is
-    // what e2e/held.spec.ts needs, and nothing else runs on it. ./test-all.sh runs it so on each server.
-    ...(process.env.E2E_PEOPLE === 'apart' ? { testMatch: /held\.spec\.ts/ } : { testIgnore: /held\.spec\.ts/ }),
     workers: 1,
     reporter: 'list',
     // How long a test waits for something to come, and how long it may run in all. The usual five
