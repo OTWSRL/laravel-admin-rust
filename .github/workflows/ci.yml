@@ -30,6 +30,8 @@ env:
 
 jobs:
   part:
+    # A private copy of this repository would pay for its minutes: there nothing runs.
+    if: ${{ !github.event.repository.private }}
     name: ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -97,7 +99,7 @@ jobs:
   # One name that says whether the whole has passed. A part that was cancelled has not.
   all:
     needs: part
-    if: always()
+    if: ${{ always() && !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
