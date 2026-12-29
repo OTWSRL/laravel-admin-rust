@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::access::{Access, authorize};
 use crate::capability::LIST_PACKAGES;
 use crate::card;
+use crate::extension::{self, Unkept};
 use crate::form::{beside_list, edit_address, refuse, stands_beside, unproved};
 use crate::http::{NOTICE, PAGE_TIME, leave, plain_path, settings};
 use crate::on_site::{self, SiteAddress};
@@ -270,7 +271,7 @@ pub async fn index(
     let uploads = resource.uploads().is_some() && may_add;
     // The form for a new record stands on this page, or a button leads to its own.
     let adding = if stands_beside(&*resource, &access).await? {
-        Some(beside_list(&*resource, &request).await?)
+        Some(beside_list(&*resource, &request, &access).await?)
     } else {
         None
     };
@@ -278,15 +279,18 @@ pub async fn index(
     let editable = manages && resource.editable() && access.can(resource.capability(Action::Edit)).await?;
     let viewable = !editable && resource.viewable();
     // A row is sent with the cells of the list's columns and no others.
-    let columns = resource.columns();
+    let mut columns = resource.columns();
     let site = resource.on_site().map(|site| site.address());
     let previews = editable && on_site::previews(&*resource);
-    let rows: Vec<Row> = listing
+    let mut rows: Vec<Row> = listing
         .rows
         .into_iter()
         .take(MAX_PER_PAGE as usize)
         .map(|row| row.showing(&columns).seen_at(site, previews))
         .collect();
+    if !query.grid {
+        columns.extend(extension::on_list(&request, &access, &slug, &mut rows).await?);
+    }
     let site = site
         .filter(|_| rows.iter().any(Row::is_public))
         .map(SiteAddress::pattern);
@@ -653,7 +657,11 @@ pub async fn bulk<U: AdminUser>(
                 };
                 return Ok(refuse(form, &invalid));
             }
-            resource.bulk(&request, &action, &ids).await?
+            match resource.bulk(&request, &action, &ids).await {
+                // A package that extends the resource kept it from being done.
+                Err(error) if error.is::<Unkept>() => Notice::error(error.to_string()),
+                done => done?,
+            }
         }
         (refused, _) => Notice::error(refused.unwrap_or(UNUSABLE)),
     };

@@ -5,7 +5,8 @@ use std::sync::{LazyLock, Mutex};
 
 use laravel::prelude::Request;
 use otwdesign_admin::{
-    Action, Column, Field, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS, Resource, Row, Values, searched,
+    Action, Boxes, Column, Field, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS, Resource, Row, Values,
+    searched,
 };
 
 /// The notes, starting with one whose text holds code, as someone trusted with any HTML may
@@ -215,14 +216,31 @@ impl Resource for Notes {
         Ok(key == "owner" && people().any(|(number, _)| number == value))
     }
 
-    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        let mut notes = NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        notes.push(values.clone());
+    async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let index = {
+            let mut notes = NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            notes.push(values.clone());
 
-        Ok(Ok((notes.len() - 1).to_string()))
+            notes.len() - 1
+        };
+        // The boxes of this example refuse nothing. In a database this stands in the transaction that adds the note.
+        Boxes::of(request).save(index).await?;
+
+        Ok(Ok(index.to_string()))
     }
 
-    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    /// What other packages keep for a note is kept with it.
+    fn extendable(&self) -> bool {
+        true
+    }
+
+    async fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> laravel::Result<Option<Result<(), Invalid>>> {
+        Boxes::of(request).save(id).await?;
         let mut notes = NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(note) = place(id).and_then(|index| notes.get_mut(index)) else {
             return Ok(None);

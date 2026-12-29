@@ -48,18 +48,20 @@ test('what is refused is said at its field, and what was typed stays', async ({ 
     await page.goto('/admin/shelves');
     const form = page.locator('.col-left form');
     const add = form.getByRole('button', { name: 'Add Shelf' });
+    // The box another package has on the form keeps an empty place for what is wrong at each of its fields.
+    const wrong = form.getByRole('alert').filter({ hasText: /\S/ });
     await add.click();
-    await expect(form.getByRole('alert')).toHaveText('Name is required.');
+    await expect(wrong).toHaveText('Name is required.');
     await expect(form.getByLabel('Name')).toHaveAttribute('aria-invalid', 'true');
 
     await form.getByLabel('Name').fill(`${run} elm`);
     await add.click();
     await expect(page.getByText('Shelf added.')).toBeVisible();
-    await expect(form.getByRole('alert')).toHaveCount(0);
+    await expect(wrong).toHaveCount(0);
     await form.getByLabel('Name').fill(`${run} elm`);
     await form.getByLabel('Note').fill('Twice');
     await add.click();
-    await expect(form.getByRole('alert')).toHaveText('There is a shelf with that name already.');
+    await expect(wrong).toHaveText('There is a shelf with that name already.');
     await expect(form.getByLabel('Name')).toHaveValue(`${run} elm`);
     await expect(form.getByLabel('Note')).toHaveValue('Twice');
     // The list's own controls are beside it and work as ever.

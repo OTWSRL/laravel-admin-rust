@@ -10,6 +10,7 @@ use crate::cupboard::{self, Cupboard};
 use crate::files::{self, Covers, Files, Scans};
 use crate::floor_plan;
 use crate::genres::Genres;
+use crate::keys::Keys;
 use crate::models::Account;
 use crate::notes::Notes;
 use crate::outbox::{self, Outbox};
@@ -18,6 +19,7 @@ use crate::reminders::{self, Reminders};
 use crate::shelves::Shelves;
 use crate::signatures::Signatures;
 use crate::signs::{self, Signs};
+use crate::sources::{Reminder, Sources};
 use crate::tasks::Tasks;
 use crate::watchword::Watchword;
 use crate::weather::Weather;
@@ -84,6 +86,12 @@ pub fn configure() -> ApplicationBuilder {
             // Records with a history, whose form is kept while somebody types, and a page on the site.
             let address = SiteAddress::new(SIGNS).expect("an address of the site");
             app.admin().resource(Signs { address }).icon("megaphone").order(86);
+            // A box and a column of one package on the screens of two others.
+            app.admin()
+                .extend("signs", Keys("signs"))
+                .extend("shelves", Keys("shelves"));
+            // And two boxes on the form of a note, which is laid out as a post's is.
+            app.admin().extend("notes", Sources).extend("notes", Reminder);
             // The names the bookmarks' box of tags suggests.
             app.admin().routes(|route| {
                 route.get("/bookmarks/names", bookmarks::names);

@@ -3805,6 +3805,142 @@ address is another.
 The application's start fails where a resource previews its records and has no edit screen. None of it costs the admin a
 query: a preview runs the two every page runs, what `find` and the autosave read, and what the page reads.
 
+## Adding to another package's screens
+
+A field on the form of a post, a column in the media library: what WordPress has `add_meta_box`, `save_post` and
+`manage_posts_columns` for. The package that adds them names the screen by its address, and the package whose screen
+it is doesn't know of it.
+
+```rust
+use otwdesign_admin::{Cells, Column, Extension, Field, Invalid, Person, Values};
+
+struct Seo;
+
+impl Extension for Seo {
+    fn id(&self) -> &str { "seo" }
+    fn title(&self) -> Option<&str> { Some("Search engine listing") }      // over the box
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![
+            Field::text("title", "Title").max(60).help("Left empty, it is the post's own."),
+            Field::textarea("description", "Description").max(160),
+        ])
+    }
+
+    // What the package's own table has for one post. Nothing, for a post nobody wrote it for.
+    async fn load(&self, id: &str) -> laravel::Result<Values> {
+        listing(id).await
+    }
+
+    // Inside the transaction that saves the post.
+    async fn save(&self, id: &str, values: &Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        store(id, &values["title"], &values["description"]).await?;
+
+        Ok(Ok(()))
+    }
+
+    fn columns(&self) -> Vec<Column> { vec![Column::new("title", "SEO title")] }
+
+    // One statement for a whole page of the list.
+    async fn cells(&self, _: &Request, ids: &[String]) -> laravel::Result<Cells> {
+        titles_of(ids).await
+    }
+
+    // Inside the transaction that deletes the posts for good.
+    async fn gone(&self, ids: &[String]) -> laravel::Result<()> {
+        forget(ids).await
+    }
+}
+
+app.admin().extend("posts", Seo);
+```
+
+One with a `title` has a box, one with `columns` has columns, and either is enough. The example site of Posts and
+Pages has a whole one (`site/src/seo.rs`), and that of Media another for its library (`site/src/credits.rs`). A resource of the
+application's own is extended in the same way.
+
+- **What stands in a box** is what [a settings screen](#a-settings-screen) has, but for a password: one line or
+  several, an email address, a drop-down, tick boxes, a date, and `Field::when` for one that shows by another's
+  choice. A picture from the library, formatted text and tags can't be in one. Its fields are checked as the form's
+  own are, and what is wrong with one stands at it.
+- **Saved together, or not at all.** `save` is called for a box somebody changed, and for each record that is added
+  from a form. `Err(Invalid::field(..))` from it refuses the whole save, and an error undoes it. So do three seconds,
+  which all boxes of a form have together. No mail is sent and no service called from there: a database that ends a
+  transaction to break a deadlock has it run once more.
+- **Two people in one box**: the second to save is told that it was changed after the form was opened, as for the form's
+  own fields, and the form shows what the first one stored. Somebody who changed the title and not the box overwrites
+  nothing in it.
+- **Who sees it.** Whoever may edit the record may fill in its box, and whoever sees the list sees the columns, unless
+  the extension names a `capability`. For somebody who hasn't got that, neither is in the page, and what is sent for
+  the box is refused.
+- **`load` answers for any record**, also for one that was there before the package, or came from an upload, a script or
+  a draft an autosave made: what it leaves out is empty, or the field's `initial`.
+- **In the Trash** a record keeps what is stored for it. **Deleted for good**, it takes it along, from the list or by
+  a command, and when `gone` fails nothing is deleted. `Err(Invalid::form("It is still on loan.").into())` refuses it
+  with words.
+- **Revisions, autosaves and previews** hold the record's own words and no box's. What is typed into a box stays on
+  the form while it is open. On such a screen the box says so under its fields, and the message of a restored version
+  names the boxes that were left as they are.
+- **When it fails** or takes longer than five seconds to say what it shows, a line stands in its box, a "—" in its
+  column, and the record can be edited as ever. The log says why.
+- **Two with one name** on one screen, a capability nobody registered and a box for a screen that doesn't save any
+  keep the application from starting.
+
+It costs the form one statement for each extension with a box there, the list one for each with a column, and a save
+that changed nothing in a box none. The box is drawn by `box.js` (5 kB; 2 kB gzipped), which only a form that has one
+fetches. Without an extension there is no statement and no byte of page data more.
+
+### A person's page has sections
+
+Users is a list that takes columns: `app.admin().extend("users", ..)`. It takes no box, since for that there is [a
+section](#a-section-on-profile-and-edit-user), which is on Profile as well, where the person fills it in themselves,
+and has buttons and a password question of its own. The application doesn't start with a box for `users`, and says so.
+
+`gone` isn't asked for people, nor for the records of a list whose package doesn't take boxes. What is kept for one
+goes with them by a foreign key with `cascade_on_delete`, or by a listener of the model's `Deleted` event.
+
+### A screen that others may add to
+
+A list and its columns ask nothing of the resource. A box does, since only the resource knows its transaction. It says
+that it saves them, and does so in one line at the end of each change:
+
+```rust
+use otwdesign_admin::Boxes;
+
+impl Resource for Printers {
+    fn extendable(&self) -> bool { true }
+
+    async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+        let Some(access) = Access::of(request) else { laravel::abort!(403) };
+        let boxes = Boxes::of(request);
+        let saved = access.made_within(5, async |_| {
+            // First of all the record is held, also where nothing of it changes.
+            let held = Printer::query().filter(Printer::id.eq(id)).lock_for_update().first();
+            let Some(printer) = held.await? else { return Ok(None) };
+            write(printer, values).await?;
+            boxes.save(id).await?;
+
+            Ok(Some(()))
+        });
+
+        Ok(saved.await?.said(|_, _| ())?.map(Ok))
+    }
+}
+
+// Where printers are deleted for good, inside that transaction:
+Boxes::gone("printers", &ids).await?;
+```
+
+- **The record is held first.** That puts two saves of one record in a row, and the second then finds what the first
+  one stored in a box. Without it both find the box as it was, and the later one overwrites what the other stored,
+  with nobody told.
+- **Every way a record is deleted for good** has the line with `gone`, a command and a listener of a model's deletion
+  included. One that doesn't know the ids of what it deletes asks `Boxes::is_extended("printers")` first whether
+  anybody wants them.
+- **An error of either is handed on** with `?`: it ends the transaction, and the admin has the words for it.
+- **When the line is missing**, the record is saved and the page says that what stands in the box wasn't. The log
+  names the resource.
+
 ## The application's mail
 
 The admin sends two mails of its own, both about a lost password. Whoever sends a sign-in code or a link that opens an
@@ -3914,13 +4050,14 @@ them. Ask for them inside the change: they are then written to by the addresses 
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
   tags), `panels.js` (the code page, sections, cards and settings screens), `password.js` (the page behind the link
-  of a lost password), `revisions.js` (the screen that compares two versions of a record) and `frame.js` (a page with HTML
-  of a package's own), each of the last seven built on its own so that no other page carries it, and the brand's
-  pictures. All of it is committed, so an application builds the crate without Node; a change to `resources/` or
-  `brand/` is committed with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
-  so whoever has the built script has its source.
-  The built files hold other people's code under their own licences (TinyMCE under the GPL, with what it
-  carries inside it; the rest MIT), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file again after a dependency changes.
+of a lost password), `revisions.js` (the screen that compares two versions of a record), `frame.js` (a page with HTML
+of a package's own) and `box.js` (a box another package has on a form), each of the last eight built on its own so
+that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
+without Node; a change to `resources/` or `brand/` is committed with the `dist/` it builds. The published crate
+carries `resources/` and the files that build it beside `dist/`, so whoever has the built script has its source. The
+built files hold other people's code under their own licences (TinyMCE under the GPL, with what it carries inside it;
+the rest MIT), which are given in full in `THIRD-PARTY-NOTICES.txt`; `node tools/third-party.mjs` writes that file
+again after a dependency changes.
 
 ## Developing
 
@@ -3934,18 +4071,18 @@ tests, the browser tests against the small application in `site/`, a check of wh
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
 server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
-Twelve files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a
-file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts` with
-the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
+Thirteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
+with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
 `e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, `e2e/printing.spec.ts` with pages that end
 and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it,
 `e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, `e2e/own-page.spec.ts` with a
 page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
-it, and `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes. The whole script runs those
-twelve in Firefox and WebKit as well (by hand, with each file's path: `E2E_ENGINES=all npx playwright test
-e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the crate under another brand, and packs the crate as it
-would be published and builds it from the packed files alone.
+it, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes, and `e2e/boxes.spec.ts` with a
+box that a file of its own draws. The whole script runs those thirteen in Firefox and WebKit as well (by hand, with each
+file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the
+crate under another brand, and packs the crate as it would be published and builds it from the packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
 database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,

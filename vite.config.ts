@@ -3,19 +3,20 @@ import { build, defineConfig, type Plugin } from 'vite';
 
 /**
  * Builds the files a page fetches only when it needs them, each as a file of its own, after the admin's script:
- * dist/editor.js, the editor for formatted text; dist/media.js, the grid of a list, the upload screen, the
- * attachment field and the chooser; dist/fields.js, the tree of tick boxes and the box of tags; dist/panels.js,
- * what packages add: the page that asks for a code, sections and settings screens; dist/password.js, which the page
- * that sets a new password loads and nothing else does; dist/revisions.js, the screen that compares two versions
- * of a record; and dist/frame.js, what puts a package's own HTML into the admin's frame. No other page pays for any
- * of them. Each is a build of its own and not another entry of the first: they share nothing, and the admin's script stays one file.
+ * dist/editor.js, the editor for formatted text; dist/media.js, the grid of a list, the upload screen, the attachment
+ * field and the chooser; dist/fields.js, the tree of tick boxes and the box of tags; dist/panels.js, what packages
+ * add: the page that asks for a code, sections and settings screens; dist/password.js, which the page that sets a new
+ * password loads and nothing else does; dist/revisions.js, the screen that compares two versions of a record;
+ * dist/frame.js, what puts a package's own HTML into the admin's frame; and dist/box.js, the box a package has on
+ * another's form. No other page pays for any of them. Each is a build of its own and not another entry of the first:
+ * they share nothing, and the admin's script stays one file.
  */
 function onDemand(): Plugin {
     return {
         name: 'admin-on-demand',
         apply: 'build',
         async closeBundle() {
-            for (const name of ['editor', 'media', 'fields', 'panels', 'password', 'revisions', 'frame']) {
+            for (const name of ['editor', 'media', 'fields', 'panels', 'password', 'revisions', 'frame', 'box']) {
                 await build({
                     configFile: false,
                     base: '/vendor/admin/',

@@ -602,6 +602,9 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
         const error = own(errors, field.key);
         const helpId = field.help ? `field-${field.key}-help` : undefined;
         const errorId = error ? `field-${field.key}-error` : undefined;
+        // The file that draws it, for a field this one doesn't draw.
+        const isAttachment = field.type === 'attachment';
+        const file = isAttachment ? library?.src : field.type === 'checklist' || field.type === 'tags' ? boxes : field.src;
         const props: ControlProps = {
             field,
             value: own(form.data.values, field.key) ?? '',
@@ -616,15 +619,14 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             control:
                 field.type === 'richtext' ? (
                     <RichText {...props} src={editor ?? null} filtered={!unfiltered} library={library ?? null} />
-                ) : field.type === 'attachment' && library ? (
-                    <Block src={library.src} draw="field" options={{ ...field, ...props, library, id: `field-${field.key}` }} />
-                ) : boxes && (field.type === 'checklist' || field.type === 'tags') ? (
-                    // Drawn again with what is wrong with it: what it holds is the form's.
+                ) : file ? (
+                    // Drawn again with what is wrong with it: what it holds is the form's. An attachment's words are
+                    // its own.
                     <Block
-                        key={error}
-                        src={boxes}
-                        draw={field.type}
-                        options={{ ...field, ...props, root, id: `field-${field.key}` }}
+                        key={isAttachment ? '' : error}
+                        src={file}
+                        draw={isAttachment ? 'field' : field.type}
+                        options={{ ...field, ...props, library, root, errors, id: `field-${field.key}` }}
                     />
                 ) : (
                     <Control {...props} />

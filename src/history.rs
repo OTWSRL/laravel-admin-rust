@@ -24,6 +24,7 @@ use tokio::time::timeout_at;
 
 use crate::access::{Access, authorize};
 use crate::confirm;
+use crate::extension::left_alone;
 use crate::form::{
     Cleaned, Problems, Put, Save, UNCONFIRMED, bounded, capitalised, clean_noting, contained, edit_address, fields_of,
     misshapen, put, record_path, unchecked, unfiltered,
@@ -983,7 +984,10 @@ pub async fn restore<U: AdminUser>(
     };
     request.session()?.flash(
         NOTICE,
-        Notice::success(format!("{noun} restored to {what} from {when}.")),
+        Notice::success(format!(
+            "{noun} restored to {what} from {when}.{}",
+            left_alone(&access, &slug).await?
+        )),
     );
 
     Ok(Redirect::to(edit_address(&slug, &id)).into_response())

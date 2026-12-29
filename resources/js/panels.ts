@@ -12,6 +12,7 @@ import { BARE, DRAWS_AGAIN, PRESSED, PRESSES, TOLD, TYPED, sure } from './sure';
 import { token } from './token';
 import type { FormField, When } from './types';
 import { holds } from './when';
+import { drawn, element, line, own, row, type Drawn } from './drawn';
 
 interface Mounted<Options> {
     update?(options: Options): void;
@@ -58,22 +59,7 @@ const STYLE = `
 /** To be called before a page is drawn. */
 function style() {
     if (document.getElementById('admin-panels-style')) return;
-    const sheet = document.createElement('style');
-    sheet.id = 'admin-panels-style';
-    sheet.textContent = STYLE;
-    document.head.append(sheet);
-}
-
-function element<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    attributes: Record<string, string> = {},
-    ...children: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-    const made = document.createElement(tag);
-    for (const [name, value] of Object.entries(attributes)) made.setAttribute(name, value);
-    made.append(...children);
-
-    return made;
+    document.head.append(element('style', { id: 'admin-panels-style' }, STYLE));
 }
 
 /**
@@ -123,9 +109,6 @@ function written(text: string, card = room): (Node | string)[] {
     return [piece(0, end), more];
 }
 
-/** What is `Object`'s own under a key a package or a visitor chose is not the record's. */
-const own = (record: Record<string, string>, key: string) => (Object.hasOwn(record, key) ? record[key]! : '');
-
 function notice({ kind, message }: Notice): HTMLElement {
     return element(
         'div',
@@ -137,122 +120,6 @@ function notice({ kind, message }: Notice): HTMLElement {
 
 /** The key of a problem that belongs to a whole form and not to one field. */
 const FORM = '_form';
-
-/** A field as it is drawn: its row of a form table, what it holds, and a place for what is wrong with it. */
-interface Drawn {
-    row: HTMLElement;
-    /** What it is filled in with, without its label and all that is said of it. */
-    root: HTMLElement;
-    /** Whether it holds a password, whose value is a JSON string. */
-    secret: boolean;
-    value(): string;
-    says(problem: string): void;
-    focus(): void;
-    clear(): void;
-}
-
-/** One row of a form table: the label at the left, the control at the right. */
-function line(label: Node | string, ...control: (Node | string)[]): HTMLElement {
-    return element('tr', {}, element('th', { scope: 'row' }, label), element('td', {}, ...control));
-}
-
-/** The box, the boxes or the list a field is filled in with, and how to read and empty it. */
-function control(field: FormField, id: string, value: string): { root: HTMLElement; value(): string; clear?(): void } {
-    if (field.type === 'checkbox') {
-        const box = element('input', { id, type: 'checkbox' });
-        box.checked = value === '1';
-
-        return { root: box, value: () => (box.checked ? '1' : '') };
-    }
-    if (field.type === 'checklist') {
-        const ticked = new Set(value.split(','));
-        const boxes = (field.options ?? []).map(([option, label]) => {
-            const box = element('input', { type: 'checkbox', value: option });
-            box.checked = ticked.has(option);
-            box.disabled = field.disabled;
-
-            return [box, element('label', {}, box, ` ${label}`)] as const;
-        });
-        const root = element('fieldset', { id, class: 'panel-choices', 'aria-label': field.label }, ...boxes.map(([, label]) => label));
-
-        return { root, value: () => boxes.flatMap(([box]) => (box.checked ? [box.value] : [])).join(',') };
-    }
-    if (field.type === 'select') {
-        const box = element('select', { id });
-        const options = field.options ?? [];
-        // It shows what is stored, also when that is a choice no more: never its first choice in that one's place.
-        if (!field.required || value === '') box.append(element('option', { value: '' }, '—'));
-        if (value !== '' && !options.some(([option]) => option === value)) box.append(element('option', { value }, value));
-        box.append(...options.map(([option, label]) => element('option', { value: option }, label)));
-        box.value = value;
-
-        return { root: box, value: () => box.value };
-    }
-    if (field.type === 'textarea') {
-        const box = element('textarea', { id, class: 'large-text', rows: '5', maxlength: String(field.max) });
-        box.value = value;
-
-        return { root: box, value: () => box.value };
-    }
-    const secret = field.type === 'password';
-    const box = element('input', {
-        id,
-        class: 'regular-text',
-        type: field.type === 'datetime' ? 'datetime-local' : field.type,
-        maxlength: String(field.max),
-        autocomplete: secret ? 'new-password' : 'off',
-    });
-    box.value = value;
-
-    return {
-        root: box,
-        // A password goes as a JSON string, quotes included: the server trims every other string it reads.
-        value: () => (secret && box.value ? JSON.stringify(box.value) : box.value),
-        ...(secret && { clear: () => void (box.value = '') }),
-    };
-}
-
-/** A control in its row, with its help under it and a place for what is wrong. */
-function row(label: string, required: boolean, help: string | null, id: string, made: ReturnType<typeof control>): Drawn {
-    const { root } = made;
-    const wrong = element('p', { id: `${id}-error`, class: 'field-error', role: 'alert' });
-    const under = help ? [element('p', { id: `${id}-help`, class: 'description' }, help)] : [];
-    const several = root instanceof HTMLFieldSetElement;
-    const name = element(several ? 'span' : 'label', several ? {} : { for: id }, label);
-    if (required) name.append(' ', element('span', { class: 'description' }, '(required)'));
-    const describe = (...ids: string[]) => {
-        if (ids.length > 0) root.setAttribute('aria-describedby', ids.join(' '));
-        else root.removeAttribute('aria-describedby');
-    };
-    const helps = under.map(({ id }) => id);
-    describe(...helps);
-
-    return {
-        row: line(name, root, wrong, ...under),
-        root,
-        value: made.value,
-        secret: Boolean(made.clear),
-        clear: () => made.clear?.(),
-        focus: () => (several ? root.querySelector('input') : root)?.focus(),
-        says(problem) {
-            wrong.textContent = problem;
-            if (problem === '') {
-                root.removeAttribute('aria-invalid');
-                describe(...helps);
-            } else {
-                root.setAttribute('aria-invalid', 'true');
-                describe(wrong.id, ...helps);
-            }
-        },
-    };
-}
-
-function drawn(field: FormField, id: string, value: string): Drawn {
-    const made = control(field, id, value);
-    if (field.disabled) (made.root as HTMLInputElement).disabled = true;
-
-    return row(field.label, field.required && !field.disabled, field.help, id, made);
-}
 
 /** Says what is wrong at the fields it is about, and hands back what is about none of them. */
 function say(fields: Map<string, Drawn>, errors: Record<string, string>): string {

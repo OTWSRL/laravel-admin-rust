@@ -3,7 +3,9 @@
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::prelude::Request;
-use otwdesign_admin::{Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values};
+use otwdesign_admin::{
+    Action, Boxes, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values,
+};
 
 /// The shelves, each with its place in the list as its id. A deleted one leaves its place empty.
 static SHELVES: LazyLock<Mutex<Vec<Option<Values>>>> = LazyLock::new(Mutex::default);
@@ -115,17 +117,38 @@ impl Resource for Shelves {
         Ok(place(id).and_then(|index| shelves().get(index).cloned().flatten()))
     }
 
-    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        let mut shelves = shelves();
-        if shelves.iter().flatten().any(|shelf| shelf["name"] == values["name"]) {
-            return Ok(Err(Invalid::field("name", "There is a shelf with that name already.")));
-        }
-        shelves.push(Some(values.clone()));
+    async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let index = {
+            let mut shelves = shelves();
+            if shelves.iter().flatten().any(|shelf| shelf["name"] == values["name"]) {
+                return Ok(Err(Invalid::field("name", "There is a shelf with that name already.")));
+            }
+            shelves.push(Some(values.clone()));
 
-        Ok(Ok((shelves.len() - 1).to_string()))
+            shelves.len() - 1
+        };
+        // In memory there is no transaction to take the shelf back.
+        if let Err(error) = Boxes::of(request).save(index).await {
+            shelves()[index] = None;
+            return Err(error);
+        }
+
+        Ok(Ok(index.to_string()))
     }
 
-    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    /// What other packages keep for a shelf is kept with it.
+    fn extendable(&self) -> bool {
+        true
+    }
+
+    async fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> laravel::Result<Option<Result<(), Invalid>>> {
+        // First, since nothing after it can fail: in memory there is no transaction to take it back.
+        Boxes::of(request).save(id).await?;
         let mut shelves = shelves();
         let Some(Some(shelf)) = place(id).and_then(|index| shelves.get_mut(index)) else {
             return Ok(None);
@@ -136,6 +159,7 @@ impl Resource for Shelves {
     }
 
     async fn bulk(&self, _: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+        Boxes::gone("shelves", ids).await?;
         let mut shelves = shelves();
         for index in ids.iter().filter_map(|id| place(id)) {
             if let Some(shelf) = shelves.get_mut(index) {

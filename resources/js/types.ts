@@ -85,7 +85,7 @@ export interface Library {
 export interface FormField {
     key: string;
     label: string;
-    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'lookup' | 'checkbox' | 'datetime' | 'richtext' | 'attachment' | 'checklist' | 'tags';
+    type: 'text' | 'email' | 'password' | 'textarea' | 'select' | 'lookup' | 'checkbox' | 'datetime' | 'richtext' | 'attachment' | 'checklist' | 'tags' | 'box';
     /**
      * A select's choices, as value and label. A lookup's are one page of many: its search box asks for another. What
      * a list of tick boxes and a box of tags are told is for the file that draws them (fields.ts).
@@ -106,6 +106,8 @@ export interface FormField {
     attachment?: Attachment;
     /** For which choices it shows, when it doesn't always. */
     when?: When;
+    /** Where a package's box is fetched from. What else it is told is for that file (box.ts). */
+    src?: string;
 }
 
 /** For which choices a field shows: see `When` in settings.rs. */

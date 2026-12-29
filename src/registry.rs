@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::dashboard::{self, DashboardBox};
+use crate::extension::{AnyExtension, Extends, Extension};
 use crate::mail::{AnyCheck, MailCheck};
 use crate::packages::Packages;
 use crate::page::{AdminPage, AnyPage};
@@ -122,6 +123,7 @@ pub struct Admin {
     boxes: Added<dashboard::Kept>,
     screens: Added<dyn AnyScreen>,
     cards: Added<dyn AnyPage>,
+    extensions: Added<Extends>,
     previewed: Added<dyn AnyResource>,
     mail_checks: MailChecks,
     /// The names of the lines that mails stand in.
@@ -161,6 +163,13 @@ impl<T: ?Sized> Added<T> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// What `of` makes of each, where it makes something.
+    fn each<O>(&self, of: impl Fn(&T) -> Option<O>) -> Vec<O> {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+
+        all.iter().filter_map(|one| of(one)).collect()
     }
 }
 
@@ -1119,6 +1128,26 @@ impl Admin {
         self.menu(label, slug).capability(needed).managers_only(managers_only)
     }
 
+    /// Adds a box to the form of another package's `resource`, columns to its list, or both. `resource` is its slug:
+    /// `posts`. See [`Extension`].
+    ///
+    /// The other package does nothing for the columns, and for the box it says that it is
+    /// [extendable](crate::Resource::extendable). Which of the two is registered first doesn't matter. For a resource
+    /// that no package registers nothing is shown, and the log says so when the application starts.
+    pub fn extend(&mut self, resource: impl Into<String>, extension: impl Extension) -> &mut Self {
+        self.extensions.add(Arc::new(Extends {
+            resource: resource.into(),
+            with: Arc::new(extension),
+        }));
+        self
+    }
+
+    /// What other packages add to the screens of `resource`, in the order they did.
+    pub(crate) fn extensions_of(&self, resource: &str) -> Vec<Arc<dyn AnyExtension>> {
+        self.extensions
+            .each(|one| (one.resource == resource).then(|| Arc::clone(&one.with)))
+    }
+
     /// The pages added so far and from here on.
     pub(crate) fn cards(&self) -> Added<dyn AnyPage> {
         self.cards.clone()
@@ -1601,6 +1630,11 @@ impl Admin {
                 }
             }
         }
+        problems.extend(crate::extension::problems(
+            &self.extensions.all(),
+            |slug| self.find(slug),
+            |capability| self.knows(capability),
+        ));
         if let Some(library) = &self.library
             && self.find(library).is_none()
         {

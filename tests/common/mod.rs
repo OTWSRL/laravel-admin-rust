@@ -232,6 +232,11 @@ pub fn database() -> (String, String) {
 /// An application with the admin on a database of its own, `name`, which nothing puts back afterwards: for a test
 /// that makes and drops tables, which on MySQL and MariaDB ends the transaction every other test runs in.
 pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application> {
+    Ok(builder_on_a_database_of_its_own(name).await?.create())
+}
+
+/// The same, for a test that adds something of its own to the admin.
+pub async fn builder_on_a_database_of_its_own(name: &str) -> laravel::Result<ApplicationBuilder> {
     let (connection, url) = database();
     let on = |url: &str| {
         Application::configure()
@@ -279,8 +284,7 @@ pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application
         })
         .with_providers(|providers| {
             providers.add(otwdesign_admin::service_provider::<Account>());
-        })
-        .create())
+        }))
 }
 
 /// The address of the database `name` on the server the tests are told of.

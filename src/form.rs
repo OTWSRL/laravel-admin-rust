@@ -26,6 +26,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use crate::access::{Access, ManyWait, NoRoom, authorize};
 use crate::card;
 use crate::confirm;
+use crate::extension::{self, Again, Boxes, Part, Read, Unkept};
 use crate::history;
 use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, PAGE_TIME, local, settings};
@@ -39,7 +40,7 @@ use crate::resource::{
 };
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
-use crate::sign_in::Held;
+use crate::sign_in::{Held, Person};
 use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
@@ -729,8 +730,11 @@ pub(crate) fn edit_address(slug: &str, id: &str) -> String {
 }
 
 /// What is said of a record that was saved. It names the record where the site shows such: the page links to it there.
-fn done(resource: &dyn AnyResource, id: &str, message: String) -> Notice {
-    let said = Notice::success(message);
+fn done(resource: &dyn AnyResource, request: &Request, id: &str, message: String) -> Notice {
+    let said = match Boxes::of(request).left_out() {
+        Some(but) => Notice::error(format!("{message} {but}")),
+        None => Notice::success(message),
+    };
 
     if resource.on_site().is_some() {
         said.about(id)
@@ -953,7 +957,7 @@ pub(crate) async fn fields_of(
 
 /// A field whose condition asks about something that is no drop-down or tick box before it, and
 /// what it asks about.
-fn unanswered(fields: &[Field]) -> Option<(&Field, &str)> {
+pub(crate) fn unanswered(fields: &[Field]) -> Option<(&Field, &str)> {
     let mut choices: BTreeSet<&str> = BTreeSet::new();
     for field in fields {
         let asked = field
@@ -1017,6 +1021,8 @@ pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result
         }
         Err(error) if error.is::<ManyWait>() => Ok(Err(Invalid::form(ManyWait.to_string()))),
         Err(error) if error.is::<NoRoom>() => Ok(Err(Invalid::form(NoRoom.to_string()))),
+        // The log has said by now what is wrong with the package's part.
+        Err(error) if error.is::<Unkept>() => Ok(Err(Invalid::form(error.to_string()))),
         Err(error) => match error.downcast_ref::<InvalidInput>() {
             Some(invalid) => {
                 let mut ours = Invalid::default();
@@ -1033,14 +1039,14 @@ pub(crate) fn contained<T>(result: laravel::Result<T>) -> laravel::Result<Result
 /// The form that adds a record, as a list it stands beside is told of it.
 #[derive(Serialize)]
 pub(crate) struct NewRecord {
-    fields: Vec<Field>,
+    fields: Vec<Part>,
     values: Values,
     #[serde(skip_serializing_if = "Option::is_none")]
     boxes: Option<String>,
 }
 
 /// What each field starts with on a form that adds a record. A password never has a value.
-fn first_values(fields: &[Field]) -> Values {
+pub(crate) fn first_values(fields: &[Field]) -> Values {
     fields
         .iter()
         .map(|field| {
@@ -1066,7 +1072,11 @@ pub(crate) async fn stands_beside(resource: &dyn AnyResource, access: &Access) -
 }
 
 /// The form that adds a record, for the list it stands beside.
-pub(crate) async fn beside_list(resource: &dyn AnyResource, request: &Request) -> laravel::Result<NewRecord> {
+pub(crate) async fn beside_list(
+    resource: &dyn AnyResource,
+    request: &Request,
+    access: &Access,
+) -> laravel::Result<NewRecord> {
     let mut fields = fields_of(resource, request, None).await?;
     offer_adding(request, &mut fields).await?;
     if let Some(field) = fields.iter().find(|field| {
@@ -1083,10 +1093,14 @@ pub(crate) async fn beside_list(resource: &dyn AnyResource, request: &Request) -
         )));
     }
 
+    let mut values = first_values(&fields);
+    let boxes = boxes_for(&fields);
+    let packages = extension::on_form(request, access, resource, None, &fields).await?;
+
     Ok(NewRecord {
-        values: first_values(&fields),
-        boxes: boxes_for(&fields),
-        fields,
+        fields: packages.beside(fields, &mut values),
+        values,
+        boxes,
     })
 }
 
@@ -1141,16 +1155,17 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     {
         return Ok(document);
     }
-    let values = first_values(&fields);
+    let mut values = first_values(&fields);
     let library = library_for(&request, &fields).await?;
     let boxes = boxes_for(&fields);
     let kept = history::told_of_a_new_one(&*resource, &access, &fields).await?;
+    let packages = extension::on_form(&request, &access, &*resource, None, &fields).await?;
     let mut props = props! {
         resource => About::of(&slug, &*resource),
         editor => editor_for(&fields),
         unfiltered => unfiltered(&request, &fields).await?,
         library => library,
-        fields => fields,
+        fields => packages.beside(fields, &mut values),
         values => values,
         id => None::<String>,
     };
@@ -1179,7 +1194,7 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
 async fn add_record<U: AdminUser>(
     auth: &Auth<U>,
     resource: &dyn AnyResource,
-    request: &Request,
+    request: &mut Request,
     starts: impl FnOnce(&[Field]) -> Values,
 ) -> laravel::Result<Result<String, Invalid>> {
     let Ok(sent) = request.parse::<Save>() else {
@@ -1190,8 +1205,12 @@ async fn add_record<U: AdminUser>(
     for (key, value) in starts(&fields) {
         values.entry(key).or_insert(Some(value));
     }
+    let (boxes, wrong) = match typed_in_boxes(auth, resource, request, None, &mut values, &BTreeMap::new()).await? {
+        Read::Judged(boxes, wrong) => (boxes, wrong),
+        Read::Stale => return Ok(Err(Invalid::stale())),
+    };
     let unfiltered = unfiltered(request, &fields).await?;
-    let Cleaned { values, written, .. } = match clean_noting(&fields, values, true, None, unfiltered) {
+    let Cleaned { values, written, .. } = match both(clean_noting(&fields, values, true, None, unfiltered), wrong) {
         Ok(cleaned) => cleaned,
         Err(invalid) => return Ok(Err(invalid)),
     };
@@ -1206,7 +1225,47 @@ async fn add_record<U: AdminUser>(
         return Ok(Err(invalid));
     }
 
+    boxes.into_request(request);
+
     Ok(contained(resource.create(request, &values).await)?.and_then(|id| id))
+}
+
+/// What `request` sent for the boxes that packages have on the form of `resource`, taken out of its `values` and
+/// judged. `seen` are the fingerprints of what they held on that form.
+async fn typed_in_boxes<U: AdminUser>(
+    auth: &Auth<U>,
+    resource: &dyn AnyResource,
+    request: &Request,
+    id: Option<&str>,
+    values: &mut BTreeMap<String, Option<String>>,
+    seen: &BTreeMap<&str, &str>,
+) -> laravel::Result<Read> {
+    let Some(access) = Access::of(request) else {
+        laravel::abort!(403);
+    };
+    let again: Again = {
+        let access = access.clone();
+        std::sync::Arc::new(move || {
+            let access = access.clone();
+
+            Box::pin(async move { access.now::<U>().await })
+        })
+    };
+    let by = async || match auth.user().await? {
+        Some(user) => Person::of(&user).await,
+        None => laravel::abort!(403),
+    };
+
+    extension::read(request, (&access, by, again), (resource, id), values, seen).await
+}
+
+/// What a form was cleaned to, when nothing is `wrong` in its boxes either. What is wrong with both is said together.
+fn both(cleaned: Result<Cleaned, Invalid>, wrong: Invalid) -> Result<Cleaned, Invalid> {
+    match cleaned {
+        Ok(cleaned) if wrong.0.is_empty() => Ok(cleaned),
+        Ok(_) => Err(wrong),
+        Err(invalid) => Err(invalid.with(wrong)),
+    }
 }
 
 /// What a record that was added is answered with, where a page's script added it.
@@ -1237,7 +1296,7 @@ impl From<Invalid> for Problems {
 async fn add_for_a_script<U: AdminUser>(
     auth: &Auth<U>,
     resource: &dyn AnyResource,
-    request: &Request,
+    request: &mut Request,
 ) -> laravel::Result<Response> {
     if confirm::needed(resource, request, &settings().url(resource.slug()))
         .await?
@@ -1247,7 +1306,11 @@ async fn add_for_a_script<U: AdminUser>(
     }
 
     Ok(match add_record(auth, resource, request, first_values).await? {
-        Ok(id) => laravel::http::Json(NewId { id }).into_response().with_status(201),
+        Ok(id) => {
+            Boxes::of(request).left_out();
+
+            laravel::http::Json(NewId { id }).into_response().with_status(201)
+        }
         Err(invalid) => laravel::http::Json(Problems::from(invalid))
             .into_response()
             .with_status(422),
@@ -1261,7 +1324,7 @@ pub async fn create<U: AdminUser>(
     auth: Auth<U>,
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
-    request: Request,
+    mut request: Request,
 ) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
     let access = authorize(&request, resource.capability(Action::Create)).await?;
@@ -1270,7 +1333,7 @@ pub async fn create<U: AdminUser>(
         laravel::abort!(404);
     }
     if request.wants_json() {
-        return add_for_a_script(&auth, &*resource, &request).await;
+        return add_for_a_script(&auth, &*resource, &mut request).await;
     }
     let beside = stands_beside(&*resource, &access).await?;
     let form = if beside {
@@ -1282,12 +1345,12 @@ pub async fn create<U: AdminUser>(
         return Ok(confirm.into_response());
     }
     // A whole form says what each of its fields holds.
-    let id = match add_record(&auth, &*resource, &request, |_| Values::new()).await? {
+    let id = match add_record(&auth, &*resource, &mut request, |_| Values::new()).await? {
         Ok(id) => id,
         Err(invalid) => return Ok(refuse(form, &invalid).into_response()),
     };
     let added = format!("{} added.", capitalised(resource.noun().0));
-    request.session()?.flash(NOTICE, done(&*resource, &id, added));
+    request.session()?.flash(NOTICE, done(&*resource, &request, &id, added));
     // Back to the list for whoever may see it. Someone who may only add, or add and edit, goes
     // where they are let in, so the message has a page to show on.
     let access = authorize(&request, resource.capability(Action::Create)).await?;
@@ -1334,18 +1397,20 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     let values = shown(&fields, &found);
     // What the form shows, for the save to say what it was looking at.
     let seen = fingerprint(&values);
-    let values = for_the_page(&fields, values);
+    let mut values = for_the_page(&fields, values);
 
     let library = library_for(&request, &fields).await?;
     let boxes = boxes_for(&fields);
     let kept = history::told(&*resource, &request, &id, &fields).await?;
+    let packages = extension::on_form(&request, &access, &*resource, Some(&id), &fields).await?;
+    let seen = packages.seen(seen);
     let mut props = props! {
         resource => About::of(&slug, &*resource),
         editor => editor_for(&fields),
         unfiltered => unfiltered(&request, &fields).await?,
         library => library,
         actions => row_actions(&*resource, &access, &resource.withholds(&request, &id).await?).await?,
-        fields => fields,
+        fields => packages.beside(fields, &mut values),
         values => values,
         id => Some(id.clone()),
         seen => seen,
@@ -1413,19 +1478,25 @@ pub(crate) async fn put<U: AdminUser>(
     sent: Save,
 ) -> laravel::Result<Put> {
     // A form drawn before someone else changed the record would save the record as it was.
-    let seen = sent.seen.filter(|seen| !seen.is_empty());
+    let (seen, seen_in_boxes) = extension::seen_apart(sent.seen.as_deref().unwrap_or_default());
+    let seen = (!seen.is_empty()).then(|| seen.to_owned());
     if seen
         .as_ref()
         .is_some_and(|seen| *seen != fingerprint(&shown(fields, found)))
     {
         return Ok(Put::Stale);
     }
+    let mut values = sent.values.unwrap_or_default();
+    let (boxes, wrong) = match typed_in_boxes(auth, resource, request, Some(id), &mut values, &seen_in_boxes).await? {
+        Read::Judged(boxes, wrong) => (boxes, wrong),
+        Read::Stale => return Ok(Put::Stale),
+    };
     let unfiltered = unfiltered(request, fields).await?;
-    let Cleaned { values, kept, written } =
-        match clean_noting(fields, sent.values.unwrap_or_default(), false, Some(found), unfiltered) {
-            Ok(cleaned) => cleaned,
-            Err(invalid) => return Ok(Put::Refused(invalid)),
-        };
+    let cleaned = clean_noting(fields, values, false, Some(found), unfiltered);
+    let Cleaned { values, kept, written } = match both(cleaned, wrong) {
+        Ok(cleaned) => cleaned,
+        Err(invalid) => return Ok(Put::Refused(invalid)),
+    };
     if let Some(invalid) = not_a_choice(resource, request, Some(id), fields, &values, Some(found)).await? {
         return Ok(Put::Refused(invalid));
     }
@@ -1442,6 +1513,7 @@ pub(crate) async fn put<U: AdminUser>(
     if !kept.is_empty() {
         request.extensions_mut().insert(KeptAsStored(kept));
     }
+    boxes.into_request(request);
 
     Ok(match contained(resource.update(request, id, &values).await)? {
         Ok(Some(Ok(()))) => Put::Done,
@@ -1487,7 +1559,9 @@ pub async fn update<U: AdminUser>(
     // What was kept of this form until now is the record's.
     history::ended(&*resource, &access, &request, (&id, autosaved.as_deref())).await;
     let updated = format!("{noun} updated.");
-    request.session()?.flash(NOTICE, done(&*resource, &id, updated));
+    request
+        .session()?
+        .flash(NOTICE, done(&*resource, &request, &id, updated));
 
     Ok(Redirect::to(form))
 }

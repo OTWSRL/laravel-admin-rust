@@ -439,6 +439,16 @@ impl Row {
         self
     }
 
+    /// The record's id.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Adds the cell of a column that isn't the resource's own.
+    pub(crate) fn also(&mut self, key: String, text: String) {
+        self.cells.insert(key, text);
+    }
+
     /// Shows the row without a way into its edit screen: someone else's post, for a person
     /// who may edit only their own. It is what the list shows and nothing more. What keeps the
     /// record from being opened or saved is the resource, which answers
@@ -1590,6 +1600,12 @@ impl Invalid {
         self.0.insert(key.into(), message.into());
         self
     }
+
+    /// The problems of both.
+    pub(crate) fn with(mut self, Self(others): Self) -> Self {
+        self.0.extend(others);
+        self
+    }
 }
 
 /// A list of records in the admin. Register one with
@@ -1879,6 +1895,52 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether other packages may have a box on this resource's form: see [`Extension`](crate::Extension). (Columns on
+    /// its list need no word of it.)
+    ///
+    /// Yes is a promise, and takes a line in each change the resource makes:
+    ///
+    /// - at the end of [`create`](Self::create) and [`update`](Self::update), inside the transaction,
+    ///   [`Boxes::of(request)`](crate::Boxes::of)`.save(id).await?`, so that what was typed into the boxes is kept with the
+    ///   record or neither is;
+    /// - wherever records are deleted for good, inside that transaction,
+    ///   [`Boxes::gone`](crate::Boxes::gone)`("printers", &ids).await?`, in a command or a job as well.
+    ///
+    /// ```ignore
+    /// async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(),
+    /// Invalid>>> {
+    ///     let Some(access) = Access::of(request) else { laravel::abort!(403) };
+    ///     let boxes = Boxes::of(request);
+    ///     let saved = access.made_within(5, async |_| {
+    ///         // 1. The record's row is held, before anything else is read.
+    ///         let Some(printer) = Printer::query().filter(Printer::id.eq(id)).lock_for_update().first().await? else {
+    ///             return Ok(None);
+    ///         };
+    ///         // 2. The resource asks for the person's rights again, and writes what is its own.
+    ///         write(&access.now::<User>().await?, printer, values).await?;
+    ///         // 3. The boxes, last.
+    ///         boxes.save(id).await?;
+    ///
+    ///         Ok(Some(()))
+    ///     });
+    ///
+    ///     Ok(saved.await?.said(|_, _| ())?.map(Ok))
+    /// }
+    /// ```
+    ///
+    /// **The row is held first**, also where nothing of the record itself is changed: that is what puts two saves of
+    /// one record in a row. The second one then finds what the first one stored in the box, and whoever sent it is
+    /// told that it was changed. Without the hold both find the box as it was, and the later one overwrites what the
+    /// other stored, with nobody told. And before anything else is read, since MySQL and MariaDB answer every plain
+    /// read of a transaction as of its first.
+    ///
+    /// Whether the line is there is seen when it matters: a record that was saved without its boxes says so to whoever
+    /// saved it, and the log names the resource. A box for a resource that doesn't promise keeps the application from
+    /// starting.
+    fn extendable(&self) -> bool {
+        false
+    }
+
     /// Whether the resource's forms and changes are for someone who manages users and roles and
     /// for nobody else, whatever capabilities a person holds: for what decides who gets into the
     /// site, or could be turned into it. The admin's own Users and Roles screens say yes.
@@ -2084,6 +2146,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn uploads(&self) -> Option<Uploads>;
     fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
     fn checks_what_it_stored(&self) -> bool;
+    fn extendable(&self) -> bool;
     fn managers_only(&self) -> bool;
     fn card<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Option<Card>>;
     fn press_asks(&self, action: &str) -> Asks;
@@ -2201,6 +2264,10 @@ impl<R: Resource> AnyResource for R {
 
     fn checks_what_it_stored(&self) -> bool {
         Resource::checks_what_it_stored(self)
+    }
+
+    fn extendable(&self) -> bool {
+        Resource::extendable(self)
     }
 
     fn managers_only(&self) -> bool {

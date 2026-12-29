@@ -11,8 +11,8 @@ use laravel::prelude::*;
 use laravel::time::ZonedDateTime;
 use laravel::view::Html;
 use otwdesign_admin::{
-    Access, Action, AnyHistory, AnyOnSite, Autosaved, Column, Field, History, Invalid, KeptBeside, ListQuery, Listing,
-    OnSite, Resource, Row, SiteAddress, Values, Version, Versions, Which,
+    Access, Action, AnyHistory, AnyOnSite, Autosaved, Boxes, Column, Field, History, Invalid, KeptBeside, ListQuery,
+    Listing, OnSite, Resource, Row, SiteAddress, Values, Version, Versions, Which,
 };
 
 use crate::models::Account;
@@ -213,8 +213,19 @@ impl Resource for Signs {
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
         let (_, name) = writer(request).await?;
+        let id = add(values.clone(), name);
+        // In memory there is no transaction to take the sign back.
+        if let Err(error) = Boxes::of(request).save(&id).await {
+            signs().pop();
+            return Err(error);
+        }
 
-        Ok(Ok(add(values.clone(), name)))
+        Ok(Ok(id))
+    }
+
+    /// What other packages keep for a sign is kept with it.
+    fn extendable(&self) -> bool {
+        true
     }
 
     async fn update(
@@ -224,6 +235,8 @@ impl Resource for Signs {
         values: &Values,
     ) -> laravel::Result<Option<Result<(), Invalid>>> {
         let (_, name) = writer(request).await?;
+        // First, since nothing after it can fail: in memory there is no transaction to take it back.
+        Boxes::of(request).save(id).await?;
         let mut signs = signs();
         let Some(sign) = place(id).and_then(|index| signs.get_mut(index)) else {
             return Ok(None);
