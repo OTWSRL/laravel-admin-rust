@@ -14,6 +14,7 @@ use laravel::crypt::Encrypter;
 use laravel::hash::{self, MAX_PASSWORD_BYTES, Password};
 use laravel::session::Session;
 use laravel::time::ToSpan;
+use laravel_core::auth::CredentialsInternals as _;
 use laravel_core::hash::check_login;
 use laravel_http::auth::{Provider, USER_ID_KEY, signed};
 use tokio::time::timeout_at;
@@ -33,6 +34,9 @@ const ASKED_FOR: Duration = Duration::from_millis(500);
 const ASKED_AGAIN: Duration = Duration::from_millis(10);
 
 const TOKEN_LENGTH: usize = 60;
+/// How long the first part of a token is that the framework gives somebody who turned its second factor off, in front of a
+/// colon.
+const SINCE_LENGTH: usize = 20;
 
 /// Makes `change`, which holds an account alone and has `seconds` at the database, and `None` when that isn't to be had.
 async fn soon<T: Send + 'static, F>(seconds: u16, change: impl Fn() -> F) -> laravel::Result<Option<T>>
@@ -166,6 +170,33 @@ fn seconds_until(until: Instant) -> u16 {
 /// The framework's mark of the password that somebody signed in with, beside [`USER_ID_KEY`] in the session.
 const FINGERPRINT: &str = "_auth.web.fingerprint";
 
+/// What the framework's mark in a session of `user` is of: their password, and their second factor behind it. Where they
+/// turned that off it is what their token says since when, so that no session from before they turned it on is theirs again.
+fn marked_by<U: AdminUser>(user: &U) -> Vec<u8> {
+    let password = user.auth_password().map_or("", |hash| hash.as_str());
+    let factor = match user.two_factor() {
+        Some(credentials) => credentials.identity(),
+        None => since(user).unwrap_or_default().as_bytes(),
+    };
+
+    [password.as_bytes(), factor].concat()
+}
+
+fn since<U: AdminUser>(user: &U) -> Option<&str> {
+    let (since, _) = user.remember_token()?.split_once(':')?;
+
+    (since.len() == SINCE_LENGTH).then_some(since)
+}
+
+/// Another token for `user`. It goes on saying since when, as one of the framework's own sign-out does: without that, every
+/// session of theirs that is open elsewhere would end, and one from before the second factor would be theirs again.
+fn another_token<U: AdminUser>(user: &U) -> String {
+    since(user).map_or_else(
+        || laravel::str::random(TOKEN_LENGTH),
+        |since| format!("{since}:{}", laravel::str::random(TOKEN_LENGTH - SINCE_LENGTH - 1)),
+    )
+}
+
 /// Whose session a sign-out ended.
 pub(crate) struct Whose<U: AdminUser> {
     /// The account's id, `None` where it was nobody's, or why nobody can say.
@@ -244,8 +275,7 @@ async fn are_forgotten<U: AdminUser>(whose: Whose<U>, until: Instant) -> laravel
             };
             // As the guard does: a session from before a new password is nobody's, so whoever has one of those left makes no
             // browser of its owner's forget them.
-            let password = user.auth_password().map_or("", |hash| hash.as_str());
-            if mark.is_some_and(|(encrypter, mark)| !signed(&encrypter, password.as_bytes(), &mark)) {
+            if mark.is_some_and(|(encrypter, mark)| !signed(&encrypter, &marked_by(&user), &mark)) {
                 return Ok(Some(user));
             }
             let token = seen.get_or_init(|| user.clone()).remember_token();
@@ -254,8 +284,7 @@ async fn are_forgotten<U: AdminUser>(whose: Whose<U>, until: Instant) -> laravel
                 return Ok(None);
             }
             if Person::of(&user).await?.is_there_to_change().await? {
-                let token = laravel::str::random(TOKEN_LENGTH);
-                users.update_remember_token(&user, &token).await?;
+                users.update_remember_token(&user, &another_token(&user)).await?;
             }
 
             Ok(None)

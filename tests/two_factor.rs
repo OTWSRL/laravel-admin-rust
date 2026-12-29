@@ -20,7 +20,7 @@ use laravel::db;
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{Password, PasswordHash};
-use laravel::model::{self, create, model};
+use laravel::model::{self, create, model, update};
 use laravel::testing::prelude::*;
 use laravel::validation::Valid;
 use otwdesign_admin::capability::{ACCESS_ADMIN, ADMINISTRATOR};
@@ -31,6 +31,7 @@ use spatie_permission::HasRoles;
 use step::{Browser, CODE, RIGHT, Step, said};
 
 const CHALLENGE: &str = "/two-factor-challenge";
+const OFF: &str = "/two-factor-off";
 
 #[model(table = "keepers")]
 #[derive(Authenticatable)]
@@ -76,6 +77,13 @@ async fn challenge(two_factor: TwoFactor<Keeper>, Valid(form): Valid<Typed>) -> 
     })
 }
 
+/// The application's own way to turn it off.
+async fn turns_it_off(two_factor: TwoFactor<Keeper>) -> laravel::Result<&'static str> {
+    two_factor.disable().await?;
+
+    Ok("It is off.")
+}
+
 async fn home(auth: Auth<Keeper>) -> laravel::Result<String> {
     let signed_in = auth.user().await?.map_or("nobody".to_owned(), |keeper| keeper.name);
 
@@ -96,6 +104,7 @@ fn host() -> ApplicationBuilder {
                 route.get("/", home);
                 route.get(CHALLENGE, show_challenge);
                 route.post(CHALLENGE, challenge);
+                route.post(OFF, turns_it_off);
             });
         })
 }
@@ -431,6 +440,84 @@ async fn a_new_password_by_a_link_is_followed_by_the_code() -> laravel::Result<(
             .await
             .assert_redirect_to(CHALLENGE)
             .assert_guest();
+
+        Ok(())
+    })
+    .await
+}
+
+/// A browser that `keeper` is signed in to and remembered by, with `code` where they are asked for one.
+async fn remembered<'a>(app: &'a Application, keeper: &Keeper, code: Option<&str>) -> Browser<'a> {
+    let mut browser = Browser::new(app);
+    let mut fields = form(keeper).to_vec();
+    fields.push(("remember", "1"));
+    browser.post("/admin/login", &fields).await;
+    if let Some(code) = code {
+        browser.post(CHALLENGE, &[("code", code)]).await;
+    }
+    browser.last().assert_authenticated_as(keeper);
+
+    browser
+}
+
+/// The framework marks a session with the second factor as well as with the password. Signing out goes by that mark: the
+/// other browsers forget somebody who has a code to type as they forget anybody else.
+#[laravel::test]
+async fn signing_out_forgets_whoever_has_it_on_in_every_browser() -> laravel::Result<()> {
+    let app = host().create();
+    app.scope(async || {
+        let codes = TwoFactorCredentials::generate()?;
+        let ada = keeper("Ada", true, Some(&codes)).await?;
+        let mut here = remembered(&app, &ada, Some(&codes.recovery_codes()[0])).await;
+        let there = remembered(&app, &ada, Some(&codes.recovery_codes()[1])).await;
+        let kept = there.holds("remember_web").expect("it is remembered");
+
+        here.post("/admin/logout", &[])
+            .await
+            .assert_redirect_to("/admin/login")
+            .assert_guest();
+        app.get("/")
+            .cookie("remember_web", &kept)
+            .await
+            .assert_see("Signed in: nobody.");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Where somebody turned it off, their token says which sessions are of the time after that. A new token goes on saying it:
+/// what is open elsewhere stays open, and what was open before they turned it on stays over.
+#[laravel::test]
+async fn signing_out_brings_back_no_session_from_before_it_was_on() -> laravel::Result<()> {
+    let app = host().create();
+    app.scope(async || {
+        let ada = keeper("Ada", true, None).await?;
+        let mut long_ago = remembered(&app, &ada, None).await;
+        let codes = TwoFactorCredentials::generate()?;
+        let mut on = Keeper::find_or_fail(ada.id).await?;
+        update!(on {
+            two_factor: Some(codes.clone())
+        })
+        .await?;
+        let mut here = remembered(&app, &ada, Some(&codes.recovery_codes()[0])).await;
+        here.post(OFF, &[]).await.assert_see("It is off.");
+        let mut there = remembered(&app, &ada, None).await;
+        let kept = there.holds("remember_web").expect("it is remembered");
+        let token = async || Ok::<_, laravel::Error>(Keeper::find_or_fail(ada.id).await?.remember_token);
+        let before = token().await?;
+
+        here.post("/admin/logout", &[])
+            .await
+            .assert_redirect_to("/admin/login")
+            .assert_guest();
+        assert_ne!(token().await?, before, "there is a new one");
+        app.get("/")
+            .cookie("remember_web", &kept)
+            .await
+            .assert_see("Signed in: nobody.");
+        there.get("/").await.assert_see("Signed in: Ada.");
+        long_ago.get("/").await.assert_see("Signed in: nobody.");
 
         Ok(())
     })

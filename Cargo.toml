@@ -54,8 +54,9 @@ laravel = { package = "laravel-rust", version = "0.7", default-features = false,
     "inertia",
     "minijinja",
 ] }
-# The part of the framework that hashes passwords, named here for one function: `hash::check_login`, which takes as long
-# for an account that isn't there as for one that is. The framework signs in with it and doesn't hand it on.
+# The part of the framework that hashes passwords and keeps a second factor, named here for two things it doesn't hand on:
+# `hash::check_login`, which takes as long for an account that isn't there as for one that is, and what the framework's mark
+# in a session has of a second factor. It signs in with both.
 laravel_core = { package = "laravel-rust-core", version = "0.7", default-features = false }
 # The part of the framework that holds its request-forgery check, named here for one function:
 # `cookie::decrypt_value`, which reads the token a page sends in `X-XSRF-TOKEN` exactly as that
