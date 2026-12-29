@@ -1070,7 +1070,7 @@ async fn wait_at_the_server() -> laravel::Result<(i64, i64)> {
          pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
     } else {
         "select count(*), cast(coalesce(max(time), 0) as signed) from information_schema.processlist where db = database() \
-         and (state like 'Waiting for%lock' or (state = 'updating' and time > 0))"
+         and (state like 'Waiting for%lock' or state = 'updating')"
     };
 
     Ok(db::default_connection()?
@@ -1128,9 +1128,12 @@ async fn served_as(
     Ok(app)
 }
 
-/// Two are looked at at a time while something holds `held`: for so many seconds nothing of theirs is at the server for longer
-/// than `ends_after`, where it is ended, and there are never more than the two and what was given up in their place.
-async fn none_stays(seconds: i64, ends_after: i64, held: &str) -> laravel::Result<()> {
+/// Two are looked at at a time while something holds `held`, and each is given up after so many seconds. Nothing of theirs is at
+/// the server for longer than `ends_after`, where it is ended, and beside the two there is only what isn't ended yet.
+async fn none_stays(given_up_after: i64, ends_after: i64, held: &str) -> laravel::Result<()> {
+    // One comes after the other in each of the two places.
+    let at_once = 2 * (1 + ends_after / given_up_after);
+    let seconds = given_up_after + ends_after + 2;
     let (began, mut most) = (std::time::Instant::now(), 0);
     while began.elapsed().as_secs() < seconds.unsigned_abs() {
         let (wait, oldest) = wait_at_the_server().await?;
@@ -1139,7 +1142,7 @@ async fn none_stays(seconds: i64, ends_after: i64, held: &str) -> laravel::Resul
             oldest <= ends_after + 2,
             "one waits for {oldest} s at the server: {held}"
         );
-        assert!(wait <= 4, "{wait} wait at the server: {held}");
+        assert!(wait <= at_once, "{wait} wait at the server: {held}");
         most = most.max(wait);
         laravel::task::sleep(100.milliseconds()).await;
     }
@@ -1184,8 +1187,7 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
             for _ in 0..12 {
                 assert!(said(&ask(&app, email).await).starts_with("If an account"));
             }
-            // Each of the two gives up two in that time, and is at its third.
-            none_stays(given_up_after * 2 + 3, given_up_after + 1, table).await?;
+            none_stays(given_up_after, given_up_after + 1, table).await?;
             if database().0 != "postgres" {
                 holds.scope(async |_| runs("unlock tables").await).await?;
             }
@@ -1221,7 +1223,7 @@ async fn a_turn_that_waits_for_a_row_does_not_stay_at_the_server() -> laravel::R
         }
         // MySQL gives each lock that a statement waits for the whole time.
         let locks = if database().0 == "mysql" { 2 } else { 1 };
-        none_stays(17, 6 * locks, "a row").await?;
+        none_stays(5, 6 * locks, "a row").await?;
 
         holds.rollback().await
     })
