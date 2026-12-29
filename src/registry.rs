@@ -774,7 +774,7 @@ impl Rooms {
             return Ok(connections);
         }
         let pool = db::default_connection()?.configuration().max_connections;
-        // What waits for somebody's account waits on the connection the users are on, and every page reads them there. So
+        // Each change asks for somebody's account on the connection the users are on, and every page reads them there. So
         // the smaller of the two is what there is to share.
         let theirs = match self.users_are_on {
             Some(name) => db::connection(name)?.configuration().max_connections,
@@ -1697,7 +1697,7 @@ mod tests {
             .await
     }
 
-    /// Whoever waits for an account waits on the connection the users are on, and so does every page that reads them.
+    /// Whoever changes something asks for an account on the connection the users are on, and so does every page.
     #[laravel::test]
     async fn the_smaller_pool_is_what_there_is_to_share() -> laravel::Result<()> {
         assert_eq!(at_once(10, None).await?, 7);

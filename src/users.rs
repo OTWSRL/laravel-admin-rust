@@ -8,7 +8,9 @@ use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, Room, look_in_turn, manager_now, password_mark, registrar, to_the_end};
+use crate::access::{
+    Access, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_be_held, to_the_end,
+};
 use crate::behind::{one_after_another, one_change};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
@@ -149,7 +151,7 @@ async fn found<U: AdminUser>(id: &str, hold: bool) -> laravel::Result<Option<Per
         return Ok(None);
     };
     let user = U::admin_users().filter(U::META.key.eq(key));
-    let user = if hold { user.lock_for_update() } else { user };
+    let user = if hold { to_be_held::<U, _>(user) } else { user };
 
     Ok(people(user).await?.pop().filter(|person| person.id() == id))
 }
@@ -813,7 +815,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let saved = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let (values, id) = (&values, id.as_str());
             let saved = one_after_another(&allowed, async || {
-                let (actor, now) = manager_now::<U>(&access).await?;
+                let (actor, now) = manager_of::<U>(&access, key::<U>(id)).await?;
                 let me = actor.auth_id().to_string();
                 let Some(person) = find_and_hold::<U>(id).await? else {
                     return Ok(Saved::Gone);
@@ -940,7 +942,7 @@ enum One {
 /// nowhere before it. `with_them` are the ones who are to go with this one: together they may be all who could
 /// manage, and then nobody is deleted.
 async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]) -> laravel::Result<One> {
-    let (actor, now) = manager_now::<U>(access).await?;
+    let (actor, now) = manager_of::<U>(access, Some(key.clone())).await?;
     let me = actor.auth_id().to_string();
     if !with_them.is_empty() {
         let ticked = U::admin_users().filter(U::META.key.is_in(with_them.to_vec()));
@@ -951,7 +953,7 @@ async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]
             return Ok(One::LastManager);
         }
     }
-    let theirs = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
+    let theirs = to_be_held::<U, _>(U::admin_users().filter(U::META.key.eq(key)));
     let Some(person) = people(theirs).await?.into_iter().next() else {
         return Ok(One::NotThere);
     };

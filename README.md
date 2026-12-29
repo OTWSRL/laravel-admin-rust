@@ -530,8 +530,10 @@ one it was let in as, and changes nothing. A manager's change holds the manager'
 reset of their own password comes before the change, which is then refused, or after it. The rest is looked at there
 too, once the change has its sender's row: it is refused when the role that let it in was taken away while it waited,
 a person's own Profile save as well, and, with the sessions in the database, when the session was signed out or ended
-by a manager. What a change waits for after that look, such as a row that a settings screen of yours locks, isn't
-followed by another.
+by a manager. What a change waits for after that look isn't followed by another, so what its sender lost in that time
+doesn't stop it: whoever it is about at Edit User, at Delete users and at a button on their card, the role itself at
+Edit a role and at Delete roles, a row that a settings screen of yours locks, an address that something else is adding
+at that moment, whatever your own `admin_update` and `admin_delete` write.
 
 An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
 from changing them too: the form is drawn, and a save says that nothing was saved. Such an account, when it
@@ -1108,7 +1110,11 @@ one for looks: a slow search keeps other searches and the list of users waiting,
 of two or one these share one, so that a listener that never ends keeps lists and searches out as well, and with a pool of one
 every page waits for them too.
 Where the users are on a connection of their own, the smaller of the two pools is the one all of this is counted by, here and in
-the tables: whoever waits for somebody's account waits on that connection, and every page reads who is signed in there.
+the tables: each change asks for somebody's account on that connection, and every page reads who is signed in there. A change is
+one transaction on the application's own connection, so it neither holds an account on another nor waits for one: it goes by what is
+kept there at that moment. What writes an account there (Profile, Edit User, a deletion, a new password by a link) or is
+about somebody else (a button on their card) is refused at once, and says so, while something else has that account's row: a change
+of your own that isn't through yet, or a transaction that has added a row which refers to it.
 A change to users or roles takes one of its three places only for someone who manages users and roles, which is asked before
 the place is taken. One person's go one after another, so whoever has one manager's session and sends change after change keeps
 one place, and another manager can take the account away meanwhile. Anyone who may enter the admin saves their own profile, so those two places are shared out in the same way, and so is the one of the
@@ -1140,7 +1146,7 @@ need is made in one that ends there too:
 - `access.made_held_within::<User, _>(5, async |tx, now| { .. })` for one of those that writes a row which is deleted with the
   person's account, as what somebody typed and didn't save is: it holds the account from its first statement to its end, waits
   for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Users on a connection of their
-  own are waited for and not held.
+  own are neither held nor waited for: `now` is what is kept there at that moment.
 
 These aren't counted with the admin's own changes (see above). A listener of another change may make one with
 `change_within`, `transaction_within` or `made_within`.

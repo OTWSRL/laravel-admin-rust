@@ -35,7 +35,7 @@ use post::Post;
 use serde_json::json;
 use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
 use step::{Browser, Step};
-use tokio::sync::oneshot::Sender;
+use tokio::sync::oneshot::{Receiver, Sender, channel};
 
 // ── What goes meanwhile, and where it is asked ──────────────────────────────────────────────
 
@@ -125,23 +125,44 @@ enum Comes {
     Asked,
     /// Profile says in words that it changes nothing of somebody whom the admin doesn't edit, or who is gone.
     Told,
+    /// Nobody waits: it is said at once that something else has the account.
+    Held,
+    /// Whom it is about isn't there: a `404`, or that nobody was deleted.
+    NotThere,
 }
 
-/// Whose account something else has while the change is made. One alone, since a change that waits for the first of two is
-/// never seen to wait for the second.
+/// The one row that something else has while the change is made. Never two: a change that waits for the first of two is not
+/// seen to wait for the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Has {
+    /// The account of whoever makes the change.
     TheSenders,
     /// That of whom the change is about.
     Theirs,
+    /// The same, and what comes meanwhile comes to them.
+    TheirsAndTheyGo,
 }
 
 impl Door {
-    /// Whose account it waits for.
-    fn waits_for(self) -> Has {
+    /// The rows it waits for.
+    fn waits_for(self) -> &'static [Has] {
         match self {
-            Self::BehindARow => Has::Theirs,
-            _ => Has::TheSenders,
+            Self::BehindARow => &[Has::Theirs],
+            Self::TheirCard | Self::EditAUser | Self::DeleteAUser => {
+                &[Has::TheSenders, Has::Theirs, Has::TheirsAndTheyGo]
+            }
+            _ => &[Has::TheSenders],
+        }
+    }
+
+    /// Whether something may come `meanwhile`, while something else `has` that row.
+    fn may_come(self, has: Has, meanwhile: Meanwhile) -> bool {
+        match meanwhile {
+            Meanwhile::TheRight if has != Has::TheirsAndTheyGo => self.asks().is_some(),
+            Meanwhile::TheAccount | Meanwhile::OutByAColumn | Meanwhile::OutByAnotherTable | Meanwhile::OutByItself => {
+                true
+            }
+            _ => has != Has::TheirsAndTheyGo,
         }
     }
 
@@ -158,8 +179,11 @@ impl Door {
     }
 
     /// What it comes to on a site whose admin `edits_everybody`, or only some.
-    fn comes(self, meanwhile: Meanwhile, edits_everybody: bool) -> Comes {
+    fn comes(self, has: Has, meanwhile: Meanwhile, edits_everybody: bool) -> Comes {
         match meanwhile {
+            Meanwhile::TheAccount if has == Has::TheirsAndTheyGo => Comes::NotThere,
+            _ if has == Has::TheirsAndTheyGo && edits_everybody => Comes::Made,
+            _ if has == Has::TheirsAndTheyGo => Comes::NotThere,
             Meanwhile::Nothing => Comes::Made,
             Meanwhile::AWay | Meanwhile::AWayTheStepKnows => Comes::Asked,
             Meanwhile::OutByAColumn | Meanwhile::OutByAnotherTable | Meanwhile::OutByItself => match self {
@@ -171,6 +195,17 @@ impl Door {
             },
             Meanwhile::TheAccount if self == Self::Profile => Comes::Told,
             _ => Comes::Refused,
+        }
+    }
+
+    /// The same where the users are on a connection of their own. Nobody waits there: a change goes by what is kept as it is
+    /// made, and one that is about to write an account is refused while something else has that.
+    fn comes_elsewhere(self, has: Has, meanwhile: Meanwhile) -> Comes {
+        match (self, has) {
+            // This row is on the application's own connection, and is waited for.
+            (Self::BehindARow, _) => self.comes(has, meanwhile, false),
+            (Self::Profile, _) | (_, Has::Theirs | Has::TheirsAndTheyGo) => Comes::Held,
+            _ => Comes::Made,
         }
     }
 }
@@ -440,39 +475,18 @@ async fn site<U: AdminUser>(app: ApplicationBuilder, name: &str, edits_everybody
 
 // ── Each door, with each thing gone meanwhile ───────────────────────────────────────────────
 
-/// Holds the account `held` in a transaction, does there what comes `meanwhile` to `id`, by whom `door` is used, and lets go
-/// after a while. It says when it has the account.
-async fn takes(step: Step, held: i64, id: i64, (door, meanwhile): (Door, Meanwhile), has_it: Sender<()>) {
+/// Holds one row in a transaction, does there what comes `meanwhile` to `id`, by whom `door` is used, and lets go after a
+/// while. It says when it has the row.
+async fn takes(
+    step: Step,
+    row: db::Builder,
+    id: i64,
+    (door, meanwhile): (Door, Meanwhile),
+    (has_it, answered): (Sender<()>, Receiver<()>),
+) {
     let made = db::transaction(async |_| {
-        let row = db::table("accounts").filter(col("id").eq(held));
         assert!(row.lock_for_update().value::<i64>("id").await?.is_some());
-        let own = db::table("accounts").filter(col("id").eq(id));
-        match meanwhile {
-            Meanwhile::AWay => drop(account(&format!("Way of {id}"), false).await?),
-            Meanwhile::TheRole => {
-                let theirs = db::table("model_has_roles").filter(col("model_id").eq(id));
-                assert!(theirs.delete().await? > 0);
-            }
-            Meanwhile::ToEnter | Meanwhile::TheRight => {
-                let right = goes_from_the_role(door, meanwhile).expect("a right");
-                let of_the = |table: &str, name: &str| db::table(table).filter(col("name").eq(name)).select(["id"]);
-                let hers = db::table("role_has_permissions")
-                    .filter(col("role_id").is_in(of_the("roles", CHIEF)))
-                    .filter(col("permission_id").is_in(of_the("permissions", right)));
-                assert_eq!(hers.delete().await?, 1);
-            }
-            Meanwhile::TheSession => {
-                let theirs = db::table("sessions").filter(col("user_id").eq(id));
-                assert!(theirs.delete().await? > 0);
-            }
-            Meanwhile::ThePassword => drop(own.update(values! { password: "of-somebody-else" }).await?),
-            Meanwhile::TheAccount => drop(own.delete().await?),
-            Meanwhile::OutByAColumn => drop(own.update(values! { staff: false }).await?),
-            Meanwhile::OutByAnotherTable => {
-                db::table("left_out").insert(values! { user_id: id }).await?;
-            }
-            Meanwhile::Nothing | Meanwhile::AWayTheStepKnows | Meanwhile::OutByItself => {}
-        }
+        comes_to(id, door, meanwhile).await?;
         let _ = has_it.send(());
         laravel::task::sleep(400.milliseconds()).await;
         // Nothing tells the database of these, so they have to come while the change waits already.
@@ -481,10 +495,52 @@ async fn takes(step: Step, held: i64, id: i64, (door, meanwhile): (Door, Meanwhi
             Meanwhile::OutByItself => leaves_out(id),
             _ => {}
         }
+        // Nothing is sent where the change is to be answered while the row is held.
+        let _ = answered.await;
 
         Ok::<_, laravel::Error>(())
     });
     made.await.expect("what came meanwhile was kept");
+}
+
+/// What comes `meanwhile` to `id`, as far as a database knows of it.
+async fn comes_to(id: i64, door: Door, meanwhile: Meanwhile) -> laravel::Result<()> {
+    let own = db::table("accounts").filter(col("id").eq(id));
+    match meanwhile {
+        Meanwhile::AWay => drop(account(&format!("Way of {id}"), false).await?),
+        Meanwhile::TheRole => {
+            let theirs = db::table("model_has_roles").filter(col("model_id").eq(id));
+            assert!(theirs.delete().await? > 0);
+        }
+        Meanwhile::ToEnter | Meanwhile::TheRight => {
+            let right = goes_from_the_role(door, meanwhile).expect("a right");
+            let of_the = |table: &str, name: &str| db::table(table).filter(col("name").eq(name)).select(["id"]);
+            let hers = db::table("role_has_permissions")
+                .filter(col("role_id").is_in(of_the("roles", CHIEF)))
+                .filter(col("permission_id").is_in(of_the("permissions", right)));
+            assert_eq!(hers.delete().await?, 1);
+        }
+        Meanwhile::TheSession => {
+            let theirs = db::table("sessions").filter(col("user_id").eq(id));
+            assert!(theirs.delete().await? > 0);
+        }
+        Meanwhile::ThePassword => drop(own.update(values! { password: "of-somebody-else" }).await?),
+        Meanwhile::TheAccount => drop(own.delete().await?),
+        Meanwhile::OutByAColumn => drop(own.update(values! { staff: false }).await?),
+        Meanwhile::OutByAnotherTable => {
+            db::table("left_out").insert(values! { user_id: id }).await?;
+        }
+        Meanwhile::Nothing | Meanwhile::AWayTheStepKnows | Meanwhile::OutByItself => {}
+    }
+
+    Ok(())
+}
+
+/// The same of the sender's own account, by a statement for itself while the change waits for another row: it says so once
+/// it is kept.
+async fn comes_to_the_senders(id: i64, door: Door, meanwhile: Meanwhile) {
+    laravel::task::sleep(150.milliseconds()).await;
+    comes_to(id, door, meanwhile).await.expect("it is kept");
 }
 
 /// The right that is taken from the role meanwhile, if one is.
@@ -606,11 +662,26 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
         let all = held_by_role(ADMINISTRATOR).await?;
         role_with(CHIEF, &all.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         let mut wrong = Vec::new();
-        let each = doors.iter().flat_map(|door| EACH.map(|meanwhile| (*door, meanwhile)));
-        let each = each.filter(|(door, meanwhile)| *meanwhile != Meanwhile::TheRight || door.asks().is_some());
-        for (n, (door, meanwhile)) in each.enumerate() {
-            let ada = with_a_role::<U>(&format!("Ada-{n}"), CHIEF).await?;
-            let cy = with_a_role::<U>(&format!("Cy-{n}"), HELPER).await?;
+        let elsewhere = U::META.connection.is_some();
+        let each = doors.iter().flat_map(|door| door.waits_for().iter().map(|has| (*door, *has)));
+        let each = each.flat_map(|(door, has)| EACH.map(|meanwhile| (door, has, meanwhile)));
+        let each = each.filter(|(door, has, meanwhile)| door.may_come(*has, *meanwhile));
+        // A screen of the admin's waits for whoever it is about after it has asked who makes the change, as the README says.
+        let each = each.filter(|(door, has, _)| elsewhere || *has == Has::TheSenders || *door == Door::BehindARow);
+        for (n, (door, has, meanwhile)) in each.enumerate() {
+            // A change holds the accounts by their ids, the lowest first. So whoever it is about is the older one where the
+            // sender's own is to change while the change waits for the other.
+            let (adas, cys) = (format!("Ada-{n}"), format!("Cy-{n}"));
+            let ada = if has == Has::Theirs {
+                None
+            } else {
+                Some(with_a_role::<U>(&adas, CHIEF).await?)
+            };
+            let cy = with_a_role::<U>(&cys, HELPER).await?;
+            let ada = match ada {
+                Some(ada) => ada,
+                None => with_a_role::<U>(&adas, CHIEF).await?,
+            };
             let mut hers = Browser::new(app);
             hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
             let request = door
@@ -621,14 +692,32 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
             let before = site.changed.so_far();
             site.post.taken();
 
-            let (has_it, had) = tokio::sync::oneshot::channel();
-            let held = match door.waits_for() {
-                Has::TheSenders => ada.id,
-                Has::Theirs => cy.id,
+            let comes = if elsewhere {
+                door.comes_elsewhere(has, meanwhile)
+            } else {
+                door.comes(has, meanwhile, site.edits_everybody)
             };
-            let holder = takes(site.step.clone(), held, ada.id, (door, meanwhile), has_it);
-            let holder = laravel::task::spawn(holder);
-            had.await.expect("the account is held");
+            let account = |id: i64| db::table("accounts").filter(col("id").eq(id));
+            let (row, whose) = match has {
+                Has::TheSenders => (account(ada.id), ada.id),
+                Has::Theirs => (account(cy.id), ada.id),
+                Has::TheirsAndTheyGo => (account(cy.id), cy.id),
+            };
+            // What changes the sender's own row can't be done where another is held: whoever holds two is waited for twice.
+            let is_theirs = matches!(
+                meanwhile,
+                Meanwhile::ThePassword | Meanwhile::TheAccount | Meanwhile::OutByAColumn
+            );
+            let beside = is_theirs && has == Has::Theirs;
+            let ((has_it, had), (is_answered, answered)) = (channel(), channel());
+            let held = if beside { Meanwhile::Nothing } else { meanwhile };
+            let holder = laravel::task::spawn(takes(site.step.clone(), row, whose, (door, held), (has_it, answered)));
+            had.await.expect("the row is held");
+            let comes_beside = beside.then(|| laravel::task::spawn(comes_to_the_senders(whose, door, meanwhile)));
+            // Whoever is to wait is let go of, and whoever isn't has to be answered while the row is held. But for a session
+            // that is ended there: whatever comes of a request, its session is written at its end, and waits for that.
+            let at_once = comes == Comes::Held && meanwhile != Meanwhile::TheSession;
+            let is_answered = at_once.then_some(is_answered);
             let began = Instant::now();
             let answer = hers.send(request).await;
             let (waited, status) = (began.elapsed(), answer.status().as_u16());
@@ -637,19 +726,32 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
                 answer.header("location").map(str::to_owned),
                 ["errors", "admin.notice"].map(|key| answer.session(key).map(ToString::to_string)),
             );
+            drop(is_answered);
             holder.await.expect("it ran to its end");
+            if let Some(comes_beside) = comes_beside {
+                comes_beside.await.expect("it ran to its end");
+            }
 
-            let comes = door.comes(meanwhile, site.edits_everybody);
-            let is_made = door.is_made(&site, (&ada, &cy), before).await?;
+            // An account that something else deleted is gone, and not by this change.
+            let went = (has, meanwhile) == (Has::TheirsAndTheyGo, Meanwhile::TheAccount);
+            let is_made = !went && door.is_made(&site, (&ada, &cy), before).await?;
             let is_so = match comes {
                 Comes::Made => is_made && status < 400,
                 Comes::Refused => !is_made && status == 403,
                 Comes::Asked => !is_made && status == 401,
                 Comes::Told => !is_made && status < 400,
+                Comes::NotThere if door == Door::DeleteAUser => {
+                    !is_made && format!("{said:?}").contains("No users were deleted")
+                }
+                Comes::NotThere => !is_made && status == 404,
+                Comes::Held => !is_made && (status == 503 || format!("{said:?}").contains("isn't through yet")),
             };
-            if !is_so || waited.as_millis() < 200 {
+            // Nobody waits for a user kept elsewhere, but for what else the same transaction holds.
+            let has_waited = waited.as_millis() >= 200;
+            let in_time = if at_once { !has_waited } else { has_waited || elsewhere };
+            if !is_so || !in_time {
                 wrong.push(format!(
-                    "{door:?}, {meanwhile:?}: made {is_made}, {status}, after {waited:?}, and not {comes:?}: {said:?}"
+                    "{door:?}, {has:?}, {meanwhile:?}: made {is_made}, {status}, after {waited:?}, and not {comes:?}: {said:?}"
                 ));
             }
             if let Some(right) = goes_from_the_role(door, meanwhile) {

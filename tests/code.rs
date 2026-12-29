@@ -1824,10 +1824,11 @@ async fn the_step_s_query_is_asked_where_the_users_are_kept_elsewhere() -> larav
     .await
 }
 
-/// A change that waits for its sender's account waits on the connection the users are on, and every page reads who is signed
-/// in there: with a small pool of its own that connection is what the changes have to leave something of.
+/// A change could tell only the application's own connection how long to wait, and every page reads who is signed in on the
+/// one the users are on. So nobody waits for an account there: while something else holds it, a package's change goes by what
+/// is kept, and no statement of it is left at the server.
 #[laravel::test]
-async fn whoever_waits_for_an_account_kept_elsewhere_keeps_no_page_waiting() -> laravel::Result<()> {
+async fn nobody_waits_for_an_account_kept_elsewhere() -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
@@ -1871,15 +1872,19 @@ async fn whoever_waits_for_an_account_kept_elsewhere_keeps_no_page_waiting() -> 
             laravel::task::sleep(300.milliseconds()).await;
             let began = std::time::Instant::now();
             bens.get("/admin").await.assert_ok();
-            let took = began.elapsed();
-            held.rollback().await?;
 
-            Ok::<_, laravel::Error>(took)
+            began.elapsed()
         };
-        let (first, second, took) = tokio::join!(one.send(app.post(&path)), other.send(app.post(&path)), page);
-        first.assert_ok();
-        second.assert_ok();
-        assert!(took?.as_millis() < 500, "the page waited");
+        let sends = async |hers: &mut Browser<'_>| {
+            let began = std::time::Instant::now();
+            let answer = hers.send(app.post(&path)).await;
+
+            (answer.status().as_u16(), began.elapsed().as_millis() < 1500)
+        };
+        let (first, second, took) = tokio::join!(sends(&mut one), sends(&mut other), page);
+        assert_eq!((first, second), ((200, true), (200, true)));
+        assert!(took.as_millis() < 500, "the page waited");
+        held.rollback().await?;
 
         Ok(())
     })

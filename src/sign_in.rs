@@ -389,6 +389,11 @@ enum Holds {
     Alone,
 }
 
+/// Fails with [`Held`] while something else has the account `id`, wherever the users are.
+pub(crate) async fn is_free<U: AdminUser>(id: String) -> laravel::Result<()> {
+    is_a_user::<U>(id, Holds::Alone).await.map(drop)
+}
+
 async fn is_a_user<U: AdminUser>(id: String, holds: Holds) -> laravel::Result<bool> {
     let Some(key) = <U::Key as IntegerKey>::spelled(&id) else {
         return Ok(false);

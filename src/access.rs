@@ -26,7 +26,7 @@ use crate::capability::{
 use crate::code::{AskedNothing, Stand, Waiting, stand};
 use crate::registry::{MayHold, MaySave};
 use crate::roles::{self, Known};
-use crate::sign_in::{Pending, Person, Steps};
+use crate::sign_in::{self, Pending, Person, Steps};
 use crate::user::AdminUser;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -377,7 +377,7 @@ impl Access {
     async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
         db::default_connection()?.use_write_connection_when_reading(true);
         let step = self.0.asked_nothing.as_deref();
-        let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, step).await?;
+        let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, step, None).await?;
         if let Some(step) = step.filter(|_| finds) {
             step.still_nothing(&actor).await?;
         }
@@ -393,33 +393,50 @@ impl Access {
     /// read after it may do so too. Whoever held the account may have set a way up, taken a role or ended the session.
     /// So the one that waits asks for nothing but the account, and all the rest is asked by the one after it, which reads
     /// what the person holds: it costs no statement, and finds that they hold nothing where the session is gone.
+    ///
+    /// Users on a connection of their own are neither held nor waited for: the caller's transaction isn't open there. The
+    /// person is as that connection has them at this moment, and whoever the change writes, and `whom` it is about, has to be
+    /// free then: it is a `503` where they aren't.
     async fn behind_its_own_row<U: AdminUser>(
         &self,
         them: OfThem,
         step: Option<&AskedNothing>,
+        whom: Option<U::Key>,
     ) -> laravel::Result<(U, Self, bool)> {
         let default = laravel::config().database.default.clone();
         let Some(key) = crate::users::key::<U>(self.user_id()) else {
             laravel::abort!(403);
         };
-        // On another connection the caller's transaction isn't open: the account is waited for there, and not held.
-        let own = everyone::<U>()?.filter(U::META.key.eq(key.clone()));
-        let actor = own.lock_for_update().first::<U>().await?;
+        let edited = || U::admin_users().filter(U::META.key.eq(key.clone()));
+        let is_beside = users_are_on::<U>() == default;
+        let actor = if is_beside {
+            let own = everyone::<U>()?.filter(U::META.key.eq(key.clone()));
+
+            own.lock_for_update().first::<U>().await?
+        } else {
+            // What is about to be written has to be free: nobody told that server for how long a statement may wait, so the
+            // write would wait there for as long as whatever has the row, and go on after everybody let go of it.
+            let themselves = matches!(them, OfThem::Themselves).then(|| key.clone());
+            for one in [themselves, whom].into_iter().flatten() {
+                sign_in::is_free::<U>(one.to_string()).await?;
+            }
+            let own = everyone::<U>()?
+                .filter(U::META.key.eq(key.clone()))
+                .use_write_connection();
+            // Nothing is waited for, so all that is on their connection is asked at once.
+            let own = match them {
+                OfThem::Everyone => own,
+                OfThem::Edited | OfThem::Themselves => own.filter(db::exists(edited())),
+            };
+
+            own.first::<U>().await?
+        };
         let Some(actor) = actor.filter(|actor| self.is_theirs_still(actor)) else {
             laravel::abort!(403);
         };
         // From here on nothing is taken that was made before the wait: the application's own words for whom the admin edits
         // and a step's query may come from its memory.
-        let edited = matches!(them, OfThem::Edited).then(|| U::admin_users().filter(U::META.key.eq(key)));
-        let is_edited = match edited {
-            Some(rows) if users_are_on::<U>() != default => {
-                if !rows.use_write_connection().exists().await? {
-                    laravel::abort!(403);
-                }
-                None
-            }
-            rows => rows.map(db::exists),
-        };
+        let is_edited = (is_beside && !matches!(them, OfThem::Everyone)).then(|| db::exists(edited()));
         let session = match self.session_row()? {
             Some((row, its_own)) if its_own == default => Some(db::exists(row)),
             Some((row, _)) => {
@@ -815,8 +832,8 @@ impl Access {
     /// It is for a row that is deleted with the account, and that nobody is to write while that goes on. It waits for
     /// whatever holds the account, a manager's change or a new password, and what `change` is told is so after that wait: a
     /// role that was taken, a session that was ended and a way that was set up count. Every other change of that person's
-    /// waits for this one, so do what is slow before it. Users on a connection of their own are waited for there and not held:
-    /// a change is on the default connection alone.
+    /// waits for this one, so do what is slow before it. A change is on the default connection alone, so users on a connection
+    /// of their own are neither held nor waited for: what `change` is told is what their connection says at this moment.
     ///
     /// # Errors
     ///
@@ -1622,11 +1639,17 @@ fn manager_again<U: AdminUser>(access: Access) -> Pending<'static, Access> {
 /// carries what was true when it arrived; a change to users or roles asks again, inside its
 /// transaction and behind [`lock_management`], and goes on only for a manager.
 pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
+    manager_of(access, None).await
+}
+
+/// The same for a change to somebody, `whom`. Whoever has users on a connection of their own is told at once where something
+/// else has that account: see [`Access::behind_its_own_row`].
+pub(crate) async fn manager_of<U: AdminUser>(access: &Access, whom: Option<U::Key>) -> laravel::Result<(U, Access)> {
     // The manager's own row is held too, until the change is done. Their own Profile changes
     // that row without the lock above, so without this a password they set there, to take the
     // account back from whoever holds a session of it, could land between this look and the
     // change, and the change would be made all the same.
-    let (actor, now) = as_let_in::<U>(access, OfThem::Edited).await?;
+    let (actor, now) = as_let_in::<U>(access, OfThem::Edited, whom).await?;
     if !now.manages().await? {
         laravel::abort!(403);
     }
@@ -1637,7 +1660,7 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
 /// The same for someone who changes their own account as the admin edits it: on Profile, which is there for whoever may
 /// enter.
 pub(crate) async fn edited_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
-    as_let_in::<U>(access, OfThem::Edited).await
+    as_let_in::<U>(access, OfThem::Themselves, None).await
 }
 
 /// The same for someone who changes what is their own, or settings: who they are and what they may do
@@ -1645,11 +1668,21 @@ pub(crate) async fn edited_now<U: AdminUser>(access: &Access) -> laravel::Result
 /// whether the admin edits their account: an application may keep an account out of its Users
 /// screen, and that one has a sign-in of its own to look after too.
 pub(crate) async fn actor_now<U: AdminUser>(access: &Access) -> laravel::Result<(U, Access)> {
-    as_let_in::<U>(access, OfThem::Everyone).await
+    as_let_in::<U>(access, OfThem::Everyone, None).await
+}
+
+/// Holds what `rows` finds of the users until the caller's transaction ends. Where they are on a connection of their own that
+/// transaction isn't open there and nothing would be held, so they are read there as they are at this moment.
+pub(crate) fn to_be_held<U: AdminUser, T>(rows: db::Builder<T>) -> db::Builder<T> {
+    if users_are_on::<U>() == laravel::config().database.default {
+        rows.lock_for_update()
+    } else {
+        rows.use_write_connection()
+    }
 }
 
 /// The name of the connection the users are on.
-fn users_are_on<U: AdminUser>() -> String {
+pub(crate) fn users_are_on<U: AdminUser>() -> String {
     let default = &laravel::config().database.default;
 
     U::META.connection.unwrap_or(default).to_owned()
@@ -1677,16 +1710,18 @@ pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
 enum OfThem {
     /// Of those the admin edits ([`AdminUser::admin_users`]).
     Edited,
+    /// The same of somebody who changes that account itself.
+    Themselves,
     Everyone,
 }
 
 /// The account this request was let in as, held, and what it may do now. A `403` when it is gone or the session the
 /// request came in on is, when its password is not the one the request was let in with, and when it may not enter the
 /// admin any more.
-async fn as_let_in<U: AdminUser>(access: &Access, them: OfThem) -> laravel::Result<(U, Access)> {
+async fn as_let_in<U: AdminUser>(access: &Access, them: OfThem, whom: Option<U::Key>) -> laravel::Result<(U, Access)> {
     // A password reset is how a session is taken from whoever holds it. A request that was let
     // in before the reset, and reads the account after it, comes from such a session.
-    let (actor, now, _) = access.behind_its_own_row(them, None).await?;
+    let (actor, now, _) = access.behind_its_own_row(them, None, whom).await?;
     access.step_goes_on(&actor).await?;
 
     Ok((actor, now))

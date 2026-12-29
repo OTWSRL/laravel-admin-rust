@@ -15,7 +15,7 @@ use laravel::view::{Html, data, view};
 use laravel_http::auth::Provider;
 use serde_json::json;
 
-use crate::access::{Room, answers_until, everyone, to_the_end};
+use crate::access::{Room, answers_until, everyone, to_be_held, to_the_end, users_are_on};
 use crate::behind::one_change;
 use crate::by_mail;
 use crate::code::REMEMBER_ME;
@@ -24,6 +24,7 @@ use crate::lost_password::{self, may_have_one, provider, tell};
 use crate::registry::Admin;
 use crate::reset_link::{HOURS, Keys, Link};
 use crate::resource::Values;
+use crate::sign_in;
 use crate::user::{AdminUser, UserChanges};
 use crate::users;
 
@@ -114,7 +115,10 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
             // application's own way to find its users was asked a moment ago, and isn't asked here:
             // it may be something slow, and a row is held.
             let account = || Ok::<_, laravel::Error>(everyone::<U>()?.filter(U::META.key.eq(key.clone())));
-            let Some(user) = account()?.lock_for_update().first::<U>().await? else {
+            if users_are_on::<U>() != laravel::config().database.default {
+                sign_in::is_free::<U>(key.to_string()).await?;
+            }
+            let Some(user) = to_be_held::<U, _>(account()?).first::<U>().await? else {
                 return Ok(None);
             };
             if !keys.opens(&link, Some(&user)) || !may_enter(&user).await {
