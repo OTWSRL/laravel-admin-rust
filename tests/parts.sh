@@ -1,10 +1,11 @@
 #!/bin/sh
-# Checks that no step of ./test-all.sh falls between its parts: ./tests/parts.sh
+# Checks that no step and no test file of ./test-all.sh falls between its parts: ./tests/parts.sh
 #
 # The script can be run in parts, each by itself, and a step that none of them ran would be
 # missed without a word. This runs a copy of the script in an empty folder, where everything it
 # calls is a stand-in that writes down how it was called: once whole and once for each part. What
-# the parts ran together has to be what the whole ran, and each has to ask for the servers that
+# the parts ran together has to be what the whole ran, and none of the tests may be in two of them. The tests are
+# counted one file at a time, by what cargo itself says there is. Each part has to ask for the servers that
 # its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a step is left without a
 # part, and another is added that says none: both have to stop the script before it has run anything.
 set -eu
@@ -13,8 +14,9 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM
-mkdir "$work/e2e" "$work/tests" "$work/tools" "$work/bin"
+mkdir "$work/e2e" "$work/tests" "$work/tools" "$work/bin" "$work/site" "$work/site/tests"
 cp test-all.sh "$work/"
+for file in tests/*.rs site/tests/*.rs; do : >"$work/$file"; done
 cp playwright.config.ts "$work/"
 WORK=$work
 export WORK
@@ -23,6 +25,48 @@ export WORK
 cat >"$work/bin/stand-in" <<'STANDIN'
 #!/bin/sh
 printf '%s %s | %s %s %s\n' "$(basename "$0")" "$*" "${E2E_DATABASE:-}" "${ADMIN_TEST_DATABASE_URL:-}" "${E2E_ENGINES:-}" >>"$WORK/ran"
+STANDIN
+# What `cargo test` runs, a line for each: whether it is this package's or the example site's, what it is, and its name.
+cargo metadata --no-deps --format-version 1 | python3 -c '
+import json, os, sys
+said = json.load(sys.stdin)
+for package in said["packages"]:
+    whose = "own" if os.path.dirname(package["manifest_path"]) == said["workspace_root"] else "site"
+    for target in package["targets"]:
+        kind = target["kind"][0]
+        if target["test"]:
+            print(whose, kind if kind in ("test", "bin") else "lib", target["name"])
+        if target["doctest"]:
+            print(whose, "doc", target["name"])
+' >"$work/targets"
+# Of the tests each is written down by itself, as cargo would pick them. It has to be told of none that isn't there.
+cat >"$work/bin/cargo" <<'STANDIN'
+#!/bin/sh
+wrote() { printf 'cargo %s | %s\n' "$1" "${ADMIN_TEST_DATABASE_URL:-}" >>"$WORK/ran"; }
+if [ "$1" != test ]; then
+    wrote "$*"
+    exit
+fi
+shift
+whose=own
+picked=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --workspace) whose='[a-z]*' ;;
+        --lib | --doc) picked="$picked ${1#--}:.*" ;;
+        --bins) picked="$picked bin:.*" ;;
+        --test)
+            picked="$picked test:$2"
+            shift
+            ;;
+        *) echo "tests/parts.sh doesn't know what cargo test does with $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+for one in ${picked:-.*:.*}; do
+    found=$(grep -x "$whose ${one%%:*} ${one#*:}" "$WORK/targets") || { echo "cargo has no $one" >&2; exit 1; }
+    printf '%s\n' "$found" | while IFS= read -r target; do wrote "test $target"; done
+done
 STANDIN
 # The start script refuses what the script checks that it refuses. With a server's name it
 # becomes a program that goes on, as the application would.
@@ -58,7 +102,7 @@ cat >"$work/bin/git" <<'STANDIN'
 case "$*" in "rev-parse --short HEAD") echo abc1234 ;; esac
 STANDIN
 chmod +x "$work/bin/"* "$work/e2e/serve.sh"
-for tool in cargo curl node npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
+for tool in curl node npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
 for file in tools/one-framework.sh tools/brand-check.sh tools/fresh-install.sh tests/one-framework.sh tests/links.sh tests/listener.sh tests/parts.sh; do
     ln -s ../bin/stand-in "$work/$file"
 done
@@ -82,7 +126,7 @@ fail() {
 parts=$(sed -n "s/^PARTS='\(.*\)'$/\1/p" test-all.sh)
 [ -n "$parts" ] || { : >"$work/said"; fail "test-all.sh names no parts"; }
 # The jobs on GitHub are the parts, each with the servers it starts.
-jobs=$(sed -n 's/^ *- { part: \([a-z0-9]*\), servers: .*$/\1/p' .github/workflows/ci.yml | tr '\n' ' ')
+jobs=$(sed -n 's/^ *- { part: \([a-z0-9-]*\), servers: .*$/\1/p' .github/workflows/ci.yml | tr '\n' ' ')
 [ "${jobs% }" = "$parts" ] || { : >"$work/said"; fail "the jobs of .github/workflows/ci.yml ($jobs) aren't the parts of test-all.sh ($parts)"; }
 starts() { sed -n "s/^ *- { part: $1, servers: '*\([a-z0-9 ]*\)'* }$/\1/p" .github/workflows/ci.yml; }
 lines() { printf '%s\n' "$@" | sort -u; }
@@ -108,11 +152,27 @@ for part in $parts; do
         sort -u "$work/$what" >"$work/this"
         ! cmp -s "$work/this" "$work/whole.$what" || fail "the part $part is the whole script"
         cat "$work/this" >>"$work/together.$what"
+        cp "$work/this" "$work/$part.$what"
     done
 done
 for what in steps ran; do
     sort -u "$work/together.$what" >"$work/this"
     if ! diff "$work/whole.$what" "$work/this" >"$work/said"; then fail "the parts together ran something else than the whole script (<) did"; fi
+done
+# What every part needs is run in each. A test is run in one.
+grep -E '^(cargo|links\.sh|npx playwright|python3|serve\.sh) ' "$work/together.ran" | sort | uniq -d >"$work/said"
+[ ! -s "$work/said" ] || fail "more than one part ran these"
+# The name before the hyphen stands for all the parts that begin with it.
+# shellcheck disable=SC2086 # Each part is a line of its own.
+for group in $(printf '%s\n' $parts | sed -n 's/-.*//p' | sort -u); do
+    UP=$(for part in $(printf '%s\n' $parts | grep "^$group-"); do starts "$part"; done | sort -u | tr '\n' ' ')
+    run --part "$group"
+    [ "$status" -eq 0 ] || fail "the part $group ended with $status"
+    for what in steps ran; do
+        sort -u "$work/$group"-*."$what" >"$work/its.$what"
+        sort -u "$work/$what" >"$work/this"
+        if ! diff "$work/its.$what" "$work/this" >"$work/said"; then fail "the part $group ran something else than its own parts (<) did"; fi
+    done
 done
 
 UP=$all

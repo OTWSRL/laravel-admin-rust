@@ -12,8 +12,10 @@
 # long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests on that
 # server, and rust is what else isn't a browser's. Each by itself, on its own copy of the servers,
 # because all of them empty the same two databases. It is the whole only when every one has passed on one commit,
-# which is what the last line of each names. `parts_of` below says which step is in which, and
-# `servers_of` which servers a part asks for. On GitHub each is a job of its own.
+# which is what the last line of each names. All but rust are in smaller parts again, each run by its own name:
+# a server's tests that take longest and its others (postgres-long, postgres-rest), and the browser tests on one
+# database (browsers-sqlite). `parts_of` below says which step is in which, and
+# `servers_of` which servers a part asks for. On GitHub each of the smallest is a job of its own.
 #
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB, and what a change, a look and a migration ask of their server on PostgreSQL 11 too,
@@ -30,8 +32,9 @@ unset CDPATH
 # exported for it earlier, the address it once read included, plays no part.
 unset E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")"
-# Each of them is run with --part, and together they are the whole.
-PARTS='rust postgres mysql mariadb browsers'
+# Each of them is run with --part, and together they are the whole. What stands before the hyphen is a part as well:
+# all of those that begin with it.
+PARTS='rust postgres-long postgres-rest mysql-long mysql-rest mariadb-long mariadb-rest browsers-sqlite browsers-postgres browsers-mysql browsers-mariadb'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -44,7 +47,7 @@ case "${1:-}" in
     --part)
         [ "$#" -eq 2 ] || usage
         for known in $PARTS; do
-            if [ "$2" = "$known" ]; then part=$2; fi
+            case "$known" in "$2" | "$2"-*) part=$2 ;; esac
         done
         [ -n "$part" ] || usage
         ;;
@@ -62,9 +65,12 @@ parts_of() {
             "The lock file holds one version of the framework" | \
             "Frontend: install, types, build" | \
             "Databases: PostgreSQL, MySQL and MariaDB") echo "$PARTS" ;;
-        "Rust tests on postgres" | "Links to a new password at the same moment, on postgres") echo postgres ;;
-        "Rust tests on mysql" | "Links to a new password at the same moment, on mysql") echo mysql ;;
-        "Rust tests on mariadb" | "Links to a new password at the same moment, on mariadb") echo mariadb ;;
+        "Rust tests on postgres") echo postgres-long postgres-rest ;;
+        "Rust tests on mysql") echo mysql-long mysql-rest ;;
+        "Rust tests on mariadb") echo mariadb-long mariadb-rest ;;
+        "Links to a new password at the same moment, on postgres") echo postgres-long ;;
+        "Links to a new password at the same moment, on mysql") echo mysql-long ;;
+        "Links to a new password at the same moment, on mariadb") echo mariadb-long ;;
         # On SQLite, and on a server that has no part of its own.
         "Rust: format, lint" | \
             "Rust tests on "* | \
@@ -73,18 +79,24 @@ parts_of() {
             "The crate as it is packed" | \
             "The crate under another brand" | \
             "A new application, installed as the README says") echo rust ;;
-        "Browsers: Chromium, Firefox and WebKit" | \
-            "Browser tests on "* | \
-            "Two administrators at once on "*) echo browsers ;;
+        "Browsers: Chromium, Firefox and WebKit") echo browsers-sqlite browsers-postgres browsers-mysql browsers-mariadb ;;
+        "Browser tests on postgres"* | "Two administrators at once on postgres") echo browsers-postgres ;;
+        "Browser tests on mysql"* | "Two administrators at once on mysql") echo browsers-mysql ;;
+        "Browser tests on mariadb"* | "Two administrators at once on mariadb") echo browsers-mariadb ;;
+        # As above.
+        "Browser tests on "* | "Two administrators at once on "*) echo browsers-sqlite ;;
     esac
 }
 # The servers of tests/databases.yml that a part asks for. The whole asks for all of them.
 servers_of() {
     case "$1" in
         rust) echo postgres11 ;;
-        postgres | mysql | mariadb) echo "$1" ;;
         browsers) echo "postgres mysql mariadb" ;;
+        browsers-sqlite) ;;
+        browsers-*) echo "${1#browsers-}" ;;
         '') echo "postgres postgres11 mysql mariadb" ;;
+        # A server's own, all of it or one of its two.
+        *) echo "${1%-*}" ;;
     esac
 }
 in_a_part() {
@@ -98,7 +110,7 @@ step() {
     in_a_part "$1"
     now=
     for its in $(parts_of "$1"); do
-        if [ "${part:-$its}" = "$its" ]; then now=1; fi
+        case "$its" in "${part:-$its}" | "$part"-*) now=1 ;; esac
     done
     if [ -n "$now" ]; then printf '\n== %s\n' "$1"; fi
 }
@@ -310,6 +322,29 @@ if ! port_is_free; then
     exit 1
 fi
 
+# The test files that take longest on a server. Every other file there is belongs to its other part, a new one too.
+LONG='after_a_wait after_a_change lost_password signed_out'
+others() {
+    for file in tests/*.rs site/tests/*.rs; do
+        file=${file##*/}
+        file=${file%.rs}
+        case " $LONG " in *" $file "*) ;; *) printf -- '--test %s ' "$file" ;; esac
+    done
+}
+# The Rust tests on the database at <address>: all of them, or those of the part. What cargo runs beside
+# the test files, the tests in the sources and those in the documentation, is with the others.
+rust_tests() {
+    # shellcheck disable=SC2046,SC2086 # Each name is an argument of its own.
+    case "$part" in
+        *-long) ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace $(printf -- '--test %s ' $LONG) ;;
+        *-rest)
+            ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace --lib --bins $(others)
+            ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace --doc
+            ;;
+        *) ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace ;;
+    esac
+}
+
 step "Rust tests on SQLite"
 if here; then cargo test --workspace; fi
 step "Links to a new password at the same moment, on SQLite"
@@ -317,7 +352,7 @@ if here; then ./tests/links.sh sqlite; fi
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url _ <&3; do
     step "Rust tests on $name"
-    if here; then ADMIN_TEST_DATABASE_URL="$url/admin_tests" cargo test --workspace; fi
+    if here; then rust_tests "$url/admin_tests"; fi
     step "Links to a new password at the same moment, on $name"
     if here; then ./tests/links.sh "$name"; fi
 done 3<<LIST

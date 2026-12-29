@@ -2,8 +2,8 @@
 # tests on SQLite, PostgreSQL, MySQL and MariaDB, the browser tests, two administrators at once, and the crate as it is
 # packed, under another brand and in a new application.
 #
-# Each part that script names is a job of its own, and they run side by side. tests/parts.sh holds that no step falls
-# between the parts, and that each job starts the servers its part asks for and no others.
+# Each part that script names is a job of its own, and they run side by side. tests/parts.sh holds that no step and no
+# test file falls between the parts, and that each job starts the servers its part asks for and no others.
 #
 # The repository is public, and so is what a run prints. A pull request can come from anybody: the jobs read this
 # repository and nothing more, they are given no secret, and no text of a pull request's gets into a command.
@@ -41,10 +41,16 @@ jobs:
       matrix:
         include:
           - { part: rust, servers: postgres11 }
-          - { part: postgres, servers: postgres }
-          - { part: mysql, servers: mysql }
-          - { part: mariadb, servers: mariadb }
-          - { part: browsers, servers: postgres mysql mariadb }
+          - { part: postgres-long, servers: postgres }
+          - { part: postgres-rest, servers: postgres }
+          - { part: mysql-long, servers: mysql }
+          - { part: mysql-rest, servers: mysql }
+          - { part: mariadb-long, servers: mariadb }
+          - { part: mariadb-rest, servers: mariadb }
+          - { part: browsers-sqlite, servers: '' }
+          - { part: browsers-postgres, servers: postgres }
+          - { part: browsers-mysql, servers: mysql }
+          - { part: browsers-mariadb, servers: mariadb }
     steps:
       - name: Room on the disk
         working-directory: /
@@ -68,12 +74,13 @@ jobs:
           shared-key: parts
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'rust' }}
       - name: Browsers
-        if: matrix.part == 'browsers'
+        if: startsWith(matrix.part, 'browsers-')
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium firefox webkit
       # The script asks for the servers running and healthy, and starts none itself.
       - name: Servers
+        if: matrix.servers != ''
         run: docker compose -p admin-tests -f tests/databases.yml up -d --wait ${{ matrix.servers }}
       - run: ./test-all.sh --part ${{ matrix.part }}
       - name: What is left of the disk
