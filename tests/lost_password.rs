@@ -1063,15 +1063,21 @@ async fn runs(sql: &str) -> laravel::Result<()> {
         .map(drop)
 }
 
-/// How many statements wait for a table at the server.
-async fn wait_for_a_table() -> laravel::Result<i64> {
+/// How many statements wait for a table or a row at the server, and for how many seconds the oldest of them does.
+async fn wait_at_the_server() -> laravel::Result<(i64, i64)> {
     let waits = if database().0 == "postgres" {
-        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
+        "select count(*), coalesce(max(extract(epoch from clock_timestamp() - query_start)), 0)::bigint from \
+         pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
     } else {
-        "select count(*) from information_schema.processlist where db = database() and state like 'Waiting for%lock'"
+        "select count(*), cast(coalesce(max(time), 0) as signed) from information_schema.processlist where db = database() \
+         and (state like 'Waiting for%lock' or (state = 'updating' and time > 0))"
     };
 
-    Ok(db::default_connection()?.query(waits).scalar().await?.unwrap_or(0))
+    Ok(db::default_connection()?
+        .query(waits)
+        .select_one_as()
+        .await?
+        .unwrap_or_default())
 }
 
 /// An application as it is served, on a database of its own, with one account.
@@ -1122,8 +1128,29 @@ async fn served_as(
     Ok(app)
 }
 
+/// Two are looked at at a time while something holds `held`: for so many seconds nothing of theirs is at the server for longer
+/// than `ends_after`, where it is ended, and there are never more than the two and what was given up in their place.
+async fn none_stays(seconds: i64, ends_after: i64, held: &str) -> laravel::Result<()> {
+    let (began, mut most) = (std::time::Instant::now(), 0);
+    while began.elapsed().as_secs() < seconds.unsigned_abs() {
+        let (wait, oldest) = wait_at_the_server().await?;
+        // It is the server's clock, which a busy machine here doesn't slow. The server may look only once in a second.
+        assert!(
+            oldest <= ends_after + 2,
+            "one waits for {oldest} s at the server: {held}"
+        );
+        assert!(wait <= 4, "{wait} wait at the server: {held}");
+        most = most.max(wait);
+        laravel::task::sleep(100.milliseconds()).await;
+    }
+    assert!(most >= 2, "two are looked at at a time, and here {most} were: {held}");
+
+    Ok(())
+}
+
 /// A backup or a change of its columns may hold a table for minutes. Whoever asks for links meanwhile, and any stranger
-/// may, has two looked for at a time, and none of them goes on at the server once it is given up here.
+/// may, has two looked for at a time, and none of them stays at the server once it is given up here: that ends it a second
+/// later than the admin gives it up, and for so long it stands beside the one that comes after it.
 #[laravel::test]
 async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<()> {
     if !on_a_server() {
@@ -1138,11 +1165,11 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
         ask(&app, "nobody@example.test").await;
         // A look has ten seconds, and what is noted after it five. Whether somebody may sign in is a look of the admin's own
         // as well.
-        for (table, email, goes_on_for) in [
-            ("accounts", "ada@example.test", 23_u64),
-            ("model_has_roles", "ada@example.test", 23),
-            ("cache", "ben@example.test", 13),
-            ("admin_password_links", "ada@example.test", 13),
+        for (table, email, given_up_after) in [
+            ("accounts", "ada@example.test", 10),
+            ("model_has_roles", "ada@example.test", 10),
+            ("cache", "ben@example.test", 5),
+            ("admin_password_links", "ada@example.test", 5),
         ] {
             let mut holds = db::begin().await?;
             holds
@@ -1157,19 +1184,8 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
             for _ in 0..12 {
                 assert!(said(&ask(&app, email).await).starts_with("If an account"));
             }
-            let asked = std::time::Instant::now();
-            laravel::task::sleep(1.seconds()).await;
-            // On a busy machine the second comes later, and a third never.
-            let mut looked_at = wait_for_a_table().await?;
-            while looked_at < 2 && asked.elapsed().as_secs() < 5 {
-                laravel::task::sleep(100.milliseconds()).await;
-                looked_at = wait_for_a_table().await?;
-            }
-            assert_eq!(looked_at, 2, "two are looked at: {table}");
-            let until = std::time::Duration::from_secs(goes_on_for).saturating_sub(asked.elapsed());
-            tokio::time::sleep(until).await;
-            let wait = wait_for_a_table().await?;
-            assert!(wait <= 2, "{wait} wait at the server: {table}");
+            // Each of the two gives up two in that time, and is at its third.
+            none_stays(given_up_after * 2 + 3, given_up_after + 1, table).await?;
             if database().0 != "postgres" {
                 holds.scope(async |_| runs("unlock tables").await).await?;
             }
@@ -1179,6 +1195,35 @@ async fn what_strangers_ask_does_not_pile_up_at_the_server() -> laravel::Result<
         post.letter().await;
 
         Ok(())
+    })
+    .await
+}
+
+/// The same where it is the person's row that something holds, in a transaction of the application's.
+#[laravel::test]
+async fn a_turn_that_waits_for_a_row_does_not_stay_at_the_server() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served("admin_lost_row", &post).await?;
+    app.scope(async || {
+        ask(&app, "ada@example.test").await;
+        post.letter().await;
+        // So long ago that the next is due.
+        db::table("admin_password_links").update(values! { sent_at: 0 }).await?;
+        let mut holds = db::begin().await?;
+        holds
+            .scope(async |_| db::table("admin_password_links").update(values! { sent_at: 1 }).await)
+            .await?;
+        for _ in 0..12 {
+            assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
+        }
+        // MySQL gives each lock that a statement waits for the whole time.
+        let locks = if database().0 == "mysql" { 2 } else { 1 };
+        none_stays(17, 6 * locks, "a row").await?;
+
+        holds.rollback().await
     })
     .await
 }
@@ -1228,18 +1273,18 @@ async fn what_is_noted_of_refused_mails_leaves_connections() -> laravel::Result<
             .await?;
         post.state().mood = Mood::Fails;
         let waiting = async || {
-            let wait = laravel::task::timeout(2.seconds(), wait_for_a_table()).await;
+            let wait = laravel::task::timeout(2.seconds(), wait_at_the_server()).await;
 
             wait.expect("a connection for the rest")
         };
         for _ in 0..100 {
-            if waiting().await? >= 2 {
+            if waiting().await?.0 >= 2 {
                 break;
             }
             laravel::task::sleep(50.milliseconds()).await;
         }
         laravel::task::sleep(500.milliseconds()).await;
-        assert_eq!(waiting().await?, 2);
+        assert_eq!(waiting().await?.0, 2);
         if database().0 != "postgres" {
             holds.scope(async |_| runs("unlock tables").await).await?;
         }
@@ -1309,8 +1354,11 @@ async fn who_waits_for_the_cache_keeps_nobody_from_a_link() -> laravel::Result<(
         for email in ["ben@example.test", "cy@example.test"] {
             assert!(said(&ask(&app, email).await).starts_with("If an account"));
         }
-        laravel::task::sleep(1.seconds()).await;
-        assert!(wait_for_a_table().await? >= 2, "both wait for the cache");
+        let began = std::time::Instant::now();
+        while wait_at_the_server().await?.0 < 2 {
+            assert!(began.elapsed().as_secs() < 5, "both wait for the cache");
+            laravel::task::sleep(50.milliseconds()).await;
+        }
         ask(&app, "ada@example.test").await;
         assert_eq!(post.letter().await.to, "ada@example.test");
         if database().0 != "postgres" {
