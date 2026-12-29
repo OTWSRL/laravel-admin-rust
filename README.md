@@ -3547,11 +3547,12 @@ script before a release. The servers are containers from
 `tests/databases.yml`, so Docker has to be running, with all of them started as said below: the script itself
 never starts or stops them.
 
-`./test-all.sh --part rust` and `./test-all.sh --part browsers` are the whole script in two parts, for a machine that ends
-a run after a while: format, lint, the Rust tests, the links, the other brand, the packed crate and a new application in
-the one, the browser tests and the two administrators in the other, and what both need in both. A release needs the two
-of them on one commit, which the last line of each names. Both empty the same two databases, so they run at the same time
-only where each has servers of its own. A step that is in neither part stops the script before it runs anything
+`./test-all.sh --part <part>` runs one of five parts of the whole script, for a machine that ends a run after a while:
+`postgres`, `mysql` and `mariadb`, the Rust tests and the links on that server; `browsers`, the browser tests and the two
+administrators; and `rust`, everything else: format, lint, the Rust tests and the links on SQLite, PostgreSQL 11, the other
+brand, the packed crate and a new application. What all of them need is run in each. A release needs the five of them on one
+commit, which the last line of each names. All empty the same two databases, so they run at the same time only where each has
+servers of its own. A step that is in no part stops the script before it runs anything
 (`tests/parts.sh`).
 
 Before it builds anything, the script, its quick part too, checks that this repository's `Cargo.lock` holds one

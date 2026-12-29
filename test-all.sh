@@ -8,10 +8,11 @@
 # as it is packed. It is the check before a push; the whole
 # script is the check before a release.
 #
-# ./test-all.sh --part rust and ./test-all.sh --part browsers are the whole in two parts, for where
-# a run may take only so long: each by itself, on its own copy of the servers, because both empty
-# the same two databases. It is the whole only when both have passed on one commit, which is what
-# the last line of each names. `parts_of` below says which step is in which.
+# ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
+# long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests on that
+# server, and rust is what else isn't a browser's. Each by itself, on its own copy of the servers,
+# because all of them empty the same two databases. It is the whole only when every one has passed on one commit,
+# which is what the last line of each names. `parts_of` below says which step is in which.
 #
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB, and what a change, a look and a migration ask of their server on PostgreSQL 11 too,
@@ -29,7 +30,7 @@ unset CDPATH
 unset E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")"
 # Each of them is run with --part, and together they are the whole.
-PARTS='rust browsers'
+PARTS='rust postgres mysql mariadb browsers'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -60,6 +61,10 @@ parts_of() {
             "The lock file holds one version of the framework" | \
             "Frontend: install, types, build" | \
             "Databases: PostgreSQL, MySQL and MariaDB") echo "$PARTS" ;;
+        "Rust tests on postgres" | "Links to a new password at the same moment, on postgres") echo postgres ;;
+        "Rust tests on mysql" | "Links to a new password at the same moment, on mysql") echo mysql ;;
+        "Rust tests on mariadb" | "Links to a new password at the same moment, on mariadb") echo mariadb ;;
+        # On SQLite, and on a server that has no part of its own.
         "Rust: format, lint" | \
             "Rust tests on "* | \
             "Links to a new password at the same moment, on "* | \
