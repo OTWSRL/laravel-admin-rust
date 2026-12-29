@@ -31,6 +31,22 @@ otwdesign-laravel-admin = "0.2"
 spatie-laravel-permission = "0.1.7"
 ```
 
+Have a development build optimise the two crates that hash a password as well. This goes into the same `Cargo.toml`, or into
+the workspace's where the application is a member of one:
+
+```toml
+[profile.dev.package.bcrypt]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
+```
+
+A password's hash is slow on purpose, and many times slower in a build that isn't optimised. The admin gives a change five
+seconds, and a new password is hashed within them. So without these lines `admin:first-admin` can fail on a slow or a busy
+computer with "nothing was changed: the change was not through in the time it has, 5 s", and so can "Add New User" and a
+new password for somebody who is there. A release build doesn't need them.
+
 The lock file has to hold one `laravel-rust`. Spatie's crates take any from 0.3 up, so there can be two in it: 0.7 for
 the application and the admin, and another for Spatie's crates. That does not compile, with errors that name
 neither. A new application gets one, and has nothing to do, for as long as 0.7 is the newest. An application that
