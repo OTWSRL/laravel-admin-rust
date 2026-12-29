@@ -144,6 +144,10 @@ every start which model it is and what to do. `admin:install` and `admin:first-a
 `migrate` runs, and so does the rest of the site. A model that names the application's own connection by its name is fine. How
 a site comes from there: "Upgrading from 0.2".
 
+An application that runs some requests under another connection (`db::using_connection`, for a site with a database for each
+customer, say) takes its users along with a model that names none: the admin is served there, and changes what is there. A model
+that names one stays behind, so a request to the admin that runs under another is answered `503`, and the log says so once.
+
 The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key (`i16`,
 `i32`, `i64`, `u16`, `u32` or `u64`): Spatie's own tables keep a user's key as a number. A model whose key is text,
 a UUID or a ULID is refused when the application is compiled ("the admin needs a user model whose key is an

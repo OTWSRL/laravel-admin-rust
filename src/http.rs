@@ -114,12 +114,23 @@ pub(crate) fn look(settings: &AdminConfig) -> String {
 ///
 /// `door` stands in front of everything but the headers: see [`Door`]. `steps` is asked whether a
 /// session has passed the step after the password.
+///
+/// [`WithTheUsers`] stands beside the door, where nothing is stored yet for whoever asks, and once more behind `extra`, which
+/// may give the request another connection as well.
 pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: Steps) -> MiddlewareGroup {
-    let mut stack = in_a_session(MiddlewareGroup::new().with(Headers).with(door.clone()))
+    let with_the_users = WithTheUsers::where_they_are_named::<U>();
+    let mut front = MiddlewareGroup::new().with(Headers).with(door.clone());
+    if let Some(with_the_users) = &with_the_users {
+        front = front.with(with_the_users.clone());
+    }
+    let mut stack = in_a_session(front)
         // In front of the forgery check, which reads a request's body to look for a token in it.
         .with(LongBodies::<U>(steps.clone(), PhantomData))
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
+    if let Some(with_the_users) = with_the_users {
+        stack = stack.with(with_the_users);
+    }
 
     // Read once, here, so the pages' shared values and every check below see one answer.
     pages::<U>(stack.with(LoadAccess::<U>::new(steps)).with(Refusals))
@@ -649,6 +660,50 @@ impl Middleware for Door {
         }
 
         Ok(next.run(request).await)
+    }
+}
+
+/// Answers `503` to a request that runs under another connection than the users are on: a change would be made on two then,
+/// each kept or undone by itself. An application may run some of its requests so (`db::using_connection`).
+///
+/// Only a model that names a connection stays behind. One that names none goes along with everything else, so there is
+/// nothing to ask, and this stands in nobody's way.
+#[derive(Clone)]
+struct WithTheUsers {
+    theirs: &'static str,
+    model: &'static str,
+    said: Arc<Once>,
+}
+
+impl WithTheUsers {
+    fn where_they_are_named<U: AdminUser>() -> Option<Self> {
+        Some(Self {
+            theirs: U::META.connection?,
+            model: std::any::type_name::<U>(),
+            said: Arc::default(),
+        })
+    }
+}
+
+impl Middleware for WithTheUsers {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let Self { theirs, model, said } = self;
+        let own = db::default_connection()?;
+        if own.name() == *theirs {
+            return Ok(next.run(request).await);
+        }
+        said.call_once(|| {
+            tracing::error!(
+                "The admin answers `503` to every request that runs under another database connection than the users are on. \
+                 This one runs under `{}`, and the user model `{model}` names `{theirs}`. The admin makes each change of a \
+                 user, a role or a password in one transaction, which is open on one connection alone. Take `connection = \
+                 \"{theirs}\"` off the model, and the users are looked for where the request runs; or leave the admin's \
+                 addresses out where the application switches. This is said once.",
+                own.name()
+            );
+        });
+
+        Ok(switched_off())
     }
 }
 
