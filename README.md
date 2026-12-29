@@ -536,8 +536,8 @@ then refused, or after it. The rest is looked at once the change has those rows:
 in was taken away while it waited, a person's own Profile save as well, and, with the sessions in the database, when the
 session was signed out or ended by a manager. What a change waits for after that look isn't followed by another, so what
 its sender lost in that time doesn't stop it: the role itself at Edit a role and at Delete roles, a row that a settings
-screen of yours locks, an address that something else is adding at that moment, whatever your own `admin_update` and
-`admin_delete` write.
+screen of yours locks (three seconds at the most), an address that something else is adding at that moment, whatever your
+own `admin_update` and `admin_delete` write.
 
 An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
 from changing them too: the form is drawn, and a save says that nothing was saved. Such an account, when it
@@ -1156,7 +1156,10 @@ need is made in one that ends there too:
 - `access.made_held_within::<User, _>(5, async |tx, now| { .. })` for one of those that writes a row which is deleted with the
   person's account, as what somebody typed and didn't save is: it holds the account from its first statement to its end, waits
   for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Users on a connection of their
-  own are neither held nor waited for: `now` is what is kept there at that moment.
+  own are neither held nor waited for: `now` is what is kept there at that moment. Where such a change writes somebody else's
+  account too, it waits for that one while it holds its sender's. If that person is changing the sender's at the same moment, by
+  such a change or as a manager on Users, each waits for the other: the database ends one of the two, which is answered `500`
+  with nothing of it made, and it may be sent again.
 
 These aren't counted with the admin's own changes (see above). A listener of another change may make one with
 `change_within`, `transaction_within` or `made_within`.
@@ -1613,7 +1616,10 @@ lets nobody in: the page says that signing in can't be finished right now, the d
 in the log. A code whose judging failed has used a try up. A code that couldn't be sent leaves the other ways open.
 **When it is slow**, the person waits: at a sign-in, at the code page and, in a session it asked nothing of, at one page in
 a quarter of an hour and at such a change as is said above. Others wait then too: `ways` is asked behind what that change
-holds, a place among the packages' changes or the lock on users and roles. **When two packages
+holds, a place among the packages' changes or the lock on users and roles. With a `ways` that takes three seconds and sixteen
+such saves at once, somebody else's save took twelve seconds in a pool of five connections. In a pool of two it took
+twenty-four with eight of them, and a page waited for one such answer; more than eight weren't made, as their time was over.
+**When two packages
 add one**, the application doesn't start, and says which two.
 
 What is the step's own to see to: how often it sends, to an address and to a person, since whoever has a password can
@@ -2128,7 +2134,9 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   Inside a transaction, what the look can see of a change made meanwhile is the database's to say. On MySQL and
   MariaDB, as they come, a transaction goes on reading what it first read, so a look that is not the
   transaction's first read sees the person as they were at that first read, however late it is asked: there, do
-  the slow part before the transaction begins and make the look its first read. A change that has to hold the
+  the slow part before the transaction begins and make the look its first read. After any other read, what somebody lost
+  while the change waited for a row isn't noticed: that is up to the seconds you give `access.made_within`, and in a
+  `db::transaction` of your own as long as the server lets a statement wait, fifty seconds as it comes. A change that has to hold the
   person's account begins with the look by itself: `access.made_held_within`. PostgreSQL does the same where somebody set it
   to `repeatable read` or `serializable`, and counts from the transaction's first statement: a change made with
   `access.made_within` isn't such a transaction, whatever the site is set to, and one of your own `db::transaction` is.
