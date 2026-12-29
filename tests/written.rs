@@ -529,10 +529,9 @@ async fn a_resource_that_checks_reads_back_each_formatted_text_it_wrote() -> lar
     .await
 }
 
-/// Round five's finding: the rule read back what a filtered person saved and not what an
-/// Editor or an Administrator saved. An editor who changes a filtered person's stored text saves
-/// a text that holds that person's markup; where the database cut it, it ended inside a tag
-/// they wrote, and their next text finished it. Whoever saves, the text is read back.
+/// Whoever saves, the text is read back, an Editor's and an Administrator's too. An editor who changes
+/// a filtered person's stored text saves a text that holds that person's markup: cut by the database,
+/// it can end inside a tag they wrote, for their next text to finish.
 #[laravel::test]
 async fn a_change_by_someone_who_writes_any_html_is_read_back_too() -> laravel::Result<()> {
     let app = with(&[LOOSE], Clips::checking());
@@ -599,7 +598,7 @@ async fn a_change_by_someone_who_writes_any_html_is_read_back_too() -> laravel::
     .await
 }
 
-/// Round three's finding: outside strict mode MySQL and MariaDB store the beginning of a text
+/// Outside strict mode MySQL and MariaDB store the beginning of a text
 /// that doesn't fit. Read back, it is not what was written, and the save is undone. A text that
 /// fits is saved there like anywhere else.
 #[laravel::test]

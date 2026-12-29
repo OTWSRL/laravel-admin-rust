@@ -2032,10 +2032,8 @@ fn stamp(name: &str, session: &TestResponse) -> Wire {
 /// own format, at once: nothing of its body was asked for but the first piece, which is the
 /// framework's own to take, and nothing of it was kept.
 ///
-/// Turned round in round three. For one round such an upload was answered once its body had
-/// gone by, so that a browser still sending would read the answer, and this asserted nothing
-/// of what was read. What waited for those bodies was not counted, and one person's refused
-/// uploads filled a copy's memory. Nothing waits now.
+/// Answered once its body had gone by, a browser still sending would read the answer, and one
+/// person's refused uploads could fill a copy's memory. So nothing waits.
 #[track_caller]
 fn assert_told_to_come_back(answered: &Answered, what: &str) {
     answered.assert_unread(what);
@@ -2776,11 +2774,9 @@ fn film_of(name: &str, bytes: usize, session: &TestResponse) -> Wire {
 /// An upload that finds no place, sent by someone who may add there, is answered at once: none
 /// of its body is asked for beyond the first piece, and nothing of it is kept or waited for.
 ///
-/// Turned round in round three (it was `…is_answered_once_its_body_has_gone_by`). For one round
-/// such an upload was let go by to its end before it was answered, so that a browser still
-/// sending would read the answer. Nothing counted the uploads that were going by, and one
-/// person's filled a copy's memory. The page now tries again by itself when a browser reports
-/// a lost connection, and the copy waits for nothing it will not take.
+/// Let go by to its end before it is answered, a browser still sending would read the answer, and one
+/// person's uploads could fill a copy's memory. So the copy waits for nothing it will not take, and
+/// the page tries again by itself where it hears that there was no place.
 #[laravel::test(app = create_with_one_place)]
 async fn an_upload_that_finds_no_place_is_answered_at_once_with_its_body_unread(
     app: Application,
@@ -3001,12 +2997,9 @@ async fn someone_who_holds_their_places_at_a_page_made_for_files_has_every_furth
     Ok(())
 }
 
-/// The other refusal that was let go by: at a screen that asks for the password again, an
+/// Another refusal that waits for no body: at a screen that asks for the password again, an
 /// upload from someone who typed it too long ago is told so at once, with none of its body
-/// asked for, however many they send.
-///
-/// Turned round in round three (it was `…is_answered_once_its_body_has_gone_by`), for the
-/// reason given at `an_upload_that_finds_no_place_is_answered_at_once_with_its_body_unread`.
+/// asked for, however many they send, for the reason given at `an_upload_that_finds_no_place_is_answered_at_once_with_its_body_unread`.
 #[laravel::test(app = create)]
 async fn an_upload_that_needs_the_password_first_is_answered_at_once_with_its_body_unread(
     app: Application,
@@ -3055,12 +3048,8 @@ fn create_with_one_place_and_no_wait_per_piece() -> Application {
 }
 
 /// A refused upload whose body stops coming is not waited for: it is answered with the rest of
-/// it unasked, and the copy has let go of it.
-///
-/// Turned round in round three (it was `…is_not_waited_for`, and meant: for no longer than the
-/// framework waits for a piece of a body, sixty seconds, which the test moved a clock past). No
-/// time is given to it at all now, so there is no clock to move: the answer is there while the
-/// body's end is still held back.
+/// it unasked, and the copy has let go of it. No time is given to it at all: the answer is there
+/// while the body's end is still held back.
 #[laravel::test(app = create_with_one_place)]
 async fn a_refused_upload_whose_body_stops_coming_is_answered_with_the_rest_unasked(
     app: Application,
@@ -3070,10 +3059,6 @@ async fn a_refused_upload_whose_body_stops_coming_is_answered_with_the_rest_unas
 
 /// And where the framework waits for a piece without limit, the same: nothing here rests on a
 /// limit, since nothing waits.
-///
-/// Turned round in round three (it was `a_refused_upload_is_let_go_by_for_no_longer_than_an_
-/// upload_is_given`: five minutes, the admin's own limit on the whole of a body going by, which
-/// was all that ended the wait where the framework's limit on a piece is switched off).
 #[laravel::test(app = create_with_one_place_and_no_wait_per_piece)]
 async fn a_refused_upload_is_not_waited_for_where_the_framework_waits_without_limit(
     app: Application,

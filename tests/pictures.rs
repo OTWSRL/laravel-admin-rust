@@ -1300,9 +1300,8 @@ async fn a_page_that_names_only_what_can_be_named_writes_no_line(app: Applicatio
     Ok(())
 }
 
-/// The eleven places of the review's probe (`p09_header.py`): each a public address of 292
-/// characters with a folder of 196 behind it, which together were a policy of 4,275 bytes on
-/// every answer.
+/// Eleven places, each a public address of 292 characters with a folder of 196 behind it, which
+/// together would be a policy of 4,275 bytes on every answer.
 fn eleven_long() -> Vec<String> {
     (0..11)
         .map(|number| {

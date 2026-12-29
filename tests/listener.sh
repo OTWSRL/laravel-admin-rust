@@ -3,9 +3,8 @@
 # ./tests/listener.sh
 #
 # The script starts the browser tests' application and waits for the port to answer. What
-# answers has to be the process it started: a review put a stand-in on the port in the seconds
-# the application takes to build, migrate and seed, and the script took it for the application.
-# This runs the script's own two functions, taken from its text, against listeners of its own
+# answers has to be the process it started: something else can take the port in the seconds
+# the application takes to build, migrate and seed. This runs the script's own two functions, taken from its text, against listeners of its own
 # on a port the system picks: the application alone is accepted, a stand-in is refused, and so
 # is a stand-in beside the application on this machine's other address.
 set -eu

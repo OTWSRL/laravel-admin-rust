@@ -265,8 +265,6 @@ const ADD: usize = 2;
 /// `a_whole_text_saved_as_it_is_stored_is_left_byte_for_byte`) pins NO statement more on a save
 /// that leaves a formatted text as the record holds it, for someone whose HTML is filtered and
 /// for someone who writes any HTML, and NONE on SQLite for any save. No page view runs it.
-/// (Until 0.1.1's fourth review the admin asked MySQL and MariaDB for a connection's mode, one
-/// statement on such a save: that statement is gone.)
 #[laravel::test]
 async fn a_save_of_formatted_text_costs_the_admin_no_statement() -> laravel::Result<()> {
     for checks in [true, false] {
