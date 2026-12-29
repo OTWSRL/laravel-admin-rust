@@ -376,11 +376,15 @@ A resource without a history, or that says nothing of the site, is as it was: no
 ## Upgrading from 0.1
 
 What changes for an application that ran 0.1.0. Everything else works as it did. One that runs 0.1.1 has done all of
-this but five things: the first four, and that a page of its own that takes a file is made with `takes_files` now
-(the seventh point).
+this but six things: the first five, and that a page of its own that takes a file is made with `takes_files` now
+(the eighth point).
 
 - **The admin has a table of its own, and "Lost your password?" on its sign-in page.** Run `cargo run -- migrate` with the deploy, before the new version answers: without the table no link is sent, a manager can't set a user's password, and a step after the password that asks where the password came from lets nobody in. Set `APP_URL` to the address people reach the site at. An application that has a page for lost passwords already names it in `ADMIN_LOST_PASSWORD`, and one that wants none sets that to `false`; one with `ADMIN_LOGIN` set has none until it asks for it.
 
+- **The admin's changes run at read committed on PostgreSQL, whatever level the database is set to.** 0.1.1 made them at the
+  database's own. It matters only where that is `repeatable read` or `serializable`, and to what the application does within such a
+  change, as a listener does when somebody is changed or deleted: what may be there once only takes a unique index, or a row that each
+  change locks first, as at the level each server comes with.
 - **A request that adds a record and asks for JSON is answered in JSON.** `POST {admin}/{resource}` with
   `Accept: application/json` was answered with a redirect, as the form is, whatever became of it. Now it is `201` with
   the new record's id, or `422` with what is wrong ("From a script", under "Add and edit screens"). It matters to an
@@ -1150,6 +1154,11 @@ need is made in one that ends there too:
 
 These aren't counted with the admin's own changes (see above). A listener of another change may make one with
 `change_within`, `transaction_within` or `made_within`.
+
+**All of them run at read committed on PostgreSQL**, also where your database is set to `repeatable read` or `serializable`: only so
+does a change see what was so after it waited for a row. What those levels keep apart they don't. Two changes that look at the same
+moment whether something is there yet, and add it, both find nothing and both add it: a unique index keeps them apart, or a row that
+each locks first, as at the level each server comes with. A `db::transaction` of your own runs at the level you set.
 
 **Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
 its connections but three: one is for the pages, one for a change to users and roles, and one for a look or for what people

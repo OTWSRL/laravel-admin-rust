@@ -443,6 +443,9 @@ impl Act {
     /// So do what is slow before or after it, and not in it: a mail that waits for its server, a service
     /// that is asked.
     ///
+    /// It runs at read committed on PostgreSQL, whatever the application sets there: see
+    /// [`change_within`](crate::change_within).
+    ///
     /// # Errors
     ///
     /// Fails as said above, and with what `change` failed with. Nothing is kept then. An

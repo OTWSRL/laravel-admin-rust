@@ -683,6 +683,9 @@ impl Access {
     /// seconds and is undone after them, and what is slow, or isn't a statement on the database,
     /// goes before it or after it.
     ///
+    /// It runs at read committed on PostgreSQL, whatever the application sets there: see
+    /// [`change_within`](crate::change_within).
+    ///
     /// # Errors
     ///
     /// Fails as said above, with a `503` when too many such changes are on their way, a `504` when
@@ -798,6 +801,9 @@ impl Access {
     /// for with a request (a command, a job, a listener), and what has to be made whoever else is at it, such as a wrong
     /// try that has to be counted, is [`made_within`](crate::made_within).
     ///
+    /// It runs at read committed on PostgreSQL, whatever the application sets there: see
+    /// [`change_within`](crate::change_within).
+    ///
     /// # Errors
     ///
     /// As [`made_within`](crate::made_within), with a `429` when too many of the person's wait already, and with a `504`
@@ -834,6 +840,9 @@ impl Access {
     /// role that was taken, a session that was ended and a way that was set up count. Every other change of that person's
     /// waits for this one, so do what is slow before it. A change is on the default connection alone, so users on a connection
     /// of their own are neither held nor waited for: what `change` is told is what their connection says at this moment.
+    ///
+    /// It runs at read committed on PostgreSQL, whatever the application sets there: see
+    /// [`change_within`](crate::change_within).
     ///
     /// # Errors
     ///

@@ -884,6 +884,11 @@ impl<T> Drop for Heard<T> {
 /// It is about the application's default connection. What `change` does on another connection is not part of
 /// it: not ended with it, and not undone.
 ///
+/// On PostgreSQL `change` runs at read committed, also where the application's database is set to `repeatable read` or
+/// `serializable`: only so does it see what was so after it waited for a row. What those levels keep apart it doesn't. Two that
+/// look at the same moment whether something is there yet, and add it, both find nothing and both add it. A unique index keeps
+/// them apart, or a row that each of them locks first, as at the level each server comes with.
+///
 /// What waits for the commit (`db::after_commit`, a listener) can't take the change back: when that fails, the error is
 /// reported, and this answers with what was made. Such a listener may make a change of its own with this one.
 ///
@@ -915,6 +920,8 @@ pub async fn change_within<T: Send + 'static>(
 /// in the middle of a statement if need be. This change is undone then, and where the database was keeping it already nobody
 /// says what became of it. A change that leaves a line in the log is made with [`made_within`].
 ///
+/// It runs at read committed on PostgreSQL, whatever the application sets there: see [`change_within`].
+///
 /// # Errors
 ///
 /// As [`change_within`].
@@ -937,6 +944,8 @@ pub async fn transaction_within<T>(
 /// ```
 ///
 /// A change made for a request asks [`Access::seconds_left`](crate::Access::seconds_left) how long it may take.
+///
+/// It runs at read committed on PostgreSQL, whatever the application sets there: see [`change_within`].
 ///
 /// # Errors
 ///
