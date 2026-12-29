@@ -15,6 +15,7 @@ use crate::config::LostPassword;
 use crate::http::settings;
 use crate::lost_password;
 use crate::mail::leaves_site;
+use crate::new_hash::{self, NewHash};
 use crate::registry::Admin;
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
@@ -744,7 +745,7 @@ impl<U: AdminUser> Resource for Users<U> {
             access.note_roles_beside(person.roles[1..].to_vec());
         }
         if let Some(person) = &person {
-            access.note_address(person.user.admin_email());
+            access.note_address_and_role(person.user.admin_email(), person.roles.first().cloned());
         }
         // For the sections beside the form. One's own are on one's Profile.
         if let Some(person) = &person
@@ -777,9 +778,10 @@ impl<U: AdminUser> Resource for Users<U> {
             email,
             password,
         };
+        let line = laravel::resolve::<Admin>().await?.rooms().hashing.clone();
         let created = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let role = role.as_deref();
-            let created = one_after_another(&allowed, async || {
+            let change = || async {
                 let (actor, now) = manager_now::<U>(&access).await?;
                 // The roles there are now, not the ones the form was drawn with.
                 if let Some(role) = role
@@ -787,14 +789,20 @@ impl<U: AdminUser> Resource for Users<U> {
                 {
                     return Ok(Err(Invalid::field("role", "Choose one of the options for Role.")));
                 }
-                let user = U::admin_create(new).await?;
+                new_hash::is_there::<U>(Some(&new.password))?;
+                let user = U::admin_create(new.clone()).await?;
                 // A new user starts with the role chosen here and nothing else.
                 forget_grants(&user).await?;
                 registrar().await?.for_model(&user)?.sync_roles(role).await?;
 
                 Ok(Ok((actor.auth_id().to_string(), user)))
-            })
-            .await?;
+            };
+            let mut hash = NewHash::of(Some(&new.password), !allowed.had_to_wait()).in_line(line);
+            let created = loop {
+                if let Some(created) = hash.at_hand(one_after_another(&allowed, change)).await? {
+                    break created;
+                }
+            };
 
             // Said once the user is kept, and by the task that added them.
             created.said(|created, kept| {
@@ -833,12 +841,15 @@ impl<U: AdminUser> Resource for Users<U> {
         } else {
             Hold::Whole
         };
+        // Only a new address or another role is something that a form of this person may still be refused for.
+        let leaves_them = hold == Hold::AsItIs && access.leaves_role(asked_role(&values));
         let sender = access.clone();
+        let line = laravel::resolve::<Admin>().await?.rooms().hashing.clone();
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
         let saved = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let (values, id) = (&values, id.as_str());
-            let saved = one_after_another(&allowed, async || {
+            let change = || async {
                 let (actor, now) = manager_of::<U>(&access, key::<U>(id).map(|key| (key, hold))).await?;
                 let me = actor.auth_id().to_string();
                 let Some(person) = find_and_hold::<U>(id, hold).await? else {
@@ -901,6 +912,7 @@ impl<U: AdminUser> Resource for Users<U> {
                     role: role.is_some(),
                     direct_grants_removed: strips,
                 };
+                new_hash::is_there::<U>(changes.password.as_ref())?;
                 let registrar = registrar().await?;
                 let grants = registrar.for_model(&person.user)?;
                 if let Some(asked) = role {
@@ -925,8 +937,13 @@ impl<U: AdminUser> Resource for Users<U> {
                 }
 
                 Ok(Saved::Done(change))
-            })
-            .await?;
+            };
+            let mut hash = NewHash::of(password.as_ref(), leaves_them && !allowed.had_to_wait()).in_line(line);
+            let saved = loop {
+                if let Some(saved) = hash.at_hand(one_after_another(&allowed, change)).await? {
+                    break saved;
+                }
+            };
             // Said once the change is kept, and by the task that made it: a save that fails or
             // is taken back leaves no record, and one that is kept can't be left without.
             saved.said(|saved, kept| {

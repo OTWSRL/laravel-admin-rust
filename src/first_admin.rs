@@ -18,6 +18,7 @@ use crate::behind::{NotKnown, one_after_another};
 use crate::capability::ADMINISTRATOR;
 use crate::form::clean;
 use crate::install::marked;
+use crate::new_hash::{self, NewHash};
 use crate::registry::Admin;
 use crate::resource::Invalid;
 use crate::user::{AdminUser, NewUser};
@@ -168,7 +169,8 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
         // Behind the lock every change to users and roles takes: of two runs at the same
         // moment one makes the administrator and the other finds them, and a manager's
         // change at that moment comes before this or after it.
-        let made = one_after_another(&Allowed::default(), async || {
+        let allowed = Allowed::default();
+        let change = || async {
             match administrators::<U>().await? {
                 None => return Err(laravel::Error::msg(NOT_INSTALLED)),
                 Some(0) => {}
@@ -179,7 +181,8 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
             if address_is_taken::<U>(&new.email).await? {
                 return Ok(Made::Taken);
             }
-            let user = U::admin_create(new).await?;
+            new_hash::is_there::<U>(Some(&new.password))?;
+            let user = U::admin_create(new.clone()).await?;
             // The row read back below is read by key from the new user's id: it has to be theirs.
             if !crate::user::carries_own_key(&user) {
                 return Err(TakenBack(NOT_KEYED).into());
@@ -207,9 +210,14 @@ impl<U: AdminUser> Command for FirstAdmin<U> {
             }
 
             Ok(Made::Created(user.auth_id().to_string()))
-        })
-        .await
-        .and_then(|made| {
+        };
+        let mut hash = NewHash::of(Some(&new.password), false);
+        let made = loop {
+            if let Some(made) = hash.at_hand(one_after_another(&allowed, change)).await.transpose() {
+                break made;
+            }
+        };
+        let made = made.and_then(|made| {
             made.said(|made, kept| {
                 if let Made::Created(user) = made {
                     tracing::info!(user = %user, kept, "Admin: the first administrator was made from the console");

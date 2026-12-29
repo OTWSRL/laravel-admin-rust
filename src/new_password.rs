@@ -21,6 +21,7 @@ use crate::by_mail;
 use crate::code::REMEMBER_ME;
 use crate::http::{AT_SIGN_IN, PAGE_TIME, client, emit_later, look, may_enter, settings};
 use crate::lost_password::{self, may_have_one, provider, tell};
+use crate::new_hash::{self, NewHash};
 use crate::registry::Admin;
 use crate::reset_link::{HOURS, Keys, Link};
 use crate::resource::Values;
@@ -107,7 +108,7 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
     let by_link = Room::ByLink { user: id, answer_by };
     let set = to_the_end(by_link, |allowed| async move {
         let keys = Keys::of_the_application()?;
-        let set = one_change(&allowed, async || {
+        let change = || async {
             // The account as it is now, and held. Of two that bring one link at one moment, at any
             // copies of the application, the second reads the password the first one set, and its
             // link is dead by that. So is one whose address or roles were changed meanwhile. The
@@ -120,6 +121,7 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
             if !keys.opens(&link, Some(&user)) || !may_enter(&user).await {
                 return Ok(None);
             }
+            new_hash::is_there::<U>(Some(&password))?;
             let (name, email) = (user.admin_name(), user.admin_email());
             user.admin_update(UserChanges {
                 name,
@@ -137,9 +139,15 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
             by_mail::note(&written).await?;
 
             Ok(Some(written))
-        })
-        .await?
-        .said(|set, kept| {
+        };
+        // Of many that bring one link, each of the others stood in line behind the one that used it.
+        let mut hash = NewHash::of(Some(&password), !allowed.had_to_wait());
+        let set = loop {
+            if let Some(set) = hash.at_hand(one_change(&allowed, change)).await? {
+                break set;
+            }
+        };
+        let set = set.said(|set, kept| {
             if let Some(written) = set {
                 tracing::info!(
                     client = from,

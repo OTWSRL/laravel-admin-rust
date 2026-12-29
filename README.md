@@ -42,10 +42,8 @@ opt-level = 3
 opt-level = 3
 ```
 
-A password's hash is slow on purpose, and many times slower in a build that isn't optimised. The admin gives a change five
-seconds, and a new password is hashed within them. So without these lines `admin:first-admin` can fail on a slow or a busy
-computer with "nothing was changed: the change was not through in the time it has, 5 s", and so can "Add New User" and a
-new password for somebody who is there. A release build doesn't need them.
+A password's hash is slow on purpose, and many times slower in a build that isn't optimised: without these lines every
+sign-in and every new password takes a second or more, and several on a slow computer. A release build doesn't need them.
 
 The lock file has to hold one `laravel-rust`. Spatie's crates take any from 0.3 up, so there can be two in it: 0.7 for
 the application and the admin, and another for Spatie's crates. That does not compile, with errors that name
@@ -94,13 +92,18 @@ impl AdminUser for User {
         Self::query()
     }
 
+    // `password_hash()` gives the hash below, so the admin makes it before the change begins.
+    const HASHES_FIRST: bool = true;
+
     async fn admin_create(new: NewUser) -> laravel::Result<Self> {
-        create!(User { name: new.name, email: new.email, password: new.password }).await
+        let password = new.password_hash().await?;
+        create!(User { name: new.name, email: new.email, password: password }).await
     }
 
     async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        let password = changes.password_hash().await?;
         update!(self { name: changes.name, email: changes.email }).await?;
-        if let Some(password) = changes.password {
+        if let Some(password) = password {
             update!(self { password: password }).await?;
         }
         Ok(())
@@ -432,6 +435,12 @@ and takes a user name as well. Its link works for a day too.
     Everybody signs in with the password they have.
 
   Look at Users after it: a change that failed on 0.2 can have left somebody there without a role.
+- **A new password is hashed before its change begins, and not in it.** A change holds what others wait for and has five
+  seconds, and a hash took a good part of them. `admin_user!` does it with nothing to write. An `AdminUser` written by hand
+  goes on as it did, and does the same once it says `const HASHES_FIRST: bool = true;` and stores what
+  `new.password_hash().await?` and `changes.password_hash().await?` give, as "Installing" shows. A form that is refused
+  still costs no hash: where something may stand against it, the change finds that out first, lets go of what it holds, and
+  begins anew once the hash is made.
 - **For packages, on PostgreSQL:** a change made with `access.made_held_within`, `access.manage` or `act.change` still holds the
   account against every other change of it and against its deletion, but no longer keeps a row that only refers to the account
   from being added beside it. One that counts such rows, to allow no more than so many, holds a row of its own for that.
@@ -1039,7 +1048,9 @@ client that hangs up while its save is on its way stops neither, and an applicat
 long as the framework's stop does (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds as it comes): a change that still
 waits for a lock then is not made. (A second signal ends the process at once.) Changes to users and roles go one after another,
 behind one lock, and such a change has fifteen seconds in all, the wait for that lock and for whatever something outside
-the admin holds (an application's slow transaction, a migration) included. A change that has the lock
+the admin holds (an application's slow transaction, a migration) included. (A new password is hashed before that. Where the change
+may still be refused, for a new address or another role in the same form, it is begun twice and has that time for each: it finds out
+first, lets go of everything while the password is hashed, and looks at all of it again.) A change that has the lock
 has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
 is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log says
 so. (A deletion or a new address that waited for somebody's account all that time says so on the page, with what to do.) A

@@ -4,7 +4,7 @@ use std::future::Future;
 
 use laravel::auth::Authenticatable;
 use laravel::db::{Builder, Condition, Order};
-use laravel::hash::Password;
+use laravel::hash::{Password, PasswordHash};
 use laravel::model::Model;
 
 /// A column of the admin's Users screen that the application can sort by.
@@ -24,8 +24,21 @@ pub struct NewUser {
     pub name: String,
     /// The user's email address.
     pub email: String,
-    /// The password to sign in with. Laravel hashes it when it is stored in a `PasswordHash`.
+    /// The password to sign in with. Laravel hashes it when it is stored in a `PasswordHash`:
+    /// [`password_hash`](Self::password_hash) has that done before the change begins.
     pub password: Password,
+}
+
+impl NewUser {
+    /// The hash of the password, to store in a `PasswordHash`. Where [`AdminUser::HASHES_FIRST`] is `true` the admin has made
+    /// it by then, and otherwise it is made here.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`laravel::hash::make`] does.
+    pub async fn password_hash(&self) -> laravel::Result<PasswordHash> {
+        crate::new_hash::of(&self.password).await
+    }
 }
 
 /// What an edit of a user sets.
@@ -37,6 +50,20 @@ pub struct UserChanges {
     pub email: String,
     /// A new password, or `None` to keep the one the user has.
     pub password: Option<Password>,
+}
+
+impl UserChanges {
+    /// The hash of the new password, as [`NewUser::password_hash`] gives it, or `None` where there is no new one.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`laravel::hash::make`] does.
+    pub async fn password_hash(&self) -> laravel::Result<Option<PasswordHash>> {
+        match &self.password {
+            Some(password) => crate::new_hash::of(password).await.map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Somebody who manages users gave another person a new email address on the Users screen. It is an
@@ -205,13 +232,17 @@ pub(crate) const NOT_KEYED: &str = "the admin needs the id a user is signed in u
 ///         Self::query()
 ///     }
 ///
+///     const HASHES_FIRST: bool = true;
+///
 ///     async fn admin_create(new: NewUser) -> laravel::Result<Self> {
-///         create!(User { name: new.name, email: new.email, password: new.password }).await
+///         let password = new.password_hash().await?;
+///         create!(User { name: new.name, email: new.email, password: password }).await
 ///     }
 ///
 ///     async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+///         let password = changes.password_hash().await?;
 ///         update!(self { name: changes.name, email: changes.email }).await?;
-///         if let Some(password) = changes.password {
+///         if let Some(password) = password {
 ///             update!(self { password: password }).await?;
 ///         }
 ///         Ok(())
@@ -223,6 +254,15 @@ pub(crate) const NOT_KEYED: &str = "the admin needs the id a user is signed in u
 /// }
 /// ```
 pub trait AdminUser: Authenticatable<Id: IntegerKey> + Model<Key: IntegerKey> + Send + Sync + 'static {
+    /// Whether [`admin_create`](Self::admin_create) and [`admin_update`](Self::admin_update) take a new password as the hash
+    /// that [`NewUser::password_hash`] and [`UserChanges::password_hash`] give. The admin then makes it before the change
+    /// begins. A hash takes a good part of a second, and several in a build that isn't optimised; a change has five, and other
+    /// changes wait for it.
+    ///
+    /// `false` where nothing is said: the hash is made as your code stores the password. With `true` and code that stores
+    /// `password` itself there would be two.
+    const HASHES_FIRST: bool = false;
+
     /// The name the admin shows for this user.
     fn admin_name(&self) -> String;
 
@@ -294,23 +334,27 @@ macro_rules! admin_user {
                 Self::query()
             }
 
+            const HASHES_FIRST: bool = true;
+
             async fn admin_create(new: $crate::NewUser) -> $crate::__laravel::Result<Self> {
+                let password = new.password_hash().await?;
                 $crate::__laravel::model::create!($user {
                     name: new.name,
                     email: new.email,
-                    password: new.password,
+                    password: password,
                     $($field: $value,)*
                 })
                 .await
             }
 
             async fn admin_update(mut self, changes: $crate::UserChanges) -> $crate::__laravel::Result<()> {
+                let password = changes.password_hash().await?;
                 $crate::__laravel::model::update!(self {
                     name: changes.name,
                     email: changes.email
                 })
                 .await?;
-                if let ::std::option::Option::Some(password) = changes.password {
+                if let ::std::option::Option::Some(password) = password {
                     $crate::__laravel::model::update!(self { password: password }).await?;
                 }
 

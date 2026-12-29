@@ -31,6 +31,7 @@ mod library;
 mod list;
 mod lost_password;
 pub mod mail;
+mod new_hash;
 mod new_password;
 mod on_site;
 mod packages;

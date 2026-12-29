@@ -954,8 +954,9 @@ async fn an_address_the_database_reads_as_someones_is_taken(app: Application) ->
 /// program eight at once there). SQLite lets one writer in at a time, and its tests are the
 /// check before a push; so this test holds the one thing that can be seen everywhere: that the
 /// statement is sent, after the transaction is begun and before the new user is written. The
-/// command reads the role's row three times: to count the holders before anyone is asked
-/// anything, for the lock, and to count again behind it. On a server the lock's read says so.
+/// command reads the role's row five times: to count the holders before anyone is asked
+/// anything, and then for the lock and to count again behind it, both once more after the
+/// password was hashed with nothing held. On a server the lock's read says so.
 #[laravel::test(app = told)]
 async fn the_command_takes_the_lock_that_changes_to_users_and_roles_take(app: Application) -> laravel::Result<()> {
     otwdesign_admin::install().await?;
@@ -975,15 +976,17 @@ async fn the_command_takes_the_lock_that_changes_to_users_and_roles_take(app: Ap
     let reads_before: Vec<&String> = statements[..written].iter().filter(the_role).collect();
     assert_eq!(
         reads_before.len(),
-        3,
-        "the count, the lock and the count behind it: {reads_before:#?}"
+        5,
+        "the count, and twice the lock and the count behind it: {reads_before:#?}"
     );
     if on_a_server() {
-        assert!(
-            reads_before[1].contains("for update"),
-            "the second read holds the row: {}",
-            reads_before[1]
-        );
+        for read in [1, 3] {
+            assert!(
+                reads_before[read].contains("for update"),
+                "this read holds the row: {}",
+                reads_before[read]
+            );
+        }
     }
 
     Ok(())

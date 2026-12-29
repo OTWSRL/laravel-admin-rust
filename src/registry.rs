@@ -607,6 +607,9 @@ pub(crate) struct Rooms {
     /// Changes to users and roles. They go one after another behind one lock, so more than a
     /// few waiting is a queue and nothing else.
     pub(crate) managers: Arc<Semaphore>,
+    /// Passwords that are hashed for those, one at a time: beside each other they would be as many as there are places, and
+    /// they were one after another while the changes had them behind their lock.
+    pub(crate) hashing: Arc<Semaphore>,
     /// People's saves of their own profile. Each holds only its own row, and is done in
     /// milliseconds unless something else holds that row.
     pub(crate) own: Arc<Semaphore>,
@@ -880,6 +883,7 @@ impl Default for Rooms {
     fn default() -> Self {
         Self {
             managers: Arc::new(Semaphore::new(3)),
+            hashing: Arc::new(Semaphore::new(1)),
             own: Arc::new(Semaphore::new(2)),
             settings: Arc::new(Semaphore::new(1)),
             by_link: Arc::new(Semaphore::new(2)),

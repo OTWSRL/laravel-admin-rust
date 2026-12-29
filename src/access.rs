@@ -69,8 +69,8 @@ struct Inner {
     beside: Mutex<Vec<String>>,
     /// The user this request's form is about, when a package has a section to show about them.
     about: Mutex<Option<Person>>,
-    /// The address of the user this request's form is about, as it was read for that.
-    address: Mutex<Option<String>>,
+    /// The address and the first role of the user this request's form is about, as they were read for that.
+    address_and_role: Mutex<Option<(String, Option<String>)>>,
     /// Whether a change of this request waits for an account, or did as it was given up.
     waits: AtomicBool,
     /// When this was read, which for a request is as it came in.
@@ -277,7 +277,7 @@ impl Access {
             let_in_by: None,
             beside: Mutex::default(),
             about: Mutex::default(),
-            address: Mutex::default(),
+            address_and_role: Mutex::default(),
             waits: AtomicBool::new(false),
             since: Instant::now(),
             answer_by: Mutex::default(),
@@ -545,14 +545,25 @@ impl Access {
         *self.0.about.lock().unwrap_or_else(PoisonError::into_inner) = Some(person);
     }
 
-    /// Notes the address of the user this request's form is about, as it was read for that.
-    pub(crate) fn note_address(&self, address: String) {
-        *self.0.address.lock().unwrap_or_else(PoisonError::into_inner) = Some(address);
+    /// Notes the address and the role of the user this request's form is about, as they were read for that.
+    pub(crate) fn note_address_and_role(&self, address: String, role: Option<String>) {
+        *lock(&self.0.address_and_role) = Some((address, role));
     }
 
     /// Whether `typed` is the address noted in this request, so that a save of the form leaves it as it is.
     pub(crate) fn leaves_address(&self, typed: &str) -> bool {
-        self.0.address.lock().unwrap_or_else(PoisonError::into_inner).as_deref() == Some(typed)
+        lock(&self.0.address_and_role)
+            .as_ref()
+            .is_some_and(|(address, _)| address == typed)
+    }
+
+    /// The same of the role that the form `asks` for, where it has that field.
+    pub(crate) fn leaves_role(&self, asks: Option<Option<&str>>) -> bool {
+        asks.is_none_or(|asks| {
+            lock(&self.0.address_and_role)
+                .as_ref()
+                .is_some_and(|(_, role)| role.as_deref() == asks)
+        })
     }
 
     /// Whether `error` is that of a change of this request that waited for an account until its time was over.
@@ -1149,6 +1160,8 @@ pub(crate) struct Allowed {
     _leave: Option<Arc<MayHold>>,
     has_gone_on: Arc<AtomicBool>,
     whose: Option<Arc<str>>,
+    /// Whether another change of that person's was made while this one waited for its turn.
+    had_to_wait: bool,
     /// Of a change that a package makes for a request, until it is made or undone.
     turn: Arc<Mutex<Option<MaySave>>>,
 }
@@ -1158,6 +1171,7 @@ impl Allowed {
         Self {
             answer_by,
             _leave: Some(Arc::clone(&held.leave)),
+            had_to_wait: held.turn.as_ref().is_some_and(|turn| turn.had_to_wait),
             place: Some(Arc::new(Mutex::new(Some(held)))),
             whose: Some(Arc::from(whose)),
             ..Self::default()
@@ -1171,7 +1185,7 @@ impl Allowed {
         let one = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_owned().expect("nobody has it");
         let held = Held {
             _place: one(&there_are[0]),
-            _turn: None,
+            turn: None,
             leave: Arc::new(vec![one(&there_are[1])]),
         };
 
@@ -1186,6 +1200,11 @@ impl Allowed {
     /// Until when whoever asked waits for something that takes `at_most`: a second in any case.
     pub(crate) fn answer_by(&self, at_most: Duration) -> Instant {
         waits_until(self.answer_by, at_most)
+    }
+
+    /// Whether it stood in line behind another change of the same person: what was read for it before that may be so no more.
+    pub(crate) fn had_to_wait(&self) -> bool {
+        self.had_to_wait
     }
 
     /// The key of the person who asked for it.
@@ -1301,7 +1320,7 @@ async fn waited_for(
 
         Ok(Held {
             _place: place,
-            _turn: Some(turn),
+            turn: Some(turn),
             leave: Arc::new(connection.await?),
         })
     })
@@ -1406,7 +1425,7 @@ const OWN_WAIT: i64 = 5;
 /// What a change holds while it is on its way.
 struct Held {
     _place: OwnedSemaphorePermit,
-    _turn: Option<Turn>,
+    turn: Option<Turn>,
     leave: Arc<MayHold>,
 }
 
@@ -1534,9 +1553,17 @@ impl Turns {
             }
         };
 
+        let at_once = Arc::clone(&turns).try_acquire_owned().ok();
+        let had_to_wait = at_once.is_none();
+        let first = match at_once {
+            Some(first) => first,
+            None => turns.acquire_owned().await?,
+        };
+
         Ok(Turn {
-            _first: turns.acquire_owned().await?,
+            _first: first,
             _standing: standing,
+            had_to_wait,
         })
     }
 
@@ -1586,6 +1613,7 @@ struct IsFull {
 pub(crate) struct Turn {
     _first: OwnedSemaphorePermit,
     _standing: Standing,
+    had_to_wait: bool,
 }
 
 /// A place in a person's line, waiting or at its head.
@@ -2410,7 +2438,7 @@ mod tests {
             let_in_by: None,
             beside: Mutex::default(),
             about: Mutex::default(),
-            address: Mutex::default(),
+            address_and_role: Mutex::default(),
             waits: AtomicBool::new(false),
             since: Instant::now(),
             answer_by: Mutex::new(answer_by),

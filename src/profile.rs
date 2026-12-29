@@ -27,6 +27,7 @@ use crate::behind::one_change;
 use crate::confirm::{self, Typed};
 use crate::form::{self, Save};
 use crate::http::{NOTICE, PAGE_TIME, TOO_MANY, settings};
+use crate::new_hash::{self, NewHash};
 use crate::registry::Admin;
 use crate::resource::{self, Field, FieldKind, Invalid, Notice, Values, fingerprint};
 use crate::section::{self, About};
@@ -189,8 +190,12 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     let actor = me.auth_id().to_string();
     let its_own = move || U::admin_users().filter(U::META.key.eq(key.clone()));
     let own = its_own.clone();
+    let is_as_drawn = password.is_some()
+        && seen
+            .as_ref()
+            .is_none_or(|seen| *seen == fingerprint(&resource::shown(&fields, &shown(&me))));
     let saved = to_the_end(Room::Own(access.clone()), |allowed| async move {
-        let saved = one_change(&allowed, async || {
+        let change = || async {
             // The account as it is now, among the users the admin edits, and held: a manager's
             // change to the same account, on the Users screen, comes before this or after it, each
             // reading what the other wrote. Only this account's row is held, not the lock every
@@ -208,6 +213,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             }
             // The address stays the one that is stored.
             let email = user.admin_email();
+            new_hash::is_there::<U>(password.as_ref())?;
             let new_password = password.is_some();
             user.admin_update(UserChanges {
                 name: users::name(&values),
@@ -232,8 +238,13 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
             };
 
             Ok(Saved::Done { with_new_password })
-        })
-        .await?;
+        };
+        let mut hash = NewHash::of(password.as_ref(), is_as_drawn && !allowed.had_to_wait());
+        let saved = loop {
+            if let Some(saved) = hash.at_hand(one_change(&allowed, change)).await? {
+                break saved;
+            }
+        };
         // Said once the change is kept, and by the task that made it: the framework stops a
         // handler when its client leaves, and a change must not be left without its record.
         saved.said(|saved, kept| {
