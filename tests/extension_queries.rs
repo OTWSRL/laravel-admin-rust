@@ -6,6 +6,7 @@ mod common;
 mod step;
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use common::*;
 use laravel::db;
@@ -91,6 +92,10 @@ impl Queries {
         queries
     }
 
+    fn seen(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -112,17 +117,19 @@ async fn each_page(app: &Application, step: Option<&Step>) -> laravel::Result<Ve
     if let Some(step) = step {
         step.clone().asks(&ada);
     }
+    let queries = Queries::listen();
     let mut browser = Browser::new(app);
     browser.sign_in(&ada, false).await;
     if step.is_some() {
         browser.type_code(RIGHT).await.assert_redirect_to("/admin");
+        // Later it would be counted with a page.
+        beside(&queries, 1).await;
     }
     // The first answer after a sign-in carries what only that one does.
     browser.page("/admin").await;
     if let Some(step) = step {
         step.heard();
     }
-    let queries = Queries::listen();
     let mut cost = Vec::new();
     for path in PAGES {
         queries.take();
@@ -160,17 +167,25 @@ async fn what_packages_add_costs_the_other_pages_no_statement() -> laravel::Resu
     Ok(())
 }
 
-/// What a sign-in ran, and what it has run beside its answer: the one look at whether the password
-/// came by mail, which nobody waits for.
-async fn beside(queries: &Queries) -> (Vec<String>, usize) {
-    // Beside the answer is a moment later.
+/// What a sign-in ran, once it has run what it runs beside its answer: `looks` at whether the password came by mail, which
+/// nobody waits for.
+async fn beside(queries: &Queries, looks: usize) -> Vec<String> {
+    let is_a_look = |sql: &String| sql.contains("admin_password_links");
+    let began = Instant::now();
+    while queries.seen().iter().filter(|sql| is_a_look(sql)).count() < looks {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "it ran {:#?}",
+            queries.seen()
+        );
+        laravel::task::sleep(5.milliseconds()).await;
+    }
+    // One too many would come a moment later.
     laravel::task::sleep(150.milliseconds()).await;
-    let (looks, own): (Vec<String>, Vec<String>) = queries
-        .take()
-        .into_iter()
-        .partition(|sql| sql.contains("admin_password_links"));
+    let (ran, own): (Vec<String>, Vec<String>) = queries.take().into_iter().partition(is_a_look);
+    assert_eq!(ran.len(), looks, "{ran:#?}");
 
-    (own, looks.len())
+    own
 }
 
 /// A sign-in with a step costs what the step itself asks, one read of the account at the code
@@ -187,14 +202,13 @@ async fn a_sign_in_with_a_step_runs_a_fixed_number_of_statements() -> laravel::R
         // Nobody asks Ada for a code: what a sign-in ran before there was a step.
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
-        let (without, looks) = beside(&queries).await;
-        assert_eq!(looks, 1);
+        let without = beside(&queries, 1).await;
 
         step.clone().asks(&ada);
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada, false).await.assert_redirect_to(CODE);
-        let (held, looks) = beside(&queries).await;
-        assert_eq!(looks, 0, "nobody is through yet");
+        // Nobody is through yet.
+        let held = beside(&queries, 0).await;
         assert!(
             held.len() <= without.len(),
             "a sign-in that is held ran:\n  {}",
@@ -203,8 +217,7 @@ async fn a_sign_in_with_a_step_runs_a_fixed_number_of_statements() -> laravel::R
         browser.page(CODE).await;
         let page = queries.take();
         browser.type_code(RIGHT).await.assert_redirect_to("/admin");
-        let (passed, looks) = beside(&queries).await;
-        assert_eq!(looks, 1);
+        let passed = beside(&queries, 1).await;
         // The account and what it holds, before the page is drawn and before a code is judged.
         assert_eq!(page.len(), 2, "the code page ran:\n  {}", page.join("\n  "));
         assert_eq!(passed.len(), 2, "a right code ran:\n  {}", passed.join("\n  "));
