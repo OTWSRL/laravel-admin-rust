@@ -143,9 +143,11 @@ async fn a_person_is_there_until_they_are_deleted() -> laravel::Result<()> {
         (&*eve.id.to_string(), "Eve", "eve@example.test")
     );
     assert!(person.is_there().await?);
+    assert!(person.stays_there().await?);
 
     eve.delete().await?;
     assert!(!person.is_there().await?);
+    assert!(!person.stays_there().await?);
 
     Ok(())
 }
@@ -212,6 +214,89 @@ async fn somebody_whom_something_else_changes_is_not_waited_for() -> laravel::Re
             changes.commit().await?;
             assert_eq!(in_a_moment().await?, !goes);
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Two that keep rows about people with no foreign key: a note about one, and an import that writes about everybody in one
+/// transaction. Whoever they write about is there until that is through. On PostgreSQL what else is changed about them is
+/// in nobody's way meanwhile; the other servers have one lock for all of it.
+#[laravel::test]
+async fn somebody_who_stays_there_isn_t_deleted_meanwhile() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let app = on_a_database_of_its_own("admin_somebody_stays").await?;
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let (eve, fay) = (account("Eve", false).await?, account("Fay", false).await?);
+        let (note, import) = (
+            [Person::of(&eve).await?],
+            [Person::of(&eve).await?, Person::of(&fay).await?],
+        );
+        let id = eve.id;
+        let theirs = || db::table("accounts").filter(col("id").eq(id));
+        let together = database().0 == "postgres";
+        let asks = async |people: &[Person]| {
+            for person in people {
+                let stays = timeout(2.seconds(), person.stays_there()).await;
+                if !stays.expect("it waits for whoever has them")? {
+                    return Ok::<_, laravel::Error>(false);
+                }
+            }
+
+            Ok(true)
+        };
+
+        for people in [&note[..], &import[..]] {
+            // What the question finds in its way.
+            for (goes_beside, changes) in [
+                (together, values! { staff: true }),
+                (together, values! { password: "another" }),
+                (false, values! { email: "eve@elsewhere.test" }),
+            ] {
+                let mut goes_on = db::begin().await?;
+                goes_on.scope(async |_| theirs().update(changes).await).await?;
+                match asks(people).await {
+                    Ok(stays) => assert!(goes_beside && stays, "it is asked beside a change that isn't through"),
+                    Err(held) => {
+                        assert!(!goes_beside && held.is::<Held>(), "{held:?}");
+                        assert_eq!(held.status(), 503);
+                    }
+                }
+                goes_on.rollback().await?;
+            }
+
+            // And what finds the question in its own.
+            let mut writes = db::begin().await?;
+            assert!(writes.scope(async |_| asks(people).await).await?);
+            assert!(
+                asks(people).await?,
+                "one that writes about them stands in the way of the next"
+            );
+            assert!(people[0].is_there().await?);
+            let changes = theirs().update(values! { staff: true });
+            let changed = change_within(1, changes.into_future()).await;
+            assert_eq!(changed.is_ok(), together, "{changed:?}");
+            let alone = people[0].is_there_to_change().await;
+            assert!(alone.is_err_and(|held| held.is::<Held>()));
+            let deleted = change_within(1, theirs().delete().into_future()).await;
+            assert!(
+                deleted.is_err(),
+                "they are deleted while something is written about them"
+            );
+            writes.commit().await?;
+        }
+
+        let mut goes_on = db::begin().await?;
+        goes_on.scope(async |_| theirs().delete().await).await?;
+        let held = asks(&note).await.expect_err("they are being deleted");
+        assert!(held.is::<Held>(), "{held:?}");
+        goes_on.commit().await?;
+        assert!(!asks(&note).await?);
+        assert!(!asks(&import).await?);
 
         Ok(())
     })

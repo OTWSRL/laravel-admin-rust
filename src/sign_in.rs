@@ -44,7 +44,7 @@ use laravel::db::{self, col};
 use serde::Serialize;
 use spatie_permission::{Role, RoleModel, Subject};
 
-use crate::access::{registrar, users_table};
+use crate::access::{registrar, users_connection};
 use crate::registry::Added;
 use crate::user::{AdminUser, IntegerKey};
 
@@ -289,6 +289,32 @@ impl Person {
         (self.there)(self.id.clone(), Holds::WithOthers).await
     }
 
+    /// Whether they are in the application's users table still, and stay there until the caller's transaction is through:
+    /// for a row about somebody that has no foreign key to them, such as a note or a count, and that must not be left
+    /// behind when they go. It is asked first in the transaction that writes the row, as [`is_there`](Self::is_there), in
+    /// one statement that waits for nobody.
+    ///
+    /// It promises no more than that. On PostgreSQL their password, their role and whatever else has no unique index may
+    /// be changed meanwhile, and none of that waits for this transaction, however many of them overlap. Only a deletion
+    /// and a new address do, as they do for a row with a foreign key. On MySQL and MariaDB, which have no such lock, it is
+    /// `is_there`.
+    ///
+    /// Which of the two:
+    ///
+    /// - What is written is about them, whatever their account says by the time it is written: this one.
+    /// - What is written holds only while the account is as it was read in this transaction, such as a code sent to the
+    ///   address they have: `is_there`.
+    /// - The transaction changes the account itself: [`is_there_to_change`](Self::is_there_to_change), and neither of
+    ///   these before it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Held`], a `503`, while something else deletes the account or gives it another address, elsewhere than on
+    /// PostgreSQL while something else changes it at all, and with the database.
+    pub async fn stays_there(&self) -> laravel::Result<bool> {
+        (self.there)(self.id.clone(), Holds::AgainstDeletion).await
+    }
+
     /// The same for a transaction that changes the account itself, or deletes it: the account is held by nobody else
     /// until that is through. Two that ask at the same moment go one after the other, the second when it tries again as
     /// above. Whatever else holds the account is in its way, a row that refers to it and isn't kept yet too.
@@ -388,6 +414,9 @@ impl Person {
 /// How a transaction holds an account.
 #[derive(Debug, Clone, Copy)]
 enum Holds {
+    /// Nobody deletes it.
+    AgainstDeletion,
+    /// Nobody changes it either.
     WithOthers,
     Alone,
 }
@@ -400,20 +429,38 @@ async fn is_a_user<U: AdminUser>(id: String, holds: Holds) -> laravel::Result<bo
     };
 
     // The table itself, and not `admin_users`: whom the application leaves out there signs in as well.
-    let there = users_table::<U>()?.filter(U::META.key.eq(key)).use_write_connection();
+    let users = users_connection::<U>()?;
+    let there = users
+        .table(U::META.table)
+        .filter(U::META.key.eq(key))
+        .use_write_connection();
+    let key = U::META.key.name();
     let there = match holds {
-        Holds::WithOthers => there.shared_lock(),
-        Holds::Alone => there.lock_for_update(),
+        Holds::AgainstDeletion if users.driver() == db::Driver::Postgres => {
+            for_key_share(&users, there.select([key])).await
+        }
+        Holds::AgainstDeletion | Holds::WithOthers => there.shared_lock().no_wait().value::<i64>(key).await,
+        Holds::Alone => there.lock_for_update().no_wait().value::<i64>(key).await,
     };
-    match there.no_wait().value::<i64>(U::META.key.name()).await {
+    match there {
         Ok(there) => Ok(there.is_some()),
         Err(error) if is_held(&error) => Err(laravel::Error::new(503, Held)),
         Err(error) => Err(error),
     }
 }
 
-/// What [`Person::is_there`] fails with while something else changes or deletes their account, and
-/// [`Person::is_there_to_change`] while something else holds it.
+/// The number that `asks` for, with its row held as a row with a foreign key to it holds it. Only PostgreSQL has that lock, and
+/// the framework has no call for it: its words stand behind the statement that the framework writes.
+async fn for_key_share(users: &db::Connection, asks: db::Builder) -> laravel::Result<Option<i64>> {
+    let asks = asks.to_sql()?;
+    let sql = db::AssertSqlSafe(format!("{} for key share nowait", asks.text()));
+    let held = asks.bindings().iter().cloned().fold(users.query(sql), db::Query::bind);
+
+    held.use_write_connection().scalar().await
+}
+
+/// What [`Person::is_there`] fails with while something else changes or deletes their account, [`Person::stays_there`] while
+/// something deletes it or gives it another address, and [`Person::is_there_to_change`] while something else holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held;
 

@@ -28,8 +28,8 @@ use otwdesign_admin::capability::{
     ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES,
 };
 use otwdesign_admin::{
-    About, Access, Act, AdminUser, Answer, Asks, Card, Field, Group, Invalid, NewUser, Person, RegistersAdmin, Section,
-    SettingsScreen, UserChanges, Values,
+    About, Access, Act, AdminUser, Answer, Asks, Card, Field, Group, Held, Invalid, NewUser, Person, RegistersAdmin,
+    Section, SettingsScreen, UserChanges, Values,
 };
 use post::Post;
 use serde_json::json;
@@ -886,19 +886,49 @@ each_door_of!(at_serializable, Teammate, false, at_the_level("serializable"));
 /// another ends. PostgreSQL has each of them keep the row of its person, and lets the next one pass whoever waits to have it.
 struct Visits(JoinHandle<()>);
 
+/// How the site keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// By a foreign key: the database looks whether the person is there.
+    Referring,
+    /// Without one, so the package asks whether the person stays there until the row is kept.
+    Asking,
+}
+
+impl Kept {
+    async fn adds(self, person: Person) -> laravel::Result<()> {
+        let id = person.id().parse::<i64>()?;
+
+        db::transaction(async |_| {
+            let table = match self {
+                Self::Referring => "visits",
+                Self::Asking if person.stays_there().await? => "notes",
+                Self::Asking => return Ok(()),
+            };
+            db::table(table).insert(values! { account_id: id }).await?;
+            laravel::task::sleep(200.milliseconds()).await;
+
+            Ok(())
+        })
+        .await
+    }
+}
+
 impl Visits {
-    async fn of(people: [i64; 2]) -> Self {
+    async fn of(people: [i64; 2], kept: Kept) -> laravel::Result<Self> {
+        let mut persons = Vec::new();
+        for id in people {
+            persons.push(Person::of(&Account::find_or_fail(id).await?).await?);
+        }
         let begins = laravel::task::spawn(async move {
             loop {
-                for person in people {
+                for person in persons.clone() {
                     laravel::task::background(db::using_connection("visitors", async move {
-                        db::transaction(async |_| {
-                            db::table("visits").insert(values! { account_id: person }).await?;
-                            laravel::task::sleep(200.milliseconds()).await;
-
-                            Ok(())
-                        })
-                        .await
+                        match kept.adds(person).await {
+                            // Somebody else has the account, or waits for it. A package comes back after a moment.
+                            Err(error) if error.is::<Held>() => Ok(()),
+                            added => added,
+                        }
                     }))
                     .expect("it is begun");
                 }
@@ -907,7 +937,7 @@ impl Visits {
         });
         laravel::task::sleep(300.milliseconds()).await;
 
-        Self(begins)
+        Ok(Self(begins))
     }
 
     /// Once the last of them is through.
@@ -946,6 +976,12 @@ async fn with_visits(name: &'static str) -> laravel::Result<Site> {
                     table.foreign_id("account_id").constrained().cascade_on_delete();
                 })
                 .await?;
+            db::default_connection()?
+                .schema()
+                .create("notes", |table| {
+                    table.big_integer("account_id");
+                })
+                .await?;
             role_with(HELPER, &[ACCESS_ADMIN]).await?;
             let all = held_by_role(ADMINISTRATOR).await?;
 
@@ -957,22 +993,37 @@ async fn with_visits(name: &'static str) -> laravel::Result<Site> {
 }
 
 /// Sends `request` while visits of `people` are added. It says how it was answered and after how many milliseconds.
-async fn beside_visits(hers: &mut Browser<'_>, request: TestRequest, people: [i64; 2]) -> (TestResponse, u128) {
-    let visits = Visits::of(people).await;
+async fn beside_visits(
+    hers: &mut Browser<'_>,
+    request: TestRequest,
+    people: [i64; 2],
+    kept: Kept,
+) -> laravel::Result<(TestResponse, u128)> {
+    let visits = Visits::of(people, kept).await?;
     let began = Instant::now();
     let answer = hers.cookies(request).await;
     let took = began.elapsed().as_millis();
     visits.end().await;
 
-    (answer, took)
+    Ok((answer, took))
 }
 
 #[laravel::test]
 async fn what_is_added_for_somebody_holds_up_no_change_but_a_deletion_and_a_new_address() -> laravel::Result<()> {
+    each_door_beside(Kept::Referring, "admin_waits_visits").await
+}
+
+/// A package that keeps its rows without a foreign key and asks whether the person stays there is in nobody's way either.
+#[laravel::test]
+async fn who_asks_whether_somebody_stays_there_holds_up_no_more_than_that() -> laravel::Result<()> {
+    each_door_beside(Kept::Asking, "admin_waits_notes").await
+}
+
+async fn each_door_beside(kept: Kept, name: &'static str) -> laravel::Result<()> {
     if !on_a_server() {
         return Ok(());
     }
-    let site = with_visits("admin_waits_visits").await?;
+    let site = with_visits(name).await?;
     let app = &site.app;
     app.scope(async || {
         let mut wrong = Vec::new();
@@ -985,7 +1036,7 @@ async fn what_is_added_for_somebody_holds_up_no_change_but_a_deletion_and_a_new_
             hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
             let request = door.request(app, &mut hers, &cy).await;
             let before = site.changed.so_far();
-            let (answer, took) = beside_visits(&mut hers, request, [ada.id, cy.id]).await;
+            let (answer, took) = beside_visits(&mut hers, request, [ada.id, cy.id], kept).await?;
             let status = answer.status().as_u16();
             let is_made = door.is_made(&site, (&ada, &cy), before).await?;
             let waits = *door == Door::DeleteAUser && lets_them_pass();
@@ -1030,18 +1081,18 @@ async fn whoever_can_t_be_deleted_beside_new_rows_is_signed_out_as_the_page_says
             hers.page(&format!("/admin/users/{}/edit", cy.id)).await;
             let sends = app.put(format!("/admin/users/{}/edit", cy.id)).json(json!({ "values": values }));
 
-            beside_visits(hers, sends, of).await
+            beside_visits(hers, sends, of, Kept::Referring).await
         };
         let now = async || Account::find_or_fail(cy.id).await;
 
         let moves = json!({ "name": "Cyril", "email": "new@example.test", "role": HELPER });
-        let (answer, _) = edits(&mut hers, moves).await;
+        let (answer, _) = edits(&mut hers, moves).await?;
         if lets_them_pass() {
             let said = step::said(&answer);
             assert!(said.contains("Nothing was changed. Something else is using their account or yours"), "{said}");
             assert_eq!((now().await?.name, now().await?.email), (cy.name.clone(), cy.email.clone()));
             let rest = json!({ "name": "Cyril", "email": cy.email, "role": HELPER });
-            let (answer, took) = edits(&mut hers, rest).await;
+            let (answer, took) = edits(&mut hers, rest).await?;
             assert!(took < LONG_BEFORE, "{took} ms");
             answer.assert_redirect();
         } else {
@@ -1054,7 +1105,7 @@ async fn whoever_can_t_be_deleted_beside_new_rows_is_signed_out_as_the_page_says
         let ends = json!({
             "name": "Cyril", "email": email, "role": "_none", "password": json!("a password of the manager's").to_string()
         });
-        let (answer, took) = edits(&mut hers, ends).await;
+        let (answer, took) = edits(&mut hers, ends).await?;
         assert!(took < LONG_BEFORE, "{took} ms");
         assert_eq!(step::said(&answer), "");
         theirs.get("/admin").await.assert_redirect_to("/admin/login");
@@ -1090,13 +1141,13 @@ async fn a_new_password_is_set_while_rows_are_added_for_them() -> laravel::Resul
             "current_password": json!(PASSWORD).to_string(), "password": json!("a password of their own").to_string()
         });
         let sends = app.put("/admin/profile").json(json!({ "values": values }));
-        let (answer, took) = beside_visits(&mut here, sends, [cy.id, cy.id]).await;
+        let (answer, took) = beside_visits(&mut here, sends, [cy.id, cy.id], Kept::Referring).await?;
         assert!(took < LONG_BEFORE, "{took} ms");
         assert_eq!(step::said(&answer), "");
         there.get("/admin").await.assert_redirect_to("/admin/login");
 
         let link = post::link_for(app, &site.post, &cy.email).await;
-        let visits = Visits::of([cy.id, cy.id]).await;
+        let visits = Visits::of([cy.id, cy.id], Kept::Referring).await?;
         let began = Instant::now();
         let answer = post::set(app, &link.secret(), "a password by the link").await;
         let took = began.elapsed().as_millis();

@@ -1713,12 +1713,14 @@ pub(crate) async fn actor_now<U: AdminUser>(access: &Access) -> laravel::Result<
     as_let_in::<U>(access, OfThem::Everyone, None).await
 }
 
+/// The connection the model says.
+pub(crate) fn users_connection<U: AdminUser>() -> laravel::Result<db::Connection> {
+    U::META.connection.map_or_else(db::default_connection, db::connection)
+}
+
 /// The users table itself, without what [`AdminUser::admin_users`] leaves out of it, on the connection the model says.
 pub(crate) fn users_table<U: AdminUser>() -> laravel::Result<db::Builder> {
-    Ok(match U::META.connection {
-        Some(connection) => db::connection(connection)?.table(U::META.table),
-        None => db::table(U::META.table),
-    })
+    Ok(users_connection::<U>()?.table(U::META.table))
 }
 
 /// Everybody in that table, as the application's model reads them.

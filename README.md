@@ -454,6 +454,8 @@ and takes a user name as well. Its link works for a day too.
 - **For packages, on PostgreSQL:** a change made with `access.made_held_within`, `access.manage` or `act.change` still holds the
   account against every other change of it and against its deletion, but no longer keeps a row that only refers to the account
   from being added beside it. One that counts such rows, to allow no more than so many, holds a row of its own for that.
+  A package that asks `person.is_there()` only because it writes a row about somebody asks `person.stays_there()` instead:
+  no new password or role waits for that. `is_there()` itself is as it was.
 
 ## Upgrading from 0.1
 
@@ -1105,7 +1107,8 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
 
   Two things of your own can hold up more than that there. A new value that `admin_update` writes into another column with a
   unique index, such as a user name, waits as a new address does. And transactions that ask `person.is_there()` for one
-  person and overlap without a pause hold up every change of that person, a new password too.
+  person and overlap without a pause hold up every change of that person, a new password too. A package that only keeps rows
+  about people asks `person.stays_there()`, which is in the way of no more than a row with a foreign key is.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
   leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
 - **Leave MySQL and MariaDB at the level they come with, `repeatable read`, or at `read committed`.** Set to `serializable` they end
@@ -1779,13 +1782,20 @@ any other. The example site's watchword (`site/src/watchword.rs`) uses all of it
 **When somebody's address changes**, the framework's own `Updated<User>` event tells a package that listens, whoever changed
 it through the model. When a manager gives somebody else an address on the Users screen, the admin dispatches
 `EmailChangedByManager<User>` as well, inside the same change. In a listener or a command, `Person::of(&user)` is the person
-as the step sees them, and `person.is_there()` says whether they still have an account, for a package that keeps rows about
-people and must leave none behind. Inside a transaction it holds the account until that is through, so ask it first there. A
-transaction that changes the account itself, or deletes it, asks `person.is_there_to_change()` instead, which holds it
-alone: two that hold it together and then change it end each other. It asks that before anything else about them: after
-`is_there()`, or after a row that refers to the account, two such transactions refuse each other. Neither question waits for
-anybody: an application may take its time over a transaction that changes or deletes somebody, and until then it fails with
-`otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment that isn't the same each time (the
+as the step sees them. A package that keeps rows about people and must leave none behind asks first in its transaction
+whether they still have an account, which holds the account until that is through. There are three questions, by what the
+transaction does:
+
+| The transaction | asks | and until it is through |
+|---|---|---|
+| writes a row about them that has no foreign key | `person.stays_there()` | they aren't deleted. On PostgreSQL everything else about them may change but the address; MySQL and MariaDB hold all of it |
+| writes what is right only while the account is as it is now, such as a code for the address they have | `person.is_there()` | nothing about them changes |
+| changes the account itself, or deletes it | `person.is_there_to_change()` | nobody else holds it |
+
+Ask the third before anything else about them: two that hold an account together and then change it end each other, and after
+one of the other questions, or after a row that refers to the account, two such transactions refuse each other. None of them
+waits for anybody: an application may take its time over a transaction that changes or deletes somebody, and until then they
+fail with `otwdesign_admin::Held`. Let go of your transaction then, and make it again after a moment that isn't the same each time (the
 documentation of `is_there` has the lines): two that refused each other and come back together do it again. Handed on from a
 form's save, a settings screen or a card's button it is a message to whoever sent it: nothing was changed, try it again. A
 step that couldn't look at a code for that answers `Checked::Refused` with words for the person: after an error the admin
