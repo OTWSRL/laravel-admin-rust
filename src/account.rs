@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use laravel::auth::Auth;
-use laravel::auth::events::{CredentialsValidated, CurrentDeviceLoggedOut, LoggedOut};
+use laravel::auth::events::{CurrentDeviceLoggedOut, LoggedOut};
 use laravel::crypt::Encrypter;
 use laravel::hash::{self, MAX_PASSWORD_BYTES, Password};
 use laravel::session::Session;
@@ -19,7 +19,7 @@ use laravel_http::auth::{Provider, USER_ID_KEY, signed};
 use tokio::time::timeout_at;
 
 use crate::behind::change_within;
-use crate::http::{emit, emit_later};
+use crate::http::emit_later;
 use crate::lost_password::provider;
 use crate::sign_in::{Held, Person};
 use crate::user::AdminUser;
@@ -55,27 +55,34 @@ where
     }
 }
 
-/// The user of `login` when `password` is theirs, as the framework's own [`Auth::validate`] finds them out: the same
-/// statements, and the same time for an account that isn't there. A hash that is made in another way by now is made anew
-/// here too, unless something else holds the account: then the next sign-in does it.
-pub(crate) async fn validated<U: AdminUser>(login: &str, password: &Password) -> laravel::Result<Option<U>> {
-    let users = provider::<U>().await?;
-    let user = users.find_for_login(login).await?;
+/// The user of `login` when `password` is theirs, found and compared as the framework's own `Auth::validate` does it: the same
+/// statements, and one hash whether or not there is such an account, however old its own is.
+///
+/// That isn't asked itself, because it counts tries of its own in front of the password, five a minute. The admin counts them
+/// already ([`password_try`](crate::http::password_try)), with those at a password that a signed-in person is asked for
+/// again. With both counts, somebody who used up their tries at the application's own sign-in page would be shut out here as
+/// well, and each refusal would run two statements more.
+pub(crate) async fn by_password<U: AdminUser>(login: &str, password: &Password) -> laravel::Result<Option<U>> {
+    let user = provider::<U>().await?.find_for_login(login).await?;
     let matches = check_login(password.as_str(), user.as_ref().and_then(U::auth_password)).await;
-    let Some(user) = user.filter(|_| matches) else {
-        return Ok(None);
-    };
+
+    Ok(user.filter(|_| matches))
+}
+
+/// `user`, whose `password` was just found right, with a stored hash that is made as the site makes them now, unless something
+/// else holds the account: then the next sign-in does it. `None` when they can't sign in with that password any more.
+///
+/// It is for somebody who may enter, and nobody else: a refusal that hashed once more, and wrote to the account, would tell
+/// whoever typed the password that it was right. And it comes before anything that knows the account by its password, as a
+/// session does: the new hash is another password to those.
+pub(crate) async fn hashed_as_now<U: AdminUser>(user: U, password: &Password) -> laravel::Result<Option<U>> {
     let is_old = user.auth_password().is_some_and(hash::needs_rehash);
-    let user = if is_old && password.as_str().len() <= MAX_PASSWORD_BYTES {
-        hashed_anew(users, user, password).await?
-    } else {
-        Some(user)
-    };
-    if let Some(user) = &user {
-        emit(CredentialsValidated { user: user.clone() }).await;
+    // The framework hashes no longer one. What was stored for it goes on being right.
+    if !is_old || password.as_str().len() > MAX_PASSWORD_BYTES {
+        return Ok(Some(user));
     }
 
-    Ok(user)
+    hashed_anew(provider::<U>().await?, user, password).await
 }
 
 /// `user` with a new hash of `password`, or as they are while something else holds them. `None` when they are gone, or have

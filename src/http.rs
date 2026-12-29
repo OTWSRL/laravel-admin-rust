@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::auth::Auth;
-use laravel::auth::events::{AttemptingLogin, LoginFailed, LoginThrottled};
+use laravel::auth::events::{AttemptingLogin, CredentialsValidated, LoginFailed, LoginThrottled};
 use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
@@ -1575,8 +1575,22 @@ pub async fn login<U: AdminUser>(
         remember: form.remember,
     })
     .await;
-    let user = match account::validated::<U>(&login, &form.password).await? {
-        Some(user) if may_enter(&user).await => user,
+    let found = account::by_password::<U>(&login, &form.password).await?;
+    let enters = match &found {
+        Some(user) => may_enter(user).await,
+        None => false,
+    };
+    // Before anything that knows the account by its stored password: a sign-in that waits for a code,
+    // the session.
+    let user = match found {
+        Some(user) if enters => account::hashed_as_now(user, &form.password).await?,
+        refused => refused,
+    };
+    if let Some(user) = &user {
+        emit(CredentialsValidated { user: user.clone() }).await;
+    }
+    let user = match user {
+        Some(user) if enters => user,
         user => {
             match &user {
                 // A line that names an account is always written. The count of tries bounds
