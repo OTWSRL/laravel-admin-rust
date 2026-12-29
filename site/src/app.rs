@@ -6,7 +6,9 @@ use otwdesign_admin::{RegistersAdmin, SiteAddress};
 
 use crate::admin::Accounts;
 use crate::bookmarks::{self, Bookmarks};
+use crate::cupboard::{self, Cupboard};
 use crate::files::{self, Covers, Files, Scans};
+use crate::floor_plan;
 use crate::genres::Genres;
 use crate::models::Account;
 use crate::notes::Notes;
@@ -93,6 +95,24 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().section(Signatures);
             app.admin().capability(reminders::MANAGE, "Change when notes remind");
             app.admin().settings(Reminders).under("notes");
+            // Two pages of a package's own in the admin's frame: one that a card draws, and one with a view, a
+            // stylesheet and a script of its own.
+            app.admin()
+                .capability(cupboard::SEE, "Take from the cupboard")
+                .roles([otwdesign_admin::capability::EDITOR]);
+            app.admin().capability(cupboard::FILL, "Fill the cupboard");
+            app.admin().page(Cupboard).icon("products").order(88);
+            app.admin().capability(floor_plan::SEE, "See and change who sits where");
+            app.admin()
+                .menu("Floor plan", "floor-plan")
+                .icon("groups")
+                .order(89)
+                .capability(floor_plan::SEE);
+            app.admin().routes(floor_plan::routes);
+            app.views()
+                .namespace(floor_plan::NAME, laravel::embed!("resources/floor/views"));
+            app.routing()
+                .assets(floor_plan::NAME, laravel::embed!("resources/floor/files"));
             // What a resource may have beside its list and its form, and a mailer that says of itself
             // whether what it is given reaches people.
             app.admin().capability(printing::MANAGE, "Set up printers");
@@ -113,7 +133,10 @@ pub fn configure() -> ApplicationBuilder {
                 route.get("/kept/{index}", files::kept);
                 // The same files under a folder the library names nowhere: see `files::address_of`.
                 route.get("/stray/{index}", files::kept);
-                // The site's own logo, which the browser tests give the admin as its logo and icon.
+            });
+            // The site's own logo, which the browser tests give the admin as its logo and icon. It has no session: a browser
+            // may fetch it beside the next page, and of two requests in one session the later one says what is kept.
+            routing.routes(|route| {
                 route.get("/brand/logo.svg", async || {
                     laravel::http::Response::new(LOGO).with_header("content-type", "image/svg+xml")
                 });

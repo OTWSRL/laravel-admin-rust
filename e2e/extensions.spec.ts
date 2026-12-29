@@ -255,6 +255,73 @@ test('another word ends what the last one let in: an open form says so, and goes
     await removed(page, `${name} the First`, email);
 });
 
+test("another word is asked for before a page of a package's own is changed or opened, and leads back to it", async ({
+    page,
+    browser,
+    browserName,
+}) => {
+    const name = `Noa ${browserName}-${Date.now().toString(36)}`;
+    const email = await ownAdministrator(page, name);
+    await firstWord(page, 'marmalade');
+    const elsewhere = await browser.newContext();
+    const plan = await elsewhere.newPage();
+    const heard: string[] = [];
+    plan.on('pageerror', (error) => heard.push(String(error)));
+    const typed = async (word: string) => {
+        await expect(plan).toHaveURL('/admin/login/code');
+        await expect(plan.locator('.floor-desks, #adminmenu')).toHaveCount(0);
+        await plan.getByLabel('Code').fill(word);
+        await plan.getByRole('button', { name: 'Verify' }).click();
+    };
+    const seated = async () => {
+        await plan.getByLabel('Name', { exact: true }).fill(name);
+        await plan.getByLabel('Desk', { exact: true }).fill('6');
+        await plan.getByRole('button', { name: 'Give them this desk' }).click();
+    };
+    const drawn = async (floor: number) => {
+        await expect(plan).toHaveURL(`/admin/floor-plan/${floor}`);
+        await expect(plan.getByRole('heading', { level: 1 })).toHaveText(`Floor ${floor}`);
+        await expect(plan.locator('body')).toHaveClass(/has-floor-plan/);
+    };
+    await signIn(plan, email);
+    await typed('marmalade');
+    await expect(plan.locator('#adminmenu')).toBeVisible();
+    await plan.goto('/admin/floor-plan/2');
+    await drawn(2);
+
+    // Its form changes nothing before the new word.
+    await anotherWord(page, 'damsonjam');
+    await seated();
+    await typed('damsonjam');
+    await drawn(2);
+    await expect(plan.locator('.floor-desks li').nth(5)).not.toContainText(name);
+    await seated();
+    await expect(plan.locator('.notice')).toContainText(`${name} has desk 6.`);
+    await expect(plan.locator('.floor-desks li').nth(5)).toContainText(name);
+
+    // Once a change was refused, each page asks: the one with HTML of its own, and the one that a card draws.
+    for (const [word, address] of [
+        ['quincejelly', '/admin/floor-plan/1'],
+        ['plumbutter', '/admin/cupboard'],
+    ] as const) {
+        await plan.goto('/admin/floor-plan/2');
+        await anotherWord(page, word);
+        await seated();
+        await expect(plan).toHaveURL('/admin/login/code');
+        await plan.goto(address);
+        await typed(word);
+        if (address === '/admin/cupboard') {
+            await expect(plan).toHaveURL(address);
+            await expect(plan.locator('tr', { hasText: 'pens' })).toBeVisible();
+        } else {
+            await drawn(1);
+        }
+    }
+    expect(heard).toEqual([]);
+    await elsewhere.close();
+    await removed(page, name, email);
+});
+
 /** One dark square. */
 const PNG = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==',

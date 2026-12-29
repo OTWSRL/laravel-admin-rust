@@ -69,6 +69,7 @@ fn dist_holds_what_the_frontend_builds_and_the_brands_pictures_and_nothing_else(
         "app.js",
         "editor.js",
         "fields.js",
+        "frame.js",
         "media.js",
         "panels.js",
         "password.js",

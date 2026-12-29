@@ -1551,7 +1551,7 @@ adds an item with the same path under it, and that one is shown instead. Someone
 may open something under it, is shown it leading to the first of those. The application doesn't start when no top item
 has the path `under` names.
 
-The page an item points at is added beside it:
+The page an item points at is one the admin draws ("A page of your own", below), or a route of your own beside it:
 
 ```rust
 app.admin().routes(|route| {
@@ -1616,6 +1616,126 @@ application's own outside the admin (in its `web` group, say) it asks for the pa
 typed password is held against is the account the admin's door let the request in as. It also writes down where to go
 back to. To know only whether the password was typed lately, on a page that is there either way, ask
 [`confirm::is_typed`](#a-card-with-buttons-and-a-record-that-is-looked-at), which writes nothing down.
+
+### A page of your own
+
+A report, an import, a tool: what isn't a list of records and isn't a setting. Say what is on it, and the admin draws it
+under its bar and beside its menu:
+
+```rust
+use otwdesign_admin::{AdminPage, Answer, Asks, Button, Card, Field, Invalid, Press};
+
+struct Sales;
+
+impl AdminPage for Sales {
+    fn slug(&self) -> &str { "sales" }              // {admin}/sales
+    fn label(&self) -> &str { "Sales" }             // in the menu
+    fn title(&self) -> &str { "Sales this month" }  // over the page and on the browser's tab
+    fn capability(&self) -> &str { "see_sales" }
+
+    async fn show(&self, _: &Request) -> laravel::Result<Card> {
+        let sold = this_month().await?;
+
+        Ok(Card::new()
+            .row("Orders", sold.orders.to_string(), None)
+            .row("Takings", sold.takings, None)
+            .field(Field::email("to", "Send it to"))
+            .buttons([Button::new("send", "Send the report").primary()]))
+    }
+
+    // Unless the page says otherwise, a button takes a password typed in the last fifteen minutes.
+    fn asks(&self, _: &str) -> Asks { Asks::Never }
+
+    async fn press(&self, request: &Request, press: &Press) -> laravel::Result<Answer> {
+        match press.action() {
+            "send" if press.value("to").is_empty() => {
+                Ok(Answer::refused(Invalid::field("to", "Say who gets it.")))
+            }
+            "send" => {
+                send(press.value("to")).await?;
+                Ok(Answer::done("Sent."))
+            }
+            _ => laravel::abort!(404),
+        }
+    }
+}
+
+app.admin().capability("see_sales", "See the sales");
+app.admin().page(Sales).icon("chart").order(60);
+```
+
+`page` returns the page's item in the menu, which shows for whoever holds the capability. The application doesn't start
+when the capability isn't registered, or when the address is that of another page, of a list or of the admin's own.
+
+What a page shows is a card, the one a list and a person's page have (["A card with buttons"](#a-card-with-buttons-and-a-record-that-is-looked-at)
+has all of it): rows, texts, fields and buttons, and no script and no HTML of yours. Before `show` or `press` is called
+the admin has seen that the person may be on the page, and with `managers_only` that they manage users. What was sent to
+`press` is the page's to judge: the action may be one no card had. Make a change inside `Access::manage` or
+`Access::made_within`, and ask `Access::now` there once more for the capability: the request may have been long on its way.
+
+- **`?` in the address** is `show`'s to read: `{admin}/sales?month=5`, from a link of your own, say. A button pressed
+  there is answered with the page as it stands at that address.
+- **`abort!(403)` and `abort!(404)`** in `show` are what the visit is answered with. When it fails in another way, panics
+  or takes longer than five seconds, the page says that this part can't be shown, and the log says why. A press has twenty.
+- **`Answer::to_list`** has no list to go to from here. It is the same as `Answer::done`.
+
+**What a card can't draw**, a table with six columns or a map, is HTML of your own in the same frame. It is a route's
+answer, and beside it stand the item in the menu and the files the page needs:
+
+```rust
+use laravel::view::{data, view};
+use otwdesign_admin::{Framed, authorize, framed};
+
+app.routing().assets("shop", laravel::embed!("dist"));
+app.views().namespace("shop", laravel::embed!("resources/views"));
+app.admin().menu("Sales map", "sales-map").capability("see_sales");
+app.admin().routes(|route| {
+    route.get("/sales-map", map);
+    route.get("/sales-map/{year}", map_of);        // marks the same item in the menu
+});
+
+async fn map(request: Request) -> laravel::Result<Framed> {
+    authorize(&request, "see_sales").await?;
+    let shops = Shop::query().get().await?;
+    let html = view("shop::map", data! { shops }).render()?;
+
+    Ok(framed("Sales map", html).style("shop", "map.css").script("shop", "map.js"))
+}
+```
+
+```html
+<!-- resources/views/map.html: a name with a `<` in it is shown as it was typed. -->
+<ul>{% for shop in shops %}<li>{{ shop.name }}: {{ shop.takings }}</li>{% endfor %}</ul>
+```
+
+- **The HTML goes out as it is.** So `framed` takes what a view rendered, whose template escapes what it is given, and
+  no plain text: `framed("Hello", format!("<p>{name}</p>"))` doesn't compile. HTML that nobody but the package wrote is
+  handed over as `Html::raw(..)`, and there no name and no other text from the database belongs in it. The title is
+  always text.
+- **A script is a file of the package's**, a JavaScript module whose default export is a function. The admin goes from
+  page to page without loading a new document, so the function is called each time the page is shown, with the element
+  that holds the HTML; when it returns a function, that one is called when the page is left. A script inside the HTML and
+  an `onclick` don't run: the admin's content security policy says so.
+
+  ```js
+  export default function (page) {
+      const timer = setInterval(() => refresh(page.querySelector('ul')), 60_000);
+
+      return () => clearInterval(timer);
+  }
+  ```
+- **A stylesheet counts while the page is shown**, and for no other page. The admin's own classes are there to use:
+  `button button-primary`, `form-table`, `wp-list-table widefat striped`, `notice notice-success`.
+- **A form in it** posts as any form does, with `{{ csrf_field() }}` in it, to a route of yours, which redirects back.
+  The route asks for the capability, and right before the change once more with `Access::now`, as a button's `press` does.
+  What it did is said over the next page: `Notice::success("Saved.").on_next_page(&request)?`. One that takes a file is
+  made with `takes_files`, as above.
+- A file that nothing serves is left out, and the log names it.
+
+The example site has one of each: a stationery cupboard (`site/src/cupboard.rs`) and a floor plan
+(`site/src/floor_plan.rs`). The cards are drawn by `panels.js`, the HTML is put into its place by `frame.js` (1 kB), and
+only these pages fetch them. An application without such a page has no route, no query and no byte of page data more; with
+one, every page carries its item in the menu, some 60 bytes.
 
 ## Adding to signing in, to Profile and to settings
 
@@ -3691,7 +3811,8 @@ them. Ask for them inside the change: they are then written to by the addresses 
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
   tags), `panels.js` (the code page, sections, cards and settings screens), `password.js` (the page behind the link
-  of a lost password) and `revisions.js` (the screen that compares two versions of a record), each of the last six built on its own so that no other page carries it, and the brand's
+  of a lost password), `revisions.js` (the screen that compares two versions of a record) and `frame.js` (a page with HTML
+  of a package's own), each of the last seven built on its own so that no other page carries it, and the brand's
   pictures. All of it is committed, so an application builds the crate without Node; a change to `resources/` or
   `brand/` is committed with the `dist/` it builds. The published crate carries `resources/` and the files that build it beside `dist/`,
   so whoever has the built script has its source.

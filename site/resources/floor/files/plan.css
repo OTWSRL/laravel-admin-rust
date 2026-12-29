@@ -1,0 +1,22 @@
+.floor-desks {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    max-width: 800px;
+    margin: 16px 0;
+    padding: 0;
+    list-style: none;
+}
+
+.floor-desks li {
+    margin: 0;
+    padding: 12px;
+    border: 1px solid #c3c4c7;
+    background: #fff;
+    overflow-wrap: anywhere;
+}
+
+/* So wide a rule belongs to nobody else's page: it is there while this one is shown. */
+.wrap h1 {
+    letter-spacing: 1px;
+}

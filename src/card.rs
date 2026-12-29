@@ -1,5 +1,6 @@
 //! A card on a resource's own screens: under a record's form, on the page of a record that is
-//! looked at and not changed, or under the list.
+//! looked at and not changed, or under the list. And the card that a package's own page is made
+//! of ([`page`](crate::page)).
 //!
 //! It is the [`Card`] a [`Section`](crate::Section) shows of a person, drawn by the same file and
 //! pressed the same way. A resource says what is on it in [`Resource::card`](crate::Resource::card)
@@ -21,11 +22,14 @@ use crate::http::{NOTICE, PAGE_TIME, settings};
 use crate::list::resource;
 use crate::resource::{Action, AnyResource, is_key};
 use crate::section::{
-    ACT_TAKES, Card, Leaves, SHOW_TAKES, Told, acts_until, password, refused, standing, told, undrawn, values,
+    ACT_TAKES, Answer, Asks, Card, Leaves, SHOW_TAKES, Told, acts_until, password, refused, standing, told, undrawn,
+    values,
 };
+use crate::sign_in::Pending;
 use crate::user::AdminUser;
 
-/// What a button of a [`Resource::card`](crate::Resource::card) was pressed with.
+/// What a button of a [`Resource::card`](crate::Resource::card) or of an
+/// [`AdminPage`](crate::AdminPage) was pressed with.
 pub struct Press {
     id: Option<String>,
     action: String,
@@ -44,8 +48,8 @@ impl fmt::Debug for Press {
 }
 
 impl Press {
-    /// The record whose card it was, or `None` for the card under the list. It comes from the
-    /// address: nothing is known about it but its length.
+    /// The record whose card it was, or `None` for the card under the list and for a page's. It
+    /// comes from the address: nothing is known about it but its length.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         self.id.as_deref()
@@ -59,11 +63,53 @@ impl Press {
 
     /// What the field or the button brought under `key`, and the empty text for what it didn't.
     /// It is a thousand characters at most and holds no control character but the ends of lines
-    /// and tabs. What it says is the resource's to judge: nothing ties it to the card that was
-    /// drawn.
+    /// and tabs. What it says is the resource's or the page's to judge: nothing ties it to the
+    /// card that was drawn.
     #[must_use]
     pub fn value(&self, key: &str) -> &str {
         self.values.get(key).map_or("", String::as_str)
+    }
+}
+
+/// What has a card: a resource, or a package's own page.
+pub(crate) trait HasCard: Send + Sync {
+    /// Its name where it is a resource, and where it is a page, for the log.
+    fn resource(&self) -> Option<&str> {
+        None
+    }
+    fn page(&self) -> Option<&str> {
+        None
+    }
+
+    fn card<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Option<Card>>;
+    fn press_asks(&self, action: &str) -> Asks;
+    fn press<'a>(&'a self, request: &'a Request, press: &'a Press) -> Pending<'a, Answer>;
+
+    /// The list that [`Answer::to_list`] leaves for, where there is one.
+    fn list(&self) -> Option<String> {
+        None
+    }
+}
+
+impl HasCard for dyn AnyResource + '_ {
+    fn resource(&self) -> Option<&str> {
+        Some(self.slug())
+    }
+
+    fn card<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Option<Card>> {
+        AnyResource::card(self, request, id)
+    }
+
+    fn press_asks(&self, action: &str) -> Asks {
+        AnyResource::press_asks(self, action)
+    }
+
+    fn press<'a>(&'a self, request: &'a Request, press: &'a Press) -> Pending<'a, Answer> {
+        AnyResource::press(self, request, press)
+    }
+
+    fn list(&self) -> Option<String> {
+        Some(settings().url(self.slug()))
     }
 }
 
@@ -79,6 +125,35 @@ pub(crate) struct Shown {
     /// The list, on a page that has nothing else on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     back: Option<Back>,
+}
+
+impl Shown {
+    /// `card`, whose buttons are asked for at `to`, with `label` in place of a heading.
+    pub(crate) fn new(to: String, label: String, card: Option<Card>) -> Self {
+        Self {
+            src: crate::code::panels(),
+            to,
+            sections: [Drawn {
+                id: "card",
+                label,
+                card,
+            }],
+            back: None,
+        }
+    }
+
+    /// A page with this and nothing else on it, under the heading `title`.
+    pub(crate) fn page(self, title: String) -> Page {
+        inertia::render(
+            "Panel",
+            props! {
+                src => self.src.clone(),
+                draw => "sections",
+                title => title,
+                options => self,
+            },
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -104,47 +179,48 @@ fn address(slug: &str, id: Option<&str>) -> String {
     }
 }
 
-/// `card` as it can be drawn, or `None` with the reason in the log.
-fn drawable(resource: &dyn AnyResource, card: Card) -> Option<Card> {
+/// `card` as it can be drawn, or why it can't be.
+fn drawable(card: Card) -> laravel::Result<Card> {
     let Some(field) = undrawn(&card) else {
-        return Some(card);
+        return Ok(card);
     };
-    tracing::error!(
-        resource = resource.slug(),
-        "Admin: a resource's card has the field `{}`, of a kind a card doesn't draw, and the page is answered without it",
-        field.key
-    );
 
-    None
+    Err(laravel::Error::msg(format!(
+        "it has the field `{}`, of a kind a card doesn't draw",
+        field.key
+    )))
 }
 
-/// What `resource` shows, or `None` with its reason in the log.
-async fn card_of(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> Option<Option<Card>> {
-    match laravel::task::timeout(SHOW_TAKES.seconds(), standing(|| resource.card(request, id))).await {
-        Ok(Ok(None)) => Some(None),
-        Ok(Ok(Some(card))) => drawable(resource, card).map(Some),
-        Ok(Err(error)) => {
-            tracing::error!(
-                resource = resource.slug(),
-                error = format!("{error:#}"),
-                "Admin: a resource failed when it was asked for its card, and the page is answered without it"
-            );
-            None
-        }
-        Err(_) => {
-            tracing::error!(
-                resource = resource.slug(),
-                "Admin: a resource didn't say in {SHOW_TAKES} seconds what its card shows, and the page is answered \
-                 without it"
-            );
-            None
-        }
+/// What is on the card, or why there is none.
+pub(crate) async fn made<C: HasCard + ?Sized>(
+    of: &C,
+    request: &Request,
+    id: Option<&str>,
+) -> laravel::Result<Option<Card>> {
+    match laravel::task::timeout(SHOW_TAKES.seconds(), standing(|| of.card(request, id))).await {
+        Ok(card) => card?.map(drawable).transpose(),
+        Err(_) => Err(laravel::Error::msg(format!(
+            "it didn't say in {SHOW_TAKES} seconds what is on it"
+        ))),
     }
+}
+
+/// What was `made`, or `None` with the reason in the log.
+pub(crate) fn or_said<C: HasCard + ?Sized, T>(of: &C, made: laravel::Result<T>) -> Option<T> {
+    made.inspect_err(|error| {
+        tracing::error!(
+            resource = of.resource(),
+            page = of.page(),
+            error = format!("{error:#}"),
+            "Admin: a card couldn't be made, and the page is answered without it"
+        );
+    })
+    .ok()
 }
 
 /// The card under the form of the record `id`, or under the list. `None` when there is none.
 pub(crate) async fn under(resource: &dyn AnyResource, request: &Request, id: Option<&str>) -> Option<Shown> {
-    let card = match card_of(resource, request, id).await {
+    let card = match or_said(resource, made(resource, request, id).await) {
         Some(None) => return None,
         Some(Some(card)) => Some(card),
         None => None,
@@ -159,16 +235,7 @@ fn shown(resource: &dyn AnyResource, id: Option<&str>, card: Option<Card>) -> Sh
         None => resource.label().to_owned(),
     };
 
-    Shown {
-        src: crate::code::panels(),
-        to: address(resource.slug(), id),
-        sections: [Drawn {
-            id: "card",
-            label,
-            card,
-        }],
-        back: None,
-    }
+    Shown::new(address(resource.slug(), id), label, card)
 }
 
 /// `GET {admin}/{resource}/{id}/card`: the page of a record that is looked at and not changed.
@@ -178,7 +245,7 @@ pub async fn show(Params((slug, id)): Params<(String, String)>, request: Request
     if !resource.viewable() || !bounded(&id) {
         laravel::abort!(404);
     }
-    let card = match card_of(&*resource, &request, Some(&id)).await {
+    let card = match or_said(&*resource, made(&*resource, &request, Some(&id)).await) {
         Some(None) => laravel::abort!(404),
         Some(Some(card)) => Some(card),
         None => None,
@@ -189,15 +256,7 @@ pub async fn show(Params((slug, id)): Params<(String, String)>, request: Request
         label: format!("Back to {}", resource.label()),
     });
 
-    Ok(inertia::render(
-        "Panel",
-        props! {
-            src => options.src.clone(),
-            draw => "sections",
-            title => capitalised(resource.noun().0),
-            options => options,
-        },
-    ))
+    Ok(options.page(capitalised(resource.noun().0)))
 }
 
 /// What a pressed button sends.
@@ -254,20 +313,41 @@ async fn press<U: AdminUser>(
     id: Option<String>,
 ) -> laravel::Result<Response> {
     let sent = request.parse::<Pressed>()?;
-    let action = sent.action.unwrap_or_default();
-    if !is_key(&action) {
-        laravel::abort!(404);
-    }
-    if !access.can(resource.capability(Action::Bulk(&action))).await? {
+    let action = sent.action()?;
+    if !access.can(resource.capability(Action::Bulk(action))).await? {
         laravel::abort!(403);
     }
     confirm::for_managers(resource, request).await?;
+
+    go_on(auth, resource, access, request, id, sent).await
+}
+
+impl Pressed {
+    /// The button's name.
+    fn action(&self) -> laravel::Result<&str> {
+        match self.action.as_deref() {
+            Some(action) if is_key(action) => Ok(action),
+            _ => laravel::abort!(404),
+        }
+    }
+}
+
+/// Presses a button for somebody who may: with their password, where it is asked for.
+pub(crate) async fn go_on<U: AdminUser, C: HasCard + ?Sized>(
+    auth: &Auth<U>,
+    of: &C,
+    access: &Access,
+    request: &Request,
+    id: Option<String>,
+    sent: Pressed,
+) -> laravel::Result<Response> {
+    let action = sent.action()?.to_owned();
     access.answers_within(PAGE_TIME);
     let values = match values(sent.values.unwrap_or_default(), sent.secrets.unwrap_or_default()) {
         Ok(values) => values,
         Err(invalid) => return Ok(refused(&invalid)),
     };
-    if let Some(wanted) = password(auth, request, resource.press_asks(&action), sent.password).await? {
+    if let Some(wanted) = password(auth, request, of.press_asks(&action), sent.password).await? {
         return Ok(told(
             422,
             Told {
@@ -278,15 +358,15 @@ async fn press<U: AdminUser>(
     }
     let press = Press { id, action, values };
     access.answers_by(acts_until());
-    let (answered, typed) = confirm::saying(Box::pin(answered(resource, request, &press))).await;
+    let (answered, typed) = confirm::saying(Box::pin(answered(of, request, &press))).await;
     let (status, answered) = answered?;
 
     Ok(told(status, Told { typed, ..answered }))
 }
 
 /// What `press` comes to.
-async fn answered(resource: &dyn AnyResource, request: &Request, press: &Press) -> laravel::Result<(u16, Told)> {
-    let pressed = laravel::task::timeout(ACT_TAKES.seconds(), resource.press(request, press)).await?;
+async fn answered<C: HasCard + ?Sized>(of: &C, request: &Request, press: &Press) -> laravel::Result<(u16, Told)> {
+    let pressed = laravel::task::timeout(ACT_TAKES.seconds(), of.press(request, press)).await?;
     let answer = match contained(pressed)? {
         Ok(answer) => answer,
         Err(invalid) => return Ok((422, Told::wrong(&invalid))),
@@ -296,7 +376,7 @@ async fn answered(resource: &dyn AnyResource, request: &Request, press: &Press) 
     }
     let leave = match answer.leaves {
         Leaves::Nowhere => None,
-        Leaves::ToTheList => Some(settings().url(resource.slug())),
+        Leaves::ToTheList => of.list(),
         // The card may be on the record's form or on its page. No address is that of the page itself.
         Leaves::ToItself => Some(String::new()),
     };
@@ -313,11 +393,9 @@ async fn answered(resource: &dyn AnyResource, request: &Request, press: &Press) 
         return Ok((200, there));
     }
     let card = match answer.card {
-        Some(card) => drawable(resource, card),
+        Some(card) => or_said(of, drawable(card)),
         // As it is now. A record with nothing left to show leaves an empty place.
-        None => card_of(resource, request, press.id())
-            .await
-            .map(Option::unwrap_or_default),
+        None => or_said(of, made(of, request, press.id()).await).map(Option::unwrap_or_default),
     };
 
     let shown = Told {

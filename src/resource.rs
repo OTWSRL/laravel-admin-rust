@@ -553,6 +553,25 @@ impl Notice {
         }
     }
 
+    /// Shows it at the top of the next page of the admin that this browser asks for: for a route of
+    /// a package's own that did something and redirects to its page. A resource, a section and a
+    /// button need no such call: the admin shows what they answer.
+    ///
+    /// ```ignore
+    /// Notice::success("Imported.").on_next_page(&request)?;
+    ///
+    /// Ok(Redirect::to("/admin/sales-map"))
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails on a route without a session, which no admin route is.
+    pub fn on_next_page(self, request: &Request) -> laravel::Result<()> {
+        request.session()?.flash(crate::http::NOTICE, self);
+
+        Ok(())
+    }
+
     /// Names the record the message is about.
     pub(crate) fn about(mut self, id: &str) -> Self {
         self.record = Some(id.to_owned());

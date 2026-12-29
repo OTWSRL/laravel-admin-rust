@@ -35,6 +35,7 @@ mod new_hash;
 mod new_password;
 mod on_site;
 mod packages;
+mod page;
 pub mod profile;
 mod registry;
 mod reset_link;
@@ -71,6 +72,7 @@ pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use library::Library;
 pub use on_site::{AnyOnSite, OnSite, SiteAddress};
 pub use packages::Packages;
+pub use page::{AdminPage, Framed, framed};
 pub use registry::{Admin, MenuItem, RegistersAdmin, Unfit, UploadPlace};
 pub use resource::{
     Action, Adds, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing,
@@ -202,7 +204,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         let counts = counts(app.config());
         let off = !is_beside || why_sessions_go_on(app.config()).is_some() || matches!(counts.kept, Kept::Nowhere);
         let steps = app.admin().steps();
-        let (sections, screens) = (app.admin().sections(), app.admin().screens());
+        let (sections, screens, cards) = (app.admin().sections(), app.admin().screens(), app.admin().cards());
         let door = http::Door::new(
             off,
             counts.leaves.clone(),
@@ -332,6 +334,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             route.get("/settings/{slug}", settings::show);
                             route.put("/settings/{slug}", settings::update::<U>).middleware(page());
                         }
+                        page::routes::<U>(route, &cards.all());
                         // The application's own pages, behind all that the admin's are behind.
                         pages.register(route);
                         route.get("/{resource}", list::index);

@@ -16,13 +16,14 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::mail::{AnyCheck, MailCheck};
 use crate::packages::Packages;
+use crate::page::{AdminPage, AnyPage};
 use crate::resource::{Action, AnyResource, Resource};
 use crate::section::{AnySection, Asks, Section};
 use crate::settings::{AnyScreen, SettingsScreen};
 use crate::sign_in::{self, AnyStep, SignInStep, Steps};
 
-/// The admin's own pages, which a resource can't be named after.
-const RESERVED: [&str; 4] = ["login", "logout", "confirm", "profile"];
+/// The admin's own pages, which neither a resource nor a page of a package's can be named after.
+pub(crate) const RESERVED: [&str; 4] = ["login", "logout", "confirm", "profile"];
 
 /// One item of the admin's menu.
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +112,7 @@ pub struct Admin {
     steps: Steps,
     sections: Added<dyn AnySection>,
     screens: Added<dyn AnyScreen>,
+    cards: Added<dyn AnyPage>,
     previewed: Added<dyn AnyResource>,
     mail_checks: MailChecks,
     /// The names of the lines that mails stand in.
@@ -1077,6 +1079,28 @@ impl Admin {
             .managers_only(managers_only)
     }
 
+    /// Adds a page of a package's own, at `{admin}/{slug}`, with an item in the menu for the people
+    /// who may see it. The page says what it shows as a [`Card`](crate::Card), and the admin draws
+    /// it in its frame and hands back which button was pressed. The item is returned, to set its
+    /// icon and its place. See [`AdminPage`], and [`framed`](crate::framed) for what a card can't
+    /// draw.
+    ///
+    /// The application doesn't start when two pages have one address, or when a page has that of a
+    /// resource or of the admin's own.
+    pub fn page(&mut self, page: impl AdminPage) -> &mut MenuItem {
+        let page: Arc<dyn AnyPage> = Arc::new(page);
+        let (label, slug) = (page.label().to_owned(), page.slug().to_owned());
+        let (needed, managers_only) = (page.capability().to_owned(), page.managers_only());
+        self.cards.add(page);
+
+        self.menu(label, slug).capability(needed).managers_only(managers_only)
+    }
+
+    /// The pages added so far and from here on.
+    pub(crate) fn cards(&self) -> Added<dyn AnyPage> {
+        self.cards.clone()
+    }
+
     /// The settings screens added so far and from here on.
     pub(crate) fn screens(&self) -> Added<dyn AnyScreen> {
         self.screens.clone()
@@ -1434,6 +1458,11 @@ impl Admin {
         self.capabilities.iter().any(|known| known.name == capability)
     }
 
+    /// Whether one of the admin's own pages is at `slug`.
+    fn is_taken(&self, slug: &str) -> bool {
+        RESERVED.contains(&slug) || (slug == "settings" && !self.screens.is_empty())
+    }
+
     /// The resource listed at `slug`.
     pub(crate) fn find(&self, slug: &str) -> Option<Arc<dyn AnyResource>> {
         self.resources.iter().find(|resource| resource.slug() == slug).cloned()
@@ -1443,15 +1472,16 @@ impl Admin {
     /// show as a list that can't be reached, or as a check that nobody passes.
     pub(crate) fn problems(&self) -> Vec<String> {
         let mut problems: Vec<String> = sign_in::problem(&self.steps).into_iter().collect();
-        let (sections, screens) = (self.sections.all(), self.screens.all());
+        let (sections, screens, pages) = (self.sections.all(), self.screens.all(), self.cards.all());
         let sections = sections
             .iter()
             .map(|section| ("section", section.id(), section.title()));
         let screens = screens
             .iter()
             .map(|screen| ("settings screen", screen.slug(), screen.label()));
+        let addresses = pages.iter().map(|page| ("page", page.slug(), page.label()));
         let mut named: BTreeMap<(&str, &str), &str> = BTreeMap::new();
-        for (what, name, title) in sections.chain(screens) {
+        for (what, name, title) in sections.chain(screens).chain(addresses) {
             if !is_slug(name) {
                 problems.push(format!(
                     "the admin's {what} `{title}` is named `{name}`, and needs a name of lowercase letters, digits, `-` \
@@ -1460,6 +1490,19 @@ impl Admin {
             } else if let Some(earlier) = named.insert((what, name), title) {
                 problems.push(format!(
                     "two of the admin's {what}s are named `{name}`: `{earlier}` and `{title}`"
+                ));
+            }
+        }
+        for page in &pages {
+            let (slug, label, needed) = (page.slug(), page.label(), page.capability());
+            if self.is_taken(slug) || self.find(slug).is_some() {
+                problems.push(format!(
+                    "the admin's page `{label}` is at `{slug}`, where a resource or one of the admin's own pages is"
+                ));
+            }
+            if !self.knows(needed) {
+                problems.push(format!(
+                    "the admin's page `{label}` asks for the capability `{needed}`, which isn't registered"
                 ));
             }
         }
@@ -1561,7 +1604,7 @@ impl Admin {
                 problems.push(format!(
                     "the admin resource `{slug}` needs a slug of lowercase letters, digits, `-` and `_`"
                 ));
-            } else if RESERVED.contains(&slug) || (slug == "settings" && !self.screens.is_empty()) {
+            } else if self.is_taken(slug) {
                 problems.push(format!(
                     "the admin resource `{slug}` is named after one of the admin's own pages"
                 ));
@@ -1650,7 +1693,7 @@ pub(crate) fn menu_seen(items: Vec<(MenuItem, bool)>) -> Vec<MenuItem> {
         .collect()
 }
 
-fn is_slug(slug: &str) -> bool {
+pub(crate) fn is_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug
             .bytes()

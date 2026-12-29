@@ -1,0 +1,31 @@
+<p class="floor-links">
+    {%- for other in [1, 2] %}
+    <a href="/admin/floor-plan/{{ other }}"{% if other == floor %} aria-current="page"{% endif %}>Floor {{ other }}</a>
+    {%- endfor %}
+</p>
+<ol class="floor-desks">
+    {%- for desk in desks %}
+    <li><button type="button" class="button" data-who="{{ desk.who }}" onclick="document.title = 'taken over'">Desk {{ loop.index }}</button> {{ desk.who or "Free" }}</li>
+    {%- endfor %}
+</ol>
+<p class="floor-said" role="status"></p>
+<form method="post" action="/admin/floor-plan/{{ floor }}">
+    {{ csrf_field() }}
+    <table class="form-table" role="presentation">
+        <tr>
+            <th scope="row"><label for="floor-who">Name</label></th>
+            <td>
+                <input id="floor-who" name="who" class="regular-text" value="{{ old("who") }}">
+                {%- if error("who") %}
+                <p class="field-error" role="alert">{{ error("who") }}</p>
+                {%- endif %}
+            </td>
+        </tr>
+        <tr>
+            <th scope="row"><label for="floor-desk">Desk</label></th>
+            <td><input id="floor-desk" name="desk" type="number" min="1" max="6" value="{{ old("desk") or 1 }}"></td>
+        </tr>
+    </table>
+    <p class="submit"><button type="submit" class="button button-primary">Give them this desk</button></p>
+</form>
+<script>document.title = 'taken over';</script>

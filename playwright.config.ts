@@ -4,7 +4,7 @@ import { defineConfig } from '@playwright/test';
 export const PASSWORD = 'e2e-only-password-1';
 
 /**
- * The tests run in Chromium. Ten files of them are about what each browser engine does: with an answer that comes
+ * The tests run in Chromium. Eleven files of them are about what each browser engine does: with an answer that comes
  * while it is still sending a file (e2e/places.spec.ts), with a page that is answered with a load of itself as
  * a document, whose pictures its policy then lets through or refuses (e2e/pictures.spec.ts), with the focus of
  * someone who clicks a button (e2e/adding.spec.ts), with a file dropped on the library a form's field opened
@@ -12,13 +12,13 @@ export const PASSWORD = 'e2e-only-password-1';
  * a link whose secret stands behind the `#`, also one that is sent on (e2e/lost-password.spec.ts), with HTML from
  * elsewhere in a frame, and a form whose fields come and go (e2e/printing.spec.ts), and with a form that is kept while
  * somebody types in it, and becomes another page's under their hands (e2e/history.spec.ts), with a preview in a tab
- * that a click opens before its page is known (e2e/on-site.spec.ts), and with a form that is answered before
- * anybody read it (e2e/leaving.spec.ts).
- * With E2E_ENGINES=all those ten also run in Firefox and in WebKit, and fail where one of those is not installed.
+ * that a click opens before its page is known (e2e/on-site.spec.ts), with a page of a package's own HTML, styles and
+ * script (e2e/own-page.spec.ts), and with a form that is answered before anybody read it (e2e/leaving.spec.ts).
+ * With E2E_ENGINES=all those eleven also run in Firefox and in WebKit, and fail where one of those is not installed.
  * ./test-all.sh runs them that way, and says first how to install an engine that is missing. E2E_FIREFOX names a
  * Firefox to start when the installed build isn't the one this version of Playwright looks for.
  */
-const everyEngine = /(adding|extensions|history|leaving|library|lost-password|on-site|places|pictures|printing)\.spec\.ts/;
+const everyEngine = /(adding|extensions|history|leaving|library|lost-password|on-site|own-page|places|pictures|printing)\.spec\.ts/;
 const others =
     process.env.E2E_ENGINES === 'all'
         ? [
