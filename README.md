@@ -997,6 +997,12 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
   through. From 17 on PostgreSQL ends it after sixteen seconds. Put work like that in a job as well.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
   leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
+- **Leave MySQL and MariaDB at the level they come with, `repeatable read`, or at `read committed`.** Set to `serializable` they end
+  one of two changes that read the same rows, to break a deadlock: with a few people at work at once about a third of the changes to
+  users and roles, and of a package's own by `access.manage`, are answered `500`. Nothing of such a change is made, and it may be sent again.
+- **Start every copy of the application again after a migration that changes the type or the length of a column of the users' or of
+  Spatie's tables on PostgreSQL.** A connection that is open goes on with the statements it prepared for the column as it was: the first
+  change on each of them after that is answered `500`, and nothing of it is made. A column that is added needs nothing.
 - PostgreSQL before 17 has no limit for a commit that takes long over what it was left to check, and no server has one of the
   kind for a commit that waits until another server has it too: a synchronous standby, semi-synchronous replication (which gives up
   by itself, after ten seconds as it comes), a cluster. Such a change is made, holds its rows until the other answers, as every
