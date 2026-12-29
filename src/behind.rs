@@ -70,7 +70,8 @@ impl std::fmt::Display for NotKnown {
 
 impl std::error::Error for NotKnown {}
 
-/// The error of a change that took longer than its seconds, or waited as long for others: nothing of it was made.
+/// The error of a change that took longer than its seconds, or waited as long for others: nothing of it was made on the
+/// application's default connection. A statement for another may still go through there.
 #[derive(Debug)]
 pub(crate) struct TookTooLong(i64);
 

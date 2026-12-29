@@ -116,6 +116,9 @@ The Users screen relies on three things in the application:
 - Laravel's session guard, which signs each session with the user's password hash: a new password ends that user's
   sessions.
 
+**In this version, keep the users on the application's own connection.** The admin runs with a user model that names another
+one, but what it does to such accounts has open points ("With the users on a connection of their own", under "Security").
+
 The user model must be a Laravel model (`#[model]`) that derives `Authenticatable`, with an integer key (`i16`,
 `i32`, `i64`, `u16`, `u32` or `u64`): Spatie's own tables keep a user's key as a number. A model whose key is text,
 a UUID or a ULID is refused when the application is compiled ("the admin needs a user model whose key is an
@@ -382,7 +385,8 @@ this but six things: the first five, and that a page of its own that takes a fil
 - **The admin has a table of its own, and "Lost your password?" on its sign-in page.** Run `cargo run -- migrate` with the deploy, before the new version answers: without the table no link is sent, a manager can't set a user's password, and a step after the password that asks where the password came from lets nobody in. Set `APP_URL` to the address people reach the site at. An application that has a page for lost passwords already names it in `ADMIN_LOST_PASSWORD`, and one that wants none sets that to `false`; one with `ADMIN_LOGIN` set has none until it asks for it.
 
 - **The admin's changes run at read committed on PostgreSQL, whatever level the database is set to.** 0.1.1 made them at the
-  database's own. It matters only where that is `repeatable read` or `serializable`, and to what the application does within such a
+  database's own. (It is so on the application's default connection. What is asked and written on another runs at that one's own
+  level.) It matters only where that is `repeatable read` or `serializable`, and to what the application does within such a
   change, as a listener does when somebody is changed or deleted: what may be there once only takes a unique index, or a row that each
   change locks first, as at the level each server comes with.
 - **A request that adds a record and asks for JSON is answered in JSON.** `POST {admin}/{resource}` with
@@ -532,12 +536,17 @@ A password reset is how a session is taken from someone who shouldn't hold it. A
 after its password was reset, on Profile or by a manager on Users and Roles, finds the account is no longer the
 one it was let in as, and changes nothing. A manager's change first holds the manager's own row, then that of whoever
 it is about, and keeps them while it is made, so a reset of the manager's own password comes before the change, which is
-then refused, or after it. The rest is looked at once the change has those rows: it is refused when the role that let it
+then refused, or after it (with the users on the application's own connection; see "Security" for another). The rest is looked at
+once the change has those rows: it is refused when the role that let it
 in was taken away while it waited, a person's own Profile save as well, and, with the sessions in the database, when the
 session was signed out or ended by a manager. What a change waits for after that look isn't followed by another, so what
-its sender lost in that time doesn't stop it: the role itself at Edit a role and at Delete roles, a row that a settings
-screen of yours locks (three seconds at the most), an address that something else is adding at that moment, whatever your
-own `admin_update` and `admin_delete` write.
+its sender lost in that time doesn't stop it: the role itself at Edit a role and at Delete roles, the role that is given
+at Edit User and Add a user, what stands there already of the person's roles at Edit User and Delete users, a row of
+another table by which your `admin_users` finds people (a join), a row that a settings screen of yours locks (three seconds
+at the most), an address that something else is adding at that moment, whatever your own `admin_update` and `admin_delete`
+write. No other change on the admin's own screens comes in between, since they go one after another. What does is a role that
+the application's own code or a command takes away, and a session that ends, within the five seconds a change has. After
+taking a role from somebody in that way, look at Users for what they changed in the last moment.
 
 An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
 from changing them too: the form is drawn, and a save says that nothing was saved. Such an account, when it
@@ -800,6 +809,39 @@ An application's own page that signs people out with the framework's `auth.logou
 account is held, with a connection in its hands, and the session is there until then. Have its button send the form to the admin's
 address, `POST {admin}/logout`, which is there with `ADMIN_LOGIN` set too.
 
+**With the users on a connection of their own** (a user model that names another than the application's) these points stay open in
+this version. Keep the users on the application's own connection. There, two of them are left in a smaller form: the first on
+PostgreSQL alone ("What the servers do beside that, and don't", below), and the sixth for a role or a session, not for a password
+("The Profile screen"). The others aren't so there.
+
+- **A change of somebody's account can be refused again and again while rows that refer to them are being added.** Profile, Edit
+  User, a deletion, a new password by a link and a button on somebody's card take no place in line there: each is refused at once
+  when anything has the account at that moment, and says that nothing was changed. On a site that adds such rows often, it can take many
+  tries to set a password, to take a role away or to delete somebody. Until it is made, whoever is signed in as that person
+  stays signed in. If it can't wait, end their sessions at the database with the statement under "What the servers do beside
+  that, and don't": it is made there too, on every server.
+- **While something has the whole table of the accounts, changes leave statements waiting at the server, on PostgreSQL and MySQL**,
+  more of them than the pool has connections, until the table is free. Enough of them can use up the connections that server has for
+  everybody. Make backups that don't lock tables (`mysqldump --single-transaction`), build an index with `concurrently` on PostgreSQL,
+  and change the table while nobody works in the admin. On MariaDB such a change is refused at once.
+- **A `504` that says that nothing was changed isn't always true there.** Where something else is adding the same address at that
+  moment and then takes it back, the account is added or changed all the same, without the role that was to go with it. Look at Users
+  before you send it again.
+- **When a change fails after the account was written, the account stays as it was written.** A user can be there without a role, a
+  name or a password can be the new one, an account can be gone while its role is still noted for its number. That is so after a
+  `500` at Add a user, Edit User and Delete users. Look at Users, and set right what is there.
+- **One link to a new password that is used twice at the same moment, in an application of several copies, sets two passwords**, and
+  both are told that theirs is set. The later one is the one that works. Whoever can't sign in with theirs asks for a new link.
+- **A change can be made although its sender lost the right to it meanwhile**: their role, their session or their password, when it
+  has to wait once more after the admin asked who sends it. A package's row that refers to the account, such as a signature, waits
+  in that way.
+- **Edit User can say "User updated." of an account that was deleted at that moment**, and what somebody typed and didn't save
+  can stay after they were deleted. Nobody is shown it.
+- **What is asked and written on that connection runs at its own level.** At `serializable`, PostgreSQL ends one of two changes of one
+  account now and then, which is answered `500`.
+- **Where that connection is another database, nobody can sign in**: the sign-in page asks for the users' table in the application's
+  own database as well, and answers `500` where there is none.
+
 A listener hears the framework's `LoggedOut` when no browser remembers them any more, and `CurrentDeviceLoggedOut` when that isn't
 sure. **It hears of it after whoever signed out was answered**, in the background: what it does neither undoes a sign-out nor keeps
 anybody waiting. In each copy of the application one event is listened to at a time, so that a slow listener has one connection for
@@ -966,8 +1008,9 @@ waits for a lock then is not made. (A second signal ends the process at once.) C
 behind one lock, and such a change has fifteen seconds in all, the wait for that lock and for whatever something outside
 the admin holds (an application's slow transaction, a migration) included. A change that has the lock
 has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
-is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log
-says so. A request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
+is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later (with the
+users on the application's own connection); the log says so. A request is answered for good at its own limit, so a change also
+ends before that: one that finds no time left isn't begun.
 
 The database server holds a limit too, since what a change is at goes on there when it is given up, or when this process can't see
 to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
@@ -995,6 +1038,20 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
 - Code that blocks its thread and asks the database again and again from there (an older library that isn't async, run with
   `block_on`) can't be given up between its statements, and each of them begins a new six seconds: it holds the lock until it is
   through. From 17 on PostgreSQL ends it after sixteen seconds. Put work like that in a job as well.
+- **On PostgreSQL a change of somebody's account waits for as long as rows that refer to them are added without a pause.** A
+  row with a foreign key to the users' table, such as an order or a visit, keeps the account until its transaction is through, and
+  that server lets the next one pass a change that waits. Where such transactions of one person's overlap all the time, Edit User,
+  Profile, a deletion, a new password by a link and a button on their card are given up after their seconds with a `504`, and
+  nothing of them is made. **So whoever is signed in as somebody who should be out can stay signed in for as long as that goes on.**
+  Then send this at the database, with your users' table and their number; these rows don't hold it up:
+
+  ```sql
+  update users set password = '' where id = 7;
+  ```
+
+  All their sessions end with it, remembered browsers included, and no password lets them in. Change what is to be changed in the admin
+  after it, and set them a new password there. Keep such transactions short: add the row as the last thing and do nothing slow
+  behind it. On MySQL and MariaDB the change is next in line, and is made.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
   leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
 - **Leave MySQL and MariaDB at the level they come with, `repeatable read`, or at `read committed`.** Set to `serializable` they end
@@ -1121,10 +1178,12 @@ of two or one these share one, so that a listener that never ends keeps lists an
 every page waits for them too.
 Where the users are on a connection of their own, the smaller of the two pools is the one all of this is counted by, here and in
 the tables: each change asks for somebody's account on that connection, and every page reads who is signed in there. A change is
-one transaction on the application's own connection, so it neither holds an account on another nor waits for one: it goes by what is
+one transaction on the application's own connection, so it doesn't hold an account on another: it goes by what is
 kept there at that moment. What writes an account there (Profile, Edit User, a deletion, a new password by a link) or is
 about somebody else (a button on their card) is refused at once, and says so, while something else has that account's row: a change
-of your own that isn't through yet, or a transaction that has added a row which refers to it.
+of your own that isn't through yet, or a transaction that has added a row which refers to it. Something that has the whole table is
+still waited for, and so is an address that something else is adding: see "With the users on a connection of their own", under
+"Security".
 A change to users or roles takes one of its three places only for someone who manages users and roles, which is asked before
 the place is taken. One person's go one after another, so whoever has one manager's session and sends change after change keeps
 one place, and another manager can take the account away meanwhile. Anyone who may enter the admin saves their own profile, so those two places are shared out in the same way, and so is the one of the
@@ -1156,7 +1215,8 @@ need is made in one that ends there too:
 - `access.made_held_within::<User, _>(5, async |tx, now| { .. })` for one of those that writes a row which is deleted with the
   person's account, as what somebody typed and didn't save is: it holds the account from its first statement to its end, waits
   for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Users on a connection of their
-  own are neither held nor waited for: `now` is what is kept there at that moment. Where such a change writes somebody else's
+  own are not held: `now` is what is kept there at that moment, a row of yours that refers to the account waits for it after
+  that, and what somebody typed can stay after they were deleted. Where such a change writes somebody else's
   account too, it waits for that one while it holds its sender's. If that person is changing the sender's at the same moment, by
   such a change or as a manager on Users, each waits for the other: the database ends one of the two, which is answered `500`
   with nothing of it made, and it may be sent again.
@@ -1164,7 +1224,8 @@ need is made in one that ends there too:
 These aren't counted with the admin's own changes (see above). A listener of another change may make one with
 `change_within`, `transaction_within` or `made_within`.
 
-**All of them run at read committed on PostgreSQL**, also where your database is set to `repeatable read` or `serializable`: only so
+**All of them run at read committed on PostgreSQL**, on the application's default connection, also where your database is set to
+`repeatable read` or `serializable`: only so
 does a change see what was so after it waited for a row. What those levels keep apart they don't. Two changes that look at the same
 moment whether something is there yet, and add it, both find nothing and both add it: a unique index keeps them apart, or a row that
 each locks first, as at the level each server comes with. A `db::transaction` of your own runs at the level you set.
@@ -1215,8 +1276,9 @@ that says so. Make it before that one or after it.
 
 How long one may take is asked of the request: `access.seconds_left(8)?` is eight seconds, or what the request has left.
 `access.made_within` asks it by itself, once it is its turn. A resource's `autosave` asks it too, and so does the `update`
-that a restored version goes through. A change that isn't through in its time is a `504` that says that nothing was changed.
-The error `NotKnown`, a `504` too, says that nobody knows whether a change is kept: don't make it again by yourself.
+that a restored version goes through. A change that isn't through in its time is a `504` that says that nothing was changed: that
+is so on the default connection. A statement for another may still be made there later. The error `NotKnown`, a `504` too, says that
+nobody knows whether a change is kept: don't make it again by yourself.
 
 Nothing in a change may block its thread: a call that isn't `async` can't be given up, and while it runs that copy of the
 application may answer nobody. A database server lets go of what the change holds all the same, once nothing was asked of it for

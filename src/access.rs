@@ -398,9 +398,10 @@ impl Access {
     /// goes during that wait counts too. It comes second in every change, since whoever holds their own account may write
     /// somebody else's: the other way round the two would wait for each other.
     ///
-    /// Users on a connection of their own are neither held nor waited for: the caller's transaction isn't open there. The
+    /// Users on a connection of their own are not held: the caller's transaction isn't open there. The
     /// person is as that connection has them at this moment, and whoever the change writes, and `whom` it is about, has to be
-    /// free then: it is a `503` where they aren't.
+    /// free then: it is a `503` where they aren't. That asks about the row. Something that has the whole table is waited for
+    /// all the same, on PostgreSQL and MySQL.
     async fn behind_its_own_row<U: AdminUser>(
         &self,
         them: OfThem,
@@ -847,7 +848,8 @@ impl Access {
     /// whatever holds the account, a manager's change or a new password, and what `change` is told is so after that wait: a
     /// role that was taken, a session that was ended and a way that was set up count. Every other change of that person's
     /// waits for this one, so do what is slow before it. A change is on the default connection alone, so users on a connection
-    /// of their own are neither held nor waited for: what `change` is told is what their connection says at this moment.
+    /// of their own are not held: what `change` is told is what their connection says at this moment, and a row it writes that
+    /// refers to the account waits for whatever has that, after the look.
     ///
     /// It runs at read committed on PostgreSQL, whatever the application sets there: see
     /// [`change_within`](crate::change_within).

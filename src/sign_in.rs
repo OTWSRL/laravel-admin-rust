@@ -389,7 +389,8 @@ enum Holds {
     Alone,
 }
 
-/// Fails with [`Held`] while something else has the account `id`, wherever the users are.
+/// Fails with [`Held`] while something else has the account `id`, wherever the users are. It takes no place in line, so whatever
+/// has the row again and again keeps it from ever being free; and PostgreSQL and MySQL wait here for whatever has the whole table.
 pub(crate) async fn is_free<U: AdminUser>(id: String) -> laravel::Result<()> {
     is_a_user::<U>(id, Holds::Alone).await.map(drop)
 }

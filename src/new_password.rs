@@ -111,7 +111,8 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
         let set = one_change(&allowed, async || {
             // The account as it is now, and held. Of two that bring one link at one moment, at any
             // copies of the application, the second reads the password the first one set, and its
-            // link is dead by that. So is one whose address or roles were changed meanwhile. The
+            // link is dead by that. (Not so where the users are on a connection of their own: nothing is
+            // held there, so two copies may each set one.) So is one whose address or roles were changed meanwhile. The
             // application's own way to find its users was asked a moment ago, and isn't asked here:
             // it may be something slow, and a row is held.
             let account = || Ok::<_, laravel::Error>(everyone::<U>()?.filter(U::META.key.eq(key.clone())));
