@@ -395,25 +395,16 @@ copy's own loses it. It mails whomever its provider finds, asked or not whether 
 whether an address has an account, sends as often as it is asked, puts the key in the address and moves it to a cookie,
 and takes a user name as well. Its link works for a day too.
 
-## Upgrading from 0.2
-
-- **A script that sends a long body after its session has ended is answered `401`.** A change with a body over 64 kB from
-  someone who is not signed in was answered `413` whoever asked. It still is for a form. A request that asks for JSON
-  gets the `401` it gets with a short body, and its body is not read either.
-
-A resource without a history, or that says nothing of the site, is as it was: nothing new is asked of it.
-
 ## Upgrading from 0.1
 
-What changes for an application that ran 0.1.0. Everything else works as it did. One that runs 0.1.1 has done all of
-this but six things: the first five, and that a page of its own that takes a file is made with `takes_files` now
-(the eighth point).
+What changes for an application that ran 0.1.0 or 0.1.1. Everything else works as it did, and a resource of its own that
+says nothing of a history or of the site is as it was. The first nine points are new to an application on 0.1.1, which has
+done the rest.
 
 - **A site on MariaDB before 10.6 moves its server first.** The framework asks for 10.6 now: its `upsert` fails on an
   earlier one, and with it the framework's sessions and cache in the database and the admin's links to a new password.
   The version the site runs works on 10.6 too, so move the server before the application.
 - **The admin has a table of its own, and "Lost your password?" on its sign-in page.** Run `cargo run -- migrate` with the deploy, before the new version answers: without the table no link is sent, a manager can't set a user's password, and a step after the password that asks where the password came from lets nobody in. Set `APP_URL` to the address people reach the site at. An application that has a page for lost passwords already names it in `ADMIN_LOST_PASSWORD`, and one that wants none sets that to `false`; one with `ADMIN_LOGIN` set has none until it asks for it.
-
 - **The admin's changes run at read committed on PostgreSQL, whatever level the database is set to.** 0.1.1 made them at the
   database's own. (It is so on the application's default connection. What is asked and written on another runs at that one's own
   level.) It matters only where that is `repeatable read` or `serializable`, and to what the application does within such a
@@ -424,10 +415,17 @@ this but six things: the first five, and that a page of its own that takes a fil
   the new record's id, or `422` with what is wrong ("From a script", under "Add and edit screens"). It matters to an
   application whose own script adds records there and reads the redirect. A form is answered as before.
 - **The application is on `laravel-rust` 0.7.** Its own `laravel-rust` line says `0.7`, and Spatie's crates are moved to it with the step under "Installing", with `0.4.0` in the place of `0.5.0`. The framework's upgrade guide says what else changes: 0.1 was built on 0.4, so read its parts for 0.5, 0.6 and 0.7, the oldest first. Three things of 0.6 reach the sign-in. Whoever turned on Laravel's own two-factor sign-in, which is new there, is asked for its code at the admin's own sign-in page too ("Where people sign in"). The application's own sign-in counts the tries at a password now, five a minute, and the admin goes on counting its own: the one count takes nothing from the other. And the framework's personal access tokens open nothing of the admin. Two things of 0.5 reach every page: a request that comes after more than a second of quiet asks its database connection whether it is still there, one round trip more, and a statement outside a transaction whose connection is lost is sent once more on a new one. The admin's own changes are made in transactions, which are not: one whose connection is lost is answered with an error, as before. What can count twice is a try at a password, whose count is such a statement: one of the five is then gone.
-- **On IPv6 a client is its `/64` network.** The tries at a password, and the lines the log keeps of refused sign-ins, were counted for each single address, so that a line with a whole `/64` had five tries at each of its addresses. Now it has five in all, as with Laravel's own sign-in from 0.5 on. On IPv4 nothing changes.
+- **On IPv6 a client is its `/64` network.** The tries at a password, and the lines the log keeps of refused sign-ins,
+  are counted for the whole of it, as with Laravel's own sign-in from 0.5 on: everybody behind such a line has five
+  tries in all. On IPv4 nothing changes.
+- **A page of the application's own under the admin that takes a file is made with `takes_files`.** `otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports")` names the largest form in megabytes and the capability that is asked before the form is read (see "Adding to the menu"). Everywhere else under the admin's path a form with a file in it is answered `415` from its headers. A route that names only a limit (`LimitUploads`), as it did for 0.1.1, takes none now.
+- **On `SESSION_DRIVER=file` the admin answers `503` too.** The rest of the site goes on as it was, and the log names the setting at every start. The framework can write a session's file again at the end of a page that was on its way, so the admin can't promise there that signing out ends a session. Before the update, set `SESSION_DRIVER` to `redis`, or to `database`. For `database`, add a migration of one line if the application has no table `sessions` yet (`laravel::session::table!();`, in a file such as `database/migrations/2027_01_01_000000_create_sessions_table.rs`), and run `cargo run -- migrate` before the start with the new setting: without the table every page of the site fails. Everybody signs in once more, and nothing else is touched. There is no switch that accepts files.
+- **A change with a body over 64 kB from someone who is not signed in is refused before its body is read.** A form is
+  answered `413`, and a request that asks for JSON `401`, as it is with a short body. 0.1.1 answered `413` to both, and
+  0.1.0 read the body and sent them to sign in. It matters to someone whose session ended while they wrote a long text,
+  whose save is refused by its length, and to a script that goes by the status.
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
 - **The user model's key is an integer, or the application doesn't compile.** `AdminUser` now asks for it (`IntegerKey`: `i16`, `i32`, `i64`, `u16`, `u32`, `u64`). 0.1.0 compiled with a text key and then read `07` as user 7.
-- **A page of the application's own under the admin that takes a file is made with `takes_files`.** `otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports")` names the largest form in megabytes and the capability that is asked before the form is read (see "Adding to the menu"). Everywhere else under the admin's path a form with a file in it is answered `415` from its headers. 0.1.1 took one at a route that named a limit (`LimitUploads`), and up to 64 kB of one anywhere; 0.1.0 took 16 MB at every address, from anyone. A route that only names a limit takes none now.
 - **The first administrator is made with `admin:first-admin`.** It takes the place of `permission:assign-role administrator 1` in the install steps, which needed a user nothing had made. It asks for a name, an address and a password, or reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD`. A site that has an administrator needs nothing. It makes nobody under an address the users table already reads as someone's: in other capitals, padded by a `char` or `binary` column, or told apart only by what the column's own comparison ignores (a space after it, an accent).
 - **A lookup field (`Field::lookup`, new) needs `Resource::allows_choice`.** The admin asks it before `create` and `update` whether the value sent is a choice of that person's, and the answer is no until the resource gives one. Nothing written for 0.1.0 has a lookup, so nothing written for 0.1.0 changes.
 - **A switch that is set to nothing is read as its closed side.** `ADMIN_UNFILTERED_HTML=` (or `null`) now filters everyone's HTML and says so at start; in 0.1.0 it left the default, unfiltered, in place.
@@ -436,9 +434,7 @@ this but six things: the first five, and that a page of its own that takes a fil
 - **A refused sign-in at an address no account has leaves a line only while its client is within ten refused sign-ins at once (one more every six seconds), and one line a minute says there were more.** 0.1.0 wrote a line for every wrong password it looked at, however many addresses a client typed. A refused sign-in that names an account is always written, as in 0.1.0: the count of tries bounds those. The refusals, the count of tries and the `LoginFailed` event are as they were.
 - **The log says once, as a warning, that the admin's own sign-in page is on.** It signs a person in to the whole site on a password alone, unless they turned on Laravel's own two-factor sign-in. An application whose own sign-in asks more than a password sets `ADMIN_LOGIN` to that page.
 - **On cookie sessions the application starts, and the admin answers `503`.** 0.1.0 refused to start, console commands included. `SESSION_DRIVER` is to be `database` or `redis` for the admin to work, and with `CACHE_STORE=discard` the admin is switched off in the same way.
-- **On `SESSION_DRIVER=file` the admin answers `503` too.** The rest of the site goes on as it was, and the log names the setting at every start. The framework writes a session's file again at the end of a page that was on its way as its reader signed out, so signing out didn't end the session there. Before the update, set `SESSION_DRIVER` to `redis`, or to `database`. For `database`, add a migration of one line if the application has no table `sessions` yet (`laravel::session::table!();`, in a file such as `database/migrations/2027_01_01_000000_create_sessions_table.rs`), and run `cargo run -- migrate` before the start with the new setting: without the table every page of the site fails. Everybody signs in once more, and nothing else is touched. There is no switch that accepts files.
 - **`ADMIN_PATH` may not begin with a segment the framework serves.** `vendor`, `_workflow`, `_laravel`, `_inertia`, `broadcasting`, `storage`: the application doesn't start under one.
-- **A change with a body over 64 kB from someone who is not signed in is answered `413`.** 0.1.0 read it and sent them to sign in. It matters to someone whose session ended while they wrote a long text: the save is refused by its length.
 - **Signing out is answered in front of the middleware an application gives the admin.** In 0.1.0 `POST {admin}/logout` passed through it like every other admin route, so someone it refused could not sign out there.
 - **An address of the admin with a slash after it is not served.** `/admin/users/` was `/admin/users` to 0.1.0, the sign-in form included. Now a page asked for that way is sent to the address without the slash, and a form or any other change the admin serves at the address is answered `404` when it is sent there. Two answers stay the framework's own at such an address, as they are at the address without the slash, because it makes them before anything of the admin's runs: `405` for a method the address isn't served by (`DELETE /admin/users/`), and `200` with the list of methods for `OPTIONS`.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
@@ -968,9 +964,7 @@ is `415`, from the form's headers, with nothing of it read or written. (Where th
 limits of its route, the framework answers first, with `413` and nothing read either.) An address made for files, a
 resource's upload address or a page made with `takes_files`, reads one only for a signed-in person who holds its
 capability, once a header has proved where the form comes from, and no further than its own limit: see "Files".
-Behind that refusal every other route still names 64 kB as the most the framework reads of a form with files, the
-limit 0.1.1 answered with. Up to 0.1.0 there was none of this, and a stranger could have the site write up to 16 MB
-for each request sent to the sign-in address, or to any other address of the admin.
+Behind that refusal every other route still names 64 kB as the most the framework reads of a form with files.
 
 **Sign-in.** The admin's sign-in opens the session the whole site shares, and only for an account that may enter the
 admin. Anyone else is refused before a session is opened, and answered as a wrong password is in every part of the
