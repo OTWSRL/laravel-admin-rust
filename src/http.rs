@@ -21,9 +21,9 @@ use laravel::session::StartSession;
 use laravel::time::{ExactDuration, ToSpan};
 use laravel::validation::{InvalidInput, ValidRequest};
 use laravel::view::Html;
-use laravel_http::axum;
+use laravel_http::axum::{self, body::Body};
 use tokio::sync::{Semaphore, watch};
-use tokio::time::timeout_at;
+use tokio::time::{timeout, timeout_at};
 
 use crate::access::{Access, LoadAccess, lock, outlives};
 use crate::account;
@@ -1707,8 +1707,13 @@ struct Left<U: AdminUser> {
 /// How long a sign-out may take, in seconds: nothing of it goes on after that, and whoever signs out is told what is so.
 const LEAVES_WITHIN: u64 = 10;
 
+/// How long the answer to a sign-out waits for the form that came with it, in seconds, and how much of that is read.
+const READS_AWAY_WITHIN: u64 = 1;
+const READS_AWAY_BYTES: usize = 16 * 1024;
+
 /// Signs out in this order: the session ends in its store, then the browsers that remember a sign-in forget it, then whoever
-/// signed out is answered. It goes on without somebody who closes the page as they press.
+/// signed out is answered. It goes on without somebody who closes the page as they press, and nothing in it waits for the
+/// form: that is read beside it, and only the answer waits for that ([`read_away`]).
 ///
 /// Where the session couldn't be ended, this browser is told to forget it, so that whoever sits down at it next isn't
 /// signed in once the sessions are to be had again. The browser's own word that the form is this site's stands in for the
@@ -1727,8 +1732,12 @@ impl<U: AdminUser> Middleware for Leaves<U> {
         let is_ours = crate::form::is_sent_from_here(&request);
         let has_a_session = brings_a_session(&request)?;
         let inertia = request.inertia();
-        // The browser's word is enough then, and nothing waits for a form that has nothing more to say, or never ends.
-        let mut request = if is_ours { without_its_body(request) } else { request };
+        // The browser's word is enough then, and the sign-out goes on without a form that has nothing more to say, or never ends.
+        let (mut request, form) = if is_ours {
+            without_its_body(request)
+        } else {
+            (request, Body::empty())
+        };
         let left = Left::<U> {
             whose: Arc::default(),
             until,
@@ -1744,8 +1753,10 @@ impl<U: AdminUser> Middleware for Leaves<U> {
 
             Some((answer, is_forgotten))
         });
-        let (answer, is_forgotten) = signs_out
-            .await
+        // The sign-out is a task of its own and goes on by itself. Once it is over nothing of it is held: this waits with the
+        // answer alone, and with what is left of the form.
+        let (signed_out, ()) = tokio::join!(signs_out, read_away(form));
+        let (answer, is_forgotten) = signed_out
             .ok()
             .flatten()
             .unwrap_or_else(|| (unavailable(NOT_NOW), false));
@@ -1792,15 +1803,28 @@ fn says_what_is_left(inertia: &Inertia, message: &'static str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, page).into_response()
 }
 
-/// `request` as one that was sent with nothing in it. It still says of what kind that is: a form with files is refused by
-/// that alone, here as anywhere.
-fn without_its_body(request: Request) -> Request {
-    let (mut parts, _) = request.into_http().into_parts();
+/// `request` as one that was sent with nothing in it, and what was. It still says of what kind that is: a form with files is
+/// refused by that alone, here as anywhere.
+fn without_its_body(request: Request) -> (Request, Body) {
+    let (mut parts, form) = request.into_http().into_parts();
     for says in [header::CONTENT_LENGTH, header::TRANSFER_ENCODING] {
         parts.headers.remove(says);
     }
 
-    Request::from_http(axum::http::Request::from_parts(parts, axum::body::Body::empty()))
+    let request = Request::from_http(axum::http::Request::from_parts(parts, Body::empty()));
+
+    (request, form)
+}
+
+/// Reads a form that nobody asks for and throws it away, up to [`READS_AWAY_BYTES`] and for [`READS_AWAY_WITHIN`] at the most.
+///
+/// A form that is dropped before it has come is answered with the end of the connection, and what the browser still sends
+/// then meets a closed one. Safari takes that for a request that failed, answer and all: whoever pressed "Log Out" stayed on
+/// the page, signed out and not told so.
+async fn read_away(form: Body) {
+    let whole = axum::body::to_bytes(form, READS_AWAY_BYTES);
+    // Read, too long, too late, or whoever sent it is gone: the answer is the same.
+    let _ = timeout(Duration::from_secs(READS_AWAY_WITHIN), whole).await;
 }
 
 /// Whether a cookie came along that this application made for a session, or to remember a sign-in.

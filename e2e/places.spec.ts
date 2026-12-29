@@ -6,8 +6,8 @@ import { PASSWORD } from '../playwright.config';
  * What a person sees when their upload finds no place among the uploads on their way, against the application
  * itself: the places are really taken, by uploads this test sends and holds back, and every answer the page gets
  * is the application's own. The application answers such an upload at once, while the browser is still sending
- * the file, and closes the connection. Two engines hand that answer to the page, and one of the two at times
- * never ends the request; Firefox mostly reports a lost connection and nothing else. Where the page has the
+ * the file, and closes the connection. Chromium hands that answer to the page. WebKit does at times, and at others
+ * reports a lost connection or never ends the request; Firefox mostly reports a lost connection and nothing else. Where the page has the
  * answer it sends the file again; where it knows only of a lost connection it says so, and sends nothing (see
  * playwright.config.ts for running Firefox and WebKit).
  *
@@ -157,14 +157,10 @@ const LOOK = 'The connection was lost. Look whether this file is there before yo
 
 /**
  * Whether this engine tells the page of a lost connection, and of no answer, when an answer comes while the file
- * is still being sent. Firefox mostly does. WebKit on Linux, whose network code is not the one Safari has on a Mac,
- * does at times, and at others hands the answer on, as it does on a Mac and Chromium does everywhere.
+ * is still being sent. Firefox mostly does. WebKit does at times, on Linux and on a Mac (macOS 27.3), and at others
+ * hands the answer on, as Chromium always does.
  */
-const losesAnEarlyAnswer = () => {
-    const engine = test.info().project.name;
-
-    return engine === 'firefox' || (engine === 'webkit' && process.platform === 'linux');
-};
+const losesAnEarlyAnswer = () => test.info().project.name !== 'chromium';
 
 /**
  * Whether the line has ended with that word. For an upload that the application turned away it can, in two

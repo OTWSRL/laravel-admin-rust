@@ -1099,6 +1099,11 @@ fn cookies(answer: &TestResponse, remembered_alone: bool) -> String {
 
 const JSON: &str = "application/json";
 const A_FORM: &str = "application/x-www-form-urlencoded";
+/// More than is read of a form that nobody asks for.
+const TOO_LONG: &str = match std::str::from_utf8(&[b' '; 16 * 1024 + 1]) {
+    Ok(form) => form,
+    Err(_) => panic!("spaces are text"),
+};
 /// The framework looks for this field before it reads a session, and goes on once it has it.
 const PARTS: &str = "multipart/form-data; boundary=xx";
 const THE_FIRST_PART: &str = "--xx\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPOST\r\n\
@@ -1134,6 +1139,52 @@ async fn signing_out_waits_for_no_form() -> laravel::Result<()> {
         }
 
         Ok(())
+    })
+    .await
+}
+
+/// Only the answer waits for a form that is still on its way, and nothing is held meanwhile: the session is over, and the one
+/// connection there is answers others. It doesn't wait for a form that is longer than anybody reads.
+#[laravel::test]
+async fn the_session_is_over_while_the_answer_waits_for_the_form() -> laravel::Result<()> {
+    let _alone = ALONE.lock().await;
+    let name = "signed_out_waits";
+    let app = served(name, "database").await?;
+    let app = if on_a_server() {
+        a_copy_with(name, "database", "memory", 1)
+    } else {
+        app
+    };
+    app.scope(async || {
+        let ada = account("Ada", true).await?;
+        // A machine that is busy with other work may take longer to sign out than the answer waits. It is asked again then.
+        for _ in 0..5 {
+            let here = enters(&app, &ada, true).await;
+            let began = Instant::now();
+            let answer = async {
+                let status = signs_out_by(&app, JSON, ("{", false), &OURS, cookies(&here, false)).await;
+
+                (status, began.elapsed())
+            };
+            let is_out = async {
+                while app.get("/admin").with_cookies_from(&here).await.status() != 302 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                began.elapsed()
+            };
+            let ((status, answered), out) = join(answer, is_out).await;
+            assert_eq!(status, 302);
+            assert!(answered >= Duration::from_secs(1), "{answered:?}");
+            let began = Instant::now();
+            let too_long = (TOO_LONG, false);
+            assert_eq!(signs_out_by(&app, JSON, too_long, &OURS, String::new()).await, 302);
+            if out < Duration::from_millis(500) && began.elapsed() < Duration::from_millis(500) {
+                return Ok(());
+            }
+        }
+
+        panic!("the session was over only when the answer came, or a form that is too long was waited for");
     })
     .await
 }

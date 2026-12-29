@@ -783,7 +783,8 @@ a user's other sessions end when their password changes, and when their stored h
 account. A browser in which they are signed in goes on until its own session ends; a new password ends those too.
 
 **Signing out goes the same way whatever state the application is in.** The session ends first, in the place it is kept in. Then
-the account gets its new token, in a short change of its own. Then whoever signed out is answered. Nobody is kept waiting by what
+the account gets its new token, in a short change of its own. Then whoever signed out is answered. Where the form they sent is
+still on its way, that answer alone waits for it, for a second at the most. Nobody is kept waiting by what
 holds the account, such as an import of the application's in one long transaction: it is asked for during half a second. All of it
 has ten seconds, and what it asked of the database by then ends there within a second or two more. It asks nothing of the cache, and
 the site's listeners hear of it afterwards, so neither can be in its way. The account of somebody who never ticked "Remember Me" has
@@ -3617,15 +3618,16 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
-server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Nine files of
+server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Ten files of
 them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
 `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
 field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
 `e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, `e2e/printing.spec.ts` with pages that end
-and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it, and
-`e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known. The whole script
-runs those nine in Firefox and WebKit as well (by hand, with each file's path:
+and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it,
+`e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, and `e2e/leaving.spec.ts`
+with a form that is answered before anybody read it. The whole script
+runs those ten in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`), and on each server
 `e2e/held.spec.ts` on another build of the example, whose people are on a connection of their own (`E2E_PEOPLE=apart`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the

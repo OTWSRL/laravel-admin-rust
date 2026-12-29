@@ -106,6 +106,26 @@ fn status_of(port: u16, path: &str) -> u16 {
         .unwrap_or_else(|| panic!("no status in {answer:?}"))
 }
 
+/// One answer of a connection that stays open: its headers, with its body read as well.
+fn answer_of(stream: &mut TcpStream) -> String {
+    let mut headers = Vec::new();
+    let mut byte = [0];
+    while !headers.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).expect("an answer whose headers end");
+        headers.push(byte[0]);
+    }
+    let headers = String::from_utf8(headers)
+        .expect("headers in plain text")
+        .to_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+        .unwrap_or(0);
+    stream.read_exact(&mut vec![0; length]).expect("its body");
+
+    headers
+}
+
 /// Stops the server and hands back what it wrote.
 fn stopped(mut server: Child) -> String {
     server.kill().expect("the server was stopped");
@@ -175,4 +195,46 @@ fn with_a_sign_in_page_of_the_applications_own_there_is_no_warning() {
     );
     assert_eq!(times(&told, "kept by each copy"), 0, "{told}");
     assert_eq!(times(&told, "switched off"), 0, "{told}");
+}
+
+/// A browser sends the form behind "Log Out" a moment after its headers. An answer that is given before that ends the
+/// connection, and Safari loses it.
+#[test]
+fn a_sign_out_is_answered_once_its_form_has_come_or_doesnt() {
+    let port = a_free_port();
+    let folder = a_new_site(port, "memory", "");
+    for line in [&["key:generate", "--force"][..], &["migrate:fresh", "--force"]] {
+        command(folder.path(), line);
+    }
+    let server = serve(folder.path(), port);
+    let logs_out = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server answers");
+        stream.set_nodelay(true).expect("each piece is sent as it is written");
+        stream.set_read_timeout(Some(Duration::from_secs(30))).expect("a limit");
+        write!(
+            stream,
+            "POST /admin/logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+        )
+        .expect("the headers were sent");
+
+        stream
+    };
+
+    let mut late = logs_out();
+    std::thread::sleep(Duration::from_millis(200));
+    late.write_all(b"{}").expect("the form was sent");
+    let answer = answer_of(&mut late);
+    assert!(answer.starts_with("http/1.1 302"), "{answer}");
+    assert!(!answer.contains("connection: close"), "{answer}");
+    // The connection is as good as before.
+    write!(late, "GET /admin/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").expect("the next request was sent");
+    assert!(answer_of(&mut late).starts_with("http/1.1 200"));
+
+    // Where it never comes the answer does all the same, and the connection ends with it.
+    let mut never = logs_out();
+    let answer = answer_of(&mut never);
+    assert!(answer.starts_with("http/1.1 302"), "{answer}");
+    assert_eq!(never.read(&mut [0]).ok(), Some(0));
+    stopped(server);
 }
