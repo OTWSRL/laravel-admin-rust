@@ -521,15 +521,17 @@ sql(f"update accounts set name = '{PEOPLE[CARA][0]}', password = '{HASH}' where 
 wrong, rounds = 0, max(ROUNDS // 8, 3)
 for round_ in range(rounds):
     put_back(GUS)
-    set_role(ADA, "administrator"), set_role(CARA, "administrator"), set_role(GUS, None)
+    for user in PEOPLE:
+        set_role(user, "administrator")
     sql(f"delete from accounts where email like 'waiting-%'")
     sql(f"delete from roles where name like 'waiting-%'")
     spare = f"waiting-{round_}-spare"
     sql(f"insert into roles (name, guard_name) values ('{spare}', 'web')")
     spare_id = one(f"select id from roles where name = '{spare}'")
-    cara = login(PEOPLE[CARA][1])
     # The same as above, for the three changes that add or delete: each waits for the lock as an
-    # administrator's, is one no longer behind it, and must not be made.
+    # administrator's, is one no longer behind it, and must not be made. Each is somebody else's, since one
+    # person's go one after another and only the first of them would stand at the lock.
+    senders = [login(email) for _, email in PEOPLE.values()]
     asked = {
         "add a user": ("POST", "/admin/users", {
             "values[name]": "Waiting", "values[email]": f"waiting-{round_}@example.test",
@@ -538,14 +540,15 @@ for round_ in range(rounds):
         "delete a role": ("POST", "/admin/roles/bulk", {"action": "delete", "ids[]": [spare_id]}),
     }
     answers = {}
-    waited = sent_while_held(role_changed_behind_the_lock(CARA), *[
-        lambda key=key, request=request: answers.update({key: call(cara, *request)})
-        for key, request in asked.items()])
+    everybody = ", ".join(str(user) for user in PEOPLE)
+    waited = sent_while_held(held(f"delete from model_has_roles where model_id in ({everybody})"), *[
+        lambda key=key, request=request, sender=sender: answers.update({key: call(sender, *request)})
+        for (key, request), sender in zip(asked.items(), senders)])
     made = (one(f"select count(*) from accounts where email = 'waiting-{round_}@example.test'") != "0"
             or one(f"select count(*) from roles where name = 'waiting-{round_}'") != "0"
             or one(f"select count(*) from roles where name = '{spare}'") != "1")
     wrong += made or any(answer != 403 for answer in answers.values()) or len(answers) != 3 or not waited
-check("An administrator loses the role while they add a user, add a role and delete a role: none is made",
+check("Three administrators lose the role while they add a user, add a role and delete a role: none is made",
       wrong, rounds)
 sql("delete from accounts where email like 'waiting-%'")
 sql("delete from roles where name like 'waiting-%'")
