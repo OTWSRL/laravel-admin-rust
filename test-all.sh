@@ -12,7 +12,8 @@
 # long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests on that
 # server, and rust is what else isn't a browser's. Each by itself, on its own copy of the servers,
 # because all of them empty the same two databases. It is the whole only when every one has passed on one commit,
-# which is what the last line of each names. `parts_of` below says which step is in which.
+# which is what the last line of each names. `parts_of` below says which step is in which, and
+# `servers_of` which servers a part asks for. On GitHub each is a job of its own.
 #
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
 # and MariaDB, and what a change, a look and a migration ask of their server on PostgreSQL 11 too,
@@ -75,6 +76,15 @@ parts_of() {
         "Browsers: Chromium, Firefox and WebKit" | \
             "Browser tests on "* | \
             "Two administrators at once on "*) echo browsers ;;
+    esac
+}
+# The servers of tests/databases.yml that a part asks for. The whole asks for all of them.
+servers_of() {
+    case "$1" in
+        rust) echo postgres11 ;;
+        postgres | mysql | mariadb) echo "$1" ;;
+        browsers) echo "postgres mysql mariadb" ;;
+        '') echo "postgres postgres11 mysql mariadb" ;;
     esac
 }
 in_a_part() {
@@ -231,10 +241,11 @@ if ! docker info >/dev/null 2>&1; then
 fi
 # The servers are not this script's to start, stop or remove. Three versions of it tried to
 # tell its own containers from someone else's, and each got it wrong once, with someone's
-# databases gone. So it asks for all of them, running and healthy, and touches nothing of theirs
+# databases gone. So it asks for those it uses, running and healthy, and touches nothing of theirs
 # but its own two databases and the copies the tests make of one of them.
-START="docker compose -p admin-tests -f tests/databases.yml up -d --wait"
-for server in postgres postgres11 mysql mariadb; do
+servers=$(servers_of "$part")
+START="docker compose -p admin-tests -f tests/databases.yml up -d --wait $servers"
+for server in $servers; do
     state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "admin-tests-$server-1" 2>/dev/null || true)
     if [ "$state" != "running healthy" ]; then
         echo "The test database admin-tests-$server-1 isn't running and healthy (it is: ${state:-not there})." >&2
@@ -245,17 +256,22 @@ for server in postgres postgres11 mysql mariadb; do
 done
 # The copies of the tests' database that the framework makes, one for each test running at once.
 drop_copies() {
-    # 11 has no words for dropping a database that somebody is connected to. Nobody is, once the tests are through.
-    for copy in $(docker exec admin-tests-postgres11-1 psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
-        docker exec admin-tests-postgres11-1 psql -U postgres -qc "DROP DATABASE IF EXISTS \"$copy\"" >/dev/null 2>&1 || true
-    done
-    for copy in $(docker exec admin-tests-postgres-1 psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
-        docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
-    done
-    for server in mysql mariadb; do
-        for copy in $(docker exec "admin-tests-$server-1" "$server" -uroot -N -B -e "SHOW DATABASES LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
-            docker exec "admin-tests-$server-1" "$server" -uroot -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
-        done
+    for server in $servers; do
+        case "$server" in
+            postgres | postgres11)
+                # 11 has no words for dropping a database that somebody is connected to. Nobody is, once the tests are through.
+                force='WITH (FORCE)'
+                [ "$server" = postgres ] || force=
+                for copy in $(docker exec "admin-tests-$server-1" psql -U postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
+                    docker exec "admin-tests-$server-1" psql -U postgres -qc "DROP DATABASE IF EXISTS \"$copy\" $force" >/dev/null 2>&1 || true
+                done
+                ;;
+            *)
+                for copy in $(docker exec "admin-tests-$server-1" "$server" -uroot -N -B -e "SHOW DATABASES LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
+                    docker exec "admin-tests-$server-1" "$server" -uroot -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
+                done
+                ;;
+        esac
     done
 }
 tidy_up() {
@@ -266,12 +282,15 @@ trap tidy_up EXIT
 # An interrupt ends the script through the same door, so nothing it started is left running.
 trap 'exit 130' INT TERM
 drop_copies
-for database in admin_tests admin_e2e; do
-    docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
-    docker exec admin-tests-mysql-1 mysql -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
-    docker exec admin-tests-mariadb-1 mariadb -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
+for server in $servers; do
+    for database in admin_tests admin_e2e; do
+        case "$server" in
+            postgres) docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database" ;;
+            postgres11) docker exec admin-tests-postgres11-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database" -c "CREATE DATABASE $database" ;;
+            *) docker exec "admin-tests-$server-1" "$server" -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database" ;;
+        esac
+    done
 done
-docker exec admin-tests-postgres11-1 psql -U postgres -qc "DROP DATABASE IF EXISTS admin_tests" -c "CREATE DATABASE admin_tests"
 # The browser tests' application listens on this port. Something else there would be taken for
 # it, and signed in to with the test accounts' password.
 port_is_free() { ! lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; }

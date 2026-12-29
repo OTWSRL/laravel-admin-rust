@@ -4,8 +4,9 @@
 # The script can be run in parts, each by itself, and a step that none of them ran would be
 # missed without a word. This runs a copy of the script in an empty folder, where everything it
 # calls is a stand-in that writes down how it was called: once whole and once for each part. What
-# the parts ran together has to be what the whole ran. Then a step is left without a part, and
-# another is added that says none: both have to stop the script before it has run anything.
+# the parts ran together has to be what the whole ran, and each has to ask for the servers that
+# its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a step is left without a
+# part, and another is added that says none: both have to stop the script before it has run anything.
 set -eu
 unset CDPATH E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")/.."
@@ -40,9 +41,16 @@ cat >"$work/bin/lsof" <<'STANDIN'
 #!/bin/sh
 [ -f "$WORK/listens" ] && kill -0 "$(cat "$WORK/listens")" 2>/dev/null && cat "$WORK/listens"
 STANDIN
-# The servers run, and hold nothing.
+# The servers named in $UP run and hold nothing, and there is no other.
 cat >"$work/bin/docker" <<'STANDIN'
 #!/bin/sh
+for word in "$@"; do
+    case "$word" in admin-tests-*-1) ;; *) continue ;; esac
+    server=${word#admin-tests-}
+    server=${server%-1}
+    echo "$server" >>"$WORK/asked"
+    case " $UP " in *" $server "*) ;; *) exit 1 ;; esac
+done
 if [ "$1" = inspect ]; then echo "running healthy"; fi
 STANDIN
 cat >"$work/bin/git" <<'STANDIN'
@@ -58,8 +66,9 @@ done
 # Runs the copy with the options given. What it said is in $work/said, the steps it named in
 # $work/steps, and what it ran in $work/ran.
 run() {
-    rm -f "$work/ran" "$work/listens"
+    rm -f "$work/ran" "$work/asked" "$work/listens"
     : >"$work/ran"
+    : >"$work/asked"
     status=0
     PATH="$work/bin:$PATH" "$work/test-all.sh" "$@" >"$work/said" 2>&1 || status=$?
     grep '^== ' "$work/said" >"$work/steps" || true
@@ -72,15 +81,29 @@ fail() {
 
 parts=$(sed -n "s/^PARTS='\(.*\)'$/\1/p" test-all.sh)
 [ -n "$parts" ] || { : >"$work/said"; fail "test-all.sh names no parts"; }
+# The jobs on GitHub are the parts, each with the servers it starts.
+jobs=$(sed -n 's/^ *- { part: \([a-z0-9]*\), servers: .*$/\1/p' .github/workflows/ci.yml | tr '\n' ' ')
+[ "${jobs% }" = "$parts" ] || { : >"$work/said"; fail "the jobs of .github/workflows/ci.yml ($jobs) aren't the parts of test-all.sh ($parts)"; }
+starts() { sed -n "s/^ *- { part: $1, servers: '*\([a-z0-9 ]*\)'* }$/\1/p" .github/workflows/ci.yml; }
+lines() { printf '%s\n' "$@" | sort -u; }
+# The servers there are: all of them, until a part is run with those of its own job.
+all=$(sed -n '/^services:/,$s/^  \([a-z0-9]*\):$/\1/p' tests/databases.yml | tr '\n' ' ')
+UP=$all
+export UP
 
 run
 [ "$status" -eq 0 ] || fail "the whole script ended with $status"
 [ "$(tail -n 1 "$work/said")" = "All checks passed." ] || fail "the whole script doesn't end with its word"
+# shellcheck disable=SC2086 # Each server is a line of its own.
+[ "$(sort -u "$work/asked")" = "$(lines $all)" ] || fail "the whole script asked for $(sort -u "$work/asked" | tr '\n' ' '), and there are $all"
 for what in steps ran; do sort -u "$work/$what" >"$work/whole.$what"; : >"$work/together.$what"; done
 for part in $parts; do
+    UP=$(starts "$part")
     run --part "$part"
     [ "$status" -eq 0 ] || fail "the part $part ended with $status"
     [ "$(tail -n 1 "$work/said")" = "Part $part of test-all.sh passed, on commit abc1234." ] || fail "the part $part doesn't end with its name and the commit"
+    # shellcheck disable=SC2086 # As above.
+    [ "$(sort -u "$work/asked")" = "$(lines $UP)" ] || fail "the part $part asked for $(sort -u "$work/asked" | tr '\n' ' '), and its job starts $UP"
     for what in steps ran; do
         sort -u "$work/$what" >"$work/this"
         ! cmp -s "$work/this" "$work/whole.$what" || fail "the part $part is the whole script"
@@ -91,6 +114,8 @@ for what in steps ran; do
     sort -u "$work/together.$what" >"$work/this"
     if ! diff "$work/whole.$what" "$work/this" >"$work/said"; then fail "the parts together ran something else than the whole script (<) did"; fi
 done
+
+UP=$all
 
 # What is no part is refused, and so is more than one: the others would be left out without a word.
 for asked in '' nothing every "$parts"; do

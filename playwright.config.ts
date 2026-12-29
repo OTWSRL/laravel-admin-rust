@@ -53,6 +53,8 @@ export default defineConfig({
     expect: { timeout: 20_000 },
     use: {
         baseURL: 'http://127.0.0.1:8765',
+        // On GitHub nobody can look at the browser: what a failed test did and saw is kept with the run.
+        trace: process.env.CI ? 'retain-on-failure' : 'off',
     },
     projects: [
         {
