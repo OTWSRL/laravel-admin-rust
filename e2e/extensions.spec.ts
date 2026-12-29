@@ -121,6 +121,140 @@ test('a sign-in can be left at the code page and begun again', async ({ page }) 
     await expect(section.getByRole('status')).toHaveText('The watchword was removed.');
 });
 
+/** Adds an administrator of the test's own, since nobody else signs in with a watchword, and signs them in. */
+async function ownAdministrator(page: Page, name: string) {
+    const email = `${name.toLowerCase().replace(' ', '-')}@example.test`;
+    await signIn(page, 'admin@example.test');
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/users/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Email').fill(email);
+    await page.locator('#field-password').fill(PASSWORD);
+    await page.locator('#field-role').selectOption('administrator');
+    await page.getByRole('button', { name: 'Add User' }).click();
+    await expect(page.getByRole('status')).toHaveText('User added.');
+    await signOut(page);
+    await signIn(page, email);
+    await expect(page).toHaveURL('/admin');
+
+    return email;
+}
+
+/** They leave as they came. */
+async function removed(page: Page, name: string, email: string) {
+    await signOut(page);
+    await signIn(page, 'admin@example.test');
+    await expect(page).toHaveURL('/admin');
+    await page.goto(`/admin/users?s=${email}`);
+    page.on('dialog', (asks) => void asks.accept());
+    await page.getByRole('checkbox', { name: `Select ${name}` }).check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('status')).toHaveText('1 user deleted.');
+}
+
+/** Gives the person on Profile another word than the one they have. */
+async function anotherWord(page: Page, word: string) {
+    const section = page.getByRole('region', { name: 'Watchword' });
+    await page.goto('/admin/profile');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await section.getByRole('button', { name: 'Remove' }).click();
+    await section.getByLabel('Your password').fill(PASSWORD);
+    await section.getByRole('button', { name: 'Confirm' }).click();
+    await expect(section.getByRole('status')).toHaveText('The watchword was removed.');
+    await firstWord(page, word);
+}
+
+async function firstWord(page: Page, word: string) {
+    const section = page.getByRole('region', { name: 'Watchword' });
+    await page.goto('/admin/profile');
+    await section.getByLabel('Watchword', { exact: true }).fill(word);
+    await section.getByRole('button', { name: 'Set watchword' }).click();
+    await expect(section.getByRole('status')).toContainText('Your watchword is set.');
+}
+
+test('another word ends what the last one let in: an open form says so, and goes on once the new one is typed', async ({
+    page,
+    browser,
+    browserName,
+}) => {
+    const name = `Uma ${browserName}-${Date.now().toString(36)}`;
+    const email = await ownAdministrator(page, name);
+    await firstWord(page, 'marmalade');
+
+    // Another browser of hers, with a form open.
+    const elsewhere = await browser.newContext();
+    const form = await elsewhere.newPage();
+    const heard = problems(form);
+    await form.clock.install();
+    await signIn(form, email);
+    await form.getByLabel('Code').fill('marmalade');
+    await form.getByRole('button', { name: 'Verify' }).click();
+    await expect(form.locator('#adminmenu')).toBeVisible();
+    await form.goto('/admin/signs/new');
+    await form.getByRole('textbox', { name: 'Room' }).fill(name);
+    const words = form.getByLabel('Words');
+    await words.fill('Knock.');
+    await form.getByRole('button', { name: 'Add Sign' }).click();
+    await expect(form.locator('.notice-success')).toBeVisible();
+    await form.goto('/admin/signs');
+    await form.getByRole('link', { name: `Edit ${name}`, exact: true }).click();
+    await expect(words).toHaveValue('Knock.');
+    const address = new URL(form.url()).pathname;
+
+    // The autosave is refused, and nothing of what was typed is gone.
+    const said = form.locator('.autosave-message');
+    const minute = async () => {
+        await form.clock.runFor(100);
+        await form.clock.runFor(61_000);
+    };
+    await anotherWord(page, 'damsonjam');
+    await words.fill('Knock twice.');
+    await minute();
+    await expect(said).toHaveText(
+        'You are signed out, so what you type is not being kept. Sign in again in another tab, and go on here.',
+    );
+    await expect(words).toHaveValue('Knock twice.');
+
+    // In another tab the new word is asked for, and the old one is none.
+    const other = await elsewhere.newPage();
+    await other.goto('/admin');
+    await expect(other).toHaveURL('/admin/login/code');
+    await other.getByLabel('Code').fill('marmalade');
+    await other.getByRole('button', { name: 'Verify' }).click();
+    await expect(other.getByRole('alert')).toHaveText("That code isn't right.");
+    await other.getByLabel('Code').fill('damsonjam');
+    await other.getByRole('button', { name: 'Verify' }).click();
+    await expect(other.locator('#adminmenu')).toBeVisible();
+    await other.close();
+    await minute();
+    await expect(said).toHaveText(/^Draft saved at /);
+    await form.getByRole('button', { name: 'Update Sign' }).click();
+    await expect(form.locator('.notice-success')).toHaveText('Sign updated.');
+
+    // A save leads to the code page, and the code leads back to the form with what was kept of it.
+    await words.fill('Knock three times.');
+    await minute();
+    await expect(said).toHaveText(/^Draft saved at /);
+    await anotherWord(page, 'quincejelly');
+    await form.getByRole('button', { name: 'Update Sign' }).click();
+    await expect(form).toHaveURL('/admin/login/code');
+    await form.getByLabel('Code').fill('quincejelly');
+    await form.getByRole('button', { name: 'Verify' }).click();
+    await expect(form).toHaveURL(address);
+    await expect(words).toHaveValue('Knock twice.');
+    await expect(form.locator('.notice-warning')).toContainText('There is an autosave of this sign');
+    expect(heard).toEqual([]);
+    await elsewhere.close();
+
+    // The browser the word was set in was never asked.
+    await page.goto('/admin/profile');
+    await page.getByLabel('Name').fill(`${name} the First`);
+    await page.getByRole('button', { name: 'Update Profile' }).click();
+    await expect(page.getByRole('status').first()).toHaveText('Profile updated.');
+    await removed(page, `${name} the First`, email);
+});
+
 /** One dark square. */
 const PNG = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==',
@@ -132,26 +266,9 @@ test('the library opens for a form once the code is right, and its pictures come
     browserName,
 }) => {
     const heard = problems(page);
-    // An administrator of this test's own, since nobody else signs in with a watchword.
     const run = `${browserName}-${Date.now().toString(36)}`;
-    const email = `ivy-${run}@example.test`;
-    await signIn(page, 'admin@example.test');
-    await expect(page).toHaveURL('/admin');
-    await page.goto('/admin/users/new');
-    await page.getByLabel('Name').fill(`Ivy ${run}`);
-    await page.getByLabel('Email').fill(email);
-    await page.locator('#field-password').fill(PASSWORD);
-    await page.locator('#field-role').selectOption('administrator');
-    await page.getByRole('button', { name: 'Add User' }).click();
-    await expect(page.getByRole('status')).toHaveText('User added.');
-    await signOut(page);
-    await signIn(page, email);
-    await expect(page).toHaveURL('/admin');
-    await page.goto('/admin/profile');
-    const section = page.getByRole('region', { name: 'Watchword' });
-    await section.getByLabel('Watchword', { exact: true }).fill('marmalade');
-    await section.getByRole('button', { name: 'Set watchword' }).click();
-    await expect(section.getByRole('status')).toBeVisible();
+    const email = await ownAdministrator(page, `Ivy ${run}`);
+    await firstWord(page, 'marmalade');
     await signOut(page);
 
     // The form was asked for first, so the code leads to it.
@@ -184,16 +301,7 @@ test('the library opens for a form once the code is right, and its pictures come
     await expect(page.getByRole('status')).toBeVisible();
     expect(heard).toEqual([]);
 
-    // She leaves as she came.
-    await signOut(page);
-    await signIn(page, 'admin@example.test');
-    await expect(page).toHaveURL('/admin');
-    await page.goto(`/admin/users?s=${email}`);
-    page.on('dialog', (asks) => void asks.accept());
-    await page.getByRole('checkbox', { name: `Select Ivy ${run}` }).check();
-    await page.getByLabel('Select bulk action').selectOption('Delete');
-    await page.getByRole('button', { name: 'Apply' }).click();
-    await expect(page.getByRole('status')).toHaveText('1 user deleted.');
+    await removed(page, `Ivy ${run}`, email);
 });
 
 test('a section that has nothing to do with signing in', async ({ page }) => {

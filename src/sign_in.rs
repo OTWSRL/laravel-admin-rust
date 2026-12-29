@@ -153,6 +153,45 @@ pub trait SignInStep: Send + Sync + 'static {
 
         async { Ok(String::new()) }
     }
+
+    /// A query that finds a row for as long as `mark` is the [mark](Self::mark) of the person with the key `user_id`: how a
+    /// step says that what it let a session in for has changed since.
+    ///
+    /// Without it a session that typed a code goes on for as long as it is used, whatever the person did since. With it
+    /// that session is asked again, by [`ways`](Self::ways), once its person has another mark: before any change it makes,
+    /// and at a page within a quarter of an hour. So has the person's mark change whenever a code that was right yesterday
+    /// is no word for who sits there today: what it came by was taken away, or they had every browser forgotten.
+    ///
+    /// ```ignore
+    /// fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
+    ///     let user: i64 = user_id.parse().ok()?;
+    ///
+    ///     Some(db::table("watchwords").filter(col("user_id").eq(user) & col("mark").eq(mark)))
+    /// }
+    /// ```
+    ///
+    /// Where it finds nothing, `ways` has the last word, also when the person has nothing left to be asked for: then the
+    /// session goes on as one that was asked nothing. A row that is gone is a mark that is over, and so is an empty `mark`:
+    /// it is what a session has that passed before the step had this method. `None` is "it is so still" from a step that
+    /// knows without a look, or one that says nothing of it. That is every step without this method, and one that is switched
+    /// off.
+    ///
+    /// The query goes along in a statement that each change runs anyway, on the application's default connection, like that
+    /// of [`may_ask`](Self::may_ask), and has to be as quick. A page asks it by itself, once in a quarter of an hour. It costs
+    /// nobody anything who typed no code.
+    ///
+    /// The mark a session passed with is kept in it as it is, so it is short and no secret, and the same text as `mark` gives.
+    /// A mark that has a part for what browsers remember alone, such as one for fewer days in the settings, may leave that part
+    /// out here: then a change of it ends "Remember Me" and asks no session that is open.
+    /// Hand it to the admin with the ways, [`Ways::marked`], or else it asks `mark` before each code it has judged. Whoever
+    /// changes their own mark in a [section](crate::Section) of the step's goes on with the one that
+    /// [`Answer::marked`](crate::Answer::marked) names. Nothing else hands one on: what changes everybody's mark at once, such
+    /// as a settings screen, has whoever saves it asked as well.
+    fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
+        let _ = (user_id, mark);
+
+        None
+    }
 }
 
 /// What a step says of a code that was typed. `true` and `false` turn into the first two.
@@ -592,6 +631,7 @@ pub struct Ways {
     /// Whether a code is needed although there is no way to pass one.
     closed: bool,
     pub(crate) said: Option<String>,
+    pub(crate) mark: Option<String>,
 }
 
 impl Ways {
@@ -603,6 +643,7 @@ impl Ways {
             remember_days: 0,
             closed: false,
             said: None,
+            mark: None,
         }
     }
 
@@ -615,6 +656,7 @@ impl Ways {
             remember_days: 0,
             closed: true,
             said: Some(why.into()),
+            mark: None,
         }
     }
 
@@ -626,6 +668,7 @@ impl Ways {
             remember_days: 0,
             closed: false,
             said: None,
+            mark: None,
         }
     }
 
@@ -634,6 +677,15 @@ impl Ways {
     #[must_use]
     pub fn say(mut self, words: impl Into<String>) -> Self {
         self.said = Some(words.into());
+        self
+    }
+
+    /// The person's [mark](SignInStep::mark) as it was read together with the ways, for a step that says whether it
+    /// [stands](SignInStep::mark_stands). A code that is right now lets the session in for as long as this one does. It costs no
+    /// statement so, and what changes while the code is judged isn't missed.
+    #[must_use]
+    pub fn marked(mut self, mark: impl Into<String>) -> Self {
+        self.mark = Some(mark.into());
         self
     }
 
@@ -676,6 +728,7 @@ pub(crate) trait AnyStep: Send + Sync {
     fn check<'a>(&'a self, person: &'a Person, way: &'a str, code: &'a str, visit: &'a Visit) -> Pending<'a, Checked>;
     fn remember<'a>(&'a self, person: &'a Person, browser: &'a str, days: u16) -> Pending<'a, ()>;
     fn mark<'a>(&'a self, person: &'a Person) -> Pending<'a, String>;
+    fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder>;
 }
 
 impl<S: SignInStep> AnyStep for S {
@@ -705,6 +758,10 @@ impl<S: SignInStep> AnyStep for S {
 
     fn mark<'a>(&'a self, person: &'a Person) -> Pending<'a, String> {
         Box::pin(SignInStep::mark(self, person))
+    }
+
+    fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
+        SignInStep::mark_stands(self, user_id, mark)
     }
 }
 

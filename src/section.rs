@@ -561,6 +561,7 @@ pub struct Answer {
     pub(crate) card: Option<Card>,
     pub(crate) invalid: Option<Invalid>,
     passed: bool,
+    mark: Option<String>,
     pub(crate) leaves: Leaves,
 }
 
@@ -639,6 +640,19 @@ impl Answer {
     #[must_use]
     pub const fn passed(mut self) -> Self {
         self.passed = true;
+        self
+    }
+
+    /// The [mark](crate::SignInStep::mark) that the change this is about gave the person, for a section of the step's own on
+    /// their Profile. Every other session of theirs that typed a code is asked again
+    /// ([`SignInStep::mark_stands`](crate::SignInStep::mark_stands)), and the one that made the change goes on. With
+    /// [`passed`](Self::passed) it is the mark of the code they proved just now. It does nothing on Edit User.
+    ///
+    /// Name the one that was written, as the change knows it. One that is read afterwards may be somebody else's: a manager
+    /// may have reset the person since.
+    #[must_use]
+    pub fn marked(mut self, mark: impl Into<String>) -> Self {
+        self.mark = Some(mark.into());
         self
     }
 }
@@ -977,12 +991,12 @@ async fn act<U: AdminUser>(
     if let Some(invalid) = &answer.invalid {
         return Ok(refused(invalid));
     }
-    if answer.passed
+    if (answer.passed || answer.mark.is_some())
         && act.about.own
-        && admin.step().is_some()
+        && let Some(step) = admin.step()
         && let Some(me) = auth.user().await?
     {
-        crate::code::passed_now(request.session()?, &me);
+        crate::code::told_by_a_section(&*step, request.session()?, &me, answer.passed, answer.mark).await?;
     }
     let card = match answer.card {
         Some(card) => drawable(&*section, card),

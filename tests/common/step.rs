@@ -68,6 +68,15 @@ pub struct State {
     pub query_fails: bool,
     /// Whether the step knows by itself whom it asks, and gives no query for anybody else.
     pub knows_by_itself: bool,
+    /// Whether it says that what a session passed for has changed since. Each person's mark is in a table then, where
+    /// [`marked`] puts it.
+    pub marks: bool,
+    /// Whether it gives no mark with the ways, so that the admin asks for it.
+    pub keeps_its_mark: bool,
+    /// The mark somebody has once their next code was looked at.
+    pub marked_at_the_code: Option<String>,
+    /// Whose mark is another by now, as the step knows by itself with no query to find it by.
+    pub marked_by_itself: BTreeSet<String>,
 }
 
 /// A step kept in memory: an app and a mail.
@@ -107,6 +116,28 @@ fn way_of(user_id: &str) -> db::Builder {
     db::table("accounts").filter(db::col("name").eq(format!("Way of {user_id}")))
 }
 
+fn mark_of(user_id: &str) -> db::Builder {
+    db::table("accounts").filter(db::col("name").eq(format!("Mark of {user_id}")))
+}
+
+/// Gives the person with the id `user_id` this mark, one of its own for each person: an account named after them has it as
+/// its address.
+pub async fn marked(user_id: i64, mark: &str) -> laravel::Result<String> {
+    let (whose, mark) = (user_id.to_string(), format!("{mark}-{user_id}@marks.test"));
+    if !mark_of(&whose).exists().await? {
+        account(&format!("Mark of {user_id}"), false).await?;
+    }
+    mark_of(&whose).update(db::values! { email: &mark }).await?;
+
+    Ok(mark)
+}
+
+async fn mark_kept_of(user_id: &str) -> laravel::Result<String> {
+    let mark: Option<String> = mark_of(user_id).use_write_connection().value("email").await?;
+
+    Ok(mark.unwrap_or_default())
+}
+
 impl SignInStep for Step {
     fn name(&self) -> &str {
         "test step"
@@ -128,6 +159,15 @@ impl SignInStep for Step {
         }
         let looks = self.state().in_a_table;
         let in_a_table = looks && way_of(person.id()).exists().await?;
+        let gives_its_mark = {
+            let state = self.state();
+            state.marks && !state.keeps_its_mark && (in_a_table || state.asked.contains(person.id()))
+        };
+        let mark = if gives_its_mark {
+            Some(mark_kept_of(person.id()).await?)
+        } else {
+            None
+        };
         let asks = self.state().asks_where_from;
         if asks {
             let so = person.password_came_by_mail().await?;
@@ -145,8 +185,7 @@ impl SignInStep for Step {
             return Ok(Ways::closed(why));
         }
         let backup = Way::new("backup", "Backup code", "Type a backup code.").beyond_guessing();
-
-        Ok(Ways::of(
+        let ways = Ways::of(
             [
                 Way::new("mail", "Email", "Type the code from the mail.")
                     .sends()
@@ -156,7 +195,12 @@ impl SignInStep for Step {
             .into_iter()
             .chain(state.backup.then_some(backup)),
         )
-        .remember_for(state.remember_days))
+        .remember_for(state.remember_days);
+
+        Ok(match mark {
+            Some(mark) => ways.marked(mark),
+            None => ways,
+        })
     }
 
     fn may_ask(&self, user_id: &str, _: &Visit) -> Option<db::Builder> {
@@ -185,8 +229,12 @@ impl SignInStep for Step {
         Ok(unsent.map_or(Sending::Sent, Sending::Refused))
     }
 
-    async fn check(&self, _: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
+    async fn check(&self, person: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
         self.note(format!("check {way} {code}"));
+        let meanwhile = self.state().marked_at_the_code.take();
+        if let Some(mark) = meanwhile {
+            marked(person.id().parse().expect("a number"), &mark).await?;
+        }
         let (mood, refused) = {
             let mut state = self.state();
             state.passed_before.push(visit.passed_before().map(str::to_owned));
@@ -206,15 +254,34 @@ impl SignInStep for Step {
         Ok(())
     }
 
-    async fn mark(&self, _: &Person) -> laravel::Result<String> {
+    async fn mark(&self, person: &Person) -> laravel::Result<String> {
         self.note("mark".to_owned());
-        let (mood, mark) = {
+        let (mood, mark, marks) = {
             let state = self.state();
-            (state.mark_mood, state.mark.clone())
+            (state.mark_mood, state.mark.clone(), state.marks)
         };
         in_a(mood).await?;
 
-        Ok(mark)
+        if marks {
+            mark_kept_of(person.id()).await
+        } else {
+            Ok(mark)
+        }
+    }
+
+    fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
+        let state = self.state();
+        if !state.marks {
+            return None;
+        }
+        if state.query_fails {
+            return Some(db::table("no_such_table"));
+        }
+        if state.marked_by_itself.contains(user_id) {
+            return Some(db::table("accounts").filter(db::col("id").is_null()));
+        }
+
+        Some(mark_of(user_id).filter(db::col("email").eq(mark)))
     }
 }
 

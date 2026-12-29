@@ -456,6 +456,9 @@ and takes a user name as well. Its link works for a day too.
   from being added beside it. One that counts such rows, to allow no more than so many, holds a row of its own for that.
   A package that asks `person.is_there()` only because it writes a row about somebody asks `person.stays_there()` instead:
   no new password or role waits for that. `is_there()` itself is as it was.
+- **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
+  A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
+  one once more, before the next change they make or at a page within a quarter of an hour.
 
 ## Upgrading from 0.1
 
@@ -664,8 +667,9 @@ link: six run beside it, once the answer is on its way, for somebody who gets on
 the password nine, and ten on a database server, which is asked first which connection the change has.
 
 A step after the password that a package adds runs what it runs at a sign-in and at the code page, and nothing on
-these; so do the sections a package adds, on Profile and on a user's form, and nowhere else. While there is such a step,
-the admin looks once, beside the answer of a sign-in that is through, whether the password came by mail.
+these; so do the sections a package adds, on Profile and on a user's form, and nowhere else. A step that says when a code
+that was typed counts no more (`mark_stands`) has one statement asked for it at one page in a quarter of an hour, and only
+for somebody who typed a code. While there is such a step, the admin looks once, beside the answer of a sign-in that is through, whether the password came by mail.
 
 The numbers don't grow with the number of users or roles. `tests/queries.rs` holds each page to its number, so a
 change that adds a query fails there.
@@ -1683,14 +1687,15 @@ The rest is the admin's:
   itself (its own page named in `ADMIN_LOGIN`, a link in a mail, its cookie that remembers a sign-in) is sent to the
   code page first, and a script gets a `401`. It is the admin's door and no other: the application's own pages take
   such a session as they did. Signing out is open to whoever waits.
-- **A pass** is in the session, for the account it was given to, with the password it had, until that sign-in ends. No
-  page runs a statement for it. Someone the step asked nothing of is asked about again a quarter of an hour later, at
+- **A pass** is in the session, for the account it was given to, with the password it had, until that sign-in ends or the
+  step says that [it counts no more](#when-a-code-counts-no-more). Someone the step asked nothing of is asked about again a quarter of an hour later, at
   their next request, so a person who sets a way up, or whose role needs one from now on, isn't left out for the life
   of a session.
 - **Before a change** to a user, a role, a setting, or anything on the person's own Profile, the step is asked about such a
   session again, behind the change's own locks: a session from before somebody set a way up changes nothing without a
   code. A page is sent to the code page, a script gets a `401`, and a step that can't answer is a `503`. That is the step's
-  own statements, for a session it asked nothing of, on a change.
+  own statements, for a session it asked nothing of, on a change. A session that typed a code is asked there only once that
+  code counts no more.
 - **Before a package's change** (`Access::now`, so posts, pages and files too) such a session is asked about as well.
   Each step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query
   goes along in the statement that reads the person again, so it costs nobody a statement, but where the users aren't
@@ -1703,7 +1708,7 @@ The rest is the admin's:
   last autosave, as at the Save of a session that has ended.
 - **Remember Me** at the admin's sign-in page remembers the pass with the sign-in: beside the framework's cookie
   stands one of the admin's own (`admin_passed`), made of that cookie, the account's password, its remember token and
-  the step's `mark`. It counts only beside that very cookie, and ends with it, with a new password, with signing out and
+  the step's `mark` for the person when the code was typed. It counts only beside that very cookie, and ends with it, with a new password, with signing out and
   when the step gives the person another mark ("ask every browser again"). The mark is asked for when a browser comes back
   with that cookie and no session. A cookie the application's own sign-in made has none beside it, so a session opened by
   that one is asked.
@@ -1732,7 +1737,64 @@ twenty-four with eight of them, and a page waited for one such answer; more than
 **When two packages
 add one**, the application doesn't start, and says which two.
 
-What is the step's own to see to: how often it sends, to an address and to a person, since whoever has a password can
+#### When a code counts no more
+
+Without a word from the step, a session that typed a code goes on for as long as it is used, whatever its person did
+since. A step whose people can take trust away, by another word, a phone that is gone or a button "Forget my browsers",
+says so with a mark: a short text of a person's that is another one after each such change. It is no secret, and the
+admin keeps in each session the one its code was typed under.
+
+```rust
+/// What is asked as the person stands now, with the mark in the same read.
+async fn ways(&self, person: &Person, _: &Visit) -> laravel::Result<Ways> {
+    Ok(match word_of(person.id()).await? {
+        Some(word) => Ways::of([Way::new("word", "Your watchword", "Type your watchword.")]).marked(word.mark),
+        None => Ways::none(),
+    })
+}
+
+/// For the rare time it is asked for by itself: when "Remember Me" signs somebody in again.
+async fn mark(&self, person: &Person) -> laravel::Result<String> {
+    Ok(word_of(person.id()).await?.map(|word| word.mark).unwrap_or_default())
+}
+
+/// A row for as long as `mark` is theirs.
+fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
+    let user: i64 = user_id.parse().ok()?;
+
+    Some(db::table("watchwords").filter(col("user_id").eq(user) & col("mark").eq(mark)))
+}
+```
+
+From then on every other session of that person's which typed a code is asked again:
+
+- **before it changes anything**: a user, a role, a setting, their own Profile, and whatever a package changes behind
+  `Access::now` or `made_held_within`, so posts, pages, files and autosaves too. The query goes along in the statement that
+  each change runs anyway, so a save costs nobody a statement more, but for a site with a `before` callback or wildcards,
+  where a save by somebody who typed a code may run one. A save that is on its way is either kept before that change of
+  theirs, or refused as a whole;
+- **at a page, within a quarter of an hour**: one statement, once the last answer is that old. Until then it reads.
+
+`ways` has the last word. It asks for a code and the person goes to the code page, a script gets a `401`; or it has
+nothing to ask for any more, and the session goes on as one that was asked nothing. Where the query fails, a page is a
+`503` and a change isn't made. Two tabs of one browser are one session, so a code typed in either is one for both.
+
+**The session that made the change** goes on when the step's section says which mark came of it:
+`Answer::done("Your watchword is set.").passed().marked(mark)` where the person proved a code by it, and
+`Answer::done("Every other browser is asked again.").marked(mark)` where they didn't. A mark makes no pass of a session
+that has none. Name the mark that was written, and don't read it again: it may be somebody else's by then.
+
+**A form that is open** in another browser keeps what is typed. Its autosave is refused, the form says that it isn't being
+kept and to sign in again in another tab, and once the code is typed there the next autosave takes all of it. Whoever
+presses Save first is sent to the code page and back to the form as it was kept last.
+
+A step that doesn't have the method is asked as before, and `None` from it says "still so" without a statement, for a step
+that knows by itself or is switched off. A session from before the step had it is asked once more, since nobody knows what
+its code was typed under. The example site's watchword does all of this from memory.
+
+#### What is the step's own
+
+What it has to see to: how often it sends, to an address and to a person, since whoever has a password can
 ask for a code again and again, with a share of its own for a browser that passed before (`Visit::passed_before`); that
 a code works once, also when two requests bring it at the same moment to two copies of the application; to compare in
 constant time; that the wait grows while wrong codes come; and what somebody can do when it can't send.
@@ -1750,7 +1812,8 @@ if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
 ```
 
 It is `true` where there is no step, for somebody the step asks nothing of, and for somebody who may not enter the admin;
-`false` when the step can't answer, and an error when what the person may do can't be read. A remembered browser whose session has
+`false` when the step can't answer or the code they typed [counts no more](#when-a-code-counts-no-more), which is asked each
+time here, and an error when what the person may do can't be read. A remembered browser whose session has
 ended is told `false` too when such a page is the first it opens, since the admin's cookie is sent to the admin alone: the
 code page then lets it in without a code.
 

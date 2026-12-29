@@ -95,6 +95,17 @@ async fn asker(request: &Request) -> laravel::Result<(String, String)> {
     Ok((access.user_id().to_owned(), account.name))
 }
 
+/// The same of whoever writes, who has to be let in still: what let them in may be over since their page was opened.
+async fn writer(request: &Request) -> laravel::Result<(String, String)> {
+    let asker = asker(request).await?;
+    let Some(access) = Access::of(request) else {
+        laravel::abort!(403);
+    };
+    access.now::<Account>().await?;
+
+    Ok(asker)
+}
+
 pub struct Signs {
     /// Where the site shows them.
     pub address: SiteAddress,
@@ -201,7 +212,7 @@ impl Resource for Signs {
     }
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        let (_, name) = asker(request).await?;
+        let (_, name) = writer(request).await?;
 
         Ok(Ok(add(values.clone(), name)))
     }
@@ -212,7 +223,7 @@ impl Resource for Signs {
         id: &str,
         values: &Values,
     ) -> laravel::Result<Option<Result<(), Invalid>>> {
-        let (_, name) = asker(request).await?;
+        let (_, name) = writer(request).await?;
         let mut signs = signs();
         let Some(sign) = place(id).and_then(|index| signs.get_mut(index)) else {
             return Ok(None);
@@ -410,7 +421,7 @@ impl History for Signs {
         id: Option<&str>,
         values: &Values,
     ) -> laravel::Result<Option<Result<Autosaved, Invalid>>> {
-        let (me, name) = asker(request).await?;
+        let (me, name) = writer(request).await?;
         let Some(id) = id else {
             // A sign that was never saved doesn't hang.
             let mut draft = values.clone();

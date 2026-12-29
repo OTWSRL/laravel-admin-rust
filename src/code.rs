@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use laravel::auth::Auth;
 use laravel::cookie::Cookie;
+use laravel::db;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
@@ -115,8 +116,32 @@ struct Passed {
     user: String,
     password: u64,
     session: String,
+    /// When that was found to be so. For a session that typed a code: when it did, or when the step said last that it goes
+    /// on.
     at: i64,
     how: How,
+    /// The step's mark for the person as it was before their code was judged, for a step that says whether it stands
+    /// ([`SignInStep::mark_stands`](crate::SignInStep::mark_stands)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
+}
+
+impl Passed {
+    /// Whether a code let the session in, here or at the sign-in it is remembered from.
+    fn is_by_a_code(&self) -> bool {
+        matches!(self.how, How::Code | How::Remember)
+    }
+
+    /// The step's own query for whether what the code let the session in for is still so. `None` where the step knows that it
+    /// is, or says nothing of it. A session without a mark is from before the step did: its mark is over.
+    fn stands(&self, step: &dyn AnyStep) -> Option<db::Builder> {
+        step.mark_stands(&self.user, self.mark.as_deref().unwrap_or_default())
+    }
+}
+
+/// Whether `step` says when a mark of the person with this id is over, and so whether a session keeps one.
+fn says_when_over(step: &dyn AnyStep, user_id: &str) -> bool {
+    step.mark_stands(user_id, "").is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,11 +165,23 @@ fn passed<U: AdminUser>(session: &Session, user: &U, how: How) -> Passed {
         session: session.id(),
         at: now(),
         how,
+        mark: None,
     }
 }
 
 fn put<U: AdminUser>(session: &Session, user: &U, how: How) {
     session.put(PASSED, passed(session, user, how));
+}
+
+/// Notes that a code let the session in, and the mark it did so for.
+fn put_a_pass<U: AdminUser>(session: &Session, user: &U, how: How, mark: Option<String>) {
+    session.put(
+        PASSED,
+        Passed {
+            mark,
+            ..passed(session, user, how)
+        },
+    );
 }
 
 /// What this session has passed as `user`, fresh or not.
@@ -186,16 +223,38 @@ pub(crate) fn carried_to<U: AdminUser>(session: &Session, written: &U) {
     }
 }
 
-/// Notes that the person in this session proved a code just now, somewhere else than on the code
-/// page: the section of a package, when they set a way up.
-pub(crate) fn passed_now<U: AdminUser>(session: &Session, user: &U) {
-    put(session, user, How::Code);
+/// Notes what the step's own section says of the person in this session: whether they proved a code just now, somewhere
+/// else than on the code page, as when they set a way up; and the `mark` that what they did gave them. Their other sessions
+/// are asked for a code then, and this one goes on. A mark alone makes no pass of a session that has none.
+pub(crate) async fn told_by_a_section<U: AdminUser>(
+    step: &dyn AnyStep,
+    session: &Session,
+    user: &U,
+    proved_a_code: bool,
+    mark: Option<String>,
+) -> laravel::Result<()> {
+    let person = Person::of(user).await?;
+    let mark = mark.filter(|_| says_when_over(step, person.id()));
+    if proved_a_code {
+        // Without an answer it has none, and is asked for another code before it changes something.
+        let mark = match mark {
+            None if says_when_over(step, person.id()) => own_mark(step, &person).await,
+            mark => mark,
+        };
+        put_a_pass(session, user, How::Code, mark);
+    } else if mark.is_some()
+        && let Some(passed) = kept(session, user).filter(Passed::is_by_a_code)
+    {
+        session.put(PASSED, Passed { mark, ..passed });
+    }
+
+    Ok(())
 }
 
 /// Where a signed-in session stands at the admin's door.
 pub(crate) enum Stand {
-    /// It has passed the step.
-    Passed,
+    /// It has passed the step. With the mark it did so for where the step says when that is over: a change asks.
+    Passed(Option<String>),
     /// The step asked nothing of this person, a while ago or now.
     AskedNothing,
     /// A code is wanted first.
@@ -215,8 +274,9 @@ pub(crate) enum Waiting {
 /// Where the session of `request` stands as `user`, who may enter the admin, and the cookie to
 /// answer with when there is one to give.
 ///
-/// It runs no statement of its own for a session that passed. A session that was not opened
-/// through the step has nothing here, however it was opened, so the step is asked about it.
+/// It runs no statement of its own for a session that passed, but for one page in a quarter of an hour where the step says
+/// when a pass is over. A session that was not opened through the step has nothing here, however it was opened, so the step
+/// is asked about it.
 pub(crate) async fn stand<U: AdminUser>(
     step: &dyn AnyStep,
     request: &Request,
@@ -224,21 +284,11 @@ pub(crate) async fn stand<U: AdminUser>(
 ) -> laravel::Result<(Stand, Option<Cookie>)> {
     let session = request.session()?;
     match kept(session, user) {
-        Some(Passed { how: How::Code, .. }) => return Ok((Stand::Passed, None)),
-        Some(Passed { how: How::Remember, .. }) => {
-            // The cookie that remembers the sign-in left with the answer that made it, and is
-            // back for the first time: the admin's own names it, so it can only be made now.
-            let Some(cookie) = request.cookie(REMEMBER_ME) else {
-                return Ok((Stand::Passed, None));
-            };
-            // Whatever the step says of its mark, it is asked once.
-            put(session, user, How::Code);
-            let cookie = mark(step, &Person::of(user).await?)
-                .await
-                .and_then(|mark| remembered(&cookie, user, &mark))
-                .map(|(proof, left)| own_cookie(REMEMBERED, proof).max_age(left.seconds()));
-            return Ok((Stand::Passed, cookie));
-        }
+        Some(passed) if passed.is_by_a_code() => match goes_on(step, session, user, passed).await? {
+            GoesOn::Yes(passed) => return stands_by_a_code(step, request, user, passed).await,
+            GoesOn::No => {}
+            GoesOn::CantTell => return Ok((Stand::Unanswered, None)),
+        },
         Some(Passed {
             how: How::Nothing, at, ..
         }) if lately(at, ASKED_AGAIN) => return Ok((Stand::AskedNothing, None)),
@@ -247,10 +297,12 @@ pub(crate) async fn stand<U: AdminUser>(
     }
     let person = Person::of(user).await?;
     if let Some(proven) = pass(request, user)
-        && mark(step, &person).await.is_some_and(|mark| mark == proven)
+        && let Some(mark) = own_mark(step, &person).await
+        && shown(&mark) == proven
     {
-        put(session, user, How::Code);
-        return Ok((Stand::Passed, None));
+        let mark = says_when_over(step, person.id()).then_some(mark);
+        put_a_pass(session, user, How::Code, mark.clone());
+        return Ok((Stand::Passed(mark), None));
     }
 
     Ok((
@@ -272,6 +324,81 @@ pub(crate) async fn stand<U: AdminUser>(
         },
         None,
     ))
+}
+
+/// Whether a session that a code let in goes on at a page.
+enum GoesOn {
+    Yes(Passed),
+    No,
+    CantTell,
+}
+
+/// Asks the step whether what `passed` stands for is still so, by one statement, when that wasn't asked in the last quarter
+/// of an hour. Most steps don't say when a pass is over, and then it is for as long as the session is used.
+async fn goes_on<U: AdminUser>(
+    step: &dyn AnyStep,
+    session: &Session,
+    user: &U,
+    passed: Passed,
+) -> laravel::Result<GoesOn> {
+    if lately(passed.at, ASKED_AGAIN) {
+        return Ok(GoesOn::Yes(passed));
+    }
+    let Some(stands) = passed.stands(step) else {
+        return Ok(GoesOn::Yes(passed));
+    };
+    // What changes while it is asked is found a quarter of an hour from here, and not from the answer.
+    let at = now();
+    // A copy for reading may not know yet that the mark is another.
+    let stands = stands.use_write_connection().exists();
+    let person = Person::of(user).await?;
+
+    Ok(
+        match answered(step, &person, "whether a session goes on", WAYS_TAKE, stands).await {
+            Some(true) => {
+                let passed = Passed { at, ..passed };
+                session.put(PASSED, &passed);
+                GoesOn::Yes(passed)
+            }
+            Some(false) => GoesOn::No,
+            None => GoesOn::CantTell,
+        },
+    )
+}
+
+/// A session that goes on by `passed`, with the admin's own cookie where there is one to make.
+async fn stands_by_a_code<U: AdminUser>(
+    step: &dyn AnyStep,
+    request: &Request,
+    user: &U,
+    passed: Passed,
+) -> laravel::Result<(Stand, Option<Cookie>)> {
+    let says = passed.mark.is_some() || says_when_over(step, &passed.user);
+    let stand = Stand::Passed(says.then(|| passed.mark.clone().unwrap_or_default()));
+    // The cookie that remembers the sign-in left with the answer that made it, and is back for the first time: the admin's
+    // own names it, so it can only be made now.
+    let remember = (passed.how == How::Remember)
+        .then(|| request.cookie(REMEMBER_ME))
+        .flatten();
+    let Some(remember) = remember else {
+        return Ok((stand, None));
+    };
+    // The mark the code was right for. One that is asked for now may be of a moment in which every browser was forgotten,
+    // this one among them. Whatever the step says of it, it is asked once.
+    let passed = Passed {
+        how: How::Code,
+        ..passed
+    };
+    request.session()?.put(PASSED, &passed);
+    let mark = match passed.mark {
+        Some(mark) => Some(mark),
+        None => own_mark(step, &Person::of(user).await?).await,
+    };
+    let cookie = mark
+        .and_then(|mark| remembered(&remember, user, &shown(&mark)))
+        .map(|(proof, left)| own_cookie(REMEMBERED, proof).max_age(left.seconds()));
+
+    Ok((stand, cookie))
 }
 
 /// A cookie of the admin's own, sent to the admin alone. The framework encrypts it and gives it
@@ -320,12 +447,14 @@ fn pass<U: AdminUser>(request: &Request, user: &U) -> Option<String> {
     bool::from(proof.as_bytes().ct_eq(sent.as_bytes())).then(|| mark.to_owned())
 }
 
-/// The step's mark for `person` as it is now, short and in letters and digits. `None` when the step
-/// couldn't say.
-async fn mark(step: &dyn AnyStep, person: &Person) -> Option<String> {
-    let mark = answered(step, person, "for its mark", WAYS_TAKE, step.mark(person)).await?;
+/// The step's mark for `person` as it is now. `None` when the step couldn't say.
+async fn own_mark(step: &dyn AnyStep, person: &Person) -> Option<String> {
+    answered(step, person, "for its mark", WAYS_TAKE, step.mark(person)).await
+}
 
-    Some(checksum(&mark)[..MARK_LENGTH].to_owned())
+/// A mark as the admin's cookie shows it: short and in letters and digits.
+fn shown(mark: &str) -> String {
+    checksum(mark)[..MARK_LENGTH].to_owned()
 }
 
 fn browser_cookie<U: AdminUser>(user: &U) -> String {
@@ -794,6 +923,15 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     if code.is_empty() {
         return again(NO_CODE);
     }
+    // From before the code is looked at: what changes meanwhile isn't what it is right for.
+    let mark = match &ways.mark {
+        _ if !says_when_over(&*step, person.id()) => None,
+        Some(mark) => Some(mark.clone()),
+        None => match own_mark(&*step, &person).await {
+            Some(mark) => Some(mark),
+            None => return again(NOT_NOW),
+        },
+    };
     let Some(taken) = take_a_try(&count(&request, &person, way, &visit)).await? else {
         too_many(&request, person.id()).await?;
         return again(TOO_MANY_CODES);
@@ -832,12 +970,13 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
         // have just typed one.
         let remembered = account::sign_in(&auth, &user, held.remember).await?;
         crate::confirm::typed_at(session, &user, held.at);
-        put(session, &user, if remembered { How::Remember } else { How::Code });
+        let how = if remembered { How::Remember } else { How::Code };
+        put_a_pass(session, &user, how, mark);
         tracing::info!(client = %request.ip(), user = person.id(), "Admin sign-in");
     } else {
         // The session may do more from here on: whoever knew its id before doesn't.
         session.regenerate()?;
-        put(session, &user, How::Code);
+        put_a_pass(session, &user, How::Code, mark);
         tracing::info!(client = %request.ip(), user = person.id(), "Admin: a signed-in user typed the code the admin asks for");
     }
     crate::by_mail::signed_in(&person, &user);
@@ -855,45 +994,77 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
     Ok(elsewhere(onward(asked_for(session)).await?).with_cookie(cookie))
 }
 
-/// A session the step asked nothing of, on its way through a request. What was so when the session
-/// was opened may not be any more: the person set a way up since, or a role of theirs needs one now.
-/// Reading goes on for a quarter of an hour. A change of users, roles, settings or something of the
-/// person's own asks the step again, behind the change's own locks ([`Self::still_nothing`]).
-pub(crate) struct AskedNothing {
+/// A session on its way through a request that isn't let in for good: what it was let in for may not be so any more.
+///
+/// The step asked one nothing, and since then the person set a way up, or a role of theirs needs one. The other typed a
+/// code, and the step says that what it counted for has changed. Reading goes on for a quarter of an hour. A change asks
+/// the step again, behind the change's own locks ([`Self::asks_nothing`]): always for the first where it is one of users,
+/// roles, settings or something of the person's own, and else where the step's query says that there is something to ask
+/// ([`Self::goes_on_while`]).
+pub(crate) struct LetInForNow {
     step: std::sync::Arc<dyn AnyStep>,
     visit: Visit,
     session: Session,
+    /// The mark of the code that let it in. `None` for a session the step asked nothing of.
+    mark: Option<String>,
     /// What the session keeps once a code is wanted.
     asked: Passed,
+    /// What one that typed a code keeps once there is nothing left to ask it for.
+    nothing: Passed,
     wants: AtomicBool,
 }
 
-impl AskedNothing {
+impl LetInForNow {
+    /// That of `request`, which stands so at the door. `None` for a session that goes on whatever comes.
     pub(crate) fn here<U: AdminUser>(
         step: std::sync::Arc<dyn AnyStep>,
+        stand: &Stand,
         request: &Request,
         user: &U,
-    ) -> laravel::Result<Self> {
+    ) -> laravel::Result<Option<Self>> {
+        let mark = match stand {
+            Stand::Passed(Some(mark)) => Some(mark.clone()),
+            Stand::AskedNothing => None,
+            Stand::Passed(None) | Stand::Waits | Stand::Unanswered => return Ok(None),
+        };
         let session = request.session()?;
 
-        Ok(Self {
+        Ok(Some(Self {
             step,
             visit: visit(request, user, false),
             session: session.clone(),
+            mark,
             asked: passed(session, user, How::Asked),
+            nothing: passed(session, user, How::Nothing),
             wants: AtomicBool::new(false),
-        })
+        }))
     }
 
-    /// The step's own query for whether it may ask the person with the key `user_id` for a code by now.
-    pub(crate) fn may_ask(&self, user_id: &str) -> Option<laravel::db::Builder> {
-        self.step.may_ask(user_id, &self.visit)
+    /// Whether a code let it in.
+    pub(crate) const fn is_by_a_code(&self) -> bool {
+        self.mark.is_some()
     }
 
-    /// Fails unless the step still asks nothing of `user`, who was just read again.
-    pub(crate) async fn still_nothing<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
+    /// What has to be so for a change to go on without asking the step: its own query about the person with the key
+    /// `user_id`, on the default connection. `None` where the step knows that there is nothing to ask.
+    pub(crate) fn goes_on_while(&self, user_id: &str) -> Option<db::Condition> {
+        match &self.mark {
+            Some(mark) => self.step.mark_stands(user_id, mark).map(db::exists),
+            None => self.step.may_ask(user_id, &self.visit).map(|rows| !db::exists(rows)),
+        }
+    }
+
+    /// Asks the step again. Fails unless it asks nothing of `user`, who was just read again.
+    pub(crate) async fn asks_nothing<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
         match ways(&*self.step, &Person::of(user).await?, &self.visit).await {
-            Some(ways) if ways.ask_nothing() => Ok(()),
+            Some(ways) if ways.ask_nothing() => {
+                // Its code counts for nothing any more, and the next change asks as it does of any session without one.
+                if self.is_by_a_code() {
+                    self.session.put(PASSED, &self.nothing);
+                }
+
+                Ok(())
+            }
             Some(_) => {
                 self.wants.store(true, Ordering::SeqCst);
                 laravel::abort!(401, "A code is needed first.")
@@ -910,6 +1081,28 @@ impl AskedNothing {
         }
 
         wants
+    }
+}
+
+/// The same with no quarter of an hour's grace, for a page that may take something away: whether `user` may enter the admin
+/// while the query `stands` finds a row. It goes along in the statement that reads what they may do. `None` when that failed.
+async fn goes_on_at_once<U: AdminUser>(step: &dyn AnyStep, user: &U, stands: db::Builder) -> Option<bool> {
+    let enters = async {
+        // A copy for reading may not know yet that the mark is another.
+        db::default_connection()?.use_write_connection_when_reading(true);
+
+        Access::for_user_only(user, Some(db::exists(stands)))
+            .await?
+            .can(ACCESS_ADMIN)
+            .await
+    };
+    match enters.await {
+        Ok(enters) => Some(enters),
+        Err(error) => {
+            tracing::error!(step = step.name(), user = user.auth_id().to_string(), %error, "Admin sign-in: whether a session goes on couldn't be read, so a page that asked is told no");
+
+            None
+        }
     }
 }
 
@@ -931,7 +1124,7 @@ impl AskedNothing {
 ///
 /// It is true where no step is registered, for somebody the step asks nothing of, and for somebody
 /// who may not enter the admin, whom it never asks. The step is asked for each session that hasn't
-/// typed a code. When it can't answer, this is false.
+/// typed a code, or whose code [counts no more](crate::SignInStep::mark_stands). When it can't answer, this is false.
 ///
 /// # Errors
 ///
@@ -940,16 +1133,28 @@ pub async fn has_passed_sign_in_step<U: AdminUser>(request: &Request, user: &U) 
     let Some(step) = laravel::resolve::<Admin>().await?.step() else {
         return Ok(true);
     };
+    let session = request.session()?;
+    let passed = kept(session, user);
+    let by_a_code = passed.as_ref().filter(|passed| passed.is_by_a_code());
+    let stands = by_a_code.and_then(|passed| passed.stands(&*step));
+    let goes_on = match stands {
+        Some(stands) => Some(goes_on_at_once(&*step, user, stands).await),
+        None => None,
+    };
+    if goes_on == Some(Some(true)) {
+        return Ok(true);
+    }
     // Somebody who may not enter is one the step never asks, so an error isn't read as that here.
     if !Access::for_user(user).await?.can(ACCESS_ADMIN).await? {
         return Ok(true);
     }
-    let session = request.session()?;
-    match kept(session, user).map(|passed| passed.how) {
-        // The cookie that remembers this sign-in is still to be made, with an answer of the admin's own.
-        Some(How::Remember) => return Ok(true),
-        Some(How::Nothing) => session.forget(PASSED),
-        _ => {}
+    match goes_on {
+        // The step couldn't say.
+        Some(None) => return Ok(false),
+        // The cookie that remembers this sign-in may still be to be made, with an answer of the admin's own.
+        None if by_a_code.is_some() => return Ok(true),
+        None if passed.is_none_or(|passed| passed.how != How::Nothing) => {}
+        _ => session.forget(PASSED),
     }
     let stands = stand(&*step, request, user).await?.0;
     if matches!(stands, Stand::Waits) {
@@ -957,5 +1162,5 @@ pub async fn has_passed_sign_in_step<U: AdminUser>(request: &Request, user: &U) 
         session.forget(PASSED);
     }
 
-    Ok(matches!(stands, Stand::Passed | Stand::AskedNothing))
+    Ok(matches!(stands, Stand::Passed(_) | Stand::AskedNothing))
 }

@@ -34,7 +34,7 @@ use otwdesign_admin::{
 use post::Post;
 use serde_json::json;
 use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
-use step::{Browser, Step};
+use step::{Browser, CODE, RIGHT, Step, marked};
 use tokio::sync::oneshot::{Sender, channel};
 use tokio::task::JoinHandle;
 
@@ -62,6 +62,9 @@ enum Meanwhile {
     /// Whoever has their account writes the one that the change is about too, as a package's change may that holds its
     /// sender's.
     TheOtherIsWritten,
+    /// What the code of their session was right for is over: the step's query finds that, or the step knows it by itself.
+    AnotherMark,
+    AnotherMarkTheStepKnows,
 }
 
 const EACH: [Meanwhile; 13] = [
@@ -78,6 +81,16 @@ const EACH: [Meanwhile; 13] = [
     Meanwhile::OutByAnotherTable,
     Meanwhile::OutByItself,
     Meanwhile::TheOtherIsWritten,
+];
+
+/// For a session in which a code was typed: the step's question is another one, and goes along with all the others.
+const EACH_BY_A_CODE: [Meanwhile; 6] = [
+    Meanwhile::Nothing,
+    Meanwhile::AnotherMark,
+    Meanwhile::AnotherMarkTheStepKnows,
+    Meanwhile::TheRole,
+    Meanwhile::ToEnter,
+    Meanwhile::TheSession,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +216,10 @@ impl Door {
             Meanwhile::Nothing | Meanwhile::TheOtherIsWritten => Comes::Made,
             // The sender's own row is the change's while it waits for the other.
             _ if meanwhile.is_on_their_row() && has == Has::Theirs && self.holds_two() => Comes::MadeFirst,
-            Meanwhile::AWay | Meanwhile::AWayTheStepKnows => Comes::Asked,
+            Meanwhile::AWay
+            | Meanwhile::AWayTheStepKnows
+            | Meanwhile::AnotherMark
+            | Meanwhile::AnotherMarkTheStepKnows => Comes::Asked,
             Meanwhile::OutByAColumn | Meanwhile::OutByAnotherTable | Meanwhile::OutByItself => match self {
                 _ if edits_everybody => Comes::Made,
                 // What is their own they may change all the same.
@@ -494,6 +510,7 @@ async fn takes(
         // Nothing tells the database of these, so they have to come while the change waits already.
         match meanwhile {
             Meanwhile::AWayTheStepKnows => drop(step.state().asked.insert(id.to_string())),
+            Meanwhile::AnotherMarkTheStepKnows => drop(step.state().marked_by_itself.insert(id.to_string())),
             Meanwhile::OutByItself => leaves_out(id),
             // While the change waits: each of the two has a row that the other needs, where it takes them the other way round.
             Meanwhile::TheOtherIsWritten => {
@@ -513,6 +530,7 @@ async fn comes_to(id: i64, door: Door, meanwhile: Meanwhile) -> laravel::Result<
     let own = db::table("accounts").filter(col("id").eq(id));
     match meanwhile {
         Meanwhile::AWay => drop(account(&format!("Way of {id}"), false).await?),
+        Meanwhile::AnotherMark => drop(marked(id, "second").await?),
         Meanwhile::TheRole => {
             let theirs = db::table("model_has_roles").filter(col("model_id").eq(id));
             assert!(theirs.delete().await? > 0);
@@ -535,7 +553,11 @@ async fn comes_to(id: i64, door: Door, meanwhile: Meanwhile) -> laravel::Result<
         Meanwhile::OutByAnotherTable => {
             db::table("left_out").insert(values! { user_id: id }).await?;
         }
-        Meanwhile::Nothing | Meanwhile::AWayTheStepKnows | Meanwhile::OutByItself | Meanwhile::TheOtherIsWritten => {}
+        Meanwhile::Nothing
+        | Meanwhile::AWayTheStepKnows
+        | Meanwhile::AnotherMarkTheStepKnows
+        | Meanwhile::OutByItself
+        | Meanwhile::TheOtherIsWritten => {}
     }
 
     Ok(())
@@ -719,9 +741,15 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
         role_with(CHIEF, &all.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         let mut wrong = Vec::new();
         let each = doors.iter().flat_map(|door| door.waits_for().iter().map(|has| (*door, *has)));
-        let each = each.flat_map(|(door, has)| EACH.map(|meanwhile| (door, has, meanwhile)));
-        let each = each.filter(|(door, has, meanwhile)| door.may_come(*has, *meanwhile));
-        for (n, (door, has, meanwhile)) in each.enumerate() {
+        let each = each.flat_map(|(door, has)| {
+            let by_a_code = EACH_BY_A_CODE.map(|meanwhile| (door, has, meanwhile, true));
+
+            EACH.map(|meanwhile| (door, has, meanwhile, false))
+                .into_iter()
+                .chain(by_a_code)
+        });
+        let each = each.filter(|(door, has, meanwhile, _)| door.may_come(*has, *meanwhile));
+        for (n, (door, has, meanwhile, by_a_code)) in each.enumerate() {
             // A change holds the accounts by their ids, the lowest first. So whoever it is about is the older one where the
             // sender's own is to change while the change waits for the other.
             let (adas, cys) = (format!("Ada-{n}"), format!("Cy-{n}"));
@@ -736,7 +764,16 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
                 None => with_a_role::<U>(&adas, CHIEF).await?,
             };
             let mut hers = Browser::new(app);
-            hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
+            site.step.state().marks = by_a_code;
+            if by_a_code {
+                marked(ada.id, "first").await?;
+                site.step.clone().asks(&ada);
+                hers.sign_in(&ada, false).await.assert_redirect_to(CODE);
+                hers.type_code(RIGHT).await;
+            } else {
+                hers.sign_in(&ada, false).await;
+            }
+            hers.last().assert_redirect_to("/admin");
             let request = door
                 .request(app, &mut hers, &cy)
                 .await
@@ -789,7 +826,7 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
             };
             if !is_so || waited.as_millis() < 200 {
                 wrong.push(format!(
-                    "{door:?}, {has:?}, {meanwhile:?}: made {is_made} (first: {was_first}), {status}, after {waited:?}, and not {comes:?}: {said:?}"
+                    "{door:?}, {has:?}, {meanwhile:?}, by a code: {by_a_code}: made {is_made} (first: {was_first}), {status}, after {waited:?}, and not {comes:?}: {said:?}"
                 ));
             }
             if let Some(right) = goes_from_the_role(door, meanwhile) {

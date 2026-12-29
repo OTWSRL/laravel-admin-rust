@@ -1163,7 +1163,12 @@ impl Middleware for RequireAdmin {
         let Some(access) = Access::of(&request) else {
             return match request.extension::<Waiting>() {
                 Some(Waiting::ForAnAnswer) => Ok(unavailable(code::NOT_NOW)),
-                Some(Waiting::ForACode) => guest(&request, &settings().url(code::PAGE)),
+                Some(Waiting::ForACode) => {
+                    if let Some(form) = Form::behind(&request) {
+                        form.comes_next();
+                    }
+                    guest(&request, &settings().url(code::PAGE))
+                }
                 None => guest(&request, &settings().sign_in()),
             };
         };
@@ -1185,15 +1190,45 @@ impl Middleware for RequireAdmin {
         }
 
         let script = request.expects_json();
+        let form = access.is_for_now().then(|| Form::behind(&request)).flatten();
         let response = next.run(request).await;
         // A change was refused for want of a code, which this person needs by now. A page is sent to
         // where it is typed, and a script has its `401`.
         if access.wants_a_code() && !script {
+            if let Some(form) = form {
+                form.comes_next();
+            }
             forget_pages(pages.as_ref());
             return leave_from(pages.as_ref(), &settings().url(code::PAGE));
         }
 
         Ok(response)
+    }
+}
+
+/// The page of the admin's that a change was sent from. Whoever has to type a code before it counts goes back there:
+/// what they typed was kept there last.
+struct Form {
+    path: String,
+    session: Session,
+}
+
+impl Form {
+    /// As the browser says it. `None` for what changes nothing, and for a page that is none of the admin's.
+    fn behind(request: &Request) -> Option<Self> {
+        if *request.method() == laravel::http::Method::GET {
+            return None;
+        }
+        let path = local(request.header("referer")?).split(['?', '#']).next()?;
+
+        Some(Self {
+            path: inside_admin(path, &settings()).then(|| path.to_owned())?,
+            session: request.session().ok()?.clone(),
+        })
+    }
+
+    fn comes_next(self) {
+        self.session.put(INTENDED, self.path);
     }
 }
 

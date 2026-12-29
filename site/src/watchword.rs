@@ -5,6 +5,9 @@
 //! Whoever forgot theirs can have another one mailed, which works once. Not while their password is
 //! one that a mailed link set ([`Person::password_came_by_mail`]): then somebody who reads their
 //! mail has the password already, and this word would be no second thing to know.
+//!
+//! Another word ends what the word before it let in ([`SignInStep::mark_stands`]): the person's other
+//! sessions are asked for the new one.
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -19,15 +22,26 @@ use otwdesign_admin::{
     Ways,
 };
 
-/// Each person's word, by their id.
-static WORDS: LazyLock<Mutex<BTreeMap<String, PasswordHash>>> = LazyLock::new(Mutex::default);
+struct Word {
+    hash: PasswordHash,
+    /// Another one for each word that is set, also for the same word set again.
+    mark: String,
+}
 
-fn words() -> MutexGuard<'static, BTreeMap<String, PasswordHash>> {
+/// Each person's word, by their id.
+static WORDS: LazyLock<Mutex<BTreeMap<String, Word>>> = LazyLock::new(Mutex::default);
+
+fn words() -> MutexGuard<'static, BTreeMap<String, Word>> {
     WORDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The word that was mailed to a person, by their id, and until when it works.
 static MAILED: LazyLock<Mutex<BTreeMap<String, (PasswordHash, Timestamp)>>> = LazyLock::new(Mutex::default);
+
+/// The mark of the word this person has.
+fn mark_of(user_id: &str) -> Option<String> {
+    words().get(user_id).map(|word| word.mark.clone())
+}
 
 fn mailed() -> MutexGuard<'static, BTreeMap<String, (PasswordHash, Timestamp)>> {
     MAILED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -45,16 +59,16 @@ impl SignInStep for Watchword {
     }
 
     async fn ways(&self, person: &Person, _: &Visit) -> laravel::Result<Ways> {
-        if !words().contains_key(person.id()) {
+        let Some(mark) = mark_of(person.id()) else {
             return Ok(Ways::none());
-        }
+        };
         let own = Way::new("word", "Your watchword", "Type your watchword.");
         if !reaches_people().await.is_people() {
-            return Ok(Ways::of([own]));
+            return Ok(Ways::of([own]).marked(mark));
         }
         // Asked only where it matters: it is a statement.
         if person.password_came_by_mail().await? {
-            return Ok(Ways::of([own]).say(
+            return Ok(Ways::of([own]).marked(mark).say(
                 "You set your password by a link in an email, so no word can be mailed to you before you have signed in \
                  with your own. If you forgot it too, ask somebody who manages users to set a new password for you.",
             ));
@@ -63,7 +77,8 @@ impl SignInStep for Watchword {
         Ok(Ways::of([
             own,
             Way::new("mail", "A word by email", "Type the word we just mailed you.").sends(),
-        ]))
+        ])
+        .marked(mark))
     }
 
     /// The words are in memory, so it is known here who has one. The query finds them, and nobody else is asked.
@@ -73,6 +88,20 @@ impl SignInStep for Watchword {
         }
 
         Some(db::table("accounts").filter(col("id").eq(user_id.parse::<i64>().ok()?)))
+    }
+
+    async fn mark(&self, person: &Person) -> laravel::Result<String> {
+        Ok(mark_of(person.id()).unwrap_or_default())
+    }
+
+    /// Known here as well, so nobody whose word is the same costs a statement. For the others it is a query that finds
+    /// nothing.
+    fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
+        if mark_of(user_id).is_some_and(|now| now == mark) {
+            return None;
+        }
+
+        Some(db::table("accounts").filter(col("id").is_null()))
     }
 
     async fn send(&self, person: &Person, _way: &str, _: &Visit) -> laravel::Result<Sending> {
@@ -99,7 +128,7 @@ impl SignInStep for Watchword {
 
     async fn check(&self, person: &Person, way: &str, code: &str, _: &Visit) -> laravel::Result<Checked> {
         if way != "mail" {
-            let word = words().get(person.id()).cloned();
+            let word = words().get(person.id()).map(|word| word.hash.clone());
 
             return Ok(match word {
                 Some(word) => hash::check(code, word).await,
@@ -183,16 +212,25 @@ impl Section for Watchword {
                     )));
                 }
                 // The slow part comes before the change.
-                let word = hash::make(word).await?;
+                let hash = hash::make(word).await?;
+                let mark = laravel::str::random(16);
+                let set = Word {
+                    hash,
+                    mark: mark.clone(),
+                };
                 act.change(async move {
-                    words().insert(person, word);
+                    words().insert(person, set);
 
                     Ok(())
                 })
                 .await?;
 
-                // They just typed it, so this session isn't asked for it.
-                Ok(Answer::done("Your watchword is set. It is asked for at your next sign-in.").passed())
+                // They just typed it, so this session isn't asked for it. Any other is.
+                Ok(
+                    Answer::done("Your watchword is set. It is asked for at your next sign-in.")
+                        .passed()
+                        .marked(mark),
+                )
             }
             "remove" => {
                 act.change(async move {

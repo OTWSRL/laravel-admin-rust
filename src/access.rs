@@ -23,7 +23,7 @@ use crate::capability::{
     ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES, PROMOTE_USERS,
     UNFILTERED_HTML,
 };
-use crate::code::{AskedNothing, Stand, Waiting, stand};
+use crate::code::{LetInForNow, Stand, Waiting, stand};
 use crate::registry::{MayHold, MaySave};
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
@@ -80,9 +80,9 @@ struct Inner {
     /// Reads the account again behind the lock, by the application's type of user, which nothing
     /// else here names: [`manager_now`].
     manager: fn(Access) -> Pending<'static, Access>,
-    /// Set for a session the step after the password asked nothing of: a change has it asked again. One for the whole
-    /// request, whoever asks: that a code is wanted is said to all of them.
-    asked_nothing: Option<Arc<AskedNothing>>,
+    /// Set for a session that the step after the password let in for now: a change may have it asked again. One for the
+    /// whole request, whoever asks: that a code is wanted is said to all of them.
+    for_now: Option<Arc<LetInForNow>>,
 }
 
 /// What a request is let in by, which a change looks for again.
@@ -242,7 +242,7 @@ impl Access {
     }
 
     /// The same for as long as `only` is so, a condition on the default connection. Where it isn't, `user` may do nothing.
-    async fn for_user_only<U: AdminUser>(user: &U, only: Option<db::Condition>) -> laravel::Result<Self> {
+    pub(crate) async fn for_user_only<U: AdminUser>(user: &U, only: Option<db::Condition>) -> laravel::Result<Self> {
         // Everything the admin reads of a person afterwards, it reads by key from their id.
         if !crate::user::carries_own_key(user) {
             return Err(laravel::Error::msg(crate::user::NOT_KEYED));
@@ -282,32 +282,37 @@ impl Access {
             since: Instant::now(),
             answer_by: Mutex::default(),
             manager: manager_again::<U>,
-            asked_nothing: None,
+            for_now: None,
         })))
     }
 
     /// This access, for a request that `let_in_by` let in.
-    fn of_a_request(mut self, let_in_by: Option<LetInBy>, asked_nothing: Option<Arc<AskedNothing>>) -> Self {
+    fn of_a_request(mut self, let_in_by: Option<LetInBy>, for_now: Option<Arc<LetInForNow>>) -> Self {
         // Nobody else holds it yet: it was read a moment ago.
         if let Some(inner) = Arc::get_mut(&mut self.0) {
             inner.let_in_by = let_in_by;
-            inner.asked_nothing = asked_nothing;
+            inner.for_now = for_now;
         }
 
         self
     }
 
+    /// Whether the step after the password may ask this request's session for a code at a change.
+    pub(crate) fn is_for_now(&self) -> bool {
+        self.0.for_now.is_some()
+    }
+
     /// Whether a change of this request's was refused for want of a code. The session is asked for one
     /// from here on.
     pub(crate) fn wants_a_code(&self) -> bool {
-        self.0.asked_nothing.as_ref().is_some_and(|asked| asked.wants_a_code())
+        self.0.for_now.as_ref().is_some_and(|session| session.wants_a_code())
     }
 
     /// Fails when the session hasn't typed the code that `user`, who was just read again, needs by
-    /// now. It costs a session that passed nothing, and any other the step's one question.
+    /// now. It costs a session that goes on whatever comes nothing, and any other the step's one question.
     pub(crate) async fn step_goes_on<U: AdminUser>(&self, user: &U) -> laravel::Result<()> {
-        match &self.0.asked_nothing {
-            Some(asked) => asked.still_nothing(user).await,
+        match &self.0.for_now {
+            Some(session) => session.asks_nothing(user).await,
             None => Ok(()),
         }
     }
@@ -371,8 +376,9 @@ impl Access {
     ///
     /// # Errors
     ///
-    /// Fails with a `403` as said above, and when the user, their grants or the session can't be
-    /// read.
+    /// Fails with a `403` as said above, with a `401` where the step after the password
+    /// ([`SignInStep`](crate::SignInStep)) wants a code of this session by now, and when the user, their grants or the
+    /// session can't be read.
     pub async fn now<U: AdminUser>(&self) -> laravel::Result<Self> {
         self.look_again::<U>().await
     }
@@ -382,18 +388,18 @@ impl Access {
     /// that wait. Asked for later in a change it wouldn't be, on MySQL and MariaDB: they go on reading what they first read.
     async fn now_held<U: AdminUser>(&self) -> laravel::Result<Self> {
         db::default_connection()?.use_write_connection_when_reading(true);
-        let step = self.0.asked_nothing.as_deref();
-        let (actor, now, finds) = self.behind_its_own_row::<U>(OfThem::Edited, step, None).await?;
-        if let Some(step) = step.filter(|_| finds) {
-            step.still_nothing(&actor).await?;
+        let session = self.0.for_now.as_deref();
+        let (actor, now, goes_on) = self.behind_its_own_row::<U>(OfThem::Edited, session, None).await?;
+        if !goes_on {
+            self.step_goes_on(&actor).await?;
         }
 
         Ok(self.goes_on_as(now))
     }
 
     /// Holds the account of the person behind the request until the caller's transaction ends, and reads what they may
-    /// do now. The last of the three says whether the query of `step` finds something. It is a `403` for whoever
-    /// is no longer who the request was let in as, or may not enter any more, or isn't one of `them`.
+    /// do now. The last of the three says whether `session` goes on by the step's own query, or has to be asked about. It is
+    /// a `403` for whoever is no longer who the request was let in as, or may not enter any more, or isn't one of `them`.
     ///
     /// A statement that waited for a row answers with what stood beside it before the wait, and on MySQL and MariaDB every
     /// read after it may do so too. Whoever held the account may have set a way up, taken a role or ended the session.
@@ -409,7 +415,7 @@ impl Access {
     async fn behind_its_own_row<U: AdminUser>(
         &self,
         them: OfThem,
-        step: Option<&AskedNothing>,
+        session: Option<&LetInForNow>,
         whom: Option<(U::Key, Hold)>,
     ) -> laravel::Result<(U, Self, bool)> {
         let Some(key) = crate::users::key::<U>(self.user_id()) else {
@@ -430,7 +436,7 @@ impl Access {
         // and a step's query may come from its memory.
         let is_edited =
             matches!(them, OfThem::Edited).then(|| db::exists(U::admin_users().filter(U::META.key.eq(key))));
-        let session = match self.session_row()? {
+        let is_there = match self.session_row()? {
             Some((row, true)) => Some(db::exists(row)),
             Some((row, false)) => {
                 if !row.use_write_connection().exists().await? {
@@ -440,21 +446,20 @@ impl Access {
             }
             None => None,
         };
-        let is_them = [is_edited, session]
+        let is_them = [is_edited, is_there]
             .into_iter()
             .flatten()
             .reduce(|one, other| one & other);
-        let may_ask = step.and_then(|step| step.may_ask(self.user_id()));
-        let also = may_ask.map(|rows| !db::exists(rows));
-        let both = [is_them.clone(), also.clone()].into_iter().flatten();
+        let goes_on = session.and_then(|session| session.goes_on_while(self.user_id()));
+        let both = [is_them.clone(), goes_on.clone()].into_iter().flatten();
         let now = Self::for_user_only(&actor, both.reduce(|one, other| one & other)).await?;
         if now.can(ACCESS_ADMIN).await? {
-            return Ok((actor, now, false));
+            return Ok((actor, now, true));
         }
-        if also.is_some() {
+        if goes_on.is_some() {
             let now = Self::for_user_only(&actor, is_them).await?;
             if now.can(ACCESS_ADMIN).await? {
-                return Ok((actor, now, true));
+                return Ok((actor, now, false));
             }
         }
 
@@ -473,19 +478,19 @@ impl Access {
 
             self.on_its_session::<U>(own.use_write_connection())
         };
-        // A session the step asked nothing of goes on only while it still does. The step's query for that goes along,
-        // and the step is asked where it finds something.
-        let step = self.0.asked_nothing.as_deref();
-        let mut finds = false;
-        let mut actor = match step.and_then(|step| step.may_ask(self.user_id())) {
-            Some(rows) => {
-                let actor = own()?.filter(!db::exists(rows)).first().await?;
-                finds = actor.is_none();
+        // A session that was let in for now goes on only while the step's query says so. That one goes along, and the step is
+        // asked where it says no.
+        let goes_on = self.0.for_now.as_deref();
+        let mut asks = false;
+        let mut actor = match goes_on.and_then(|session| session.goes_on_while(self.user_id())) {
+            Some(goes_on) => {
+                let actor = own()?.filter(goes_on).first().await?;
+                asks = actor.is_none();
                 actor
             }
             None => own()?.first().await?,
         };
-        if finds {
+        if asks {
             actor = own()?.first().await?;
         }
         let Some(actor) = actor else {
@@ -498,8 +503,8 @@ impl Access {
         if !now.can(ACCESS_ADMIN).await? {
             laravel::abort!(403);
         }
-        if let Some(step) = step.filter(|_| finds) {
-            step.still_nothing(&actor).await?;
+        if asks {
+            self.step_goes_on(&actor).await?;
         }
 
         Ok(self.goes_on_as(now))
@@ -507,7 +512,7 @@ impl Access {
 
     /// `now`, which was read a moment ago for the same request.
     fn goes_on_as(&self, now: Self) -> Self {
-        let now = now.of_a_request(self.0.let_in_by.clone(), self.0.asked_nothing.clone());
+        let now = now.of_a_request(self.0.let_in_by.clone(), self.0.for_now.clone());
         if let Some(answer_by) = self.answer_by() {
             now.answers_by(answer_by);
         }
@@ -850,8 +855,8 @@ impl Access {
     ///
     /// It is for a row that is deleted with the account, and that nobody is to write while that goes on. It waits for
     /// whatever holds the account, a manager's change or a new password, and what `change` is told is so after that wait: a
-    /// role that was taken, a session that was ended and a way that was set up count. Every other change of that person's
-    /// waits for this one, so do what is slow before it.
+    /// role that was taken, a session that was ended, a way that was set up and a code that counts no more count. Every other
+    /// change of that person's waits for this one, so do what is slow before it.
     ///
     /// It runs at read committed on PostgreSQL, whatever the application sets there: see
     /// [`change_within`](crate::change_within).
@@ -1776,8 +1781,14 @@ async fn as_let_in<U: AdminUser>(
 ) -> laravel::Result<(U, Access)> {
     // A password reset is how a session is taken from whoever holds it. A request that was let
     // in before the reset, and reads the account after it, comes from such a session.
-    let (actor, now, _) = access.behind_its_own_row(them, None, whom).await?;
-    access.step_goes_on(&actor).await?;
+    //
+    // A session the step asked nothing of is asked about at each of these changes. One that typed a code is where the step's
+    // query says so, which is asked along with what the person may do.
+    let session = access.0.for_now.as_deref().filter(|session| session.is_by_a_code());
+    let (actor, now, goes_on) = access.behind_its_own_row(them, session, whom).await?;
+    if session.is_none() || !goes_on {
+        access.step_goes_on(&actor).await?;
+    }
 
     Ok((actor, now))
 }
@@ -1832,16 +1843,16 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         // Someone who may not enter is told so, and is asked for no code first.
         let (stand, cookie) = match &step {
             Some(step) if access.can(ACCESS_ADMIN).await? => stand(&**step, &request, &user).await?,
-            _ => (Stand::Passed, None),
+            _ => (Stand::Passed(None), None),
         };
         match stand {
-            Stand::Passed | Stand::AskedNothing => {
+            Stand::Passed(_) | Stand::AskedNothing => {
                 let let_in_by = let_in_by(&request, &user);
-                let asked = step
-                    .filter(|_| matches!(stand, Stand::AskedNothing))
-                    .map(|step| AskedNothing::here(step, &request, &user).map(Arc::new))
-                    .transpose()?;
-                request.extensions_mut().insert(access.of_a_request(let_in_by, asked));
+                let for_now = match step {
+                    Some(step) => LetInForNow::here(step, &stand, &request, &user)?.map(Arc::new),
+                    None => None,
+                };
+                request.extensions_mut().insert(access.of_a_request(let_in_by, for_now));
             }
             Stand::Waits => {
                 request.extensions_mut().insert(Waiting::ForACode);
@@ -2445,7 +2456,7 @@ mod tests {
             since: Instant::now(),
             answer_by: Mutex::new(answer_by),
             manager: |_| Box::pin(async { Err(laravel::Error::msg("nobody asks this")) }),
-            asked_nothing: None,
+            for_now: None,
         }))
     }
 
