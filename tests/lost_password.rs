@@ -1218,14 +1218,64 @@ async fn a_turn_that_waits_for_a_row_does_not_stay_at_the_server() -> laravel::R
         holds
             .scope(async |_| db::table("admin_password_links").update(values! { sent_at: 1 }).await)
             .await?;
-        for _ in 0..12 {
+        for asked in 0..12 {
             assert!(said(&ask(&app, "ada@example.test").await).starts_with("If an account"));
+            if asked == 0 {
+                // The second begins while the first waits. Were the row named by the person's key, it would wait on MySQL for
+                // what the first has of that index, and then for the row, each for all the time there is.
+                laravel::task::sleep(2.seconds()).await;
+            }
         }
-        // MySQL gives each lock that a statement waits for the whole time.
-        let locks = if database().0 == "mysql" { 2 } else { 1 };
-        none_stays(5, 6 * locks, "a row").await?;
+        none_stays(5, 6, "a row").await?;
 
         holds.rollback().await
+    })
+    .await
+}
+
+/// A look asks two questions, whose address it is and what they may do, and has ten seconds for both. Where the first has
+/// waited for most of that, the second is told at the server what is left, and isn't there long after the look is given up.
+#[laravel::test]
+async fn the_second_question_of_a_look_has_what_the_first_left() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let post = Post::default();
+    let app = served("admin_lost_second", &post).await?;
+    app.scope(async || {
+        let on_postgres = database().0 == "postgres";
+        let mut held = Vec::new();
+        for table in ["accounts", "model_has_roles"] {
+            let mut holds = db::begin().await?;
+            let locks = if on_postgres {
+                format!("lock table {table} in access exclusive mode")
+            } else {
+                format!("lock tables {table} write")
+            };
+            holds.scope(async |_| runs(&locks).await).await?;
+            held.push(holds);
+        }
+        let lets_go = async |mut holds: db::Transaction<'static>| {
+            if !on_postgres {
+                holds.scope(async |_| runs("unlock tables").await).await?;
+            }
+
+            holds.rollback().await
+        };
+        let roles = held.pop().expect("the table of who has which role");
+        let accounts = held.pop().expect("that of the accounts");
+
+        ask(&app, "ada@example.test").await;
+        let began = std::time::Instant::now();
+        laravel::task::sleep(6.seconds()).await;
+        lets_go(accounts).await?;
+        laravel::task::sleep(1.seconds()).await;
+        assert_eq!(wait_at_the_server().await?.0, 1, "the second question waits");
+        // Given up after ten, with a second for the server and one for how often it looks.
+        laravel::task::sleep((13_500 - i64::try_from(began.elapsed().as_millis()).unwrap()).milliseconds()).await;
+        assert_eq!(wait_at_the_server().await?.0, 0, "nobody waits for its answer any more");
+
+        lets_go(roles).await
     })
     .await
 }

@@ -14,6 +14,7 @@
 //! all visitors together.
 
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use laravel::db::{self, col, values};
 use laravel::mail::{self, Message};
@@ -253,14 +254,25 @@ async fn take<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Re
 /// enter. One that waits for the table of the users or of the roles, which a backup holds, comes no further. The
 /// application's own way to find its users isn't asked in the same transaction: that is taken back, and the application
 /// may write as it finds somebody. What it asks beside its users is the application's to end.
+///
+/// The two have the look's time together, so the second is told what the first and the application left of it.
 async fn whose<U: AdminUser>(users: &dyn Provider<U>, typed: &str) -> laravel::Result<Option<(U, bool)>> {
+    let began = Instant::now();
     let login = one_look_beside(LOOK_TAKES, stored_spelling::<U>(typed)).await?;
     let Some(user) = users.find_for_login(&login).await? else {
         return Ok(None);
     };
-    let may_have_one = one_look_beside(LOOK_TAKES, enters(&user)).await? && is_let_in(users, &user).await?;
+    let left = left_of(LOOK_TAKES, began.elapsed());
+    let may_have_one = one_look_beside(left, enters(&user)).await? && is_let_in(users, &user).await?;
 
     Ok(Some((user, may_have_one)))
+}
+
+/// What is left of `seconds` after `spent`, in whole seconds and one at least.
+fn left_of(seconds: u16, spent: Duration) -> u16 {
+    let spent = u16::try_from(spent.as_secs()).unwrap_or(u16::MAX);
+
+    seconds.saturating_sub(spent).max(1)
 }
 
 /// The application's own way to find its users, which its sign-in uses: whom it leaves out can't
@@ -560,7 +572,8 @@ pub(crate) const NO_MAIL_FOR_MANAGERS: &str = "This site can't send email at the
 /// The turn somebody took for a link, and what their row says since.
 #[derive(Debug, Clone)]
 pub(crate) struct Claim {
-    user: String,
+    /// The row's own key. `None` for the first link of all, whose row wasn't there before.
+    row: Option<i64>,
     count: Count,
 }
 
@@ -613,39 +626,38 @@ impl Claim {
     }
 
     async fn taken(user: &str, account: &str) -> laravel::Result<Option<Self>> {
-        let kept: Option<(i64, i64, Option<String>)> = row(user)
-            .select(("sent", "sent_at", "sent_for"))
+        let kept: Option<(i64, i64, i64, Option<String>)> = row(user)
+            .select(("id", "sent", "sent_at", "sent_for"))
             .use_write_connection()
             .first()
             .await?;
-        let there = kept.is_some();
-        let before = kept.map_or_else(Count::default, |(sent, at, account)| Count { sent, at, account });
+        let there = kept.as_ref().map(|(id, ..)| *id);
+        let before = kept.map_or_else(Count::default, |(_, sent, at, account)| Count { sent, at, account });
         let Some(now) = before.next(laravel::now().timestamp().as_millisecond(), account) else {
             return Ok(None);
         };
-        let taken = if there {
-            write(user, &before, &now).await?
-        } else {
-            db::table(TABLE)
-                .insert_or_ignore(values! { user_id: user, sent: now.sent, sent_at: now.at, sent_for: account })
-                .await?
-                == 1
+        let taken = match there {
+            Some(id) => write(id, &before, &now).await?,
+            None => {
+                db::table(TABLE)
+                    .insert_or_ignore(values! { user_id: user, sent: now.sent, sent_at: now.at, sent_for: account })
+                    .await?
+                    == 1
+            }
         };
 
-        Ok(taken.then(|| Self {
-            user: user.to_owned(),
-            count: now,
-        }))
+        Ok(taken.then_some(Self { row: there, count: now }))
     }
 
     /// Says that nobody knows whether the link arrived: see [`UNSURE`]. Not over a turn somebody took since.
     async fn mark_unsure(&self, rooms: &Rooms) -> laravel::Result<()> {
-        if self.count.sent <= UNSURE {
+        // After the first link of all there is nothing to take back yet.
+        let Some(id) = self.row.filter(|_| self.count.sent > UNSURE) else {
             return Ok(());
-        }
+        };
         let _connection = rooms.a_connection_for_an_address().await?;
         let (now, unsure) = (&self.count, self.count.unsure());
-        in_turn(|| write(&self.user, now, &unsure)).await.map(drop)
+        in_turn(|| write(id, now, &unsure)).await.map(drop)
     }
 }
 
@@ -673,10 +685,13 @@ fn is_anothers(error: &laravel::Error) -> bool {
         })
 }
 
-/// Writes `new` where the row still says `old`, and whether it did.
-async fn write(user: &str, old: &Count, new: &Count) -> laravel::Result<bool> {
-    let written = row(user)
-        .filter(col("sent").eq(old.sent) & col("sent_at").eq(old.at))
+/// Writes `new` where the row `id` still says `old`, and whether it did.
+///
+/// The row is named by its own key. By the person's, MySQL waits for the entry in that index first and for the row after it,
+/// where something holds both, and has the whole of its limit for each: the statement stayed there twice as long.
+async fn write(id: i64, old: &Count, new: &Count) -> laravel::Result<bool> {
+    let written = db::table(TABLE)
+        .filter(col("id").eq(id) & col("sent").eq(old.sent) & col("sent_at").eq(old.at))
         .update(values! { sent: new.sent, sent_at: new.at, sent_for: new.account.clone() })
         .await?;
 
@@ -685,13 +700,27 @@ async fn write(user: &str, old: &Count, new: &Count) -> laravel::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
+
+    /// The second question of a look is told no more than is left, and never nothing: a server reads that as no limit.
+    #[test]
+    fn what_is_left_is_a_second_at_least() {
+        for (spent, left) in [
+            (0, 10),
+            (999, 10),
+            (1_000, 9),
+            (6_700, 4),
+            (9_999, 1),
+            (10_000, 1),
+            (70_000, 1),
+        ] {
+            assert_eq!(left_of(10, Duration::from_millis(spent)), left, "after {spent} ms");
+        }
+    }
 
     /// When links go out to somebody for whom one is asked every `every` seconds, for `during`.
     fn sent(every: i64, during: i64) -> Vec<i64> {
