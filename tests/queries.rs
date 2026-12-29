@@ -133,7 +133,8 @@ const SAVES: [(&str, usize); 3] = [
     // The person's own row, held, what they may do and whether their session is there still, and the write. No lock on
     // users and roles.
     ("/admin/profile", 7),
-    ("/admin/users/{user}/edit", 22),
+    // Their row is held by a statement of its own, between the manager's and the look at who asks.
+    ("/admin/users/{user}/edit", 23),
     ("/admin/roles/{role}/edit", 21),
 ];
 

@@ -394,6 +394,10 @@ impl Access {
     /// So the one that waits asks for nothing but the account, and all the rest is asked by the one after it, which reads
     /// what the person holds: it costs no statement, and finds that they hold nothing where the session is gone.
     ///
+    /// `whom` the change is about, where that is somebody else, is waited for and held next, by a statement of its own: what
+    /// goes during that wait counts too. It comes second in every change, since whoever holds their own account may write
+    /// somebody else's: the other way round the two would wait for each other.
+    ///
     /// Users on a connection of their own are neither held nor waited for: the caller's transaction isn't open there. The
     /// person is as that connection has them at this moment, and whoever the change writes, and `whom` it is about, has to be
     /// free then: it is a `503` where they aren't.
@@ -410,9 +414,13 @@ impl Access {
         let edited = || U::admin_users().filter(U::META.key.eq(key.clone()));
         let is_beside = users_are_on::<U>() == default;
         let actor = if is_beside {
-            let own = everyone::<U>()?.filter(U::META.key.eq(key.clone()));
+            let holds = |key: U::Key| everyone::<U>().map(|all| all.filter(U::META.key.eq(key)).lock_for_update());
+            let own = holds(key.clone())?.first::<U>().await?;
+            if let Some(whom) = whom.filter(|whom| whom.to_string() != self.user_id()) {
+                holds(whom)?.first::<U>().await?;
+            }
 
-            own.lock_for_update().first::<U>().await?
+            own
         } else {
             // What is about to be written has to be free: nobody told that server for how long a statement may wait, so the
             // write would wait there for as long as whatever has the row, and go on after everybody let go of it.
@@ -1651,8 +1659,8 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
     manager_of(access, None).await
 }
 
-/// The same for a change to somebody, `whom`. Whoever has users on a connection of their own is told at once where something
-/// else has that account: see [`Access::behind_its_own_row`].
+/// The same for a change to somebody, `whom`, whose row is held too. Where that has to be waited for, it comes before the look
+/// at who asks: whatever was taken from them meanwhile, by a command or by the application's own code, counts.
 pub(crate) async fn manager_of<U: AdminUser>(access: &Access, whom: Option<U::Key>) -> laravel::Result<(U, Access)> {
     // The manager's own row is held too, until the change is done. Their own Profile changes
     // that row without the lock above, so without this a password they set there, to take the

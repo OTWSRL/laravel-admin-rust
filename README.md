@@ -530,14 +530,14 @@ new one.
 
 A password reset is how a session is taken from someone who shouldn't hold it. A change that reaches an account
 after its password was reset, on Profile or by a manager on Users and Roles, finds the account is no longer the
-one it was let in as, and changes nothing. A manager's change holds the manager's own row while it is made, so a
-reset of their own password comes before the change, which is then refused, or after it. The rest is looked at there
-too, once the change has its sender's row: it is refused when the role that let it in was taken away while it waited,
-a person's own Profile save as well, and, with the sessions in the database, when the session was signed out or ended
-by a manager. What a change waits for after that look isn't followed by another, so what its sender lost in that time
-doesn't stop it: whoever it is about at Edit User, at Delete users and at a button on their card, the role itself at
-Edit a role and at Delete roles, a row that a settings screen of yours locks, an address that something else is adding
-at that moment, whatever your own `admin_update` and `admin_delete` write.
+one it was let in as, and changes nothing. A manager's change first holds the manager's own row, then that of whoever
+it is about, and keeps them while it is made, so a reset of the manager's own password comes before the change, which is
+then refused, or after it. The rest is looked at once the change has those rows: it is refused when the role that let it
+in was taken away while it waited, a person's own Profile save as well, and, with the sessions in the database, when the
+session was signed out or ended by a manager. What a change waits for after that look isn't followed by another, so what
+its sender lost in that time doesn't stop it: the role itself at Edit a role and at Delete roles, a row that a settings
+screen of yours locks, an address that something else is adding at that moment, whatever your own `admin_update` and
+`admin_delete` write.
 
 An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
 from changing them too: the form is drawn, and a save says that nothing was saved. Such an account, when it
