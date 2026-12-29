@@ -10,17 +10,19 @@ use common::*;
 use futures_util::StreamExt;
 use futures_util::future::{join, ready};
 use futures_util::stream::once;
+use laravel::auth::Authenticatable;
 use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::db::{self, values};
 use laravel::foundation::ApplicationBuilder;
+use laravel::model::{Users, model, update};
 use laravel::prelude::*;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use otwdesign_admin::{
-    About, Access, Act, Answer, Asks, Button, Card, Field, Group, Invalid, Person, RegistersAdmin, Section,
-    SettingsScreen, Values, capability::ADMINISTRATOR,
+    About, Access, Act, AdminUser, Answer, Asks, Button, Card, Field, Group, Invalid, NewUser, Person, RegistersAdmin,
+    Section, SettingsScreen, UserChanges, Values, capability::ADMINISTRATOR,
 };
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -29,7 +31,7 @@ use tower::ServiceExt;
 const HERE: &str = "http://here.test";
 
 /// A page of a package's, which reads what is sent and changes a row by the admin's calls.
-async fn renames(request: Request, how: &str) -> laravel::Result<String> {
+async fn renames<U: AdminUser>(request: Request, how: &str) -> laravel::Result<String> {
     let Some(access) = Access::of(&request) else {
         laravel::abort!(403);
     };
@@ -40,7 +42,7 @@ async fn renames(request: Request, how: &str) -> laravel::Result<String> {
     match how {
         "manage" => access.manage("edit_users", "a name", rename).await?,
         "now held" => {
-            let held = access.made_held_within::<Account, _>(8, async |_, now| {
+            let held = access.made_held_within::<U, _>(8, async |_, now| {
                 if !now.can("edit_users").await? {
                     laravel::abort!(403);
                 }
@@ -50,7 +52,7 @@ async fn renames(request: Request, how: &str) -> laravel::Result<String> {
             held.await?.said(|(), _| ())?;
         }
         _ => {
-            if !access.now::<Account>().await?.can("edit_users").await? {
+            if !access.now::<U>().await?.can("edit_users").await? {
                 laravel::abort!(403);
             }
             rename.await?;
@@ -148,23 +150,29 @@ fn where_spatie_is_asked() -> Application {
 }
 
 fn builds(base: ApplicationBuilder) -> Application {
+    builds_for::<Account>(base.with_auth(|auth, _| {
+        auth.session::<Users<Account>>();
+    }))
+}
+
+/// The same for an application whose people are of another type, which says itself who signs in.
+fn builds_for<U: AdminUser>(base: ApplicationBuilder) -> Application {
     base.with_env("APP_URL", HERE)
         .with_env("SESSION_DRIVER", "database")
-        .with_auth(|auth, _| {
-            auth.session::<laravel::model::Users<Account>>();
-        })
         .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>());
+            providers.add(otwdesign_admin::service_provider::<U>());
         })
         .with_services(|app| {
             app.admin().settings(Names { of_managers: false });
             app.admin().settings(Names { of_managers: true });
             app.admin().section(Renames);
             app.admin().routes(|route| {
-                route.post("/by-manage", async |request: Request| renames(request, "manage").await);
-                route.post("/by-now", async |request: Request| renames(request, "now").await);
+                route.post("/by-manage", async |request: Request| {
+                    renames::<U>(request, "manage").await
+                });
+                route.post("/by-now", async |request: Request| renames::<U>(request, "now").await);
                 route.post("/by-now-held", async |request: Request| {
-                    renames(request, "now held").await
+                    renames::<U>(request, "now held").await
                 });
             });
         })
@@ -545,4 +553,113 @@ async fn a_right_that_is_gone_makes_no_change_while_a_copy_still_has_it() -> lar
     }
 
     Ok(())
+}
+
+/// The people of an application that keeps them on a connection of their own, and lets its admin edit those of its staff.
+#[model(table = "accounts", connection = "people")]
+#[derive(Authenticatable)]
+struct Apart {
+    id: i64,
+    name: String,
+    email: String,
+    #[serde(skip)]
+    password: laravel::hash::PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<laravel::auth::RememberToken>,
+    staff: bool,
+}
+
+impl AdminUser for Apart {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    async fn admin_create(_: NewUser) -> laravel::Result<Self> {
+        laravel::abort!(404)
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self { name: changes.name }).await
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_users() -> db::Builder<Self> {
+        Self::query().filter(Self::staff.eq(true))
+    }
+}
+
+/// The people are on a connection of their own, whose copy for reading doesn't know yet that somebody isn't of the staff any
+/// more. No change of theirs is made, and Profile says what it says to whoever isn't among those the admin edits.
+#[laravel::test]
+async fn whom_the_admin_edits_is_asked_where_that_is_written() -> laravel::Result<()> {
+    let place = tempfile::tempdir()?;
+    let at = |name: &str| format!("sqlite://{}?mode=rwc", place.path().join(name).display());
+    let (people, behind) = (at("people.sqlite"), at("behind.sqlite"));
+    let on_files = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", at("application.sqlite"))
+        .with_env("DB_MAX_CONNECTIONS", "1")
+        .with_migrations(migrations());
+    let on_files = on_files.with_config(move |config, _| {
+        let mut people = ConnectionConfig::new(people);
+        people.read = Some(Endpoint::new(behind));
+        // What the test writes itself is of no request.
+        people.sticky = false;
+        config.database.connections.insert("people".into(), people);
+    });
+    let app = builds_for::<Apart>(on_files.with_auth(|auth, _| {
+        auth.session::<Users<Apart>>();
+    }));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let (ada, cy) = (account("Ada", true).await?, account("Cy", false).await?);
+        for copy in ["people.sqlite", "behind.sqlite"] {
+            db::default_connection()?
+                .query("vacuum into ?")
+                .bind(place.path().join(copy).display().to_string())
+                .statement()
+                .await?;
+        }
+        let there = Apart::query().use_write_connection().find_or_fail(ada.id).await?;
+        there.assign_role(ADMINISTRATOR).await?;
+        let staff = db::connection("people")?
+            .table("accounts")
+            .filter(db::col("id").eq(ada.id));
+        for (method, path, left) in [
+            ("POST", "/admin/by-now", 403),
+            ("POST", "/admin/by-now-held", 403),
+            ("PUT", "/admin/profile", 302),
+        ] {
+            for leaves in [false, true] {
+                if !leaves && path == "/admin/profile" {
+                    // Two connections write here, and there is one writer to a file of SQLite's.
+                    continue;
+                }
+                let here = enter(&app, "Ada").await;
+                let name = format!("Cy {path} {leaves}");
+                let form = json!({ "name": name, "values": { "name": "Ada, renamed" } });
+                let cookies = cookies(&here, &["laravel_session"]);
+                let answer = half_of(&app, (method, path), &form, &cookies, async {
+                    staff.clone().update(values! { staff: !leaves }).await.map(drop)
+                })
+                .await?;
+                assert_eq!(answer, if leaves { left } else { 200 }, "{path}, leaves: {leaves}");
+                assert_eq!(Account::find_or_fail(cy.id).await?.name == name, !leaves, "{path}");
+                staff.clone().update(values! { staff: true }).await?;
+            }
+        }
+        let there = Apart::query().use_write_connection().find_or_fail(ada.id).await?;
+        assert_eq!(there.name, "Ada");
+
+        Ok(())
+    })
+    .await
 }

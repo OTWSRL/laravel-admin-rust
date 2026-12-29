@@ -24,7 +24,9 @@ use laravel::prelude::{Params, Request};
 use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::capability::{ACCESS_ADMIN, ADMINISTRATOR};
+use otwdesign_admin::capability::{
+    ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES,
+};
 use otwdesign_admin::{
     About, Access, Act, AdminUser, Answer, Asks, Card, Field, Group, Invalid, NewUser, Person, RegistersAdmin, Section,
     SettingsScreen, UserChanges, Values,
@@ -33,6 +35,7 @@ use post::Post;
 use serde_json::json;
 use spatie_permission::{HasRoles, PermissionConfig, PermissionRegistrar};
 use step::{Browser, Step};
+use tokio::sync::oneshot::Sender;
 
 // ── What goes meanwhile, and where it is asked ──────────────────────────────────────────────
 
@@ -45,7 +48,9 @@ enum Meanwhile {
     AWayTheStepKnows,
     TheRole,
     /// The right to enter the admin, taken from the role.
-    ARight,
+    ToEnter,
+    /// The right this one change asks for, taken from the role: the admin is theirs to enter still.
+    TheRight,
     TheSession,
     ThePassword,
     TheAccount,
@@ -55,12 +60,13 @@ enum Meanwhile {
     OutByItself,
 }
 
-const EACH: [Meanwhile; 11] = [
+const EACH: [Meanwhile; 12] = [
     Meanwhile::Nothing,
     Meanwhile::AWay,
     Meanwhile::AWayTheStepKnows,
     Meanwhile::TheRole,
-    Meanwhile::ARight,
+    Meanwhile::ToEnter,
+    Meanwhile::TheRight,
     Meanwhile::TheSession,
     Meanwhile::ThePassword,
     Meanwhile::TheAccount,
@@ -121,7 +127,36 @@ enum Comes {
     Told,
 }
 
+/// Whose account something else has while the change is made. One alone, since a change that waits for the first of two is
+/// never seen to wait for the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Has {
+    TheSenders,
+    /// That of whom the change is about.
+    Theirs,
+}
+
 impl Door {
+    /// Whose account it waits for.
+    fn waits_for(self) -> Has {
+        match self {
+            Self::BehindARow => Has::Theirs,
+            _ => Has::TheSenders,
+        }
+    }
+
+    /// The right it asks for besides the one to enter the admin. What is one's own takes no other.
+    fn asks(self) -> Option<&'static str> {
+        match self {
+            Self::OwnCard | Self::Profile => None,
+            Self::Held | Self::BehindARow | Self::Settings | Self::ManagersSettings => Some(LIST_USERS),
+            Self::Manage | Self::TheirCard | Self::EditAUser | Self::SendALink => Some(EDIT_USERS),
+            Self::AddARole | Self::EditARole | Self::DeleteARole => Some(MANAGE_ROLES),
+            Self::AddAUser => Some(CREATE_USERS),
+            Self::DeleteAUser => Some(DELETE_USERS),
+        }
+    }
+
     /// What it comes to on a site whose admin `edits_everybody`, or only some.
     fn comes(self, meanwhile: Meanwhile, edits_everybody: bool) -> Comes {
         match meanwhile {
@@ -280,7 +315,7 @@ impl SettingsScreen for Names {
     }
 
     fn capability(&self) -> &str {
-        ACCESS_ADMIN
+        LIST_USERS
     }
 
     fn managers_only(&self) -> bool {
@@ -320,7 +355,7 @@ async fn renames<U: AdminUser>(
     match how.as_str() {
         "held" => access
             .made_held_within::<U, _>(8, async |_, now| {
-                if !now.can(ACCESS_ADMIN).await? {
+                if !now.can(LIST_USERS).await? {
                     laravel::abort!(403);
                 }
 
@@ -331,7 +366,7 @@ async fn renames<U: AdminUser>(
         "behind-a-row" => access
             .made_within(8, async |_| {
                 row.lock_for_update().value::<i64>("id").await?;
-                if !access.now::<U>().await?.can(ACCESS_ADMIN).await? {
+                if !access.now::<U>().await?.can(LIST_USERS).await? {
                     laravel::abort!(403);
                 }
 
@@ -405,15 +440,12 @@ async fn site<U: AdminUser>(app: ApplicationBuilder, name: &str, edits_everybody
 
 // ── Each door, with each thing gone meanwhile ───────────────────────────────────────────────
 
-/// Holds the accounts `held` in a transaction, does there what comes `meanwhile` to the first of them, and lets go after
-/// a while. It says when it has them.
-async fn takes(step: Step, held: [i64; 2], meanwhile: Meanwhile, has_them: tokio::sync::oneshot::Sender<()>) {
-    let [id, _] = held;
+/// Holds the account `held` in a transaction, does there what comes `meanwhile` to `id`, by whom `door` is used, and lets go
+/// after a while. It says when it has the account.
+async fn takes(step: Step, held: i64, id: i64, (door, meanwhile): (Door, Meanwhile), has_it: Sender<()>) {
     let made = db::transaction(async |_| {
-        let both = db::table("accounts")
-            .filter(col("id").is_in(held))
-            .order_by(col("id").asc());
-        assert_eq!(both.lock_for_update().pluck::<i64>("id").await?.len(), 2);
+        let row = db::table("accounts").filter(col("id").eq(held));
+        assert!(row.lock_for_update().value::<i64>("id").await?.is_some());
         let own = db::table("accounts").filter(col("id").eq(id));
         match meanwhile {
             Meanwhile::AWay => drop(account(&format!("Way of {id}"), false).await?),
@@ -421,11 +453,12 @@ async fn takes(step: Step, held: [i64; 2], meanwhile: Meanwhile, has_them: tokio
                 let theirs = db::table("model_has_roles").filter(col("model_id").eq(id));
                 assert!(theirs.delete().await? > 0);
             }
-            Meanwhile::ARight => {
+            Meanwhile::ToEnter | Meanwhile::TheRight => {
+                let right = goes_from_the_role(door, meanwhile).expect("a right");
                 let of_the = |table: &str, name: &str| db::table(table).filter(col("name").eq(name)).select(["id"]);
                 let hers = db::table("role_has_permissions")
-                    .filter(col("role_id").is_in(of_the("roles", ADMINISTRATOR)))
-                    .filter(col("permission_id").is_in(of_the("permissions", ACCESS_ADMIN)));
+                    .filter(col("role_id").is_in(of_the("roles", CHIEF)))
+                    .filter(col("permission_id").is_in(of_the("permissions", right)));
                 assert_eq!(hers.delete().await?, 1);
             }
             Meanwhile::TheSession => {
@@ -440,7 +473,7 @@ async fn takes(step: Step, held: [i64; 2], meanwhile: Meanwhile, has_them: tokio
             }
             Meanwhile::Nothing | Meanwhile::AWayTheStepKnows | Meanwhile::OutByItself => {}
         }
-        let _ = has_them.send(());
+        let _ = has_it.send(());
         laravel::task::sleep(400.milliseconds()).await;
         // Nothing tells the database of these, so they have to come while the change waits already.
         match meanwhile {
@@ -452,6 +485,15 @@ async fn takes(step: Step, held: [i64; 2], meanwhile: Meanwhile, has_them: tokio
         Ok::<_, laravel::Error>(())
     });
     made.await.expect("what came meanwhile was kept");
+}
+
+/// The right that is taken from the role meanwhile, if one is.
+fn goes_from_the_role(door: Door, meanwhile: Meanwhile) -> Option<&'static str> {
+    match meanwhile {
+        Meanwhile::ToEnter => Some(ACCESS_ADMIN),
+        Meanwhile::TheRight => door.asks(),
+        _ => None,
+    }
 }
 
 impl Door {
@@ -541,6 +583,10 @@ impl Door {
 /// The role of whoever a change is about: they may sign in to the admin.
 const HELPER: &str = "helper";
 
+/// That of whoever makes it. It holds what the Administrator role holds, so it manages, and one right may go from it alone:
+/// whoever holds what is left of the Administrator role manages still.
+const CHIEF: &str = "chief";
+
 /// Somebody whom each kind of site has among the users of its admin.
 async fn with_a_role<U: AdminUser + HasRoles>(name: &str, role: &str) -> laravel::Result<Account> {
     let somebody = account(name, false).await?;
@@ -557,13 +603,13 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
     let app = &site.app;
     app.scope(async || {
         role_with(HELPER, &[ACCESS_ADMIN]).await?;
+        let all = held_by_role(ADMINISTRATOR).await?;
+        role_with(CHIEF, &all.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         let mut wrong = Vec::new();
-        for (n, (door, meanwhile)) in doors
-            .iter()
-            .flat_map(|door| EACH.map(|meanwhile| (*door, meanwhile)))
-            .enumerate()
-        {
-            let ada = with_a_role::<U>(&format!("Ada-{n}"), ADMINISTRATOR).await?;
+        let each = doors.iter().flat_map(|door| EACH.map(|meanwhile| (*door, meanwhile)));
+        let each = each.filter(|(door, meanwhile)| *meanwhile != Meanwhile::TheRight || door.asks().is_some());
+        for (n, (door, meanwhile)) in each.enumerate() {
+            let ada = with_a_role::<U>(&format!("Ada-{n}"), CHIEF).await?;
             let cy = with_a_role::<U>(&format!("Cy-{n}"), HELPER).await?;
             let mut hers = Browser::new(app);
             hers.sign_in(&ada, false).await.assert_redirect_to("/admin");
@@ -575,9 +621,14 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
             let before = site.changed.so_far();
             site.post.taken();
 
-            let (has_them, had) = tokio::sync::oneshot::channel();
-            let holder = laravel::task::spawn(takes(site.step.clone(), [ada.id, cy.id], meanwhile, has_them));
-            had.await.expect("the accounts are held");
+            let (has_it, had) = tokio::sync::oneshot::channel();
+            let held = match door.waits_for() {
+                Has::TheSenders => ada.id,
+                Has::Theirs => cy.id,
+            };
+            let holder = takes(site.step.clone(), held, ada.id, (door, meanwhile), has_it);
+            let holder = laravel::task::spawn(holder);
+            had.await.expect("the account is held");
             let began = Instant::now();
             let answer = hers.send(request).await;
             let (waited, status) = (began.elapsed(), answer.status().as_u16());
@@ -601,10 +652,10 @@ async fn each_goes_by_what_is_so_then<U: AdminUser + HasRoles>(site: Site, doors
                     "{door:?}, {meanwhile:?}: made {is_made}, {status}, after {waited:?}, and not {comes:?}: {said:?}"
                 ));
             }
-            if meanwhile == Meanwhile::ARight {
+            if let Some(right) = goes_from_the_role(door, meanwhile) {
                 let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-                let role = registrar.find_role(ADMINISTRATOR, "web", None).await?;
-                registrar.role(&role).await?.give_permission_to(ACCESS_ADMIN).await?;
+                let role = registrar.find_role(CHIEF, "web", None).await?;
+                registrar.role(&role).await?.give_permission_to(right).await?;
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

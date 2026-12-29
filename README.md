@@ -527,9 +527,11 @@ new one.
 A password reset is how a session is taken from someone who shouldn't hold it. A change that reaches an account
 after its password was reset, on Profile or by a manager on Users and Roles, finds the account is no longer the
 one it was let in as, and changes nothing. A manager's change holds the manager's own row while it is made, so a
-reset of their own password comes before the change, which is then refused, or after it. A reset is the one thing
-that is looked for: a change that was let in and then waits is still made after its session signed out, and a
-person's own Profile save after their role was taken away.
+reset of their own password comes before the change, which is then refused, or after it. The rest is looked at there
+too, once the change has its sender's row: it is refused when the role that let it in was taken away while it waited,
+a person's own Profile save as well, and, with the sessions in the database, when the session was signed out or ended
+by a manager. What a change waits for after that look, such as a row that a settings screen of yours locks, isn't
+followed by another.
 
 An application that keeps some accounts out of the users the admin changes (`admin_users`) keeps their Profile
 from changing them too: the form is drawn, and a save says that nothing was saved. Such an account, when it
@@ -1140,7 +1142,8 @@ need is made in one that ends there too:
   for whatever changes or deletes it, and is given who they are after that wait (`now.can(..)`). Users on a connection of their
   own are waited for and not held.
 
-These aren't counted with the admin's own changes (see above). A listener of another change may make one of the first three.
+These aren't counted with the admin's own changes (see above). A listener of another change may make one with
+`change_within`, `transaction_within` or `made_within`.
 
 **Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
 its connections but three: one is for the pages, one for a change to users and roles, and one for a look or for what people
