@@ -1,5 +1,5 @@
-//! What a step after the password, a section and a settings screen cost the admin's other pages:
-//! no statement, and no byte of page data.
+//! What a step after the password, a section, a settings screen and a box on the Dashboard cost the admin's other
+//! pages: no statement, and no byte of page data.
 
 mod common;
 #[path = "common/step.rs"]
@@ -14,8 +14,10 @@ use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
+use otwdesign_admin::capability::ACCESS_ADMIN;
 use otwdesign_admin::{
-    About, Act, Answer, Card, Field, Group, Invalid, Person, RegistersAdmin, Section, SettingsScreen, Values,
+    About, Act, Answer, Card, DashboardBox, Field, Group, Invalid, Person, RegistersAdmin, Section, SettingsScreen,
+    Values,
 };
 use step::*;
 
@@ -71,6 +73,27 @@ impl SettingsScreen for Knob {
 
     async fn save(&self, _: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
         Ok(Ok(()))
+    }
+}
+
+/// A box on the Dashboard that counts the accounts.
+struct People;
+
+impl DashboardBox for People {
+    fn id(&self) -> &str {
+        "people"
+    }
+
+    fn title(&self) -> &str {
+        "People"
+    }
+
+    fn capability(&self) -> &str {
+        ACCESS_ADMIN
+    }
+
+    async fn show(&self, _: &Request) -> laravel::Result<Option<Card>> {
+        Ok(Some(Card::new().text(Account::query().count().await?.to_string())))
     }
 }
 
@@ -255,6 +278,45 @@ async fn a_section_and_a_settings_screen_cost_what_they_read_themselves() -> lar
             let ran = queries.take();
             assert_eq!(ran.len(), budget, "{path} ran:\n  {}", ran.join("\n  "));
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A box costs the Dashboard no statement, and as many bytes as say where it stands; and the other pages nothing. What it
+/// asks itself is asked behind the page, with the two statements of every request to the admin.
+#[laravel::test]
+async fn a_box_costs_the_dashboard_its_place_and_no_statement() -> laravel::Result<()> {
+    let app = bare().create();
+    let without = app.scope(async || each_page(&app, None).await).await?;
+    let app = bare()
+        .with_services(|app| {
+            app.admin().dashboard(People);
+        })
+        .create();
+    let with = app.scope(async || each_page(&app, None).await).await?;
+    for ((path, without), with) in PAGES.iter().zip(&without).zip(&with) {
+        assert_eq!(without.0, with.0, "{path} runs other statements");
+        let more = with.1 - without.1;
+        if *path == "/admin" {
+            assert!((1..200).contains(&more), "{path} carries {more} bytes more");
+        } else {
+            assert_eq!(more, 0, "{path}");
+        }
+    }
+
+    app.scope(async || {
+        account("Ben", true).await?;
+        let session = enter(&app, "Ben").await;
+        inertia(&app, &session, "/admin").await;
+        let queries = Queries::listen();
+        app.get("/admin/dashboard.boxes")
+            .with_cookies_from(&session)
+            .await
+            .assert_ok();
+        let ran = queries.take();
+        assert_eq!(ran.len(), 3, "the boxes ran:\n  {}", ran.join("\n  "));
 
         Ok(())
     })

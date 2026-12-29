@@ -14,6 +14,7 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::capability::{self, ACCESS_ADMIN, Capability};
+use crate::dashboard::{self, DashboardBox};
 use crate::mail::{AnyCheck, MailCheck};
 use crate::packages::Packages;
 use crate::page::{AdminPage, AnyPage};
@@ -118,6 +119,7 @@ pub struct Admin {
     uploading: Uploading,
     steps: Steps,
     sections: Added<dyn AnySection>,
+    boxes: Added<dashboard::Kept>,
     screens: Added<dyn AnyScreen>,
     cards: Added<dyn AnyPage>,
     previewed: Added<dyn AnyResource>,
@@ -1069,6 +1071,20 @@ impl Admin {
         self.sections.clone()
     }
 
+    /// Adds a box to the Dashboard: a title, texts, links, fields and buttons that a package gives and the admin
+    /// draws, for whoever holds its capability. See [`DashboardBox`].
+    ///
+    /// Boxes stand in the order they were added. The application doesn't start when two have one id.
+    pub fn dashboard(&mut self, shows: impl DashboardBox) -> &mut Self {
+        self.boxes.add(Arc::new(dashboard::Kept::new(shows)));
+        self
+    }
+
+    /// The boxes added so far and from here on.
+    pub(crate) fn boxes(&self) -> Added<dashboard::Kept> {
+        self.boxes.clone()
+    }
+
     /// Adds a settings screen, at `{admin}/settings/{slug}`, with an item in the menu for the
     /// people who may open it. The item is returned, to set its icon and its place: under
     /// another item, say, with [`MenuItem::under`]. See [`SettingsScreen`].
@@ -1479,16 +1495,18 @@ impl Admin {
     /// show as a list that can't be reached, or as a check that nobody passes.
     pub(crate) fn problems(&self) -> Vec<String> {
         let mut problems: Vec<String> = sign_in::problem(&self.steps).into_iter().collect();
-        let (sections, screens, pages) = (self.sections.all(), self.screens.all(), self.cards.all());
+        let (sections, boxes, screens) = (self.sections.all(), self.boxes.all(), self.screens.all());
+        let pages = self.cards.all();
         let sections = sections
             .iter()
             .map(|section| ("section", section.id(), section.title()));
+        let shown = boxes.iter().map(|one| ("dashboard box", one.id(), one.title()));
         let screens = screens
             .iter()
             .map(|screen| ("settings screen", screen.slug(), screen.label()));
         let addresses = pages.iter().map(|page| ("page", page.slug(), page.label()));
         let mut named: BTreeMap<(&str, &str), &str> = BTreeMap::new();
-        for (what, name, title) in sections.chain(screens).chain(addresses) {
+        for (what, name, title) in sections.chain(shown).chain(screens).chain(addresses) {
             if !is_slug(name) {
                 problems.push(format!(
                     "the admin's {what} `{title}` is named `{name}`, and needs a name of lowercase letters, digits, `-` \
@@ -1496,7 +1514,8 @@ impl Admin {
                 ));
             } else if let Some(earlier) = named.insert((what, name), title) {
                 problems.push(format!(
-                    "two of the admin's {what}s are named `{name}`: `{earlier}` and `{title}`"
+                    "two of the admin's {what}{} are named `{name}`: `{earlier}` and `{title}`",
+                    if what.ends_with('x') { "es" } else { "s" }
                 ));
             }
         }
@@ -1588,6 +1607,15 @@ impl Admin {
             problems.push(format!(
                 "the admin's library is named `{library}`, and no resource has that slug"
             ));
+        }
+        for one in &boxes {
+            if !self.knows(one.capability()) {
+                problems.push(format!(
+                    "the admin's dashboard box `{}` asks for the capability `{}`, which isn't registered",
+                    one.id(),
+                    one.capability()
+                ));
+            }
         }
         for item in &self.menu {
             if !self.knows(&item.capability) {

@@ -160,8 +160,10 @@ impl SiteAddress {
         (whole != "." && whole != "..").then_some(piece)
     }
 
-    /// Where the record with this slug is.
-    pub(crate) fn of(&self, slug: &str) -> Option<String> {
+    /// Where the record with this slug is, for a link of a package's own: in a box on the Dashboard, say. `None` where no
+    /// address leads to it: an empty slug, and one that a browser reads as "here" or "one up".
+    #[must_use]
+    pub fn of(&self, slug: &str) -> Option<String> {
         self.piece(slug)
             .map(|piece| format!("{}{piece}{}", self.before, self.after))
     }

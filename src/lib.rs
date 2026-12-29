@@ -21,6 +21,7 @@ mod card;
 pub mod code;
 mod config;
 pub mod confirm;
+mod dashboard;
 mod first_admin;
 mod form;
 mod history;
@@ -65,6 +66,7 @@ pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
 pub use config::{AdminConfig, LostPassword};
+pub use dashboard::DashboardBox;
 pub use form::takes_files;
 pub use history::{AnyHistory, Autosaved, History, KeptBeside, Version, Versions, Which};
 pub use html::{ends_inside_a_tag, filter_html};
@@ -80,7 +82,7 @@ pub use resource::{
     View, fingerprint, kept_as_stored, searched, seen, shown, stored_as_written,
 };
 pub use roles::role_choices;
-pub use section::{About, Act, Answer, Asks, Button, Card, Section};
+pub use section::{About, Act, Answer, Asks, Button, Card, CardItem, Section};
 pub use settings::{Group, SettingsScreen, When};
 pub use sign_in::{Checked, Held, Person, Sending, SignInStep, Visit, Way, Ways};
 pub use tables::begin_again;
@@ -205,6 +207,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
         let off = !is_beside || why_sessions_go_on(app.config()).is_some() || matches!(counts.kept, Kept::Nowhere);
         let steps = app.admin().steps();
         let (sections, screens, cards) = (app.admin().sections(), app.admin().screens(), app.admin().cards());
+        let boxes = app.admin().boxes();
         let door = http::Door::new(
             off,
             counts.leaves.clone(),
@@ -305,7 +308,6 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                     // would take those addresses from an application that serves a page of its own
                     // there by another method, and its application would no longer start.
                     route.middleware(http::RequireAdmin).group(|route| {
-                        route.get("/", http::dashboard);
                         route.get("/confirm", confirm::show);
                         route
                             .post("/confirm", confirm::confirm::<U>)
@@ -319,7 +321,17 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             .put("/profile", profile::update::<U>)
                             .middleware(page())
                             .middleware(http::SMALL_FORM);
-                        // What packages add: a section's buttons, and settings screens.
+                        // What packages add: boxes on the Dashboard, a section's buttons, and settings screens.
+                        if boxes.is_empty() {
+                            route.get("/", http::dashboard);
+                        } else {
+                            route.get("/", dashboard::show);
+                            route.get(&format!("/{}", dashboard::AT), dashboard::boxes);
+                            route
+                                .post(&format!("/{}/{{box}}", dashboard::AT), dashboard::press::<U>)
+                                .middleware(page())
+                                .middleware(http::SMALL_FORM);
+                        }
                         if !sections.is_empty() {
                             route
                                 .post("/profile/sections/{section}/{action}", section::act_own::<U>)

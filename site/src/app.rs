@@ -13,13 +13,14 @@ use crate::genres::Genres;
 use crate::models::Account;
 use crate::notes::Notes;
 use crate::outbox::{self, Outbox};
-use crate::printing::{self, Drawer, Jobs, Printers};
+use crate::printing::{self, Drawer, Jobs, Printed, Printers};
 use crate::reminders::{self, Reminders};
 use crate::shelves::Shelves;
 use crate::signatures::Signatures;
 use crate::signs::{self, Signs};
 use crate::tasks::Tasks;
 use crate::watchword::Watchword;
+use crate::weather::Weather;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -119,6 +120,8 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().capability(printing::READ, "See what was printed");
             app.admin().resource(Printers).icon("admin-generic").order(87);
             app.admin().resource(Jobs).under("printers");
+            // Boxes on the Dashboard: one of a package that has screens too, and one that has nothing else.
+            app.admin().dashboard(Printed).dashboard(Weather);
             app.admin().mail_driver("drawer", Drawer);
             app.mail().extend("drawer", async |_, _| Ok(Drawer));
             app.admin().mail_driver(outbox::MAILER, Outbox);

@@ -1948,7 +1948,7 @@ const STILL_VALID: &str = "This browser was told to forget you, but it isn't sur
                            of this browser's cookies may be able to use them until they run out, and other browsers that \
                            remember you may do so still. A new password ends all of that.";
 
-/// `GET {admin}`: the dashboard.
+/// `GET {admin}`: the dashboard of an application whose packages add no box to it, and of a person who has none.
 pub async fn dashboard() -> Page {
     inertia::render("Dashboard", ())
 }

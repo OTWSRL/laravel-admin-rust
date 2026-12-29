@@ -1,7 +1,7 @@
 // What packages add to the admin, drawn from what the server says of it: the page that asks for a code after the
-// password, a package's sections on Profile and Edit User, and a settings screen.
+// password, a package's sections on Profile and Edit User, its boxes on the Dashboard, and a settings screen.
 //
-// This file is built on its own, as dist/panels.js, and only the pages that show one of the three fetch it. It has no
+// This file is built on its own, as dist/panels.js, and only the pages that show one of the four fetch it. It has no
 // part of the admin's script in it and the admin's script has no part of it: the page hands it an element and what to
 // show, as it hands the editor one.
 //
@@ -43,6 +43,16 @@ const STYLE = `
 .cms-admin .form-table fieldset.panel-choices label{display:block;margin:0 0 6px}
 .cms-login .login-links form.login-plain .button-link{text-decoration:none}
 .form-table tr[hidden]{display:none!important}
+.panel-warns svg{color:#d63638!important}
+.at-a-glance a{display:inline-flex;align-items:center;gap:5px;overflow-wrap:anywhere}
+.at-a-glance svg{flex:none}
+.at-a-glance+.at-a-glance{margin-top:1em}
+.dashboard-widgets{orphans:1;widows:1}
+.dashboard-widgets .postbox{box-sizing:border-box}
+.dashboard-widgets h3{margin:12px 0 4px;font-size:14px}
+.cms-admin .dashboard-widgets .form-table{margin:0}
+.cms-admin .dashboard-widgets .form-table th{width:clamp(140px,calc(2vw + 120px),200px);padding:4px 10px 4px 0;font-weight:400}
+.cms-admin .dashboard-widgets .form-table td{padding:4px 0}
 `;
 
 /** To be called before a page is drawn. */
@@ -429,8 +439,20 @@ interface Button {
     with?: Record<string, string>;
 }
 
+interface Item {
+    label: string;
+    href?: string;
+    /** What is read out in place of the label. */
+    says?: string;
+    /** The name of one of the admin's icons. */
+    icon?: string;
+    warns?: boolean;
+}
+
 type Part =
     | { part: 'text'; text: string }
+    | { part: 'items'; items: Item[] }
+    | { part: 'item'; label: string; item: Item }
     | { part: 'notice'; notice: Notice }
     | { part: 'row'; label: string; text: string; button?: Button }
     | { part: 'field'; field: FormField; value: string }
@@ -499,17 +521,48 @@ async function press(url: string, sent: { action?: string } & Record<'values' | 
     return { errors: { [FORM]: UNKNOWN } };
 }
 
+/** A shape as the admin's icons are drawn. */
+interface Shape {
+    d: string;
+    holes?: boolean;
+}
+
+/** The admin's own icons by name, from the page: they are in its script already. */
+let shapes: Record<string, Shape> = {};
+
+/** The icon of what wants attention. */
+const WARNS: Shape = { d: 'M10 1.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 0 0 0-17ZM9 5.5h2v2H9ZM9 9h2v5.5H9Z', holes: true };
+
+function svg<K extends keyof SVGElementTagNameMap>(tag: K, attributes: Record<string, string>, ...children: Node[]): SVGElementTagNameMap[K] {
+    const made = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [name, value] of Object.entries(attributes)) made.setAttribute(name, value);
+    made.append(...children);
+
+    return made;
+}
+
+const icon = ({ d, holes }: Shape) =>
+    svg('svg', { viewBox: '0 0 20 20', width: '20', height: '20', fill: 'currentColor', 'aria-hidden': 'true' }, svg('path', { d, ...(holes && { 'fill-rule': 'evenodd' }) }));
+
+/** Something that is said in a few words, and may lead somewhere. Somebody may have chosen those words: a title, say. */
+function item({ label, href, says, icon: name, warns }: Item): HTMLElement {
+    const shape = warns ? WARNS : name !== undefined && Object.hasOwn(shapes, name) ? shapes[name] : undefined;
+    const end = endOf(label, ALWAYS);
+    const shown = end < label.length ? `${label.slice(0, end)}…` : label;
+
+    return element(
+        href === undefined ? 'span' : 'a',
+        { ...(href !== undefined && { href }), ...(says !== undefined && { 'aria-label': says }), ...(warns && { class: 'panel-warns' }) },
+        ...(shape ? [icon(shape)] : []),
+        shown,
+    );
+}
+
 /** How many light squares a scanner wants round a QR code. */
 const EDGE = 4;
 
 /** A picture of squares, as one path: each run of dark ones in a row is one rectangle of it. */
 function squares({ label, across, dark }: { label: string; across: number; dark: string }): SVGSVGElement {
-    const svg = <K extends keyof SVGElementTagNameMap>(tag: K, attributes: Record<string, string>) => {
-        const made = document.createElementNS('http://www.w3.org/2000/svg', tag);
-        for (const [name, value] of Object.entries(attributes)) made.setAttribute(name, value);
-
-        return made;
-    };
     const path: string[] = [];
     for (let top = 0; top * across < dark.length; top++) {
         const row = dark.slice(top * across, (top + 1) * across);
@@ -603,7 +656,8 @@ function told(card: string): Notice | undefined {
     return Date.now() - one[2] < FRESH ? MEANWHILE[one[1]] : undefined;
 }
 
-function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number]) {
+/** `level` is that of a card's own headings. */
+function section({ at, to }: Sections, { id, title, label, card: first }: Sections['sections'][number], level: 'h2' | 'h3' = 'h2') {
     const body = element('div');
     const heading = title ? element('h2', { tabindex: '-1' }, title) : element('div', { tabindex: '-1' });
     const root = element('section', { class: 'panel-section', 'aria-label': title ?? label ?? '' }, heading, body);
@@ -706,6 +760,8 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
             if (part.part === 'row') {
                 const said = element('div', { class: 'panel-row' }, element('span', {}, ...written(part.text)), ...(part.button ? [pressable(part.button)] : []));
                 rows.push(line(part.label, said));
+            } else if (part.part === 'item') {
+                rows.push(line(part.label, item(part.item)));
             } else if (part.part === 'field' || part.part === 'code') {
                 const key = part.part === 'field' ? part.field.key : part.key;
                 let made: Drawn;
@@ -731,7 +787,8 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
                 else if (part.part === 'notice') form.append(notice(part.notice));
                 else if (part.part === 'squares') form.append(squares(part));
                 else if (part.part === 'codes') form.append(...codes(part.codes));
-                else if (part.part === 'heading') form.append(element('h2', {}, part.text));
+                else if (part.part === 'items') form.append(element('ul', { class: 'at-a-glance', role: 'list' }, ...part.items.map((one) => element('li', {}, item(one)))));
+                else if (part.part === 'heading') form.append(element(level, {}, part.text));
                 else if (part.part === 'lines') form.append(lines(part.label, part.text));
                 else {
                     // Enter in a field presses the first of the card's own buttons.
@@ -777,8 +834,9 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
 }
 
 /** What packages show of a person, each under its heading. */
-export function sections(host: HTMLElement, options: Sections): Mounted<Sections> {
+export function sections(host: HTMLElement, options: Sections, icons = shapes): Mounted<Sections> {
     style();
+    shapes = icons;
     const back = options.back ? [element('p', {}, element('a', { href: options.back.href }, `← ${options.back.label}`))] : [];
     const drawn = options.sections.map((one) => section(options, one));
     unsent.clear();
@@ -808,6 +866,91 @@ export function sections(host: HTMLElement, options: Sections): Mounted<Sections
             document.removeEventListener(BARE, bare);
             document.removeEventListener(TOLD, tells);
             if (isBare()) each('keep');
+            host.replaceChildren();
+        },
+    };
+}
+
+// ── The boxes of the Dashboard ─────────────────────────────────────────────────────────────────────────────────────
+
+interface Boxes {
+    /** Where they are asked for, and `{at}/{box}` where a button of one is. */
+    at: string;
+    boxes: { id: string; title: string }[];
+}
+
+/**
+ * Asks for the boxes, and hands each on as soon as its line is there: a slow one keeps none waiting. A line without a card
+ * is a box that has nothing to show, and one whose card is null is one that failed.
+ */
+async function load(at: string, signal: AbortSignal, draw: (id: string, card?: Card | null) => void): Promise<void> {
+    const response = await fetch(at, { signal, credentials: 'same-origin', headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' } });
+    if (response.status !== 200 || !response.body) return;
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let read = '';
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        const lines = (read + value).split('\n');
+        // What stands behind the last newline is still on its way.
+        read = lines.pop()!;
+        for (const one of lines) {
+            const { id, card } = JSON.parse(one) as { id: string; card?: Card | null };
+            draw(id, card);
+        }
+    }
+}
+
+/** Draws a place for each box, and each box there when it has come. What it answers ends that. */
+function asked(host: HTMLElement, { at, boxes }: Boxes): () => void {
+    const places = new Map(
+        boxes.map(({ id, title }) => {
+            const inside = element('div', { class: 'inside', 'aria-busy': 'true' }, element('p', {}, 'Loading…'));
+
+            return [id, { title, inside, root: element('div', { class: 'postbox' }, element('h2', { class: 'hndle' }, title), inside) }];
+        }),
+    );
+    host.replaceChildren(element('div', { class: 'dashboard-widgets' }, ...[...places.values()].map(({ root }) => root)));
+    const draw = (id: string, card?: Card | null) => {
+        const place = places.get(id);
+        if (!place) return;
+        places.delete(id);
+        if (card === undefined) return place.root.remove();
+        place.inside.removeAttribute('aria-busy');
+        place.inside.replaceChildren(section({ to: `${at}/${id}`, sections: [] }, { id, label: place.title, card }, 'h3').root);
+    };
+    const left = new AbortController();
+    const end = () => left.abort();
+    const unheard = window.setTimeout(end, UNHEARD);
+    void load(at, left.signal, draw)
+        // Whatever ended it, the boxes that weren't answered say so.
+        .catch(() => undefined)
+        .finally(() => {
+            window.clearTimeout(unheard);
+            for (const id of places.keys()) draw(id, null);
+        });
+
+    return () => {
+        // Nobody sees them any more: none is drawn as one that failed.
+        places.clear();
+        end();
+    };
+}
+
+/** What packages show on the Dashboard, each in a box of its own. The page is there before them. */
+export function boxes(host: HTMLElement, options: Boxes, icons = shapes): Mounted<Boxes> {
+    style();
+    shapes = icons;
+    let end = asked(host, options);
+
+    return {
+        /** The Dashboard was asked for once more. */
+        update(options) {
+            end();
+            end = asked(host, options);
+        },
+        destroy() {
+            end();
             host.replaceChildren();
         },
     };

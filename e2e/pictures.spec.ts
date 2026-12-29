@@ -106,10 +106,11 @@ function comingsOf(page: Page): string[] {
     page.on('response', (response) => {
         const asked = response.request();
         const { pathname, search } = new URL(response.url());
-        if (asked.frame() !== page.mainFrame() || !/^\/admin(\/|$)/.test(pathname) || /\/(pick|upload)$/.test(pathname)) return;
+        if (asked.frame() !== page.mainFrame() || !/^\/admin(\/|$)/.test(pathname) || /\/(pick|upload|dashboard\.boxes)$/.test(pathname)) return;
         // (A look of the test's own, `stands`, is none of the page's.)
         if (asked.method() === 'HEAD') return;
-        // What the page's own script asks for is a visit: the chooser's rows and an upload are left out above.
+        // What the page's own script asks for is a visit: the chooser's rows, an upload and what stands in the boxes of the
+        // Dashboard are left out above.
         const inside = ['xhr', 'fetch'].includes(asked.resourceType());
         const how = asked.method() !== 'GET' ? asked.method() : asked.isNavigationRequest() ? 'document' : inside ? 'visit' : null;
         if (how) comings.push(`${how} ${pathname}${search} ${response.status()}`);

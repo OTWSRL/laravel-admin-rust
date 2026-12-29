@@ -19,5 +19,6 @@ mod signatures;
 mod signs;
 mod tasks;
 mod watchword;
+mod weather;
 
 pub use app::configure;

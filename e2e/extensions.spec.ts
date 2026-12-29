@@ -450,7 +450,10 @@ test('only the pages that show what a package adds fetch the file that draws it'
         if (file.endsWith('.js')) files.push(file);
     });
     await signIn(page, 'admin@example.test');
-    await expect(page).toHaveURL('/admin');
+    // The Dashboard shows the boxes that packages add.
+    await expect(page.getByRole('heading', { name: 'Weather' })).toBeVisible();
+    expect(files.filter((name) => name === 'panels.js')).toHaveLength(1);
+    files.length = 0;
     for (const path of ['/admin/users', '/admin/roles', '/admin/notes']) {
         await page.goto(path);
         await expect(page.getByRole('heading', { level: 1 })).toBeVisible();

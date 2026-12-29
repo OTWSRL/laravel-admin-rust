@@ -39,8 +39,8 @@ test('a page that a card draws: its place in the frame, its buttons, and the add
     page,
 }) => {
     const heard = errors(page);
-    await signIn(page, 'admin@example.test');
     const fetched = scripts(page);
+    await signIn(page, 'admin@example.test');
     await page.locator('#adminmenu').getByRole('link', { name: 'Cupboard' }).click();
     await expect(page).toHaveURL('/admin/cupboard');
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('What is left in the cupboard');
@@ -48,8 +48,11 @@ test('a page that a card draws: its place in the frame, its buttons, and the add
     await expect(current(page)).toHaveText('Cupboard');
     const pens = page.locator('tr', { hasText: 'pens' });
     await expect(pens).toBeVisible();
-    // What draws it is the file that a section and a settings screen are drawn by.
-    expect(fetched.map((path) => path.split('/').pop())).toEqual(['panels.js']);
+    // What draws it is the file that a section, a settings screen and a box on the Dashboard are drawn by: the browser
+    // has it from there, or fetches it now, and once.
+    const files = fetched.map((path) => path.split('/').pop());
+    expect(files.filter((name) => name === 'panels.js')).toHaveLength(1);
+    expect(files).not.toContain('frame.js');
 
     // A wrong number is said at its field, and what was typed stays.
     const many = page.getByLabel('How many of each');

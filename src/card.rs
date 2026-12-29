@@ -23,13 +23,13 @@ use crate::list::resource;
 use crate::resource::{Action, AnyResource, is_key};
 use crate::section::{
     ACT_TAKES, Answer, Asks, Card, Leaves, SHOW_TAKES, Told, acts_until, password, refused, standing, told, undrawn,
-    values,
+    unlinked, values,
 };
 use crate::sign_in::Pending;
 use crate::user::AdminUser;
 
-/// What a button of a [`Resource::card`](crate::Resource::card) or of an
-/// [`AdminPage`](crate::AdminPage) was pressed with.
+/// What a button of a [`Resource::card`](crate::Resource::card), of an [`AdminPage`](crate::AdminPage)
+/// or of a [`DashboardBox`](crate::DashboardBox) was pressed with.
 pub struct Press {
     id: Option<String>,
     action: String,
@@ -48,8 +48,9 @@ impl fmt::Debug for Press {
 }
 
 impl Press {
-    /// The record whose card it was, or `None` for the card under the list and for a page's. It
-    /// comes from the address: nothing is known about it but its length.
+    /// The record whose card it was, or `None` for the card under the list, for a page's and for a
+    /// [box on the Dashboard](crate::DashboardBox). It comes from the address: nothing is known
+    /// about it but its length.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         self.id.as_deref()
@@ -71,13 +72,16 @@ impl Press {
     }
 }
 
-/// What has a card: a resource, or a package's own page.
+/// What has a card: a resource, a package's own page, or a box on the Dashboard.
 pub(crate) trait HasCard: Send + Sync {
-    /// Its name where it is a resource, and where it is a page, for the log.
+    /// Its name where it is a resource, where it is a page, and where it is a box, for the log.
     fn resource(&self) -> Option<&str> {
         None
     }
     fn page(&self) -> Option<&str> {
+        None
+    }
+    fn dashboard_box(&self) -> Option<&str> {
         None
     }
 
@@ -179,8 +183,17 @@ fn address(slug: &str, id: Option<&str>) -> String {
     }
 }
 
-/// `card` as it can be drawn, or why it can't be.
-fn drawable(card: Card) -> laravel::Result<Card> {
+/// `card` as it can be drawn, or why it can't be. The log names whose it is when an item on it has no link.
+fn drawable<C: HasCard + ?Sized>(of: &C, card: Card) -> laravel::Result<Card> {
+    for why in unlinked(&card) {
+        tracing::warn!(
+            resource = of.resource(),
+            page = of.page(),
+            dashboard_box = of.dashboard_box(),
+            why,
+            "Admin: an item of a card is shown without its link"
+        );
+    }
     let Some(field) = undrawn(&card) else {
         return Ok(card);
     };
@@ -198,7 +211,7 @@ pub(crate) async fn made<C: HasCard + ?Sized>(
     id: Option<&str>,
 ) -> laravel::Result<Option<Card>> {
     match laravel::task::timeout(SHOW_TAKES.seconds(), standing(|| of.card(request, id))).await {
-        Ok(card) => card?.map(drawable).transpose(),
+        Ok(card) => card?.map(|card| drawable(of, card)).transpose(),
         Err(_) => Err(laravel::Error::msg(format!(
             "it didn't say in {SHOW_TAKES} seconds what is on it"
         ))),
@@ -211,6 +224,7 @@ pub(crate) fn or_said<C: HasCard + ?Sized, T>(of: &C, made: laravel::Result<T>) 
         tracing::error!(
             resource = of.resource(),
             page = of.page(),
+            dashboard_box = of.dashboard_box(),
             error = format!("{error:#}"),
             "Admin: a card couldn't be made, and the page is answered without it"
         );
@@ -393,7 +407,7 @@ async fn answered<C: HasCard + ?Sized>(of: &C, request: &Request, press: &Press)
         return Ok((200, there));
     }
     let card = match answer.card {
-        Some(card) => or_said(of, drawable(card)),
+        Some(card) => or_said(of, drawable(of, card)),
         // As it is now. A record with nothing left to show leaves an empty place.
         None => or_said(of, made(of, request, press.id()).await).map(Option::unwrap_or_default),
     };

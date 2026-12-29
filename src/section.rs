@@ -36,7 +36,7 @@
 //! app.admin().section(Newsletter);
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::poll_fn;
 use std::marker::PhantomData;
@@ -208,6 +208,13 @@ enum Part {
     Heading {
         text: String,
     },
+    Items {
+        items: Vec<CardItem>,
+    },
+    Item {
+        label: String,
+        item: CardItem,
+    },
     Lines {
         label: String,
         text: String,
@@ -261,6 +268,24 @@ impl Card {
             label: label.into(),
             text: text.into(),
             button,
+        })
+    }
+
+    /// Adds a list of things that are said in a few words each, beside each other where there is room: how many of
+    /// something there are, say, with a link to them.
+    #[must_use]
+    pub fn items(self, items: impl IntoIterator<Item = CardItem>) -> Self {
+        self.with(Part::Items {
+            items: items.into_iter().collect(),
+        })
+    }
+
+    /// Adds a line of a table with such a thing in it: a date, and what was published then.
+    #[must_use]
+    pub fn row_item(self, label: impl Into<String>, item: CardItem) -> Self {
+        self.with(Part::Item {
+            label: label.into(),
+            item,
         })
     }
 
@@ -324,6 +349,133 @@ impl Card {
             codes: codes.into_iter().map(Into::into).collect(),
         })
     }
+}
+
+/// A few words on a [`Card`], which may lead somewhere: see [`Card::items`] and [`Card::row_item`].
+#[derive(Debug, Clone, Serialize)]
+pub struct CardItem {
+    label: String,
+    #[serde(rename = "href", skip_serializing_if = "Option::is_none", serialize_with = "address")]
+    to: Option<String>,
+    /// Why it has no link, where it was given an address that isn't taken.
+    #[serde(skip)]
+    unlinked: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    says: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    warns: bool,
+}
+
+impl CardItem {
+    /// The words. Of more than two hundred letters the first two hundred are drawn.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            to: None,
+            unlinked: None,
+            says: None,
+            icon: None,
+            warns: false,
+        }
+    }
+
+    /// Makes a link of it. `to` is one of three:
+    ///
+    /// - a page of the admin, by its path there, such as `posts?view=draft`;
+    /// - a page of the site, by a path that starts with one `/`, such as `/blog/news`;
+    /// - a whole address that starts with `https://` or `http://`.
+    ///
+    /// Nothing else is taken: no other kind of address (`javascript:`, `data:`, `mailto:`), no other host's name behind
+    /// `//`, and nothing with a backslash or a control character in it, which a browser reads as something else than what
+    /// is written. With one of those the item is shown as text, without a link, and the log says whose card it is on.
+    #[must_use]
+    pub fn to(mut self, to: impl Into<String>) -> Self {
+        let to = to.into();
+        self.unlinked = leads_nowhere(&to);
+        self.to = self.unlinked.is_none().then_some(to);
+        self
+    }
+
+    /// What is read out in place of the words: "Edit “Welcome”" for a link that shows "Welcome". The words should be in it.
+    #[must_use]
+    pub fn read_out(mut self, words: impl Into<String>) -> Self {
+        self.says = Some(words.into());
+        self
+    }
+
+    /// Draws an icon in front, by its name in the admin's icon set, such as `post`. An unknown name draws none.
+    #[must_use]
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// Draws a red mark in front: something that wants attention.
+    #[must_use]
+    pub const fn warns(mut self) -> Self {
+        self.warns = true;
+        self
+    }
+}
+
+/// Why `to` isn't an address that a [`CardItem`] may lead to, or `None` for one that is.
+fn leads_nowhere(to: &str) -> Option<&'static str> {
+    if to.contains(|written: char| written == '\\' || written.is_control()) {
+        return Some("a backslash or a control character is in it");
+    }
+    if to.starts_with("//") {
+        return Some("it names another host behind `//`");
+    }
+    // What stands in front of a colon is a kind of address, unless the path, the query or the fragment has begun.
+    let has_a_kind = to
+        .find([':', '/', '?', '#'])
+        .is_some_and(|first| to[first..].starts_with(':'));
+
+    (has_a_kind && !is_whole(to)).then_some("it is of another kind than `https://` and `http://`")
+}
+
+fn is_whole(to: &str) -> bool {
+    ["https://", "http://"]
+        .iter()
+        .any(|start| to.get(..start.len()).is_some_and(|its| its.eq_ignore_ascii_case(start)))
+}
+
+/// Where an item leads, as the browser is told: a path without a `/` in front is the admin's.
+#[expect(clippy::ref_option, reason = "serde hands a field over as it stands in the struct")]
+fn address<S: serde::Serializer>(to: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    to.as_deref()
+        .map(|to| {
+            if to.starts_with('/') || is_whole(to) {
+                to.to_owned()
+            } else {
+                settings().url(to)
+            }
+        })
+        .serialize(serializer)
+}
+
+/// Why items of `card` have no link, once for each reason: for the log, which names whose card it is and nothing that
+/// stood on it.
+pub(crate) fn unlinked(card: &Card) -> BTreeSet<&'static str> {
+    card.parts
+        .iter()
+        .flat_map(|part| match part {
+            Part::Items { items } => items.as_slice(),
+            Part::Item { item, .. } => std::slice::from_ref(item),
+            _ => &[],
+        })
+        .filter_map(|item| item.unlinked)
+        .collect()
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands a field over as a reference"
+)]
+const fn is_false(is: &bool) -> bool {
+    !*is
 }
 
 /// A button of a section.
@@ -725,6 +877,13 @@ pub(crate) fn undrawn(card: &Card) -> Option<&Field> {
 
 /// `card`, or `None` with the reason in the log when a section can't have it.
 fn drawable(section: &dyn AnySection, card: Card) -> Option<Card> {
+    for why in unlinked(&card) {
+        tracing::warn!(
+            section = section.id(),
+            why,
+            "Admin: an item of a section's card is shown without its link"
+        );
+    }
     let Some(field) = undrawn(&card) else {
         return Some(card);
     };

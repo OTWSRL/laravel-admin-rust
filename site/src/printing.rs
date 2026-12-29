@@ -7,6 +7,7 @@
 //! - Under a printer's form a card prints a test page, and shows or mails its PIN ([`Resource::card`]).
 //! - What was printed is looked at and not changed ([`Resource::viewable`]), by whoever typed their
 //!   password lately ([`confirm::is_typed`]), and a card under the list forgets all of it.
+//! - A box on the Dashboard says how much was printed and on how many printers ([`DashboardBox`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -15,8 +16,8 @@ use laravel::mail::{self, Email, Message, SentMessage, Transport};
 use laravel::prelude::*;
 use otwdesign_admin::mail::{MailCheck, Private, reaches_people};
 use otwdesign_admin::{
-    Access, Action, Answer, Asks, BulkAction, Button, Card, Column, Field, Invalid, ListQuery, Listing, Notice, Press,
-    Resource, Row, Values, When, confirm,
+    Access, Action, Answer, Asks, BulkAction, Button, Card, CardItem, Column, DashboardBox, Field, Invalid, ListQuery,
+    Listing, Notice, Press, Resource, Row, Values, When, confirm,
 };
 
 use crate::models::Account;
@@ -72,6 +73,42 @@ fn access(request: &Request) -> laravel::Result<Access> {
     };
 
     Ok(access)
+}
+
+/// What was printed, at a glance.
+pub struct Printed;
+
+impl DashboardBox for Printed {
+    fn id(&self) -> &str {
+        "printing"
+    }
+
+    fn title(&self) -> &str {
+        "Printing"
+    }
+
+    fn capability(&self) -> &str {
+        READ
+    }
+
+    async fn show(&self, request: &Request) -> laravel::Result<Option<Card>> {
+        let (printers, pages) = {
+            let kept = kept();
+            (kept.printers.len(), kept.jobs.len())
+        };
+        let of = |many: usize, one: &str| format!("{many} {one}{}", if many == 1 { "" } else { "s" });
+        let printers = CardItem::new(of(printers, "printer")).icon("settings");
+
+        Ok(Some(Card::new().items([
+            CardItem::new(of(pages, "printed page")).icon("page").to("print-jobs"),
+            // Whoever only reads what was printed has no list of printers to go to.
+            if access(request)?.can(MANAGE).await? {
+                printers.to("printers")
+            } else {
+                printers
+            },
+        ])))
+    }
 }
 
 pub struct Printers;

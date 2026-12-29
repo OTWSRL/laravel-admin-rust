@@ -658,6 +658,7 @@ However many capabilities, roles, screens or packages there are, it stays two.
 | Page | Queries |
 | --- | --- |
 | Dashboard, Packages, a person's own Profile, any screen that reads nothing | 2 |
+| What stands in the Dashboard's boxes, where a package adds one: a request of its own behind the page | 2, and what the boxes ask |
 | Roles, and a role's form | 4 |
 | Users | 10, and on a server four more on PostgreSQL and six on MySQL and MariaDB: it is a look (`look_in_turn`) |
 | A user's form | 9 |
@@ -1750,15 +1751,16 @@ one, every page carries its item in the menu, some 60 bytes.
 
 ## Adding to signing in, to Profile and to settings
 
-Three places are open to any package, beside a menu item, a page and a list of records of its own: a step after the
-password, a section on Profile and Edit User, and a settings screen. For each the package gives data and answers, and
-the admin draws the page, asks for the password, checks who is asking, and holds the locks. No script, stylesheet or
-HTML of a package's is on any of the three, so the content security policy stays as it is. The file that draws them,
-`panels.js` (16 kB; 7 kB gzipped), is fetched by the pages that show one and by no other, and an application whose
-packages add none has no route, no query and no byte of page data more.
+Four places are open to any package, beside a menu item, a page and a list of records of its own: a step after the
+password, a section on Profile and Edit User, a box on the Dashboard, and a settings screen. For each the package gives
+data and answers, and the admin draws the page, asks for the password, checks who is asking, and holds the locks. No
+script, stylesheet or HTML of a package's is on any of the four, so the content security policy stays as it is. The file
+that draws them, `panels.js` (20 kB; 8 kB gzipped), is fetched by the pages that show one and by no other, and an
+application whose packages add none has no route, no query and no byte of page data more.
 
 The example site has a user of each that is nobody's idea of what they are for: a watchword
-(`site/src/watchword.rs`), a signature (`site/src/signatures.rs`) and reminders (`site/src/reminders.rs`).
+(`site/src/watchword.rs`), a signature (`site/src/signatures.rs`), the weather (`site/src/weather.rs`) and reminders
+(`site/src/reminders.rs`).
 
 ### A step after the password
 
@@ -2075,6 +2077,95 @@ is a refusal too.
 page is there; an action has twenty seconds, and an error in one is a `500` that says nothing of why, with nothing of its
 change kept. **When it is slow**, the page waits for it: the sections are asked one after the other. **When two
 have one id**, the application doesn't start, and says which two titles.
+
+### A box on the Dashboard
+
+What somebody wants to know as they sign in, such as how many letters wait for an answer or that a backup failed, is a
+box on the Dashboard. It is a title and a card, as a section is, for whoever holds its capability:
+
+```rust
+use laravel::prelude::*;
+use otwdesign_admin::{Access, Answer, Asks, Button, Card, CardItem, DashboardBox, Press, RegistersAdmin};
+
+struct Letters;
+
+impl DashboardBox for Letters {
+    fn id(&self) -> &str {
+        "letters"
+    }
+
+    fn title(&self) -> &str {
+        "Letters"
+    }
+
+    fn capability(&self) -> &str {
+        "answer_letters"
+    }
+
+    // `request` is the browser's for the boxes, which it makes behind the page. It says whose it is.
+    async fn show(&self, request: &Request) -> laravel::Result<Option<Card>> {
+        let Some(access) = Access::of(request) else {
+            laravel::abort!(403);
+        };
+        let (waiting, lost) = how_many().await?;
+        let waiting = CardItem::new(format!("{waiting} waiting")).icon("email").to("letters?view=waiting");
+        let mut card = Card::new().items([waiting]);
+        if lost > 0 && access.can("manage_post").await? {
+            card = card
+                .items([CardItem::new(format!("{lost} came back")).warns().to("letters?view=lost")])
+                .buttons([Button::new("again", "Send them again")]);
+        }
+
+        Ok(Some(card))
+    }
+
+    // Unless a box says otherwise, a button takes a password typed in the last fifteen minutes.
+    fn asks(&self, _: &str) -> Asks {
+        Asks::Never
+    }
+
+    async fn press(&self, request: &Request, press: &Press) -> laravel::Result<Answer> {
+        // It comes from a browser, and may be anything.
+        let ("again", Some(access)) = (press.action(), Access::of(request)) else {
+            laravel::abort!(404);
+        };
+        // Whoever holds the box's capability gets this far. What this button takes besides is asked as the change is made.
+        access.manage("manage_post", "letters that came back", send_again()).await?;
+
+        Ok(Answer::done("They are on their way."))
+    }
+}
+
+app.admin().dashboard(Letters);
+```
+
+- **`Card::items`** is a list of a few words each, beside each other where there is room. A `CardItem` leads somewhere
+  with `to`: to a page of the admin by its path there (`letters?view=waiting`), to one of the site by a path that starts
+  with `/`, or to a whole `https://` or `http://` address. With any other kind of address (`javascript:`, `data:`,
+  `mailto:`), another host behind `//`, a backslash or a control character it is shown as text without a link, and the log
+  names the box. It takes an icon of the admin's, or with `warns` a red mark. `Card::row_item` puts one in a line of a
+  table, behind a date, say. Any card can have both, and a box everything else that a card can.
+- **The page waits for no box.** It says which boxes there are for this person, and the browser then asks for all of them
+  in one request, which hands on each as soon as it is there. A box has five seconds. When it fails, panics or takes
+  longer, a line in its place says that it can't be shown, and the log says why.
+- **When a box is slow, it alone is.** Each is asked in a task of its own, and one box for two people at a time in each
+  copy of the application, however many open the Dashboard, and for each of them once: whoever loads the page again and
+  again has one of the two places. The others who want it wait for a place, within the same five seconds. A box that was
+  asked goes on when nobody waits for it any more, and keeps its place: what it asked of the database goes on there too,
+  and the next one would be asked beside it. After thirty seconds it is given up. So a box has two of the application's
+  connections to the database, and one whose statements take longer than thirty seconds there leaves two more every
+  thirty seconds. Ask for what an index answers, and keep the answer for a while where none does.
+- **Who sees what** is asked twice: the admin asks for the box's capability, and what is inside it is the box's own to
+  judge. Count no more than the person may open: a number tells of what it counts.
+- `show` may answer `None`, and the box is left out. Its title is on the page until then, so a box that mostly has nothing
+  to say does better to say that.
+- **A button** is a page's: its action, the password, twenty seconds, `Answer`. A change is made inside `Access::manage`,
+  which asks for the capability again as it is made. A box without a `press` of its own says that there is nothing to do.
+- **Boxes stand in the order they were added**, which is that of the providers. When two have one id, or one asks for a
+  capability that nobody registered, the application doesn't start, and says which.
+
+The page of an application without a box is what it was. With one it carries each box's title and one address more, and
+runs no statement more; the request behind it runs the two of every admin page and what the boxes ask.
 
 ### A settings screen
 
@@ -3682,7 +3773,8 @@ impl OnSite for Signs {
 whole address, `https://www.example.com/signs/{slug}`, where the site is on another. `SiteAddress::new` takes it only as
 a browser writes it, and says otherwise what to write. The slug is put in on the server as one part of the path, with
 everything but letters, digits and `-._~` encoded, so whatever a row holds, the link stays on the site and under that
-path. A slug that no address leads to (an empty one, `..`) gives no link.
+path. A slug that no address leads to (an empty one, `..`) gives no link. `SiteAddress::of` answers the same address for a
+link of the package's own, in a box on the Dashboard, say.
 
 **A preview is an address of the admin's**: `{admin}/signs/7/preview`. It answers with the site's own page, drawn by the
 function the site's own route draws it with. The site's address has no word that shows one, so its pages stay as they
@@ -3841,19 +3933,19 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
-server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium. Ten files of
-them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a file,
-`e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
-with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's
-field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
+server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
+Twelve files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending a
+file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts` with
+the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
+opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
 `e2e/lost-password.spec.ts` with a link whose secret stands behind the `#`, `e2e/printing.spec.ts` with pages that end
 and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it,
-`e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, and `e2e/leaving.spec.ts`
-with a form that is answered before anybody read it. The whole script
-runs those ten in Firefox and WebKit as well (by hand, with each file's path:
-`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
-also builds the crate under another brand, and packs the crate as it would be published and builds it from the
-packed files alone.
+`e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, `e2e/own-page.spec.ts` with a
+page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
+it, and `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes. The whole script runs those
+twelve in Firefox and WebKit as well (by hand, with each file's path: `E2E_ENGINES=all npx playwright test
+e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the crate under another brand, and packs the crate as it
+would be published and builds it from the packed files alone.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
 database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
