@@ -7,8 +7,9 @@
 # later framework is out by now, the README's step brings Spatie's crates back from it. And one
 # that comes from the framework before, whose lock file keeps Spatie's crates there until the
 # README's step moves them. It fails when a step no longer leaves one framework, when the second
-# application no longer needs it, and when the crate would not get from the framework a feature
-# it needs without the application asking for it.
+# application no longer needs it, when the crate would not get from the framework a feature
+# it needs without the application asking for it, and when the README's lines for a development
+# build are gone or name a crate that a new application hasn't got.
 #
 # The registry is asked without the network first, from what Cargo has already downloaded, and
 # over the network when that isn't enough.
@@ -22,6 +23,13 @@ admin=$(sed -n 's/^name = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 case "$app" in */target/fresh-install) rm -rf "$app" ;; esac
 mkdir -p "$app/src"
 echo 'fn main() {}' >"$app/src/main.rs"
+
+# What the README has the application's manifest say of a development build, in its own words.
+profile=$(sed -n '/^\[profile\.dev\.package\./,/^```$/p' README.md | grep -v '^```$' || true)
+if [ -z "$profile" ]; then
+    echo "The README no longer has a development build optimise what hashes a password." >&2
+    exit 1
+fi
 
 # Writes the application's manifest, on the framework $1. It asks the framework for a database
 # driver and nothing else: what the admin needs of the framework, the admin's own manifest has
@@ -38,6 +46,8 @@ publish = false
 laravel = { package = "laravel-rust", version = "$1", default-features = false, features = ["database-sqlite"] }
 spatie-laravel-permission = "0.1.7"
 ${2:-}
+
+$profile
 
 # An application of its own, not a member of the crate's workspace.
 [workspace]
@@ -115,6 +125,13 @@ for node in meta["resolve"]["nodes"]:
 missing = [f for f in ("database", "inertia", "minijinja") if f not in on]
 if missing:
     sys.exit("The crate needs these features of the framework and does not ask for them: " + ", ".join(missing))'
+# Cargo only warns, and only when it builds, of a crate that the lines of a profile name and the application hasn't got.
+cargo metadata --quiet $offline --format-version 1 | python3 -I -c '
+import json, sys, tomllib
+has = {p["name"] for p in json.load(sys.stdin)["packages"]}
+named = set(tomllib.load(open("Cargo.toml", "rb"))["profile"]["dev"]["package"])
+if named - has:
+    sys.exit("The README optimises crates that a new application has not got: " + ", ".join(sorted(named - has)))'
 
 # An application on the framework before, all of it, as the admin of that framework left it.
 manifest "${earlier%.*}"
