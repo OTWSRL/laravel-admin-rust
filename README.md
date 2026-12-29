@@ -431,12 +431,18 @@ and takes a user name as well. Its link works for a day too.
   new version answers:
   - Where both connections lead to the same database, take `connection = ".."` off the user model. No row is moved.
   - Where the users' table is in another database, move it into the application's own, with each row's key as it is: roles,
-    sessions and links name people by it. With the site stopped, `pg_dump --table=users <theirs> | psql <own>` does it on
-    PostgreSQL, `mysqldump <theirs> users | mysql <own>` on MySQL, and `mariadb-dump <theirs> users | mariadb <own>` on
-    MariaDB. Each brings the unique index on the address along, and the number that the next user gets. Where the
-    application's own database has a table of that name already, look first whose rows are in it: PostgreSQL adds to it, with a
-    few errors that say it is there, and the other two put the copy in its place. Then take `connection = ".."` off the model.
-    Everybody signs in with the password they have.
+    sessions and links name people by it.
+    1. Look whether the application's own database has a table of that name already. With rows in it, stop here: those are other
+       people, and each of them would hold the roles of whoever has the same number in the other table. An empty one is fine.
+    2. With the site stopped, copy the table: `pg_dump --no-owner --table=users <theirs> | psql <own>` on PostgreSQL,
+       `mysqldump --no-tablespaces <theirs> users | mysql <own>` on MySQL, `mariadb-dump <theirs> users | mariadb <own>` on
+       MariaDB. Sign in to `<own>` as the user the application signs in as: on PostgreSQL the table is whoever's that makes
+       it, and with another's every sign-in is answered `500`. Each command brings the unique index on the address along, and
+       the number that the next user gets. Where the empty table was, PostgreSQL says a few times that something exists, and
+       fills it.
+    3. Count the rows on both sides (`select count(*) from users`). It has to be the same number: `psql` ends as if all went
+       well, whatever it said on the way.
+    4. Take `connection = ".."` off the model. Everybody signs in with the password they have.
 
   Look at Users after it: a change that failed on 0.2 can have left somebody there without a role.
 - **A new password is hashed before its change begins, and not in it.** A change holds what others wait for and has five
