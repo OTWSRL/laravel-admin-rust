@@ -27,7 +27,7 @@ use laravel::db::{self, Builder, col, values};
 use laravel::event::Event;
 use laravel::model::Deleted;
 
-use crate::access::{everyone, password_mark};
+use crate::access::{Hold, everyone, password_mark};
 use crate::behind::transaction_within;
 use crate::registry::Admin;
 use crate::reset_link::Keys;
@@ -110,7 +110,7 @@ pub(crate) fn signed_in<U: AdminUser>(person: &Person, user: &U) {
             let Some(key) = crate::users::key::<U>(&id) else {
                 return Ok(());
             };
-            let now = everyone::<U>()?.filter(U::META.key.eq(key)).lock_for_update();
+            let now = Hold::AsItIs.on(everyone::<U>()?.filter(U::META.key.eq(key)));
             if let Some(now) = now.first::<U>().await?
                 && password_mark(&now) == password
             {

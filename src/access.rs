@@ -18,7 +18,7 @@ use spatie_permission::{
     GrantModel, Permission, PermissionKey, PermissionModel, PermissionRegistrar, Role, RoleModel, Subject,
 };
 
-use crate::behind::{FOR_A_PACKAGE, at_most, one_after_another};
+use crate::behind::{FOR_A_PACKAGE, TookTooLong, at_most, one_after_another};
 use crate::capability::{
     ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, MANAGE_ROLES, PROMOTE_USERS,
     UNFILTERED_HTML,
@@ -69,6 +69,10 @@ struct Inner {
     beside: Mutex<Vec<String>>,
     /// The user this request's form is about, when a package has a section to show about them.
     about: Mutex<Option<Person>>,
+    /// The address of the user this request's form is about, as it was read for that.
+    address: Mutex<Option<String>>,
+    /// Whether a change of this request waits for an account, or did as it was given up.
+    waits: AtomicBool,
     /// When this was read, which for a request is as it came in.
     since: Instant,
     /// By when the request is answered, on the admin's own pages: [`Access::answers_within`].
@@ -273,6 +277,8 @@ impl Access {
             let_in_by: None,
             beside: Mutex::default(),
             about: Mutex::default(),
+            address: Mutex::default(),
+            waits: AtomicBool::new(false),
             since: Instant::now(),
             answer_by: Mutex::default(),
             manager: manager_again::<U>,
@@ -397,20 +403,26 @@ impl Access {
     /// `whom` the change is about, where that is somebody else, is waited for and held next, by a statement of its own: what
     /// goes during that wait counts too. It comes second in every change, since whoever holds their own account may write
     /// somebody else's: the other way round the two would wait for each other.
+    ///
+    /// Both are held in the way the change needs for `whom`. With a part of its sender's account in hand, a change that waits for
+    /// all of the other could itself be waited for by what adds a row that refers to both, and neither would go on.
     async fn behind_its_own_row<U: AdminUser>(
         &self,
         them: OfThem,
         step: Option<&AskedNothing>,
-        whom: Option<U::Key>,
+        whom: Option<(U::Key, Hold)>,
     ) -> laravel::Result<(U, Self, bool)> {
         let Some(key) = crate::users::key::<U>(self.user_id()) else {
             laravel::abort!(403);
         };
-        let holds = |key: U::Key| everyone::<U>().map(|all| all.filter(U::META.key.eq(key)).lock_for_update());
+        let hold = whom.as_ref().map_or(Hold::AsItIs, |(_, hold)| *hold);
+        let holds = |key: U::Key| everyone::<U>().map(|all| hold.on(all.filter(U::META.key.eq(key))));
+        self.0.waits.store(true, Ordering::Relaxed);
         let actor = holds(key.clone())?.first::<U>().await?;
-        if let Some(whom) = whom.filter(|whom| whom.to_string() != self.user_id()) {
+        if let Some((whom, _)) = whom.filter(|(whom, _)| whom.to_string() != self.user_id()) {
             holds(whom)?.first::<U>().await?;
         }
+        self.0.waits.store(false, Ordering::Relaxed);
         let Some(actor) = actor.filter(|actor| self.is_theirs_still(actor)) else {
             laravel::abort!(403);
         };
@@ -531,6 +543,21 @@ impl Access {
     /// Notes the user this request's form is about, for the sections beside the form.
     pub(crate) fn note_about(&self, person: Person) {
         *self.0.about.lock().unwrap_or_else(PoisonError::into_inner) = Some(person);
+    }
+
+    /// Notes the address of the user this request's form is about, as it was read for that.
+    pub(crate) fn note_address(&self, address: String) {
+        *self.0.address.lock().unwrap_or_else(PoisonError::into_inner) = Some(address);
+    }
+
+    /// Whether `typed` is the address noted in this request, so that a save of the form leaves it as it is.
+    pub(crate) fn leaves_address(&self, typed: &str) -> bool {
+        self.0.address.lock().unwrap_or_else(PoisonError::into_inner).as_deref() == Some(typed)
+    }
+
+    /// Whether `error` is that of a change of this request that waited for an account until its time was over.
+    pub(crate) fn waited_in_vain(&self, error: &laravel::Error) -> bool {
+        error.is::<TookTooLong>() && self.0.waits.load(Ordering::Relaxed)
     }
 
     /// The user noted in this request.
@@ -1628,7 +1655,10 @@ pub(crate) async fn manager_now<U: AdminUser>(access: &Access) -> laravel::Resul
 
 /// The same for a change to somebody, `whom`, whose row is held too. Where that has to be waited for, it comes before the look
 /// at who asks: whatever was taken from them meanwhile, by a command or by the application's own code, counts.
-pub(crate) async fn manager_of<U: AdminUser>(access: &Access, whom: Option<U::Key>) -> laravel::Result<(U, Access)> {
+pub(crate) async fn manager_of<U: AdminUser>(
+    access: &Access,
+    whom: Option<(U::Key, Hold)>,
+) -> laravel::Result<(U, Access)> {
     // The manager's own row is held too, until the change is done. Their own Profile changes
     // that row without the lock above, so without this a password they set there, to take the
     // account back from whoever holds a session of it, could land between this look and the
@@ -1676,6 +1706,29 @@ pub(crate) fn everyone<U: AdminUser>() -> laravel::Result<db::Builder> {
     ))
 }
 
+/// How a change holds an account until it is through: nothing else changes it meanwhile, either way. PostgreSQL alone tells
+/// the two apart. MySQL and MariaDB hold all of it for both, and let a change that waits have its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// For every change but the two below. What only refers to the account, such as an order that is added for them, goes on
+    /// beside it. On PostgreSQL each such row passes whoever waits to have all of the account, so where one is added before
+    /// the last is through, a password would never be set and a role never taken.
+    AsItIs,
+    /// For a deletion and a new address, which PostgreSQL makes only while no such row is being added. They ask for all of it
+    /// at once: with a part in hand, the change and what adds the row could each wait for the other.
+    Whole,
+}
+
+impl Hold {
+    /// Reads `row`, and holds it.
+    pub(crate) fn on<M>(self, row: db::Builder<M>) -> db::Builder<M> {
+        match self {
+            Self::AsItIs => row.lock_for_no_key_update(),
+            Self::Whole => row.lock_for_update(),
+        }
+    }
+}
+
 /// Whose account a change may be sent from.
 enum OfThem {
     /// Of those the admin edits ([`AdminUser::admin_users`]).
@@ -1686,7 +1739,11 @@ enum OfThem {
 /// The account this request was let in as, held, and what it may do now. A `403` when it is gone or the session the
 /// request came in on is, when its password is not the one the request was let in with, and when it may not enter the
 /// admin any more.
-async fn as_let_in<U: AdminUser>(access: &Access, them: OfThem, whom: Option<U::Key>) -> laravel::Result<(U, Access)> {
+async fn as_let_in<U: AdminUser>(
+    access: &Access,
+    them: OfThem,
+    whom: Option<(U::Key, Hold)>,
+) -> laravel::Result<(U, Access)> {
     // A password reset is how a session is taken from whoever holds it. A request that was let
     // in before the reset, and reads the account after it, comes from such a session.
     let (actor, now, _) = access.behind_its_own_row(them, None, whom).await?;
@@ -2353,6 +2410,8 @@ mod tests {
             let_in_by: None,
             beside: Mutex::default(),
             about: Mutex::default(),
+            address: Mutex::default(),
+            waits: AtomicBool::new(false),
             since: Instant::now(),
             answer_by: Mutex::new(answer_by),
             manager: |_| Box::pin(async { Err(laravel::Error::msg("nobody asks this")) }),

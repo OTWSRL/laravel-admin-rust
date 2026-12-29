@@ -432,6 +432,9 @@ and takes a user name as well. Its link works for a day too.
     Everybody signs in with the password they have.
 
   Look at Users after it: a change that failed on 0.2 can have left somebody there without a role.
+- **For packages, on PostgreSQL:** a change made with `access.made_held_within`, `access.manage` or `act.change` still holds the
+  account against every other change of it and against its deletion, but no longer keeps a row that only refers to the account
+  from being added beside it. One that counts such rows, to allow no more than so many, holds a row of its own for that.
 
 ## Upgrading from 0.1
 
@@ -1039,8 +1042,8 @@ behind one lock, and such a change has fifteen seconds in all, the wait for that
 the admin holds (an application's slow transaction, a migration) included. A change that has the lock
 has five seconds to be made, whatever it waits for then: a row, or what the application or a package does as somebody
 is changed or deleted. One that takes longer is given up with a `504`, and nothing of it is made then or later; the log says
-so. A request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't
-begun.
+so. (A deletion or a new address that waited for somebody's account all that time says so on the page, with what to do.) A
+request is answered for good at its own limit, so a change also ends before that: one that finds no time left isn't begun.
 
 The database server holds a limit too, since what a change is at goes on there when it is given up, or when this process can't see
 to it: it was killed, a call blocks its thread, or the network is silent. The server is told as the change begins, and holds to it
@@ -1068,20 +1071,20 @@ all, and a statement of theirs thirteen: that row can be held for twenty-five.) 
 - Code that blocks its thread and asks the database again and again from there (an older library that isn't async, run with
   `block_on`) can't be given up between its statements, and each of them begins a new six seconds: it holds the lock until it is
   through. From 17 on PostgreSQL ends it after sixteen seconds. Put work like that in a job as well.
-- **On PostgreSQL a change of somebody's account waits for as long as rows that refer to them are added without a pause.** A
-  row with a foreign key to the users' table, such as an order or a visit, keeps the account until its transaction is through, and
-  that server lets the next one pass a change that waits. Where such transactions of one person's overlap all the time, Edit User,
-  Profile, a deletion, a new password by a link and a button on their card are given up after their seconds with a `504`, and
-  nothing of them is made. **So whoever is signed in as somebody who should be out can stay signed in for as long as that goes on.**
-  Then send this at the database, with your users' table and their number; these rows don't hold it up:
+- **On PostgreSQL a deletion and a new email address wait for as long as rows that refer to the person are added without a
+  pause.** A row with a foreign key to the users' table, such as an order or a visit, keeps the account until its transaction
+  is through, and that server lets the next one pass whoever waits. It makes these two changes only while no such row is
+  being added. Everything else goes on beside them: a new password, a role, a name, a link that is mailed, a button on
+  somebody's card and all that people change of their own. Where such transactions of one person's overlap all the time, the
+  page says after five seconds that nobody was deleted, or that nothing was changed, and what to do first: **take their role
+  away and set a new password for them, in Edit User.** That signs them out at once, remembered browsers included, and ends
+  what a session of theirs keeps adding. What else adds rows for them, an import for example, has to pause before they can be
+  deleted. Keep such transactions short: add the row as the last thing and do nothing slow behind it. On MySQL and MariaDB the
+  change is next in line, and is made.
 
-  ```sql
-  update users set password = '' where id = 7;
-  ```
-
-  All their sessions end with it, remembered browsers included, and no password lets them in. Change what is to be changed in the admin
-  after it, and set them a new password there. Keep such transactions short: add the row as the last thing and do nothing slow
-  behind it. On MySQL and MariaDB the change is next in line, and is made.
+  Two things of your own can hold up more than that there. A new value that `admin_update` writes into another column with a
+  unique index, such as a user name, waits as a new address does. And transactions that ask `person.is_there()` for one
+  person and overlap without a pause hold up every change of that person, a new password too.
 - PostgreSQL 11 and older can't keep a change and stay in a transaction, which the framework ends after it: each change
   leaves a warning in the server's own log, `there is no transaction in progress`. (The oldest version this was run on is 11.)
 - **Leave MySQL and MariaDB at the level they come with, `repeatable read`, or at `read committed`.** Set to `serializable` they end

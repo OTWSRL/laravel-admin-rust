@@ -15,7 +15,7 @@ use laravel::view::{Html, data, view};
 use laravel_http::auth::Provider;
 use serde_json::json;
 
-use crate::access::{Room, answers_until, everyone, to_the_end};
+use crate::access::{Hold, Room, answers_until, everyone, to_the_end};
 use crate::behind::one_change;
 use crate::by_mail;
 use crate::code::REMEMBER_ME;
@@ -114,7 +114,7 @@ pub(crate) async fn set<U: AdminUser>(auth: Auth<U>, request: Request) -> larave
             // application's own way to find its users was asked a moment ago, and isn't asked here:
             // it may be something slow, and a row is held.
             let account = || Ok::<_, laravel::Error>(everyone::<U>()?.filter(U::META.key.eq(key.clone())));
-            let Some(user) = account()?.lock_for_update().first::<U>().await? else {
+            let Some(user) = Hold::AsItIs.on(account()?).first::<U>().await? else {
                 return Ok(None);
             };
             if !keys.opens(&link, Some(&user)) || !may_enter(&user).await {

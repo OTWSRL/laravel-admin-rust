@@ -271,6 +271,9 @@ impl Person {
     ///
     /// A row that only refers to the account, as an import writes many, holds nobody up.
     ///
+    /// Keep that transaction short. On PostgreSQL, those of one person that overlap without a pause hold up every change of
+    /// that person for as long as they go on, a new password too.
+    ///
     /// It isn't for a transaction that changes the account itself, or deletes it: two of those that both hold it wait for
     /// each other then, and the database ends one of them. Those ask [`is_there_to_change`](Self::is_there_to_change).
     ///

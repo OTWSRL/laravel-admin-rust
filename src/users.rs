@@ -8,7 +8,7 @@ use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
 
-use crate::access::{Access, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_the_end};
+use crate::access::{Access, Hold, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_the_end};
 use crate::behind::{one_after_another, one_change};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
@@ -135,21 +135,24 @@ async fn people<U: AdminUser>(users: Builder<U>) -> laravel::Result<Vec<Person<U
 /// The user `id` names, among the users the application lets the admin show. The id is the
 /// key's own spelling: `7`, never ` 7`, `07` or `+7`.
 async fn find<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
-    found(id, false).await
+    found(id, None).await
 }
 
 /// [`find`], holding the user's row until the transaction ends. A save holds it so that it and
 /// the user's own Profile save, which holds the same row, come one after the other.
-async fn find_and_hold<U: AdminUser>(id: &str) -> laravel::Result<Option<Person<U>>> {
-    found(id, true).await
+async fn find_and_hold<U: AdminUser>(id: &str, hold: Hold) -> laravel::Result<Option<Person<U>>> {
+    found(id, Some(hold)).await
 }
 
-async fn found<U: AdminUser>(id: &str, hold: bool) -> laravel::Result<Option<Person<U>>> {
+async fn found<U: AdminUser>(id: &str, hold: Option<Hold>) -> laravel::Result<Option<Person<U>>> {
     let Some(key) = key::<U>(id) else {
         return Ok(None);
     };
     let user = U::admin_users().filter(U::META.key.eq(key));
-    let user = if hold { user.lock_for_update() } else { user };
+    let user = match hold {
+        Some(hold) => hold.on(user),
+        None => user,
+    };
 
     Ok(people(user).await?.pop().filter(|person| person.id() == id))
 }
@@ -367,6 +370,16 @@ fn written<T>(result: laravel::Result<T>) -> laravel::Result<Result<T, Invalid>>
         Err(error) => Err(error),
     }
 }
+
+/// What is said of a deletion that waited for an account until its time was over. On PostgreSQL that can go on for as long as
+/// rows that refer to the person are added without a pause, by a session of theirs perhaps, and those don't hold up what ends
+/// that session ([`Hold::AsItIs`]).
+const DELETION_WAITS: &str = "Something else is using their account or yours. Try again in a minute. If it goes on, take their \
+     role away and set a new password for them first, in Edit User: that signs them out at once, and less can hold it up.";
+
+/// The same of a new address.
+const ADDRESS_WAITS: &str = "Nothing was changed. Something else is using their account or yours, and a new email address waits \
+     for that. Try again in a minute. If it goes on, save the rest without the new address: less can hold that up.";
 
 /// What a save found once it had the lock and had read everything again.
 enum Saved {
@@ -691,6 +704,10 @@ impl<U: AdminUser> Resource for Users<U> {
                             break;
                         }
                     }
+                    Err(error) if access.waited_in_vain(&error) => {
+                        deleted.waited = true;
+                        break;
+                    }
                     Err(error) if deleted.gone == 0 => return Err(error),
                     Err(error) => {
                         laravel::report(error);
@@ -725,6 +742,9 @@ impl<U: AdminUser> Resource for Users<U> {
             && person.roles.len() > 1
         {
             access.note_roles_beside(person.roles[1..].to_vec());
+        }
+        if let Some(person) = &person {
+            access.note_address(person.user.admin_email());
         }
         // For the sections beside the form. One's own are on one's Profile.
         if let Some(person) = &person
@@ -808,14 +828,20 @@ impl<U: AdminUser> Resource for Users<U> {
         // What this person's form of this user shows, for the look behind the lock.
         let fields = Resource::fields(self, request, Some(id)).await?;
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
+        let hold = if access.leaves_address(&typed_email) {
+            Hold::AsItIs
+        } else {
+            Hold::Whole
+        };
+        let sender = access.clone();
         // Who is asking, who the user is and what roles there are: all read behind the lock,
         // so nothing they were a moment ago decides what is written.
         let saved = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let (values, id) = (&values, id.as_str());
             let saved = one_after_another(&allowed, async || {
-                let (actor, now) = manager_of::<U>(&access, key::<U>(id)).await?;
+                let (actor, now) = manager_of::<U>(&access, key::<U>(id).map(|key| (key, hold))).await?;
                 let me = actor.auth_id().to_string();
-                let Some(person) = find_and_hold::<U>(id).await? else {
+                let Some(person) = find_and_hold::<U>(id, hold).await? else {
                     return Ok(Saved::Gone);
                 };
                 // The form was drawn from this user as they were then. Saved as drawn, it would put
@@ -919,6 +945,12 @@ impl<U: AdminUser> Resource for Users<U> {
             })
         })
         .await;
+        let saved = match saved {
+            Err(error) if hold == Hold::Whole && sender.waited_in_vain(&error) => {
+                Ok(Saved::Refused(Invalid::form(ADDRESS_WAITS)))
+            }
+            saved => saved,
+        };
 
         Ok(match written(saved)? {
             Ok(Saved::Done(_)) => Some(Ok(())),
@@ -940,7 +972,7 @@ enum One {
 /// nowhere before it. `with_them` are the ones who are to go with this one: together they may be all who could
 /// manage, and then nobody is deleted.
 async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]) -> laravel::Result<One> {
-    let (actor, now) = manager_of::<U>(access, Some(key.clone())).await?;
+    let (actor, now) = manager_of::<U>(access, Some((key.clone(), Hold::Whole))).await?;
     let me = actor.auth_id().to_string();
     if !with_them.is_empty() {
         let ticked = U::admin_users().filter(U::META.key.is_in(with_them.to_vec()));
@@ -951,7 +983,7 @@ async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]
             return Ok(One::LastManager);
         }
     }
-    let theirs = U::admin_users().filter(U::META.key.eq(key)).lock_for_update();
+    let theirs = Hold::Whole.on(U::admin_users().filter(U::META.key.eq(key)));
     let Some(person) = people(theirs).await?.into_iter().next() else {
         return Ok(One::NotThere);
     };
@@ -977,11 +1009,21 @@ struct Deleted {
     last_manager: bool,
     /// It ended before all of them were asked for.
     stopped: bool,
+    /// The same, since something else had the account of the next one for all the time there was.
+    waited: bool,
 }
 
 impl Deleted {
     fn told(&self, of: usize) -> Notice {
         let noun = |count: usize| if count == 1 { "user" } else { "users" };
+        if self.waited {
+            let first = match self.gone {
+                0 => "No users were deleted.".to_owned(),
+                gone => format!("{gone} of {of} {} deleted.", noun(of)),
+            };
+
+            return Notice::error(format!("{first} {DELETION_WAITS}"));
+        }
         if self.stopped {
             return Notice::error(format!(
                 "{} of {of} {} deleted. It stopped there, and the log says why. Look at who is left before you delete them.",
