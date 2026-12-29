@@ -25,6 +25,10 @@ use crate::sign_in::{self, AnyStep, SignInStep, Steps};
 /// The admin's own pages, which neither a resource nor a page of a package's can be named after.
 pub(crate) const RESERVED: [&str; 4] = ["login", "logout", "confirm", "profile"];
 
+/// The path of the menu's item "Settings", which the admin adds itself where something stands under it. Settings
+/// screens have their addresses under it, and it is no page.
+const SETTINGS: &str = "settings";
+
 /// One item of the admin's menu.
 #[derive(Debug, Clone, Serialize)]
 pub struct MenuItem {
@@ -74,7 +78,10 @@ impl MenuItem {
     /// is to be added for that. An item under it with the same path takes that entry's place,
     /// with its own words and order: add one to say "Library", say.
     ///
-    /// The application doesn't start when no top item has that path.
+    /// The application doesn't start when no top item has that path. One path is always there:
+    /// `settings`, for a settings screen that belongs to no other item. The admin then adds
+    /// "Settings" to the menu, where WordPress has it, for whoever may open something under it.
+    /// An application that has a top item of its own with that path keeps its own.
     pub fn under(&mut self, parent: impl Into<String>) -> &mut Self {
         self.under = Some(parent.into().trim_matches('/').to_owned());
         self
@@ -1460,7 +1467,7 @@ impl Admin {
 
     /// Whether one of the admin's own pages is at `slug`.
     fn is_taken(&self, slug: &str) -> bool {
-        RESERVED.contains(&slug) || (slug == "settings" && !self.screens.is_empty())
+        RESERVED.contains(&slug) || (slug == SETTINGS && !self.screens.is_empty())
     }
 
     /// The resource listed at `slug`.
@@ -1590,7 +1597,8 @@ impl Admin {
                 ));
             }
             if let Some(parent) = &item.under
-                && !self.menu.iter().any(|top| top.under.is_none() && top.path == *parent)
+                && parent != SETTINGS
+                && !self.has_top_item(parent)
             {
                 problems.push(format!(
                     "the admin menu item `{}` is under `{parent}`, and no top item of the menu has that path",
@@ -1616,8 +1624,30 @@ impl Admin {
         problems
     }
 
+    fn has_top_item(&self, path: &str) -> bool {
+        self.menu.iter().any(|item| item.under.is_none() && item.path == path)
+    }
+
+    /// The menu's item "Settings", when something stands under it and nobody added it. It is no
+    /// page of anybody's, so it names no capability, and leads to the first one under it that the
+    /// person may open.
+    fn settings_item(&self) -> Option<MenuItem> {
+        let is_asked_for = self.menu.iter().any(|item| item.under.as_deref() == Some(SETTINGS));
+
+        (is_asked_for && !self.has_top_item(SETTINGS)).then(|| MenuItem {
+            label: "Settings".to_owned(),
+            path: SETTINGS.to_owned(),
+            under: None,
+            icon: "settings".to_owned(),
+            order: 80,
+            capability: String::new(),
+            managers_only: false,
+        })
+    }
+
     /// The menu, in the order it is shown, with the entry each item that others stand under has
-    /// among them: see [`MenuItem::under`].
+    /// among them: see [`MenuItem::under`]. An item without a capability is no page, and is shown for
+    /// what stands under it.
     #[must_use]
     pub fn menu_items(&self) -> Vec<MenuItem> {
         let own = self.menu.iter().filter(|item| item.under.is_none()).filter_map(|top| {
@@ -1639,7 +1669,10 @@ impl Admin {
                 ..top.clone()
             })
         });
-        let mut items = own.chain(self.menu.iter().cloned()).collect::<Vec<_>>();
+        let mut items = own
+            .chain(self.menu.iter().cloned())
+            .chain(self.settings_item())
+            .collect::<Vec<_>>();
         items.sort_by_key(|item| item.order);
 
         items
@@ -1651,7 +1684,8 @@ impl Admin {
 /// As in WordPress, a top item that isn't theirs to open still stands when something under it
 /// is, and leads to the first of those: whoever may manage categories and not posts finds them
 /// where everyone else does. And an item under another that leads where that one does is left
-/// out when nothing else is there.
+/// out when nothing else is there, but for one under "Settings", which by itself says nothing of
+/// which settings it leads to.
 pub(crate) fn menu_seen(items: Vec<(MenuItem, bool)>) -> Vec<MenuItem> {
     // The top items this person may open, and the pages they may open under each top item.
     let mut opens = BTreeSet::new();
@@ -1681,7 +1715,8 @@ pub(crate) fn menu_seen(items: Vec<(MenuItem, bool)>) -> Vec<MenuItem> {
                 return Some(item);
             };
             let to = leads(&parent).filter(|_| seen)?;
-            if inside[&parent].iter().all(|path| path == to) {
+            let says_which = parent == SETTINGS && !opens.contains(SETTINGS);
+            if !says_which && inside[&parent].iter().all(|path| path == to) {
                 return None;
             }
             // Only a top item shows an icon.
@@ -1811,6 +1846,71 @@ mod tests {
                 "Reports reports/yearly",
                 "Monthly reports/monthly < reports/yearly"
             ]
+        );
+    }
+
+    /// Two screens of packages that know nothing of each other.
+    fn with_settings_of_two_packages() -> Admin {
+        let mut admin = Admin::default();
+        for capability in ["read", "print"] {
+            admin.capability(capability, capability);
+        }
+        admin
+            .menu("Printing", "settings/printing")
+            .under("settings")
+            .capability("print");
+        admin
+            .menu("Reading", "settings/reading")
+            .under("settings")
+            .order(20)
+            .capability("read");
+
+        admin
+    }
+
+    #[test]
+    fn settings_screens_stand_under_an_item_that_nobody_has_to_add() {
+        let admin = with_settings_of_two_packages();
+        assert_eq!(admin.problems(), Vec::<String>::new());
+        assert_eq!(
+            seen_by(&admin, &["read", "print"]),
+            [
+                "Reading settings/reading < settings/reading",
+                "Printing settings/printing < settings/reading",
+                "Settings settings/reading"
+            ]
+        );
+        // One alone keeps its name: "Settings" doesn't say which.
+        assert_eq!(
+            seen_by(&admin, &["print"]),
+            [
+                "Printing settings/printing < settings/printing",
+                "Settings settings/printing"
+            ]
+        );
+        assert!(seen_by(&admin, &[ACCESS_ADMIN]).is_empty());
+        // Nobody asked for it, and it isn't there.
+        assert!(Admin::default().menu_items().is_empty());
+    }
+
+    #[test]
+    fn an_application_that_has_an_item_with_that_path_keeps_its_own() {
+        let mut admin = with_settings_of_two_packages();
+        admin
+            .menu("Preferences", "settings")
+            .icon("tools")
+            .order(3)
+            .capability("read");
+        assert_eq!(admin.problems(), Vec::<String>::new());
+        let tops: Vec<_> = admin
+            .menu_items()
+            .into_iter()
+            .filter(|item| item.under.is_none())
+            .collect();
+        assert_eq!(tops.len(), 1);
+        assert_eq!(
+            (&*tops[0].label, &*tops[0].icon, tops[0].order),
+            ("Preferences", "tools", 3)
         );
     }
 

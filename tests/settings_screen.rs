@@ -256,6 +256,50 @@ async fn a_settings_screen_is_drawn_saved_and_shown_again() -> laravel::Result<(
     .await
 }
 
+/// A screen that belongs to no item of its package's stands under "Settings", which nobody added. It leads to the
+/// screen, is there for whoever may open that, and is no page itself.
+#[laravel::test]
+async fn a_screen_put_under_settings_has_an_item_to_stand_under() -> laravel::Result<()> {
+    let app = bare()
+        .with_services(|app| {
+            app.admin().capability("manage_letters", "Change how letters are sent");
+            app.admin().settings(Letters::default()).under("settings").order(20);
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account("Eve", false).await?.assign_role("editor").await?;
+        // By itself it is no page: whoever asks for it is told what any other address that isn't there says.
+        for (name, status, shown) in [
+            (
+                "Ada",
+                404,
+                vec![
+                    json!(["Letters", "settings/letters", "settings/letters"]),
+                    json!(["Settings", "settings/letters", null]),
+                ],
+            ),
+            ("Eve", 403, vec![]),
+        ] {
+            let session = enter(&app, name).await;
+            let page = inertia(&app, &session, "/admin").await;
+            let menu = page["props"]["admin"]["menu"].as_array().unwrap();
+            let settings: Vec<Value> = menu
+                .iter()
+                .filter(|item| item["path"].as_str().unwrap().starts_with("settings"))
+                .map(|item| json!([item["label"], item["path"], item["under"]]))
+                .collect();
+            assert_eq!(settings, shown, "{name}");
+            for path in ["/admin/settings", "/admin/no-such-page"] {
+                app.get(path).with_cookies_from(&session).await.assert_status(status);
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn what_is_wrong_is_said_and_nothing_is_saved() -> laravel::Result<()> {
     let screen = Letters::default();
