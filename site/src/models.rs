@@ -4,7 +4,8 @@ use laravel::hash::PasswordHash;
 use laravel::model::{create, model, update};
 use otwdesign_admin::{AdminUser, NewUser, UserChanges, UserColumn};
 
-#[model(table = "accounts")]
+#[cfg_attr(not(feature = "people-apart"), model(table = "accounts"))]
+#[cfg_attr(feature = "people-apart", model(table = "accounts", connection = "people"))]
 #[derive(Authenticatable)]
 pub struct Account {
     pub id: i64,

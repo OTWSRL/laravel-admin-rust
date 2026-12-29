@@ -3530,7 +3530,8 @@ field opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a pa
 and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it, and
 `e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known. The whole script
 runs those nine in Firefox and WebKit as well (by hand, with each file's path:
-`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It
+`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`), and on each server
+`e2e/held.spec.ts` on another build of the example, whose people are on a connection of their own (`E2E_PEOPLE=apart`). It
 also builds the crate under another brand, and packs the crate as it would be published and builds it from the
 packed files alone.
 

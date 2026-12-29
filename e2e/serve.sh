@@ -79,7 +79,17 @@ case "${E2E_DATABASE:-sqlite}" in
         ;;
 esac
 
-(cd ../site && cargo build -p admin-site)
+# With E2E_PEOPLE=apart the example has its people on a connection of their own, for e2e/held.spec.ts. SQLite has one writer
+# to a file, so it takes a server.
+case "${E2E_PEOPLE:-}" in
+    '') with= ;;
+    apart) with=people-apart ;;
+    *)
+        echo "E2E_PEOPLE is apart, or isn't set." >&2
+        exit 1
+        ;;
+esac
+(cd ../site && cargo build -p admin-site --features "$with")
 # Where cargo put it: the repository's own target folder, unless the shell names another.
 target=$(cd ../site && cargo metadata --format-version 1 --no-deps |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')

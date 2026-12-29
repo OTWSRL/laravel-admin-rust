@@ -10,6 +10,11 @@ publish = false
 [lib]
 name = "app"
 
+[features]
+# The people on a connection of their own, as an application has them that shares them with another. Whom a model's rows are
+# asked of is said when it is built, so this is another build and no switch.
+people-apart = []
+
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
     "inertia",
