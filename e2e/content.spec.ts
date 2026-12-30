@@ -609,7 +609,9 @@ test('an older search that is answered late does not replace a newer one', async
     await expect(ownersOf(page)).toHaveCount(15);
     await expect(ownersOf(page).first()).toHaveText('Alan Allen');
     await expect(page.locator('.admin-lookup-said')).toHaveText('15 found.');
-    expect(asked).toEqual(['/admin/notes/new?lookup=owner&s=al', '/admin/notes/new?lookup=owner&s=alan']);
+    // Where Enter comes after the box has asked by itself and was answered, the same is asked once more.
+    const each = asked.filter((search, index) => search !== asked[index - 1]);
+    expect(each).toEqual(['/admin/notes/new?lookup=owner&s=al', '/admin/notes/new?lookup=owner&s=alan']);
 });
 
 test('Enter asks nothing while the same words are on their way, and asks again once they are answered', async ({ page }) => {
