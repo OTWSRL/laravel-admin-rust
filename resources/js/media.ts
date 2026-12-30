@@ -256,6 +256,14 @@ export function grid(host: HTMLElement, options: GridOptions): Mounted {
 // Uploads
 // ---------------------------------------------------------------------------------------------------------------
 
+/**
+ * What is said of a file that was turned away for who sent it, and of which nothing was kept. The page can't know what
+ * it was: a session that is over, a new password, a code that is asked for by now, or a right that was taken; nor whether
+ * the person signed in again meanwhile, in another tab. So it is true for each of them.
+ */
+const TURNED_AWAY =
+    'This file was not uploaded, because you were signed out or your access changed. Open the admin in a new tab, sign in if it asks you to, then upload the file here again.';
+
 interface Sending {
     /** How far the file has gone, from 0 to 1. */
     progress(done: number): void;
@@ -347,10 +355,8 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                     reject(new Error(answer.error));
                 } else if (status === 413) {
                     reject(new Error(`${file.name} exceeds the maximum upload size for this site.`));
-                } else if (status === 401 || status === 419) {
-                    reject(new Error('You are signed out. Sign in again, and upload the file again.'));
-                } else if (status === 403) {
-                    reject(new Error('Sorry, you are not allowed to upload files.'));
+                } else if (status === 401 || status === 403 || status === 419) {
+                    reject(new Error(TURNED_AWAY));
                 } else {
                     reject(new Error('The file could not be uploaded. Try again.'));
                 }
@@ -444,13 +450,14 @@ export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
 
     let gone = false;
     let sending: { stop(): void } | null = null;
-    const waiting: { file: File; line: HTMLLIElement; said: HTMLElement; bar: HTMLProgressElement }[] = [];
+    // The files that came together have one `told` among them: whether one of their lines says why they were turned away.
+    const waiting: { file: File; line: HTMLLIElement; said: HTMLElement; bar: HTMLProgressElement; told: { why: boolean } }[] = [];
 
     const next = () => {
         if (gone || sending) return;
         const one = waiting.shift();
         if (!one) return;
-        const { file, line, said, bar } = one;
+        const { file, line, said, bar, told } = one;
         const sent = send(options.url, file, { progress: (done) => (bar.value = Math.round(done * 100)) });
         sending = sent;
         sent.done
@@ -475,7 +482,9 @@ export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
                 bar.remove();
                 line.classList.add('is-error');
                 said.setAttribute('role', 'alert');
-                said.textContent = problem instanceof Error ? problem.message : 'The file could not be uploaded.';
+                const why = problem instanceof Error ? problem.message : 'The file could not be uploaded.';
+                said.textContent = why === TURNED_AWAY && told.why ? 'This file was not uploaded either.' : why;
+                told.why ||= why === TURNED_AWAY;
             })
             .finally(() => {
                 sending = null;
@@ -484,6 +493,7 @@ export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
     };
 
     const take = (files: FileList | null | undefined) => {
+        const told = { why: false };
         for (const file of Array.from(files ?? [])) {
             const bar = element('progress', { max: '100', value: '0', 'aria-label': `Uploading ${file.name}` });
             const said = element('span', { class: 'admin-said' });
@@ -504,7 +514,7 @@ export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
                 said.textContent = `${file.name} exceeds the maximum upload size for this site.`;
                 continue;
             }
-            waiting.push({ file, line, said, bar });
+            waiting.push({ file, line, said, bar, told });
         }
         next();
     };

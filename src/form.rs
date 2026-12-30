@@ -1630,6 +1630,10 @@ fn refused(status: u16, message: impl Into<String>) -> Response {
 /// What an upload is told when it is longer than its resource takes, before any of it is read.
 const TOO_LARGE: &str = "This upload is larger than the largest file taken here.";
 
+/// What an upload is told when its sender, who is let in, may add no files where it is sent to. It is said here alone: a
+/// page can't tell such a `403` from the one of somebody whose session has ended.
+const MAY_ADD_NONE: &str = "Sorry, you are not allowed to upload files.";
+
 /// What an upload is told at a screen that asks for the password again, when it was typed too
 /// long ago.
 pub(crate) const UNCONFIRMED: &str = "Type your password again first: reload the page and you are asked for it.";
@@ -1738,7 +1742,10 @@ impl Middleware for MayUpload {
             confirms: Some((&*resource, settings().url(&format!("{slug}/new")))),
         };
 
-        door.open(request, next).await
+        match door.open(request, next).await {
+            Err(error) if error.status() == 403 => Ok(refused(403, MAY_ADD_NONE)),
+            answered => answered,
+        }
     }
 }
 
@@ -1957,7 +1964,7 @@ pub async fn upload<U: AdminUser>(Params(slug): Params<String>, request: Request
         .can(resource.capability(Action::Create))
         .await?
     {
-        laravel::abort!(403);
+        return Ok(refused(403, MAY_ADD_NONE));
     }
     let Some(uploads) = resource.uploads() else {
         laravel::abort!(404);

@@ -155,6 +155,11 @@ const LARGEST = 16 * 1024 * 1024;
 /** What the line says of a file that may have been taken, for all the page knows. */
 const LOOK = 'The connection was lost. Look whether this file is there before you send it again.';
 
+/** What it says of a file that was turned away for who sent it: true for whoever is signed in again, too. */
+const TURNED_AWAY =
+    'This file was not uploaded, because you were signed out or your access changed. ' +
+    'Open the admin in a new tab, sign in if it asks you to, then upload the file here again.';
+
 /**
  * Whether this engine tells the page of a lost connection, and of no answer, when an answer comes while the file
  * is still being sent. Firefox mostly does. WebKit does at times, on Linux and on a Mac (macOS 27.3), and at others
@@ -192,17 +197,19 @@ function uploadsOf(page: Page): string[] {
     return seen;
 }
 
-/** Drops a file of `bytes` on the upload box. It is made in the page: three megabytes are not carried there. */
-async function drop(page: Page, name: string, bytes: number) {
+/** Drops files of `bytes` on the upload box, all at once. They are made in the page: three megabytes are not carried there. */
+async function drop(page: Page, names: string | string[], bytes: number) {
     await page.evaluate(
-        ({ name, bytes }) => {
+        ({ names, bytes }) => {
             const carried = new DataTransfer();
-            carried.items.add(new File([new Uint8Array(bytes).fill(0x61)], name, { type: 'application/octet-stream' }));
+            for (const name of names) {
+                carried.items.add(new File([new Uint8Array(bytes).fill(0x61)], name, { type: 'application/octet-stream' }));
+            }
             document
                 .querySelector('.admin-drop')
                 ?.dispatchEvent(new DragEvent('drop', { dataTransfer: carried, bubbles: true, cancelable: true }));
         },
-        { name, bytes },
+        { names: [names].flat(), bytes },
     );
 }
 
@@ -333,17 +340,30 @@ test('someone who was signed out meanwhile drops a file of three megabytes, and 
     await expect(line.locator('progress')).toHaveCount(0, { timeout: 100_000 });
     if (!(await endedWithLook(line, seen))) {
         await expect(line).toContainText(
-            /You are signed out\. Sign in again, and upload the file again\.|The connection was lost, or the site had no place for this upload\. Try again\./,
+            /because you were signed out or your access changed\.|The connection was lost, or the site had no place for this upload\. Try again\./,
         );
     }
     // Where the application's own word reached the page, the line says that word, and not what is said of a
     // connection that was lost: the page notes a refusal's status as it arrives.
-    if (seen.includes('401')) await expect(line).toContainText('You are signed out. Sign in again, and upload the file again.');
+    if (seen.includes('401')) await expect(line).toContainText(TURNED_AWAY);
     expect(seen.filter((answer) => answer !== '401' && answer !== '502' && !answer.startsWith('failed'))).toEqual([]);
-    // A file behind it is not left waiting on it: it is sent, and answered the same.
-    await drop(page, `behind-it-${run}.bin`, 1000);
-    await expect(page.locator('.admin-uploads li').nth(1).locator('progress')).toHaveCount(0, { timeout: 20_000 });
-    await expect(page.locator('.admin-uploads li').nth(1)).toContainText('You are signed out.');
+    // Files behind it are not left waiting on it: they are sent, and answered the same. Of those that came together one
+    // line says why.
+    await drop(page, [1, 2, 3].map((number) => `behind-it-${number}-${run}.bin`), 1000);
+    const said = page.locator('.admin-uploads .admin-said');
+    await expect(said).toHaveCount(4);
+    await expect(page.locator('.admin-uploads progress')).toHaveCount(0, { timeout: 20_000 });
+    expect((await said.allTextContents()).slice(1)).toEqual([
+        TURNED_AWAY,
+        'This file was not uploaded either.',
+        'This file was not uploaded either.',
+    ]);
+
+    // They do as it says, and this page goes on as it stands.
+    const other = await page.context().newPage();
+    await signIn(other);
+    await drop(page, `signed-in-again-${run}.bin`, 1000);
+    await expect(page.locator('.admin-uploads li').nth(4)).toContainText('Uploaded');
 });
 
 /**
@@ -683,9 +703,15 @@ test('someone who sets a new password in another tab while a file is being sent 
             await expect(other.getByRole('status')).toHaveText('Profile updated.');
             isDone();
 
-            // The file was sent by a session that is over, so it is refused, and the line ends with that.
-            await expect(sends.locator('.admin-uploads li progress')).toHaveCount(0, { timeout: 60_000 });
+            // The file was sent by a session that is over, so it is refused, and the line ends with that. It says nothing
+            // that isn't so: they are signed in, and may upload it.
+            const lines = sends.locator('.admin-uploads li');
+            await expect(lines.locator('progress')).toHaveCount(0, { timeout: 60_000 });
             expect([proxy.handedOn(), proxy.taken()]).toEqual([1, 0]);
+            if (!(losesAnEarlyAnswer() && (await lines.textContent())?.includes(LOOK))) await expect(lines).toContainText(TURNED_AWAY);
+            await drop(sends, `once-more-${run}-${test.info().project.name}.bin`, 1000);
+            await expect(lines.nth(1)).toContainText('Uploaded');
+            expect([proxy.handedOn(), proxy.taken()]).toEqual([2, 1]);
             // The browser has the session of the new password all the same, in both tabs.
             for (const tab of [other, sends]) {
                 await tab.goto(`${proxy.origin}/admin/profile`);
@@ -696,5 +722,108 @@ test('someone who sets a new password in another tab while a file is being sent 
             await context.close();
             await proxy.close();
         }
+    }
+});
+
+test('a file that a code is asked for meanwhile is not kept, and goes once the code was typed', async ({ browser, baseURL }) => {
+    let isDone = () => undefined as void;
+    const until = new Promise<void>((resolve) => (isDone = resolve));
+    const proxy = await front(baseURL!, [{ until, handsOn: 'its beginning' }]);
+    const [here, elsewhere] = [await browser.newContext(), await browser.newContext()];
+    const word = async (page: Page, word: string) => {
+        const section = page.getByRole('region', { name: 'Watchword' });
+        await section.getByLabel('Watchword', { exact: true }).fill(word);
+        await section.getByRole('button', { name: 'Set watchword' }).click();
+        await expect(section.getByRole('status')).toContainText('Your watchword is set.');
+    };
+    const noWord = async (page: Page) => {
+        const section = page.getByRole('region', { name: 'Watchword' });
+        page.once('dialog', (dialog) => void dialog.accept());
+        await section.getByRole('button', { name: 'Remove' }).click();
+        await section.getByLabel('Your password').fill(PASSWORD);
+        await section.getByRole('button', { name: 'Confirm' }).click();
+        await expect(section.getByRole('status')).toHaveText('The watchword was removed.');
+    };
+    const typed = async (page: Page, word: string) => {
+        await page.getByLabel('Code').fill(word);
+        await page.getByRole('button', { name: 'Verify' }).click();
+        await expect(page.locator('#adminmenu')).toBeVisible();
+    };
+    const theirs = await elsewhere.newPage();
+    try {
+        const sends = await here.newPage();
+        await signIn(sends, 'dev@example.test', proxy.origin);
+        await sends.goto(`${proxy.origin}/admin/profile`);
+        await word(sends, 'marmalade');
+        await sends.goto(`${proxy.origin}/admin/scans/new`);
+        await expect(sends.getByText('Drop files to upload')).toBeVisible();
+        await drop(sends, `code-${run}.bin`, 3_000_000);
+        await expect.poll(() => proxy.uploads()).toBe(1);
+
+        // Another word, set in another browser: this one is asked for it from now on.
+        await theirs.goto(`${baseURL}/admin/login`);
+        await theirs.getByLabel('Email Address').fill('dev@example.test');
+        await theirs.getByLabel('Password').fill(PASSWORD);
+        await theirs.getByRole('button', { name: 'Log In' }).click();
+        await typed(theirs, 'marmalade');
+        await theirs.goto(`${baseURL}/admin/profile`);
+        await noWord(theirs);
+        await word(theirs, 'gooseberry');
+        isDone();
+        const lines = sends.locator('.admin-uploads li');
+        await expect(lines).toContainText(TURNED_AWAY, { timeout: 60_000 });
+        expect([proxy.handedOn(), proxy.taken()]).toEqual([1, 0]);
+
+        // They do as it says.
+        const tab = await here.newPage();
+        await tab.goto(`${proxy.origin}/admin`);
+        await expect(tab).toHaveURL(`${proxy.origin}/admin/login/code`);
+        await typed(tab, 'gooseberry');
+        await drop(sends, `code-${run}.bin`, 1000);
+        await expect(lines.nth(1)).toContainText('Uploaded');
+        expect([proxy.handedOn(), proxy.taken()]).toEqual([2, 1]);
+    } finally {
+        isDone();
+        await noWord(theirs);
+        await Promise.all([here.close(), elsewhere.close()]);
+        await proxy.close();
+    }
+});
+
+test('someone who may add no files any more is told so at the first one', async ({ page, browser, browserName }) => {
+    const [name, email] = [`Ivo ${browserName}-${run}`, `ivo-${browserName}-${run}@example.test`];
+    await signIn(page);
+    await page.goto('/admin/users/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Email').fill(email);
+    await page.locator('#field-password').fill(PASSWORD);
+    await page.locator('#field-role').selectOption('administrator');
+    await page.getByRole('button', { name: 'Add User' }).click();
+    await expect(page.getByRole('status')).toHaveText('User added.');
+    const becomes = async (role: string) => {
+        await page.goto(`/admin/users?s=${email}`);
+        await page.getByRole('link', { name }).first().click();
+        await page.locator('#field-role').selectOption(role);
+        await page.getByRole('button', { name: 'Update User' }).click();
+        await expect(page.getByRole('status')).toHaveText('User updated.');
+    };
+
+    const context = await browser.newContext();
+    try {
+        const sends = await context.newPage();
+        await signIn(sends, email);
+        await sends.goto('/admin/files/new');
+        await expect(sends.getByText('Drop files to upload')).toBeVisible();
+        const said = sends.locator('.admin-uploads .admin-said');
+
+        await becomes('subscriber');
+        await drop(sends, 'one.pdf', 1000);
+        await expect(said.nth(0)).toHaveText('Sorry, you are not allowed to upload files.');
+        // Whoever isn't let in at all is no more to the page than somebody whose session has ended.
+        await becomes('_none');
+        await drop(sends, 'two.pdf', 1000);
+        await expect(said.nth(1)).toHaveText(TURNED_AWAY);
+    } finally {
+        await context.close();
     }
 });

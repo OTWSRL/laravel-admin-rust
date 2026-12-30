@@ -2628,9 +2628,12 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   line said to look; Safari's engine sent it once, and so did all three on a connection of its own. It takes a
   copy that dies between taking a file and answering, and no proxy in front that would answer `502` for it. A
   resource that must not take a file twice says so itself, as it would for a person who drops the same file twice.
-- **Someone who was signed out**, or whose role was taken away, while a file was on its way is told so where the
-  browser hands the answer on ("You are signed out", "Sorry, you are not allowed"); in Firefox the page may know
-  only of a lost connection, and says that.
+- **Someone who was signed out**, or whose access changed, while a file was on its way is told so where the browser
+  hands the answer on; in Firefox the page may know only of a lost connection, and says that. An ended session, a new
+  password, a code that is asked for by now and a role that was taken are one answer to the page, and the person may be
+  signed in again by then in another tab. So it says what is true of all of them, that nothing was kept and what to do
+  next, once for the files that were dropped together. "Sorry, you are not allowed to upload files." is the admin's own
+  word, for whoever is let in and doesn't hold the capability.
 - **What a copy's temporary folder has to hold** is the number of places times the largest file a resource takes,
   and 64 kB each for the forms: four places and files of up to 10 MB are 40 MB. A resource that writes a file
   once more while it works on it, as a package that rewrites pictures may, adds that much again for each place,

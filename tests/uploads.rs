@@ -1260,6 +1260,14 @@ async fn an_upload_that_proves_where_it_comes_from_is_taken(app: Application) ->
         .await;
         refused.assert_unread(what);
         assert_eq!(refused.status, 403, "{what}: {}", refused.body);
+        // It says that, and nothing of what its sender may do.
+        assert!(
+            refused
+                .body
+                .contains(r#"{"error":"This form has a file in it and doesn't prove"#),
+            "{what}: {}",
+            refused.body
+        );
     }
     // A wrong token in the header the framework reads first is not mended by a right one in
     // the header it reads second: the framework would refuse it, and so nothing is read for it.
@@ -1935,11 +1943,22 @@ async fn an_upload_is_handed_on_only_for_who_its_sender_still_is_when_it_has_arr
         let (answered, handed_on) = upload_while(&app, 10 + number, meanwhile).await?;
         assert_eq!(answered.status, 403, "{meanwhile:?}: {}", answered.body);
         assert!(!handed_on, "{meanwhile:?}: the file was handed to the resource");
+        // Whoever is still let in and may add nothing here any more is told so. Of anybody else no more is known than
+        // that they aren't who the file came from.
+        let known = matches!(meanwhile, Meanwhile::CapabilityTakenFromTheirRole);
+        assert_eq!(says_who_may(&answered), known, "{meanwhile:?}: {}", answered.body);
     }
     assert_eq!(handed().names().len(), 2, "{:?}", handed().names());
     assert_eq!(on_disk(), (0, 0));
 
     Ok(())
+}
+
+/// Whether a refused upload is told, in the upload's own answer, that its sender may add no files here.
+fn says_who_may(answered: &Answered) -> bool {
+    answered
+        .body
+        .contains(r#"{"error":"Sorry, you are not allowed to upload files."}"#)
 }
 
 /// What a browser holds for all its tabs: of each name the cookie it was given last.
@@ -2159,6 +2178,7 @@ async fn an_answer_to_an_upload_gives_every_other_cookie() -> laravel::Result<()
         named("Uma").await?.assign_role("collector").await?;
         let refused = send(&app, tabs.upload("refused.bin")).await;
         assert_eq!(refused.status, 403, "{}", refused.body);
+        assert!(says_who_may(&refused), "{}", refused.body);
         assert_eq!(tabs.take(&refused.headers), ["greeting"]);
         // What carries no file is answered at once, and gives them all as ever.
         let refused = tabs.send(app.get("/admin/films/new")).await;
@@ -2175,6 +2195,7 @@ async fn an_answer_to_an_upload_gives_every_other_cookie() -> laravel::Result<()
             .await?;
         let refused = send(&app, late).await;
         assert_eq!(refused.status, 401, "{}", refused.body);
+        assert!(!says_who_may(&refused), "{}", refused.body);
         assert_eq!(tabs.take(&refused.headers), ["greeting"]);
         tabs.send(app.get("/admin")).await.assert_ok();
 
