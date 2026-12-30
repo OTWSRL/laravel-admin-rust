@@ -40,6 +40,10 @@ enum Does {
     TakesTheRole,
     /// The one who gets it is deleted elsewhere, or tries to be.
     TheReceiverGoes,
+    /// The one who gets it is given another address elsewhere, which takes longer than a moment.
+    TheReceiverMoves,
+    /// It finds them and gives none.
+    KeepsThem,
 }
 
 /// Whose it was asked for, behind which place, and how many at the most.
@@ -51,12 +55,19 @@ struct Notes {
     pieces: Arc<Mutex<Vec<Asked>>>,
     does: Arc<Mutex<Option<(usize, Does)>>>,
     says: Arc<Mutex<Option<Does>>>,
+    /// How long each piece takes, in milliseconds.
+    takes: Arc<Mutex<i64>>,
 }
 
 impl Notes {
     fn does_from(&self, nth: usize, does: Does) {
         self.pieces.lock().unwrap().clear();
         *self.does.lock().unwrap() = Some((nth, does));
+    }
+
+    /// Each piece takes `milliseconds` from now on.
+    fn takes(&self, milliseconds: i64) {
+        *self.takes.lock().unwrap() = milliseconds;
     }
 
     fn does_as_it_should(&self) {
@@ -97,8 +108,11 @@ impl Belongings for Notes {
             pieces.push((from.to_owned(), piece.behind().map(str::to_owned), piece.at_most()));
             pieces.len()
         };
+        let takes = *self.takes.lock().unwrap();
+        laravel::task::sleep(takes.milliseconds()).await;
         let does = self.does.lock().unwrap().filter(|(from, _)| nth >= *from);
-        match does.map(|(_, does)| does) {
+        let does = does.map(|(_, does)| does);
+        match does {
             Some(Does::Refuses) => return Err(Invalid::form(format!("{} keeps no notes.", to.name())).into()),
             Some(Does::Fails) => return Err(laravel::Error::msg("the shelf is on fire")),
             Some(Does::Panics) => panic!("the shelf fell over"),
@@ -109,7 +123,11 @@ impl Belongings for Notes {
                 self.does_as_it_should();
                 leaves_while_somebody_has(to.id().parse()?).await?;
             }
-            None => {}
+            Some(Does::TheReceiverMoves) => {
+                self.does_as_it_should();
+                moves_while_somebody_has(to.id().parse()?).await?;
+            }
+            Some(Does::KeepsThem) | None => {}
         }
         let (from, to): (i64, i64) = (from.parse()?, to.id().parse()?);
         let behind: i64 = piece.behind().unwrap_or("0").parse()?;
@@ -119,6 +137,9 @@ impl Belongings for Notes {
             .limit(piece.at_most() as u64)
             .pluck(Note::id)
             .await?;
+        if does == Some(Does::KeepsThem) {
+            return Ok(piece.given(0, &ids));
+        }
         let theirs = Note::query().filter(Note::id.is_in(ids.clone()) & Note::owner_id.eq(from));
         let given = update!(theirs { owner_id: to }).await?;
 
@@ -767,6 +788,69 @@ async fn what_ends_it_in_the_middle_leaves_them_there_and_the_next_press_goes_on
     .await
 }
 
+/// What is said where another press of the button would come as far as this one.
+const NOT_ALL: &str = "Not all that is theirs can be given away, and the log says why.";
+
+/// The deletion has three seconds for what packages do. What takes longer there is given before it.
+#[laravel::test]
+async fn what_takes_too_long_for_the_deletion_is_given_before_it() -> laravel::Result<()> {
+    let notes = Notes::default();
+    let app = of_its_own("belongings_slow", &notes).await?;
+    app.scope(async || {
+        account("Ada", true).await?;
+        let (bob, eve) = (account("Bob", false).await?, account("Eve", false).await?);
+        keeps(&bob, 3_500).await?;
+        let session = enter(&app, "Ada").await;
+        notes.takes(900);
+        let given = confirm(&app, &session, &page_of(&[&bob]), eve.id).await;
+        assert_eq!(
+            told(&app, &session, &given).await,
+            "1 user deleted. 3500 items were given to Eve."
+        );
+        // The fourth is one too many for the deletion. All four by themselves, and one that finds nothing.
+        assert_eq!(notes.asked(), 4 + 4 + 1);
+        assert_eq!(kept().await?, of([("Eve", 3_500)]));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_package_that_gives_nothing_is_not_asked_for_ever() -> laravel::Result<()> {
+    keep_the_log();
+    let notes = Notes::default();
+    let app = of_its_own("belongings_kept", &notes).await?;
+    app.scope(async || {
+        account("Ada", true).await?;
+        let (bob, eve) = (account("Bob", false).await?, account("Eve", false).await?);
+        keeps(&bob, A_LOT).await?;
+        let session = enter(&app, "Ada").await;
+        let page = page_of(&[&bob]);
+        notes.does_from(1, Does::KeepsThem);
+        let (said, _) = stays(&confirm(&app, &session, &page, eve.id).await);
+        assert_eq!(said, format!("No users were deleted. {NOT_ALL}"));
+        // Five in the deletion, all seven by themselves, and five in the deletion again.
+        assert_eq!(notes.asked(), 5 + 7 + 5);
+        let lines = logged("gave none of it");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("belongings=\"notes\""), "{lines:?}");
+        assert_eq!(kept().await?, of([("Bob", A_LOT)]));
+
+        // The same with fewer and a slow package: the deletion is late, and late again.
+        runs("delete from notes".to_owned()).await?;
+        keeps(&bob, 3_500).await?;
+        notes.takes(900);
+        let answer = confirm(&app, &session, &page, eve.id).await;
+        assert_eq!(answer.status(), 504, "{}", answer.text());
+        assert_eq!(notes.asked(), 4 + 4 + 4);
+        assert_eq!(kept().await?, of([("Bob", 3_500)]));
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn one_that_never_ends_is_ended_by_the_time_there_is() -> laravel::Result<()> {
     let notes = Notes::default();
@@ -781,7 +865,8 @@ async fn one_that_never_ends_is_ended_by_the_time_there_is() -> laravel::Result<
         let (said, card) = stays(&confirm(&app, &session, &page_of(&[&bob]), eve.id).await);
         let took = began.elapsed().as_secs();
         assert!((9..=18).contains(&took), "{took} s");
-        assert!(said.starts_with("No users were deleted."), "{said}");
+        // Another press would come as far.
+        assert_eq!(said, format!("No users were deleted. {NOT_ALL}"));
         assert_eq!(field(&card, "to").unwrap().0, eve.id.to_string());
         assert_eq!(kept().await?, of([("Bob", 1)]));
 
@@ -818,11 +903,30 @@ async fn whoever_may_not_any_more_gives_no_further_piece() -> laravel::Result<()
 /// Deletes the account `id` on a connection of its own, and comes back once that deletion waits for whoever has it. It goes on
 /// when they are through.
 async fn leaves_while_somebody_has(id: i64) -> laravel::Result<()> {
-    drop(laravel::task::spawn(async move {
+    laravel::task::background(async move {
         db::transaction(async |_| Account::query().filter(Account::id.eq(id)).delete().await)
             .await
-            .expect("they are deleted");
-    }));
+            .map(drop)
+    })?;
+
+    until_somebody_waits().await
+}
+
+/// The same with another address in place of the deletion, which holds the account for more than a second once it has it.
+async fn moves_while_somebody_has(id: i64) -> laravel::Result<()> {
+    laravel::task::background(async move {
+        db::transaction(async |_| {
+            let their = Account::query().filter(Account::id.eq(id));
+            update!(their {
+                email: "moved@example.test".to_owned()
+            })
+            .await?;
+            laravel::task::sleep(1_200.milliseconds()).await;
+
+            Ok(())
+        })
+        .await
+    })?;
 
     until_somebody_waits().await
 }
@@ -890,6 +994,36 @@ async fn nothing_is_given_to_somebody_who_goes_meanwhile() -> laravel::Result<()
             runs("delete from notes".to_owned()).await?;
             Account::query().filter(Account::name.eq("Bob")).delete().await?;
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// However long the pieces took: whoever has an account when they are through is waited for as at the beginning.
+#[laravel::test]
+async fn whatever_has_an_account_after_the_pieces_is_waited_for() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let notes = Notes::default();
+    let app = of_its_own("belongings_moved", &notes).await?;
+    app.scope(async || {
+        account("Ada", true).await?;
+        let (bob, eve) = (account("Bob", false).await?, account("Eve", false).await?);
+        keeps(&bob, A_LOT).await?;
+        let session = enter(&app, "Ada").await;
+        // Five in the deletion, and seven by themselves, which take more than the three seconds an account is waited for.
+        notes.does_from(12, Does::TheReceiverMoves);
+        notes.takes(450);
+        let given = confirm(&app, &session, &page_of(&[&bob]), eve.id).await;
+        assert_eq!(
+            told(&app, &session, &given).await,
+            "1 user deleted. 6500 items were given to Eve."
+        );
+        // He couldn't be deleted before that was through.
+        assert_eq!(named("Eve").await?.email, "moved@example.test");
+        assert_eq!(kept().await?, of([("Eve", A_LOT)]));
 
         Ok(())
     })

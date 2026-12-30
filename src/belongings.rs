@@ -13,7 +13,7 @@ use laravel::task::sleep;
 use tokio::time::{Instant, timeout_at};
 
 use crate::access::{Access, Allowed};
-use crate::behind::{FOR_A_PACKAGE, at_most, tried_for};
+use crate::behind::{FOR_A_PACKAGE, at_most, in_time, tried_for, whole};
 use crate::capability::DELETE_USERS;
 use crate::extension::refused;
 use crate::resource::Invalid;
@@ -97,6 +97,10 @@ pub trait Belongings: Send + Sync + 'static {
     /// it came, and it is asked again from there. So go through the rows in one order that no change turns round, the one
     /// of their keys as a rule, and name a later place each time: one that names the same place twice is stopped. At the
     /// deletion it is asked from the beginning, and has to find what came to be `from`'s meanwhile.
+    ///
+    /// A row that `to` can't have, such as one of which they have the like, is for the package to settle: delete it, leave it
+    /// out of what is looked for, or refuse with words. Where more than five pieces of rows are found and none of them is given,
+    /// `from` isn't deleted, and the log names the package.
     ///
     /// To keep it from being done, fail with words for whoever asked: `Err(Invalid::form("Eve keeps no notes.").into())`.
     /// With that, and with any other error, the user is not deleted. It has three seconds.
@@ -216,12 +220,14 @@ pub(crate) const WAITS: Duration = Duration::from_secs(3);
 /// What keeps somebody's things from being given away, and them from being deleted: nothing of that transaction is kept.
 #[derive(Debug)]
 pub(crate) enum NotGiven {
-    /// There is more than the deletion itself gives.
-    More,
+    /// There is more of this package's than the deletion itself gives.
+    More(String),
+    /// The packages weren't through in the time that the deletion has for them.
+    Late,
     /// The one who was to get it isn't there any more.
     NobodyToGiveTo,
-    /// The request has no more time.
-    OutOfTime,
+    /// The request has no more time, and this package was at it.
+    OutOfTime(String),
     /// Why, in a package's words or the admin's own.
     Why(String),
 }
@@ -229,9 +235,9 @@ pub(crate) enum NotGiven {
 impl std::fmt::Display for NotGiven {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::More => "There is more than is given in one go.",
+            Self::More(_) | Self::Late => "There is more than is given in one go.",
             Self::NobodyToGiveTo => "The person who was to get it isn't there any more. Choose somebody else.",
-            Self::OutOfTime => "There is a lot, and it isn't through yet. Press the button again to go on.",
+            Self::OutOfTime(_) => "There is a lot, and it isn't through yet. Press the button again to go on.",
             Self::Why(why) => why,
         })
     }
@@ -272,20 +278,21 @@ pub(crate) struct Gives {
 }
 
 impl Gives {
-    /// Gives all that is `from`'s, inside the change that deletes them: [`NotGiven::More`] when that is too much for one. The one
-    /// who gets it is held first, as a piece of its own holds them: whoever saves something for them does it in this order too.
+    /// Gives all that is `from`'s, inside the change that deletes them: [`NotGiven::More`] when that is too much for one, and
+    /// [`NotGiven::Late`] when it takes too long there. The one who gets it is held first, as a piece of its own holds them:
+    /// whoever saves something for them does it in this order too.
     pub(crate) async fn with_the_deletion(&self, from: &str) -> laravel::Result<usize> {
         if !self.to.stays_there().await? {
             return Err(NotGiven::NobodyToGiveTo.into());
         }
 
-        at_most(FOR_A_PACKAGE, async {
+        let through = in_time(Instant::now() + whole(FOR_A_PACKAGE), async {
             let mut given = 0;
             for package in &self.packages {
                 let mut behind = None;
                 for nth in 0.. {
                     if nth == WITH_THE_DELETION {
-                        return Err(NotGiven::More.into());
+                        return Err(NotGiven::More(package.id().to_owned()).into());
                     }
                     let one = piece(&**package, from, &self.to, behind.as_deref()).await?;
                     given += one.many;
@@ -297,8 +304,9 @@ impl Gives {
             }
 
             Ok(given)
-        })
-        .await
+        });
+
+        through.await.unwrap_or_else(|| Err(NotGiven::Late.into()))
     }
 
     /// Gives all of it, each piece in a transaction of its own and with no lock on users and roles held, until `until`.
@@ -317,7 +325,7 @@ impl Gives {
             loop {
                 let began = Instant::now();
                 if began >= until {
-                    return Err(NotGiven::OutOfTime.into());
+                    return Err(NotGiven::OutOfTime(package.id().to_owned()).into());
                 }
                 let one = self
                     .a_piece::<U>((allowed, access), &**package, from, behind.as_deref())
@@ -403,6 +411,17 @@ async fn piece(package: &dyn AnyBelongings, from: &str, to: &Person, behind: Opt
     }
 
     Ok(given)
+}
+
+/// The end of a deletion that no other press brings further: `package` finds what `user` has and gives nothing of it.
+pub(crate) fn gives_nothing(package: &str, user: &str) -> laravel::Error {
+    tracing::error!(
+        belongings = package,
+        user,
+        "Admin: `Belongings::give` went through what a user has and gave none of it, so the user wasn't deleted"
+    );
+
+    NotGiven::Why("Not all that is theirs can be given away, and the log says why.".to_owned()).into()
 }
 
 const NOT_NOW: &str = "What is theirs couldn't be given away, and the log says why.";

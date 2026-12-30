@@ -139,7 +139,7 @@ impl<T> Made<T> {
     }
 }
 
-const fn whole(seconds: i64) -> Duration {
+pub(crate) const fn whole(seconds: i64) -> Duration {
     Duration::from_secs(seconds.unsigned_abs())
 }
 
@@ -154,17 +154,27 @@ pub(crate) async fn at_most<T>(seconds: i64, work: impl Future<Output = laravel:
 /// Work that comes back too late is too late, whatever it brings: a call in it that blocked its thread
 /// kept the clock from being looked at, and nobody waits for it any more.
 async fn until<T>(end: Instant, seconds: i64, work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    // On the heap: a change of the admin's is a large future, and this stands in it more than once.
-    match timeout_at(end, Box::pin(work)).await {
-        Ok(done) if Instant::now() < end => done,
-        _ => {
-            tracing::error!(
-                "Admin: a change or a search was given up at its limit, and nothing of it is kept: others wait for what it held"
-            );
+    in_time(end, work).await.unwrap_or_else(|| Err(given_up(seconds)))
+}
 
-            Err(laravel::Error::new(504, TookTooLong(seconds)))
-        }
-    }
+/// What `work` comes to by `end`, or `None`: for whoever has another way to do it where this one is too slow.
+pub(crate) async fn in_time<T>(
+    end: Instant,
+    work: impl Future<Output = laravel::Result<T>>,
+) -> Option<laravel::Result<T>> {
+    // On the heap: a change of the admin's is a large future, and this stands in it more than once.
+    let done = timeout_at(end, Box::pin(work)).await.ok();
+
+    done.filter(|_| Instant::now() < end)
+}
+
+/// The error of work that had `seconds` and wasn't through, with its line in the log.
+pub(crate) fn given_up(seconds: i64) -> laravel::Error {
+    tracing::error!(
+        "Admin: a change or a search was given up at its limit, and nothing of it is kept: others wait for what it held"
+    );
+
+    laravel::Error::new(504, TookTooLong(seconds))
 }
 
 /// How long a change may take, however often it is tried.

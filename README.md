@@ -4427,11 +4427,15 @@ app.admin().belongings(Notes);
 
 - **`give` hands over every row that `of` counted.** Where a list shows some of them apart, name them: "12 posts", "2 posts in
   the Trash".
-- **It runs in the admin's transaction**, mostly the very one that deletes them. Of more than five thousand rows the rest is
-  given before it, each piece of a thousand in a transaction of its own, for ten seconds at the most. Then the page says how
-  many were given, and the next press goes on. They are deleted once nothing is left.
+- **It runs in the admin's transaction**, mostly the very one that deletes them. More than five thousand rows, or what takes all
+  packages together more than three seconds there, is given before it: each piece of a thousand in a transaction of its own, for
+  ten seconds at the most. Then the page says how many were given, and the next press goes on. They are deleted once nothing
+  is left.
 - **Go through the rows by their keys**, and let `piece.given(..)` answer: it says how far you came, and that there may be more
   only where a whole piece was found. A package that names the same place twice is stopped.
+- **A row they can't have**, such as one of which they have the like, is yours to settle: delete it, leave it out of what is
+  looked for, or refuse with words. Where more than five pieces are found and none of it is given, the person isn't deleted, and
+  the log names the package.
 - **The one who gets them is there and stays** until that transaction is through. It is whoever was chosen of those on the Users
   screen. To refuse, fail with words for the page: `Err(Invalid::form("Eve keeps no notes.").into())`. After that, and after any
   other error, that person isn't deleted, and nobody chosen after them. What was given in a piece before it stays given.

@@ -13,8 +13,8 @@ use tokio::time::Instant;
 use crate::access::{
     Access, Allowed, Hold, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_the_end,
 };
-use crate::behind::{Made, one_after_another, one_change};
-use crate::belongings::{Gives, NotGiven, WAITS, an_uneven_pause};
+use crate::behind::{FOR_A_PACKAGE, Made, given_up, one_after_another, one_change};
+use crate::belongings::{Gives, NotGiven, WAITS, an_uneven_pause, gives_nothing};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
 use crate::http::settings;
@@ -1076,15 +1076,17 @@ pub(crate) async fn delete_each<U: AdminUser>(
     .await
 }
 
-/// Deletes one user. What is theirs is given away in the change that deletes them. Is it more than others are to wait for, most
-/// of it is given before that, `until` then, and `given` counts it.
+/// Deletes one user. What is theirs is given away in the change that deletes them. Is it more than others are to wait for, or
+/// takes it longer, most of it is given before that, `until` then, and `given` counts it.
 async fn delete_one<U: AdminUser>(
     (allowed, access): (&Allowed, &Access),
     (key, with_them): (&U::Key, &[U::Key]),
     (gives, until): (Option<&Gives>, Instant),
     given: &mut usize,
 ) -> laravel::Result<Made<One>> {
-    let began = Instant::now();
+    let mut began = Instant::now();
+    // How much was given when all that is theirs was last gone through, outside the deletion.
+    let mut gone_through = None;
     loop {
         let deleted = one_after_another(allowed, async || {
             delete::<U>(access, key.clone(), with_them, gives).await
@@ -1093,27 +1095,49 @@ async fn delete_one<U: AdminUser>(
         let (Err(error), Some(gives)) = (&deleted, gives) else {
             return deleted;
         };
-        if matches!(error.downcast_ref::<NotGiven>(), Some(NotGiven::More)) {
-            let (user, mut in_pieces) = (key.to_string(), 0);
-            let walked = gives
-                .in_pieces::<U>((allowed, access), &user, until, &mut in_pieces)
-                .await;
-            if in_pieces > 0 {
-                tracing::info!(
-                    actor = access.user_id(),
-                    user = %user,
-                    given = in_pieces,
-                    to = gives.to.id(),
-                    "Admin: what a user has was given to somebody else, before they are deleted"
-                );
-                *given += in_pieces;
+        match error.downcast_ref::<NotGiven>() {
+            Some(NotGiven::More(package)) if gone_through == Some(0) => {
+                return Err(gives_nothing(package, &key.to_string()));
             }
-            walked?;
-        } else if error.is::<Held>() && began.elapsed() < WAITS {
-            an_uneven_pause().await;
-        } else if Unmade::of(error) != Some(Unmade::InTheWay) || began.elapsed() >= WAITS {
-            return deleted;
+            Some(NotGiven::Late) if gone_through.is_some() => return Err(given_up(FOR_A_PACKAGE)),
+            Some(NotGiven::More(_) | NotGiven::Late) => {
+                gone_through = Some(give_first::<U>((allowed, access), &key.to_string(), (gives, until), given).await?);
+                // Whatever has an account then hasn't been waited for yet.
+                began = Instant::now();
+            }
+            _ if error.is::<Held>() && began.elapsed() < WAITS => an_uneven_pause().await,
+            _ if Unmade::of(error) == Some(Unmade::InTheWay) && began.elapsed() < WAITS => {}
+            _ => return deleted,
         }
+    }
+}
+
+/// Gives what is `user`'s away in pieces, and says how much that was. `given` counts it, also when this fails.
+async fn give_first<U: AdminUser>(
+    asked: (&Allowed, &Access),
+    user: &str,
+    (gives, until): (&Gives, Instant),
+    given: &mut usize,
+) -> laravel::Result<usize> {
+    let (began, mut in_pieces) = (Instant::now(), 0);
+    let through = gives.in_pieces::<U>(asked, user, until, &mut in_pieces).await;
+    if in_pieces > 0 {
+        tracing::info!(
+            actor = asked.1.user_id(),
+            user,
+            given = in_pieces,
+            to = gives.to.id(),
+            "Admin: what a user has was given to somebody else, before they are deleted"
+        );
+        *given += in_pieces;
+    }
+    match through {
+        // Another press would begin where this one did, and come as far.
+        Err(error) if in_pieces == 0 && began.elapsed() >= GIVES_FOR / 2 => match error.downcast_ref::<NotGiven>() {
+            Some(NotGiven::OutOfTime(package)) => Err(gives_nothing(package, user)),
+            _ => Err(error),
+        },
+        through => through.map(|()| in_pieces),
     }
 }
 
