@@ -26,7 +26,8 @@ use otwdesign_admin::{
     Access, Action, BeginAgain, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace,
     Uploads, change_within, made_within,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::time::timeout;
 
 /// Whoever reads the log is the only one who writes to it: the tests share one.
 static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -39,9 +40,13 @@ const LISTENS: i64 = 1_000;
 /// How long it may take, in seconds, and does where it takes long.
 const LONG: u16 = 13;
 
-/// How many changes of each person are under way, and how many were at the most. Those of nobody are all of them.
+/// How long a store below waits for the test, in seconds: longer than anybody waits for a connection.
+const STORES: u64 = 20;
+
+/// How many changes of each person are under way, and how many were at the most. Those of nobody are all of them. And
+/// whether a store may be through with what it was sent.
 #[derive(Clone, Default)]
-struct Under(Arc<Mutex<BTreeMap<String, (usize, usize)>>>);
+struct Under(Arc<Mutex<BTreeMap<String, (usize, usize)>>>, Arc<watch::Sender<bool>>);
 
 const ALL: &str = "";
 
@@ -75,6 +80,13 @@ impl Under {
     fn most_together(&self) -> usize {
         self.0.lock().unwrap()[ALL].1
     }
+
+    /// Waits until `many` are under way.
+    async fn are(&self, many: usize) {
+        while self.0.lock().unwrap().get(ALL).is_none_or(|(now, _)| *now < many) {
+            sleep(10.milliseconds()).await;
+        }
+    }
 }
 
 async fn takes_a_while(under: &Under, person: &str) -> laravel::Result<()> {
@@ -83,6 +95,19 @@ async fn takes_a_while(under: &Under, person: &str) -> laravel::Result<()> {
     under.ends(person);
 
     Ok(())
+}
+
+/// A store that has a file until the test says so. It gives up where that never comes.
+async fn stores(under: &Under, person: &str) -> laravel::Result<()> {
+    under.begins(person);
+    let mut may_end = under.1.subscribe();
+    let ended = timeout(Duration::from_secs(STORES), may_end.wait_for(|may_end| *may_end)).await;
+    let ended = ended
+        .map(drop)
+        .map_err(|_| laravel::Error::msg("nothing was answered while the store was at work"));
+    under.ends(person);
+
+    ended
 }
 
 /// `POST /admin/saves/{what}`: a change that fails, that something follows, that is made twelve times side by side, or
@@ -228,12 +253,12 @@ impl Resource for Reels {
             laravel::task::background(async move {
                 let _place = place;
 
-                db::transaction(async |_| takes_a_while(&under, &person).await).await
+                db::transaction(async |_| stores(&under, &person).await).await
             })?;
 
             return Ok(Ok(Row::new(1)));
         }
-        db::transaction(async |_| takes_a_while(&self.0, access.user_id()).await).await?;
+        db::transaction(async |_| stores(&self.0, access.user_id()).await).await?;
         if file.client_name().starts_with("then-") {
             access.made_within(5, async |_| Ok(())).await?.said(|(), _| ())?;
         }
@@ -746,27 +771,24 @@ async fn files_on_their_way_to_a_store_leave_the_pages_a_connection() -> laravel
                     .await
             };
             let meanwhile = async {
-                sleep(100.milliseconds()).await;
-                let began = Instant::now();
-                let page = app.get("/admin/profile").with_cookies_from(&sessions[2]).await;
-                let page_took = began.elapsed();
-                page.assert_ok();
-                at_once(&app, &sessions[2], "none", 1).await.0[0].assert_ok();
-
-                (page_took, began.elapsed())
+                // Whoever would be one too many has the time to come as well.
+                join(under.are(at_a_time), sleep((TAKES / 3).milliseconds())).await;
+                if connections > 1 {
+                    app.get("/admin/profile")
+                        .with_cookies_from(&sessions[2])
+                        .await
+                        .assert_ok();
+                    at_once(&app, &sessions[2], "none", 1).await.0[0].assert_ok();
+                }
+                under.1.send_replace(true);
             };
             let files = [(0, "one"), (0, "then-two"), (1, "on-three"), (1, "then-four")];
             let uploads = join_all(files.iter().map(|(whose, name)| upload(&sessions[*whose], name)));
-            let (sent, (page, save)) = join(uploads, meanwhile).await;
+            let (sent, ()) = join(uploads, meanwhile).await;
             for answer in &sent {
                 assert_eq!(answer.status().as_u16(), 201, "of {connections}: {}", answer.text());
             }
             assert_eq!(under.most_together(), at_a_time, "of {connections}");
-            if connections > 2 {
-                let soon = Duration::from_millis(150);
-                assert!(page < soon, "a page waited, of {connections}: {page:?}");
-                assert!(save < soon, "a save waited, of {connections}: {save:?}");
-            }
 
             Ok::<_, laravel::Error>(())
         })
