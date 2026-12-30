@@ -51,10 +51,11 @@ test('a form that is sent once the session is over leads to the sign-in page, ea
 /**
  * The site behind a line that can fail: what is asked of it goes to the application as it is, and its answer comes back.
  * Of a form that `fails` names, the application's answer is dropped with the connection, after `after` milliseconds: it was
- * read and done, and the browser is never told. The page that `slow` names comes after three seconds, and what `empty` names
- * is no page: the browser stays where it is, as it does for a file that it keeps.
+ * read and done, and the browser is never told. What `unread` names never comes to the application. The page that `slow`
+ * names comes after three seconds, and what `empty` names is no page: the browser stays where it is, as it does for a file
+ * that it keeps.
  */
-const working = { fails: '', after: 0, slow: '', empty: '' };
+const working = { fails: '', unread: '', after: 0, slow: '', empty: '' };
 const line = { ...working };
 let site: Server;
 let at: string;
@@ -63,6 +64,7 @@ test.beforeAll(async ({ baseURL }) => {
     site = createServer((asked, answers) => {
         const { method, url = '', headers } = asked;
         if (url === line.empty) return void answers.writeHead(204).end();
+        if (`${method} ${url}` === line.unread) return void asked.socket.destroy();
         const passed = request(new URL(url, baseURL), { method, headers }, (answer) => {
             const isLost = `${method} ${url}` === line.fails;
             const waits = isLost ? line.after : url === line.slow ? 3_000 : 0;
@@ -177,6 +179,49 @@ test('signing in, signing out, a link, what is ticked in a list and a settings s
     // The application heard of it.
     await page.goto(`${at}/admin`);
     await expect(page).toHaveURL(`${at}/admin/login`);
+    expect(errors).toEqual([]);
+});
+
+test('a form with a box of another package keeps what was typed in the box as well', async ({ page }) => {
+    const errors = thrown(page);
+    await signIn(page, at);
+    await page.goto(`${at}/admin/shelves`);
+    const name = shelf('Locked');
+    await page.getByLabel('Name (required)').fill(name);
+    const box = page.getByRole('group', { name: 'Lock and key' });
+    await box.getByLabel('Opens with').selectOption('A card');
+    await box.getByLabel('Who has it').fill('Ada');
+    const number = Date.now().toString(36).slice(-6);
+    await box.getByLabel('Number of the card').fill(number);
+    // It never comes to the application this time, so what is sent again is what gets stored: the words of the first time.
+    line.unread = 'POST /admin/shelves';
+    await page.getByRole('button', { name: 'Add Shelf' }).click();
+    await expect(said(page)).toHaveText(LOST);
+    await expect(page.getByLabel('Name (required)')).toHaveValue(name);
+    await expect(box.getByLabel('Opens with')).toHaveValue('card');
+    await expect(box.getByLabel('Who has it')).toHaveValue('Ada');
+    await expect(box.getByLabel('Number of the card')).toHaveValue(number);
+    line.unread = '';
+    await page.getByRole('button', { name: 'Add Shelf' }).click();
+    await expect(page.getByRole('row').filter({ hasText: name })).toContainText('Ada');
+    await expect(said(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
+});
+
+test('a button in a box on the Dashboard says it in its box, and nothing else says it too', async ({ page }) => {
+    const errors = thrown(page);
+    await signIn(page, at);
+    const weather = page.locator('.postbox', { has: page.getByRole('heading', { level: 2, name: 'Weather', exact: true }) });
+    const late = weather.getByRole('button', { name: 'Late next time' });
+    line.fails = 'POST /admin/dashboard.boxes/weather';
+    await late.click();
+    await expect(weather.getByRole('alert')).toHaveText("It can't be told whether that was done. Reload the page to see how it stands now.");
+    await expect(late).toBeEnabled();
+    await expect(said(page)).toHaveCount(0);
+    line.fails = '';
+    await late.click();
+    await expect(weather.getByText('The next report will be late.')).toBeVisible();
+    await expect(weather.getByRole('alert')).toHaveCount(0);
     expect(errors).toEqual([]);
 });
 
