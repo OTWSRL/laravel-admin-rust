@@ -2,6 +2,7 @@ import { expect, request, test, type Locator, type Page } from '@playwright/test
 import net from 'node:net';
 import { crc32, deflateSync } from 'node:zlib';
 import { PASSWORD } from '../playwright.config';
+import { onDisk } from './on-disk';
 
 /**
  * Pictures that come from another site, against the application itself. The example library serves a file named
@@ -71,7 +72,7 @@ const refused = (picture: Locator) => picture.evaluate((one: HTMLImageElement) =
 async function add(page: Page, ...names: string[]): Promise<string> {
     await page.goto('/admin/files/new');
     await expect(page.getByText('Drop files to upload')).toBeVisible();
-    await page.locator('.admin-upload input[type=file]').setInputFiles(names.map((name) => ({ name, mimeType: 'image/png', buffer: png(320, 240) })));
+    await page.locator('.admin-upload input[type=file]').setInputFiles(names.map((name) => onDisk(name, png(320, 240))));
     await expect(page.locator('.admin-uploads li')).toHaveCount(names.length);
     await expect(page.locator('.admin-uploads progress')).toHaveCount(0);
     const line = page.locator('.admin-uploads li', { hasText: names.at(-1)!.replace(/\.png$/, '') });
@@ -191,9 +192,9 @@ test('a list that names a picture source is loaded as a document when it is come
     const address = await add(page, ...names);
     expect(address).toMatch(new RegExp(`^${ELSEWHERE}/kept/\\d+$`));
     const sheet = `paged-sheet-${run}`;
-    await page.locator('.admin-upload input[type=file]').setInputFiles([
-        { name: `${sheet}.pdf`, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n') },
-    ]);
+    await page.locator('.admin-upload input[type=file]').setInputFiles(
+        onDisk(`${sheet}.pdf`, Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n')),
+    );
     await expect(page.locator('.admin-uploads li')).toHaveCount(6);
     await expect(page.locator('.admin-uploads progress')).toHaveCount(0);
     // The set-up this test counts on: the library's own pages name the folder, and the dashboard names nothing.
@@ -797,7 +798,7 @@ test('what comes into a page while someone works in it is shown: the chooser\'s 
     await expect(page.getByText('Drop files to upload')).toBeVisible();
     await mark(page);
     const sent = `far-sent-${run}.png`;
-    await page.locator('.admin-upload input[type=file]').setInputFiles([{ name: sent, mimeType: 'image/png', buffer: png(320, 240) }]);
+    await page.locator('.admin-upload input[type=file]').setInputFiles(onDisk(sent, png(320, 240)));
     const line = page.locator('.admin-uploads li', { hasText: sent.replace(/\.png$/, '') });
     await expect(line.getByRole('link', { name: 'Edit' })).toBeVisible();
     await expect.poll(() => drawn(line.locator('img'))).toBe(true);

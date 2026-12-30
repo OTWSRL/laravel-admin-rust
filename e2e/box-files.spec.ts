@@ -4,6 +4,7 @@
 import { deflateSync, crc32 } from 'node:zlib';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { onDisk } from './on-disk';
 import { editorStands } from './still';
 
 /** Names no other engine's run left behind: the files and the records are kept while the server runs. */
@@ -65,11 +66,7 @@ function png(): Buffer {
 
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n');
 
-const sendable = (name: string) => ({
-    name,
-    mimeType: name.endsWith('.pdf') ? 'application/pdf' : 'image/png',
-    buffer: name.endsWith('.pdf') ? PDF : png(),
-});
+const sendable = (name: string) => onDisk(name, name.endsWith('.pdf') ? PDF : png());
 
 /** Puts files into the library, on its upload screen. */
 async function upload(page: Page, ...names: string[]) {

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { onDisk } from './on-disk';
 import { save } from './saves';
 import { editorStands } from './still';
 
@@ -394,7 +395,7 @@ test('the library opens for a form once the code is right, and its pictures come
     await dialog.getByRole('tab', { name: 'Upload files' }).click();
     await dialog
         .locator('input[type=file]')
-        .setInputFiles({ name: `far-ivy-${run}.png`, mimeType: 'image/png', buffer: PNG });
+        .setInputFiles(onDisk(`far-ivy-${run}.png`, PNG));
     await dialog.getByRole('button', { name: 'Set picture', exact: true }).click();
     await expect(picture.locator('img')).toHaveAttribute('src', /^http:\/\/localhost:8765\/kept\//);
     await expect.poll(() => picture.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
