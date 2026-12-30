@@ -97,6 +97,7 @@ pub use sign_in::{Checked, Held, Person, Sending, SignInStep, Visit, Way, Ways};
 pub use tables::begin_again;
 pub use unmade::{BeginAgain, Unmade};
 pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChanges, UserColumn};
+pub use users::who_can;
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
 #[doc(hidden)]

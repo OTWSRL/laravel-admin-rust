@@ -37,7 +37,7 @@ use crate::on_site;
 use crate::registry::{Admin, Largest, UploadPlace};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
-    Uploads, Values, fingerprint, for_the_page, is_key, say_unchecked, shown,
+    Uploads, Values, for_the_page, is_key, say_unchecked, seen_on_form, shown,
 };
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
@@ -1503,7 +1503,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     // Only the resource's fields reach the browser, and never a password's value.
     let values = shown(&fields, &found);
     // What the form shows, for the save to say what it was looking at.
-    let seen = fingerprint(&values);
+    let seen = seen_on_form(&*resource, &fields, &found);
     let mut values = for_the_page(&fields, values);
 
     let library = library_for(&request, &fields).await?;
@@ -1607,7 +1607,7 @@ pub(crate) async fn put<U: AdminUser>(
     let seen = (!seen.is_empty()).then(|| seen.to_owned());
     if seen
         .as_ref()
-        .is_some_and(|seen| *seen != fingerprint(&shown(fields, found)))
+        .is_some_and(|seen| *seen != seen_on_form(resource, fields, found))
     {
         return Ok(Put::Stale);
     }

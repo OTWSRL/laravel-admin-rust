@@ -19,7 +19,7 @@ pub struct Installed {
     pub capabilities: usize,
 }
 
-fn missing(error: &laravel::Error) -> bool {
+pub(crate) fn missing(error: &laravel::Error) -> bool {
     matches!(
         error.downcast_ref::<Error>(),
         Some(Error::RoleDoesNotExist(..) | Error::PermissionDoesNotExist(..))

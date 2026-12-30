@@ -33,7 +33,8 @@ use crate::html::blank;
 use crate::http::{NOTICE, PAGE_TIME, local, settings};
 use crate::list::{as_a_document, resource};
 use crate::resource::{
-    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, Notice, Place, Values, fingerprint, is_key, shown,
+    Action, AnyResource, Field, FieldKind, Invalid, KeptAsStored, Notice, Place, Values, fingerprint, is_key,
+    seen_on_form, shown,
 };
 use crate::section::{Asks, SHOW_TAKES, standing};
 use crate::user::AdminUser;
@@ -754,7 +755,7 @@ pub async fn screen(
                 open: asked.revision.filter(|open| bounded(open)),
                 older,
                 newest: before.is_none(),
-                seen: fingerprint(&values),
+                seen: seen_on_form(&*resource, &fields, &found),
                 restores: restorable(history, &texts),
             },
         },

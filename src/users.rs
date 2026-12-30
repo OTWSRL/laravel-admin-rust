@@ -259,6 +259,40 @@ pub(crate) async fn managers<U: AdminUser>(most: usize) -> laravel::Result<Vec<U
     Ok(found.into_iter().map(|person| person.user).collect())
 }
 
+/// The people on the Users screen who hold `capability`, through a role or directly, as a query to go on with: for a
+/// [lookup](crate::Field::lookup) that offers whoever may do something, and for the look whether the one who was chosen is among
+/// them. One small statement, and the query is another.
+///
+/// ```ignore
+/// let writers = otwdesign_admin::who_can::<U>("edit_posts").await?;
+/// let chosen = writers.filter(U::META.key.eq(key)).first().await?;
+/// ```
+///
+/// It goes by what is stored. Somebody whom only a rule of the application's own lets do it, with no role and no grant that says
+/// so, isn't found. Nor is anybody for a capability that isn't installed.
+///
+/// # Errors
+///
+/// Fails with the database.
+pub async fn who_can<U: AdminUser>(capability: &str) -> laravel::Result<Builder<U>> {
+    let registrar = registrar().await?;
+    let guard = registrar.config().default_guard.clone();
+    let scope = Scope {
+        guard: &guard,
+        team: None,
+    };
+    let holding = registrar
+        .query_permission(&scope, &[capability.into()], false, U::admin_users())
+        .await;
+
+    match holding {
+        Err(error) if crate::install::missing(&error) => {
+            Ok(U::admin_users().filter(U::META.key.is_in(Vec::<U::Key>::new())))
+        }
+        holding => holding,
+    }
+}
+
 /// What is said when a change would leave nobody who can manage users and roles.
 pub(crate) const NOBODY_LEFT: &str =
     "That would leave no administrator who can manage users and roles. Make someone else an administrator first.";

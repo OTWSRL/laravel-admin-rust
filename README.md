@@ -3469,6 +3469,39 @@ Two things are the resource's to do, because the admin can't do them:
   that holds its row compares it there with what the form was drawn from (`seen`, below) and answers
   `Invalid::stale()`.
 
+**A person who may do something**, such as the author of a post among those who may write one: `who_can::<User>("edit_posts")` is the
+query of everybody on the Users screen who holds a capability, by a role or directly. It takes one small statement to make, and is
+one itself. Narrow it, order it and bound it before you read it:
+
+```rust
+let mut writers = otwdesign_admin::who_can::<User>("edit_posts").await?;
+if let Some(found) = User::admin_search(&typed) {
+    writers = writers.filter(found);
+}
+let writers = writers.order_by(User::name.asc()).limit(100).get().await?;
+
+// And inside the change, behind the hold on whoever was chosen (`person.stays_there()`):
+let may = otwdesign_admin::who_can::<User>("edit_posts").await?.filter(User::id.eq(chosen)).exists().await?;
+```
+
+It goes by what is stored. Whom only a rule of the application's own lets do it, a `before` callback for example, isn't among
+them. `admin_search` may look at addresses, which not everybody is shown (`list_users`): offer by the name alone where the person
+who searches doesn't hold it.
+
+**A lookup in the place of another field** changes what the form showed, and with it the fingerprint that a save is compared with.
+A form that was opened before the application was updated would then be refused, with all that was typed. Where `find` still gives
+the old field's value, `shown_as` has the save go by that one:
+
+```rust
+// The form showed the owner's name before it had a lookup for them. `find` gives both.
+fn shown_as(&self, key: &str) -> Option<&str> {
+    (key == "owner_id").then_some("owner")
+}
+```
+
+Such a form sends nothing for the new field, and `update` is handed an empty value: it means the one the record has. A save sees
+a change of that field only where the old one's value changes with it: two owners of one name are one to an open form.
+
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
 

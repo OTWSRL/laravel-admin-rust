@@ -1632,6 +1632,19 @@ pub fn fingerprint(values: &Values) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// The [`fingerprint`] of a form of `resource` that has `fields`, from what [`Resource::find`] gave.
+pub(crate) fn seen_on_form(resource: &dyn AnyResource, fields: &[Field], found: &Values) -> String {
+    let mut values = shown(fields, found);
+    for field in fields {
+        if let Some(other) = resource.shown_as(&field.key) {
+            values.remove(&field.key);
+            values.insert(other.to_owned(), found.get(other).cloned().unwrap_or_default());
+        }
+    }
+
+    fingerprint(&values)
+}
+
 /// A refusal as an error: what ends a transaction that has already written, so that the database
 /// undoes it. Handed back from [`Resource::create`] or [`Resource::update`], it is shown on the
 /// form like any other refusal.
@@ -2260,6 +2273,18 @@ pub trait Resource: Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// The key under which [`find`](Self::find) gives what stands for the field `key` where a save looks whether the record is
+    /// still what its form showed: `Some("author")` for a lookup `author_id`, where `find` gives the author's name too. `None`,
+    /// unless the resource says otherwise, for the field's own value.
+    ///
+    /// It is for a field that takes the place of another one. A form that was opened before the application was updated showed
+    /// the other, and by this it can still be saved. The resource's own [`fingerprint`] of such a form has that key and value too.
+    fn shown_as(&self, key: &str) -> Option<&str> {
+        let _ = key;
+
+        None
+    }
+
     /// The earlier versions of the resource's records and what is kept of their forms while somebody
     /// types, for a resource that keeps either: `Some(self)`, with a [`History`](crate::History) written
     /// beside this. The edit screen then says how many versions there are and leads to the screen that
@@ -2293,6 +2318,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn searchable(&self) -> bool;
     fn per_page(&self) -> u64;
     fn bulk_actions(&self) -> Vec<BulkAction>;
+    fn shown_as(&self, key: &str) -> Option<&str>;
     fn capability(&self, action: Action<'_>) -> &str;
     fn views<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<View>>;
     fn filters<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Filter>>;
@@ -2365,6 +2391,10 @@ impl<R: Resource> AnyResource for R {
 
     fn bulk_actions(&self) -> Vec<BulkAction> {
         Resource::bulk_actions(self)
+    }
+
+    fn shown_as(&self, key: &str) -> Option<&str> {
+        Resource::shown_as(self, key)
     }
 
     fn capability(&self, action: Action<'_>) -> &str {
