@@ -801,7 +801,10 @@ for any brand: a site that sets nothing shows that brand, its pictures are serve
 replace the brand's value for one application:
 
 - the logo and the icon are files the site itself serves, named by path. An address on another site stops the
-  application from starting, so the content security policy stays as it is;
+  application from starting, so the content security policy stays as it is. Put them in `public/`, or serve them by a
+  route without a session (`routing.routes`, not `routing.web`): a browser fetches them beside a page, and of two
+  requests in one session the one that ends last writes back what it read at its start, without what the other one put
+  there;
 - the colour is `#` and six hexadecimal digits, and the footer is one line of text, shown as text;
 - an application can also put a file of its own at `public/vendor/admin/<name>`, which takes the place of the
   brand's picture of that name: that is the framework's rule for a package's files.
