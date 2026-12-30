@@ -361,7 +361,8 @@ impl AdminConfig {
         format!("/{}", self.path)
     }
 
-    /// A path inside the admin, such as `/admin/users` for `users`.
+    /// A path inside the admin, such as `/admin/users` for `users`. For a link in a mail, which has to name the site as
+    /// well, hand it to [`mail::whole_address`](crate::mail::whole_address).
     #[must_use]
     pub fn url(&self, path: &str) -> String {
         let path = path.trim_matches('/');

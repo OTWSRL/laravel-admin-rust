@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 use crate::behind::{one_change_for, one_look_beside};
 use crate::by_mail::{TABLE, row};
 use crate::http::{client, enters, look, may_enter, public, settings, stored_spelling, within};
-use crate::mail::{Line, Private, Reach, leaves_site, reaches_people};
+use crate::mail::{Line, Private, Reach, leaves_site, reaches_people, whole_address};
 use crate::registry::{Admin, Rooms};
 use crate::reset_link::{HOURS, Keys, end};
 use crate::resource::Notice;
@@ -497,14 +497,6 @@ fn without(text: &str, secrets: &[&str]) -> String {
     said
 }
 
-/// `path` inside the admin as a mail names it: under the address the application is configured to
-/// have, and never the one a request claims.
-fn abroad(path: &str) -> String {
-    let app = laravel::config().app.url.clone();
-
-    format!("{}{}", app.trim_end_matches('/'), settings().url(path))
-}
-
 /// What both mails are told.
 #[derive(Serialize)]
 struct About {
@@ -516,7 +508,7 @@ struct About {
 /// links rewrites the button, and the address in the text is there to be copied.
 fn letter(to: &str, link: &str, from: &Asker) -> Message {
     let site = settings().name;
-    let url = format!("{}#{link}", abroad(crate::new_password::PAGE));
+    let url = format!("{}#{link}", whole_address(&settings().url(crate::new_password::PAGE)));
     let asked = match from {
         Asker::Visitor(client) => {
             format!(
@@ -547,7 +539,7 @@ fn letter(to: &str, link: &str, from: &Asker) -> Message {
 /// The mail that says it was done.
 fn notice(to: &str) -> Message {
     let site = settings().name;
-    let lost = abroad(PAGE);
+    let lost = whole_address(&settings().url(PAGE));
     let text = format!(
         "The password of your account was set anew, by a link that was sent to this address.\n\nSite: {site}\nAccount: \
          {to}\n\nEvery browser that was signed in to it has to sign in again.\n\nIf it wasn't you, somebody else can \

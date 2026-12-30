@@ -14,6 +14,8 @@
 //! - **Which mail can't wait?** A mailer that has more mails than its server takes at once has to choose.
 //!   [`Awaited`] marks the ones somebody waits for who has given their password, and [`Line`] keeps the mails of
 //!   one page from standing in the way of another's.
+//! - **Where does a link in it lead?** To the address the site is set to have, and never to the one a request
+//!   claims: [`whole_address`].
 //! - **Who has to hear of it?** When something changed that is about the whole site, the one who
 //!   changed it is the last to tell: it may be somebody with their session. [`managers`] are the
 //!   people to write to.
@@ -58,6 +60,41 @@ const DEEPEST: usize = 8;
 tokio::task_local! {
     /// How many mailers stand in front of the one being asked about.
     static IN_FRONT: usize;
+}
+
+/// `address` as somebody finds it who isn't on the site: for a link in a mail, in a text message or in a feed. It stands
+/// under the address the application is set to have (`APP_URL`), and never under the one a request came to, which whoever
+/// sends the request chooses. The framework's `url::to` answers that one inside a request.
+///
+/// It is for what tells an author where something of theirs is: a screen of the admin
+/// ([`AdminConfig::url`](crate::AdminConfig::url)) and a page of the site ([`SiteAddress::of`](crate::SiteAddress::of)). A
+/// `?` and a `#` stay in it.
+///
+/// ```ignore
+/// use otwdesign_admin::AdminConfig;
+/// use otwdesign_admin::mail::whole_address;
+///
+/// // https://example.com/admin/site-notices?view=waiting
+/// let list = whole_address(&laravel::config().section::<AdminConfig>().url("site-notices?view=waiting"));
+/// // https://example.com/blog/hello
+/// let page = address.of("hello").map(|page| whole_address(&page));
+/// ```
+///
+/// A path stays on this site whatever is in it. An address that begins with `https://` or `http://` is whole already and
+/// is answered as it is, since a site can be on another host than its admin. So hand it no text that a visitor sent.
+#[must_use]
+pub fn whole_address(address: &str) -> String {
+    under(&laravel::config().app.url, address)
+}
+
+/// `address` under `site`, or as it is where it is whole. The slash between them is written here: without one, what
+/// begins with a dot or an `@` would be part of the host's name.
+fn under(site: &str, address: &str) -> String {
+    if address.starts_with("https://") || address.starts_with("http://") {
+        return address.to_owned();
+    }
+
+    format!("{}/{}", site.trim_end_matches('/'), address.trim_start_matches('/'))
 }
 
 /// Whether a mail reaches the person it is addressed to: see [`reaches_people`].
@@ -602,6 +639,36 @@ pub async fn managers<U: AdminUser>() -> laravel::Result<Vec<Person>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_stays_on_the_site_whatever_is_in_it() {
+        for (address, whole) in [
+            ("/admin/reports", "https://example.com/admin/reports"),
+            ("admin/reports", "https://example.com/admin/reports"),
+            (
+                "/admin/reports?next=/a#b",
+                "https://example.com/admin/reports?next=/a#b",
+            ),
+            ("", "https://example.com/"),
+            ("/", "https://example.com/"),
+            // Each would be another host without the slash, or with two.
+            (".evil.example/x", "https://example.com/.evil.example/x"),
+            ("@evil.example/x", "https://example.com/@evil.example/x"),
+            (":80@evil.example", "https://example.com/:80@evil.example"),
+            ("//evil.example/x", "https://example.com/evil.example/x"),
+            ("///evil.example/x", "https://example.com/evil.example/x"),
+            // No address a page follows to a script.
+            ("javascript:alert(1)", "https://example.com/javascript:alert(1)"),
+            ("https:evil.example", "https://example.com/https:evil.example"),
+            // Whole already: a site on another host than its admin.
+            ("https://www.example.com/blog/x", "https://www.example.com/blog/x"),
+            ("http://localhost:3000/blog/x", "http://localhost:3000/blog/x"),
+        ] {
+            for site in ["https://example.com", "https://example.com/", "https://example.com//"] {
+                assert_eq!(under(site, address), whole, "{address:?} under {site}");
+            }
+        }
+    }
 
     #[test]
     fn two_mailers_reach_people_when_both_do() {

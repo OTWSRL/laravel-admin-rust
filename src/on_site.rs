@@ -162,6 +162,9 @@ impl SiteAddress {
 
     /// Where the record with this slug is, for a link of a package's own: in a box on the Dashboard, say. `None` where no
     /// address leads to it: an empty slug, and one that a browser reads as "here" or "one up".
+    ///
+    /// It is as the site wrote it down, a path or a whole address. A mail needs a whole one, which
+    /// [`mail::whole_address`](crate::mail::whole_address) makes of either.
     #[must_use]
     pub fn of(&self, slug: &str) -> Option<String> {
         self.piece(slug)

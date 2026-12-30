@@ -13,9 +13,9 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::{
     Awaited, Leaving, Line, MailCheck, Private, Reach, SwitchedOff, check_of, leaves_site, mailer_leaves_site,
-    mailer_reaches_people, reaches_people,
+    mailer_reaches_people, reaches_people, whole_address,
 };
-use otwdesign_admin::{Checked, Person, RegistersAdmin, SignInStep, Visit, Way, Ways};
+use otwdesign_admin::{AdminConfig, Checked, Person, RegistersAdmin, SignInStep, SiteAddress, Visit, Way, Ways};
 use serde::{Deserialize, Serialize};
 use spatie_permission::HasRoles;
 
@@ -882,4 +882,71 @@ async fn a_mail_stands_in_a_line_that_was_named_at_the_start() -> laravel::Resul
         Ok(())
     })
     .await
+}
+
+/// Where a mail's links lead on a site at `url`, asked in a request that says it is for another host.
+async fn linked(url: &str) -> Vec<String> {
+    let app = bare()
+        .with_env("APP_URL", url)
+        // Even where a proxy is believed about the host.
+        .with_env("TRUSTED_PROXIES", "*")
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/links", async || -> laravel::Result<String> {
+                    let config = laravel::config();
+                    let admin = config.section::<AdminConfig>();
+                    let here = SiteAddress::new("/blog/{slug}").map_err(laravel::Error::msg)?;
+                    let elsewhere =
+                        SiteAddress::new("https://www.example.com/blog/{slug}").map_err(laravel::Error::msg)?;
+                    let page = |address: &SiteAddress| address.of("a b/../c").expect("a slug");
+
+                    Ok([
+                        whole_address(&admin.url("reports?view=waiting#last")),
+                        whole_address(&admin.root()),
+                        whole_address(&page(&here)),
+                        whole_address(&page(&elsewhere)),
+                        // What the framework answers here is the host the request came to.
+                        laravel::url::to("/links"),
+                    ]
+                    .join("\n"))
+                });
+            });
+        })
+        .create();
+    let answer = app
+        .get("/links")
+        .header("host", "evil.example")
+        .header("x-forwarded-host", "evil.example")
+        .header("forwarded", "host=evil.example")
+        .await;
+    answer.assert_ok();
+
+    answer.text().lines().map(str::to_owned).collect()
+}
+
+#[laravel::test]
+async fn a_link_in_a_mail_leads_to_the_address_the_site_is_set_to_have() {
+    for (url, site) in [
+        ("https://example.com", "https://example.com"),
+        ("https://example.com/", "https://example.com"),
+        ("https://example.com:8443/shop/", "https://example.com:8443/shop"),
+    ] {
+        let links = linked(url).await;
+        assert_eq!(
+            links[..4],
+            [
+                format!("{site}/admin/reports?view=waiting#last"),
+                format!("{site}/admin"),
+                format!("{site}/blog/a%20b%2F..%2Fc"),
+                // The site is on another host than the admin: that is where its page is.
+                "https://www.example.com/blog/a%20b%2F..%2Fc".to_owned(),
+            ],
+            "{url}"
+        );
+        assert!(
+            links[4].contains("evil.example"),
+            "the request was for that host: {}",
+            links[4]
+        );
+    }
 }

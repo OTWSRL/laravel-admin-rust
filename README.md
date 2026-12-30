@@ -4086,6 +4086,24 @@ any of them leaves nothing for the others. A page that anybody may ask as often 
 how often one visitor may, as the framework's `throttle` does. It is the transport option `mail.line`, and its value is the
 name; a mailer asks `Line::known_of(&email)`. The links to a new password stand in a line of their own.
 
+**Where does a link in a mail lead?** To the address the site is set to have (`APP_URL`), and never to the one a request came
+to: whoever sends the request chooses that, and a mail with their address in it goes out in the site's name. The framework's
+`url::to` answers the request's inside one, so it isn't for a mail.
+
+```rust
+use otwdesign_admin::AdminConfig;
+use otwdesign_admin::mail::whole_address;
+
+// https://example.com/admin/orders?view=open
+let orders = whole_address(&laravel::config().section::<AdminConfig>().url("orders?view=open"));
+// A page of the site: `address` is the SiteAddress of a resource, a path or on another host.
+let page = address.of("hello").map(|page| whole_address(&page));
+```
+
+What `AdminConfig::url` and `SiteAddress::of` answer is right for a link on a page, and a mail needs it whole. A path stays on
+this site whatever is in it. An address that begins with `https://` or `http://` is whole already and stays as it is, so hand
+it none that a visitor sent.
+
 **Who has to hear of it?** Whoever changes something about the whole site is the last to tell the others, when it is
 somebody with one manager's session. `mail::managers::<User>()` gives everybody who manages users, for a mail to each of
 them. Ask for them inside the change: they are then written to by the addresses they had before it.
