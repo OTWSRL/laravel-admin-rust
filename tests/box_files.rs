@@ -587,8 +587,7 @@ async fn last() -> laravel::Result<String> {
 }
 
 const UPDATED: &str = "Album updated.";
-const STALE: &str = "Album was changed after this form was opened, so nothing was saved. The form shows it as it is \
-                     now: make your change again.";
+const STALE: &str = "Somebody else saved this album after you opened it, so yours isn't saved yet.";
 
 fn no_picture(key: &str) -> Value {
     json!({ key: "Choose a picture for Picture from the library." })

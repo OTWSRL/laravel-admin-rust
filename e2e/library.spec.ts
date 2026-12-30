@@ -322,6 +322,38 @@ test('a library that was closed is asked for nothing more', async ({ page }) => 
     expect(asked).toEqual([]);
 });
 
+test('a picture that was chosen stays beside the file that somebody else chose and saved meanwhile', async ({ page, context }) => {
+    await signIn(page);
+    const [mine, theirs, name] = [`mine-${run}`, `theirs-${run}`, `Between ${run}`];
+    await upload(page, `${mine}.png`, `${theirs}.pdf`);
+    await page.goto('/admin/covers/new');
+    await page.getByLabel('Name').fill(name);
+    await save(page, 'Add Cover', 'Cover added.');
+    await open(page, name);
+    const other = await context.newPage();
+    await open(other, name);
+    const choose = async (page: Page, label: 'File' | 'Picture', file: string) => {
+        const { select, dialog, tile, take } = field(page, label);
+        await select.click();
+        await search(page, dialog, file);
+        await tile(file).click();
+        await take.click();
+        await expect(dialog).toHaveCount(0);
+    };
+    await choose(other, 'File', theirs);
+    const saved = await save(other, 'Update Cover', 'Cover updated.');
+    await other.close();
+    await choose(page, 'Picture', mine);
+    await page.getByRole('button', { name: 'Update Cover' }).click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Somebody else saved this cover' })).toBeVisible();
+    await expect(field(page, 'Picture').picture).toBeVisible();
+    await expect(field(page, 'File').all.getByRole('link', { name: `${theirs}.pdf` })).toBeVisible();
+    const sent = await save(page, 'Update Cover', 'Cover updated.');
+    expect(sent.file).toBe(saved.file);
+    expect(sent.picture).toMatch(/^\d+$/);
+    await expect(field(page, 'Picture').picture).toBeVisible();
+});
+
 test('a picture that was deleted leaves its field empty, and a save keeps what was typed and lets go of it', async ({ page, context }) => {
     await signIn(page);
     const [gone, name] = [`gone-${run}`, `Without ${run}`];

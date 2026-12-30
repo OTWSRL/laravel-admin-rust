@@ -4,7 +4,7 @@ import { defineConfig } from '@playwright/test';
 export const PASSWORD = 'e2e-only-password-1';
 
 /**
- * The tests run in Chromium. Fifteen files of them are about what each browser engine does: with an answer that comes
+ * The tests run in Chromium. Sixteen files of them are about what each browser engine does: with an answer that comes
  * while it is still sending a file (e2e/places.spec.ts), with a page that is answered with a load of itself as
  * a document, whose pictures its policy then lets through or refuses (e2e/pictures.spec.ts), with the focus of
  * someone who clicks a button (e2e/adding.spec.ts), with a file dropped on the library a form's field opened
@@ -17,12 +17,13 @@ export const PASSWORD = 'e2e-only-password-1';
  * (e2e/leaving.spec.ts), with an answer that is read a line at a time while it comes (e2e/dashboard.spec.ts), and with a
  * box that a file of its own draws and that a draft made of the form leaves as it is (e2e/boxes.spec.ts).
  * A picture of the library in such a box is drawn by a second file (e2e/box-files.spec.ts). And with a form that is left with
- * words in it, by a link, a step back or the browser alone (e2e/unsaved.spec.ts).
- * With E2E_ENGINES=all those fifteen also run in Firefox and in WebKit, and fail where one of those is not installed.
+ * words in it, by a link, a step back or the browser alone (e2e/unsaved.spec.ts), and with an editor that is handed what somebody
+ * else wrote, or goes on with what stands in it (e2e/meanwhile.spec.ts).
+ * With E2E_ENGINES=all those sixteen also run in Firefox and in WebKit, and fail where one of those is not installed.
  * ./test-all.sh runs them that way, and says first how to install an engine that is missing. E2E_FIREFOX names a
  * Firefox to start when the installed build isn't the one this version of Playwright looks for.
  */
-const everyEngine = /(adding|box-files|boxes|dashboard|extensions|history|leaving|library|lost-password|on-site|own-page|places|pictures|printing|unsaved)\.spec\.ts/;
+const everyEngine = /(adding|box-files|boxes|dashboard|extensions|history|leaving|library|lost-password|meanwhile|on-site|own-page|places|pictures|printing|unsaved)\.spec\.ts/;
 const others =
     process.env.E2E_ENGINES === 'all'
         ? [

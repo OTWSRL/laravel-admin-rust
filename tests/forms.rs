@@ -252,14 +252,15 @@ async fn a_record_is_added_edited_and_its_password_never_shown(app: Application)
         now["props"]["admin"]["notice"],
         serde_json::json!({
             "kind": "error",
-            "message": "Key was changed after this form was opened, so nothing was saved. The form shows it as it is \
-                        now: make your change again.",
+            "message": "Somebody else saved this key after you opened it, so yours isn't saved yet.",
         })
     );
     assert_eq!(
         now["props"]["values"]["name"], "Renamed",
         "nothing of the old form was saved"
     );
+    // By this the open page knows that what was typed goes on in the form as it is now.
+    assert_eq!(now["props"]["errors"], serde_json::json!({ "_stale": "" }));
     // The form as it is now says something else, and its save is taken.
     let fresh = now["props"]["seen"].as_str().unwrap().to_owned();
     assert_ne!(fresh, drawn);
@@ -1010,6 +1011,81 @@ async fn a_field_whose_name_is_not_plain_fails_loudly_and_reaches_nothing() -> l
     Ok(())
 }
 
+/// What was typed into a form is in the open page alone. So a save of a record that is gone, or that somebody may not change any
+/// more, is answered with words for that page in place of the page of an error, and nothing is saved.
+#[laravel::test]
+async fn a_record_that_can_not_be_saved_any_more_leaves_the_open_form_as_it_stands() -> laravel::Result<()> {
+    let (app, notes) = with_notes();
+    app.scope(async || {
+        role_with("no-editing", &["access_admin", "list_notes", "create_notes"]).await?;
+        role_with("all", &["access_admin", "list_notes", "create_notes", "edit_notes"]).await?;
+        let (all, no_editing) = (
+            enter_as(&app, "Al", "all").await?,
+            enter_as(&app, "Ned", "no-editing").await?,
+        );
+        let named = [("values[name]", "First")];
+        app.post("/admin/notes")
+            .with_cookies_from(&all)
+            .form(named)
+            .await
+            .assert_redirect_to("/admin/notes");
+        let version = admin_version(&app).await;
+        let saves = async |session: &TestResponse, header: (&'static str, &str)| {
+            app.put("/admin/notes/n%200/edit")
+                .header(header.0, header.1)
+                .header("x-inertia-version", &version)
+                .with_cookies_from(session)
+                .form([("values[name]", "Changed")])
+                .await
+        };
+        let before = notes.0.lock().unwrap().clone();
+        for (session, status, why) in [
+            (&no_editing, 403, "isn't yours to change"),
+            // Somebody else deleted it.
+            (&all, 404, "isn't there"),
+        ] {
+            if status == 404 {
+                notes.0.lock().unwrap().clear();
+            }
+            let typed = " What you typed is still here: copy it before you leave this page.";
+            // A program has no page that holds what was typed.
+            for (reads, more) in [(("x-inertia", "true"), typed), (("accept", "application/json"), "")] {
+                let answer = saves(session, reads).await;
+                answer.assert_status(status);
+                assert_eq!(answer.header("x-inertia"), None, "{reads:?}");
+                assert_eq!(
+                    answer.json(),
+                    serde_json::json!({
+                        "message": format!("This note {why} any more, so nothing was saved.{more}"),
+                        "nothing_changed": true,
+                    })
+                );
+            }
+            // Whoever has no page of the admin's open gets the page of an error.
+            let answer = saves(session, ("accept", "text/html")).await;
+            answer.assert_status(status);
+            assert!(answer.text().contains("<!DOCTYPE html>"), "{}", answer.text());
+            if status == 403 {
+                assert_eq!(*notes.0.lock().unwrap(), before);
+            }
+        }
+        assert!(notes.0.lock().unwrap().is_empty());
+        // A form that there never was has nobody's words.
+        let nowhere = app
+            .put(format!("/admin/notes/{}/edit", "n".repeat(1_000)))
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
+            .with_cookies_from(&all)
+            .form(named)
+            .await;
+        nowhere.assert_status(404);
+        assert!(!nowhere.text().contains("any more"), "{}", nowhere.text());
+
+        Ok(())
+    })
+    .await
+}
+
 /// One card: a name everyone is shown, a PIN nobody is, and a limit that only some are. Its
 /// `find` hands back all three, as a resource that reads a whole row does.
 #[derive(Clone)]
@@ -1254,62 +1330,61 @@ async fn what_a_form_says_it_showed_is_made_only_of_what_it_showed() -> laravel:
 async fn a_resource_that_looks_again_is_handed_what_the_form_showed() -> laravel::Result<()> {
     let (app, cards) = with_cards();
     app.scope(async || {
-    let session = sign_in(&app).await?;
-    let drawn = visit(&app, &session, CARD).await["props"]["seen"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let form = |name: &'static str, seen: Option<&str>| {
-        let mut form = vec![("values[name]", name.to_owned()), ("values[pin]", String::new())];
-        form.extend(seen.map(|seen| ("seen", seen.to_owned())));
+        let session = sign_in(&app).await?;
+        let drawn = visit(&app, &session, CARD).await["props"]["seen"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let form = |name: &'static str, seen: Option<&str>| {
+            let mut form = vec![("values[name]", name.to_owned()), ("values[pin]", String::new())];
+            form.extend(seen.map(|seen| ("seen", seen.to_owned())));
 
-        form
-    };
+            form
+        };
 
-    // The card is as the form showed it when the admin looks, and changed when the resource does.
-    cards.changed_meanwhile.store(true, Ordering::SeqCst);
-    let refused = app
-        .put(CARD)
-        .with_cookies_from(&session)
-        .form(form("Platinum", Some(&drawn)))
-        .await;
-    refused.assert_redirect_to(CARD);
-    assert_eq!(*cards.handed.lock().unwrap(), [Some(drawn.clone())]);
-    assert_eq!(cards.holds("name"), "Renamed by someone else");
-    let now = visit(&app, &refused, CARD).await;
-    assert_eq!(
-        now["props"]["admin"]["notice"],
-        serde_json::json!({
-            "kind": "error",
-            "message": "Card was changed after this form was opened, so nothing was saved. The form shows it as it is \
-                        now: make your change again.",
-        })
-    );
-    assert_eq!(
-        now["props"]["errors"],
-        serde_json::json!({}),
-        "it is no problem with a field"
-    );
-    assert_eq!(now["props"]["values"]["name"], "Renamed by someone else");
+        // The card is as the form showed it when the admin looks, and changed when the resource does.
+        cards.changed_meanwhile.store(true, Ordering::SeqCst);
+        let refused = app
+            .put(CARD)
+            .with_cookies_from(&session)
+            .form(form("Platinum", Some(&drawn)))
+            .await;
+        refused.assert_redirect_to(CARD);
+        assert_eq!(*cards.handed.lock().unwrap(), [Some(drawn.clone())]);
+        assert_eq!(cards.holds("name"), "Renamed by someone else");
+        let now = visit(&app, &refused, CARD).await;
+        assert_eq!(
+            now["props"]["admin"]["notice"],
+            serde_json::json!({
+                "kind": "error",
+                "message": "Somebody else saved this card after you opened it, so yours isn't saved yet.",
+            })
+        );
+        assert_eq!(
+            now["props"]["errors"],
+            serde_json::json!({ "_stale": "" }),
+            "it is no problem with a field"
+        );
+        assert_eq!(now["props"]["values"]["name"], "Renamed by someone else");
 
-    // A save that doesn't say what it saw hands the resource nothing, and is taken as it is.
-    app.put(CARD)
-        .with_cookies_from(&session)
-        .form(form("Platinum", None))
-        .await
-        .assert_redirect_to(CARD);
-    assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
-    assert_eq!(cards.holds("name"), "Platinum");
-    // An empty one says nothing either, and is nothing to the resource: not an old form.
-    app.put(CARD)
-        .with_cookies_from(&session)
-        .form(form("Titanium", Some("")))
-        .await
-        .assert_redirect_to(CARD);
-    assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
-    assert_eq!(cards.holds("name"), "Titanium");
+        // A save that doesn't say what it saw hands the resource nothing, and is taken as it is.
+        app.put(CARD)
+            .with_cookies_from(&session)
+            .form(form("Platinum", None))
+            .await
+            .assert_redirect_to(CARD);
+        assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
+        assert_eq!(cards.holds("name"), "Platinum");
+        // An empty one says nothing either, and is nothing to the resource: not an old form.
+        app.put(CARD)
+            .with_cookies_from(&session)
+            .form(form("Titanium", Some("")))
+            .await
+            .assert_redirect_to(CARD);
+        assert_eq!(cards.handed.lock().unwrap().last(), Some(&None));
+        assert_eq!(cards.holds("name"), "Titanium");
 
-    Ok(())
+        Ok(())
     })
     .await
 }

@@ -155,12 +155,13 @@ test('a form that is refused goes on being kept, and what was kept stands beside
     await expect(message(page)).toHaveText(SAVED);
     expect(sent.at(-1)!.values.words).toBe('Mine, longer.');
 
-    // Once it is sent as it should be, it isn't saved over theirs, and nothing that was typed is lost.
+    // Once it is sent as it should be, it isn't saved over theirs, and what was typed is still there and beside it.
     await name.fill(room('Loft'));
     await page.getByRole('button', { name: 'Update Sign' }).click();
-    await expect(page.getByRole('alert').filter({ hasText: 'was changed after this form was opened' })).toBeVisible();
-    await expect(words).toHaveValue('Theirs.');
-    await expect(page.getByText('There is an autosave')).toBeVisible();
+    const refusal = page.getByRole('alert').filter({ hasText: 'Somebody else saved this sign after you opened it' });
+    await expect(refusal.getByRole('link', { name: 'Compare the two' })).toBeVisible();
+    await expect(words).toHaveValue('Mine, longer.');
+    await expect(page.getByText('There is an autosave')).toHaveCount(0);
     expect(saves()).toBe(2);
     await context.close();
 });

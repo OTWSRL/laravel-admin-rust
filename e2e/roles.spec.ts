@@ -298,10 +298,11 @@ test('a form opened before someone else changed the role saves nothing of itself
     // The first form still shows it ticked. Saved as it stands, it would give it back.
     await page.getByLabel('See the installed packages').check();
     await page.getByRole('button', { name: 'Update Role' }).click();
-    await expect(page.getByRole('alert')).toContainText('Role was changed after this form was opened, so nothing was saved.');
-    // The form is drawn again as the role is now, and what was ticked in the old one is gone with it.
+    await expect(page.getByRole('alert')).toContainText("Somebody else saved this role after you opened it, so yours isn't saved yet.");
+    // The form shows the role as it is now, and what this person ticked.
     await expect(page.getByLabel('See the list of users')).not.toBeChecked();
-    await expect(page.getByLabel('See the installed packages')).not.toBeChecked();
+    await expect(page.getByLabel('See the installed packages')).toBeChecked();
+    // Nothing of it is saved yet.
     await page.reload();
     await expect(page.getByLabel('See the list of users')).not.toBeChecked();
     await expect(page.getByLabel('See the installed packages')).not.toBeChecked();

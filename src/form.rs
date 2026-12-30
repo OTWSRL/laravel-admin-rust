@@ -13,7 +13,7 @@ use std::time::Duration;
 use http_body_util::Limited;
 use laravel::auth::Auth;
 use laravel::http::middleware::LimitUploads;
-use laravel::http::{HeaderMap, Middleware, Next, UploadedFile, header};
+use laravel::http::{HeaderMap, Middleware, Next, StatusCode, UploadedFile, header};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 use laravel::routing::Route;
@@ -42,6 +42,7 @@ use crate::resource::{
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
 use crate::sign_in::{Held, Person};
+use crate::unmade::Said;
 use crate::user::AdminUser;
 
 /// What a form sends: its fields' values, by field key.
@@ -1552,8 +1553,7 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     pictures(page, &request, &*resource, librarys.as_deref()).await
 }
 
-/// Sends the person back to the form, drawn again from the record as it is now, with word that
-/// nothing was saved.
+/// Sends the person back to a settings screen, drawn again from what is stored now, with word that nothing was saved.
 pub(crate) fn changed_since(request: &Request, noun: &str, form: String) -> laravel::Result<Redirect> {
     request.session()?.flash(
         NOTICE,
@@ -1564,6 +1564,21 @@ pub(crate) fn changed_since(request: &Request, noun: &str, form: String) -> lara
     );
 
     Ok(Redirect::to(form))
+}
+
+/// Sends the person back to the form of a record that somebody else has saved since it was drawn. What they typed lives in
+/// the open page alone, so the form goes on there, as one of the record as it is now: the error that says so is what keeps the
+/// next visit from being answered with a document ([`list::as_a_document`](crate::list::as_a_document)). What is left of theirs is
+/// the page's to say.
+pub(crate) fn saved_by_another(request: &Request, noun: &str, form: String) -> laravel::Result<Redirect> {
+    request.session()?.flash(
+        NOTICE,
+        Notice::error(format!(
+            "Somebody else saved this {noun} after you opened it, so yours isn't saved yet."
+        )),
+    );
+
+    Ok(refuse(form, &Invalid::stale()))
 }
 
 /// What became of a form that was put in a record's place.
@@ -1640,7 +1655,10 @@ pub async fn update<U: AdminUser>(
     mut request: Request,
 ) -> laravel::Result<Redirect> {
     let resource = resource(&request, &slug).await?;
-    let access = authorize(&request, resource.capability(Action::Edit)).await?;
+    let noun = resource.noun().0;
+    let access = authorize(&request, resource.capability(Action::Edit))
+        .await
+        .map_err(|error| out_of_reach(&request, error, noun))?;
     access.answers_within(PAGE_TIME);
     if !resource.editable() || !bounded(&id) {
         laravel::abort!(404);
@@ -1650,30 +1668,54 @@ pub async fn update<U: AdminUser>(
     }
     // Whether the record is there, and this person's to edit, comes before anything is said
     // about the values.
-    let Some(found) = resource.find(&request, &id).await? else {
-        laravel::abort!(404);
+    let found = resource.find(&request, &id).await;
+    let Some(found) = found.map_err(|error| out_of_reach(&request, error, noun))? else {
+        return Err(gone(&request, noun));
     };
     let form = edit_address(&slug, &id);
     let Ok(mut sent) = request.parse::<Save>() else {
         return Ok(refuse(form, &misshapen()));
     };
-    let noun = capitalised(resource.noun().0);
     let fields = fields_of(&*resource, &request, Some(&id)).await?;
     let autosaved = sent.autosave.take();
     match put(&auth, &*resource, &mut request, &id, (&fields, &found), sent).await? {
         Put::Done => {}
-        Put::Gone => laravel::abort!(404),
-        Put::Stale => return changed_since(&request, &noun, form),
+        Put::Gone => return Err(gone(&request, noun)),
+        Put::Stale => return saved_by_another(&request, noun, form),
         Put::Refused(invalid) => return Ok(refuse(form, &invalid)),
     }
     // What was kept of this form until now is the record's.
     history::ended(&*resource, &access, &request, (&id, autosaved.as_deref())).await;
-    let updated = format!("{noun} updated.");
+    let updated = format!("{} updated.", capitalised(noun));
     request
         .session()?
         .flash(NOTICE, done(&*resource, &request, &id, updated));
 
     Ok(Redirect::to(form))
+}
+
+/// What the open form says whose record is not there any more: deleted, or in the Trash, say.
+fn gone(request: &Request, noun: &str) -> laravel::Error {
+    no_longer(request, StatusCode::NOT_FOUND, noun, "isn't there")
+}
+
+/// What it says where `error` is that the record is gone or that somebody may not change it any more. Any other is left as it is.
+fn out_of_reach(request: &Request, error: laravel::Error, noun: &str) -> laravel::Error {
+    match error.status() {
+        StatusCode::NOT_FOUND => gone(request, noun),
+        StatusCode::FORBIDDEN => no_longer(request, StatusCode::FORBIDDEN, noun, "isn't yours to change"),
+        _ => error,
+    }
+}
+
+/// The form stays as it stands with these words, since what was typed into it is nowhere else. A program has no form.
+fn no_longer(request: &Request, status: StatusCode, noun: &str, why: &str) -> laravel::Error {
+    let mut words = format!("This {noun} {why} any more, so nothing was saved.");
+    if !request.expects_json() {
+        words.push_str(" What you typed is still here: copy it before you leave this page.");
+    }
+
+    Said::nothing(status, words)
 }
 
 /// What the upload screen sends: one file at a time, in a field named `file`.

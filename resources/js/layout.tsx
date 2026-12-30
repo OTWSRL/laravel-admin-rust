@@ -51,9 +51,10 @@ function visitInside(root: string, event: MouseEvent<HTMLElement>) {
 
 /**
  * What the last action did, where WordPress shows its notices: under the screen's heading. `seen` says where on the
- * site the record it is about is found, on a screen that knows, and `noun` what one is called.
+ * site the record it is about is found, on a screen that knows, and `noun` what one is called. `children` is what the
+ * screen itself has to add.
  */
-export function AdminNotice({ seen, noun }: { seen?(record: string): string | undefined; noun?: string }) {
+export function AdminNotice({ seen, noun, children }: { seen?(record: string): string | undefined; noun?: string; children?: ReactNode }) {
     const { notice } = usePage<SharedProps>().props.admin;
     if (!notice) return null;
     const at = notice.record === undefined ? undefined : seen?.(notice.record);
@@ -67,6 +68,7 @@ export function AdminNotice({ seen, noun }: { seen?(record: string): string | un
                     <a href={at}>View {noun}</a>
                 </>
             )}
+            {children}
         </Notice>
     );
 }

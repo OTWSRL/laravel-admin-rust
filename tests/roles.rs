@@ -1393,8 +1393,7 @@ async fn a_form_drawn_before_someone_elses_change_saves_nothing(app: Application
         json!({
             "kind": "error",
             "message": format!(
-                "{noun} was changed after this form was opened, so nothing was saved. The form shows it as it is \
-                 now: make your change again."
+                "Somebody else saved this {noun} after you opened it, so yours isn't saved yet."
             ),
         })
     };
@@ -1432,7 +1431,7 @@ async fn a_form_drawn_before_someone_elses_change_saves_nothing(app: Application
         .await;
     stale.assert_redirect_to(&role_page);
     let page = inertia(&app, &stale, &role_page).await;
-    assert_eq!(page["props"]["admin"]["notice"], changed("Role"));
+    assert_eq!(page["props"]["admin"]["notice"], changed("role"));
     assert_eq!(
         held_by_role(EDITOR).await?,
         ["access_admin"],
@@ -1462,7 +1461,7 @@ async fn a_form_drawn_before_someone_elses_change_saves_nothing(app: Application
         .await;
     stale.assert_redirect_to(&user_page);
     let page = inertia(&app, &stale, &user_page).await;
-    assert_eq!(page["props"]["admin"]["notice"], changed("User"));
+    assert_eq!(page["props"]["admin"]["notice"], changed("user"));
     let after = named("Bob").await?;
     assert_eq!(
         after.get_role_names().await?,
@@ -1504,7 +1503,7 @@ async fn a_form_drawn_before_someone_elses_change_saves_nothing(app: Application
         .await;
     stale.assert_redirect_to(&user_page);
     let page = inertia(&app, &stale, &user_page).await;
-    assert_eq!(page["props"]["admin"]["notice"], changed("User"));
+    assert_eq!(page["props"]["admin"]["notice"], changed("user"));
     assert_eq!(page["props"]["values"]["password"], "", "what stands for it stays here");
     assert_eq!(stored().await?, dans);
 

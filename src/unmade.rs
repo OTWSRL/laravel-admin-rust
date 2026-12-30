@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::error::Error;
 
 use laravel::db::{AfterCommitError, DatabaseError, ErrorKind};
+use laravel::http::StatusCode;
 
 use crate::behind::NotKnown;
 
@@ -137,6 +138,18 @@ impl Unmade {
 pub(crate) struct Said {
     pub(crate) why: Unmade,
     pub(crate) words: Cow<'static, str>,
+}
+
+impl Said {
+    /// An error with `status` that the page says `words` of, before anything of the change was made.
+    pub(crate) fn nothing(status: StatusCode, words: String) -> laravel::Error {
+        let said = Self {
+            why: Unmade::InTheWay,
+            words: words.into(),
+        };
+
+        laravel::Error::new(status, said)
+    }
 }
 
 impl std::fmt::Display for Said {

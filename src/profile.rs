@@ -273,7 +273,7 @@ pub async fn update<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::R
     };
     let with_new_password = match saved {
         Saved::Done { with_new_password } => with_new_password,
-        Saved::Stale => return Ok(form::changed_since(&request, "Profile", path)?.into_response()),
+        Saved::Stale => return Ok(form::saved_by_another(&request, "profile", path)?.into_response()),
         Saved::NotTheAdmins => {
             let kept_out = "Your account isn't one this admin changes, so nothing was saved.";
             request.session()?.flash(NOTICE, Notice::error(kept_out));

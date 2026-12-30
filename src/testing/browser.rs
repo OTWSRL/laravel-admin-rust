@@ -14,7 +14,7 @@ use crate::config::AdminConfig;
 use crate::dashboard;
 use crate::extension::BOX;
 use crate::http::NOTICE;
-use crate::resource::{FORM, Values};
+use crate::resource::{FORM, STALE, Values};
 use crate::user::AdminUser;
 
 /// The key of what a form says about the person's own password.
@@ -635,6 +635,7 @@ impl Reply {
     pub fn problems(&self) -> BTreeMap<String, String> {
         let mut problems = self.errors();
         problems.remove(OWN_PASSWORD);
+        problems.remove(STALE);
         if let Some(said) = problems.remove(FORM) {
             problems.insert(String::new(), said);
         }

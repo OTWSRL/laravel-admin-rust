@@ -582,15 +582,15 @@ test('the word of a save, and of a save that was refused, is on the page that fo
     } finally {
         await other.api.dispose();
     }
-    // The person changes the title and saves. The save is refused, and its word is on the page that follows:
-    // there when the other person's text has been drawn and its picture refused, and there afterwards.
+    // The person changes the title and saves. The save is refused, and its word is on the page that follows, beside what was
+    // typed: there when the other person's text has been drawn and its picture refused, and there afterwards.
     await page.getByLabel('Title').fill('The person\'s own change');
     comings.length = 0;
     await page.getByRole('button', { name: 'Save Draft' }).click();
-    const refusal = page.getByRole('alert').filter({ hasText: 'was changed after this form was opened' });
-    await expect(refusal).toHaveText('Note was changed after this form was opened, so nothing was saved. The form shows it as it is now: make your change again.');
+    const refusal = page.getByRole('alert').filter({ hasText: "Somebody else saved this note after you opened it, so yours isn't saved yet." });
+    await expect(refusal).toBeVisible();
     await mark(page);
-    await expect(page.getByLabel('Title')).toHaveValue(`${title}, changed elsewhere`);
+    await expect(page.getByLabel('Title')).toHaveValue("The person's own change");
     const picture = visualOf(page).locator('img[alt=stray]');
     await expect(picture).toHaveCount(1);
     await expect.poll(() => refused(picture)).toBe(true);
@@ -599,9 +599,10 @@ test('the word of a save, and of a save that was refused, is on the page that fo
     // The redirect led back to the form, which asked for itself: a visit, in the form's own document.
     expect(comings).toEqual([`PUT ${form} 303`, `visit ${form} 200`]);
 
-    // A save that is taken: its word is there the same way, with what was saved.
+    // A save that is taken: its word is there the same way, with what was saved. The other one's title gives way to it.
     await page.getByLabel('Title').fill(`${title}, saved`);
     comings.length = 0;
+    page.once('dialog', (dialog) => void dialog.accept());
     await page.getByRole('button', { name: 'Save Draft' }).click();
     await expect(page.getByRole('status')).toHaveText('Note updated.');
     await expect(page.getByLabel('Title')).toHaveValue(`${title}, saved`);

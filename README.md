@@ -496,6 +496,9 @@ and takes a user name as well. Its link works for a day too.
 - **For packages: an address that somebody typed can be asked by the admin's own rules.** `otwdesign_admin::outside` reads a
   webhook's or a feed's address, and gives a client that connects to nothing inside the site's network. See "Asking an address
   that somebody typed".
+- **Whoever saves second at the same record keeps what they typed.** The save is refused as before, but the form isn't emptied of
+  it any more. Nothing is to be done for it. A test that goes by the old sentence ("was changed after this form was opened") finds
+  "Somebody else saved this user after you opened it, so yours isn't saved yet." in its place. See "Two people at one record".
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -609,7 +612,8 @@ to people who may do anything to any user.
   can't be taken from a role when that would leave the person saving unable to manage with no administrator
   left; the whole save is taken back.
 - A form saves the record as the form shows it. One opened before someone else changed the same user or role
-  saves nothing: the person is told, and gets the form again as things are now. Without this, a role or a
+  saves nothing: the person is told, and goes on in a form of things as they are now, with the changes of their own in it (see
+  "Two people at one record"). Without this, a role or a
   capability that one manager took away would come back with the next save of another's open form. The admin's
   page says with every save what its form showed. A save that doesn't say, from a script or from a page loaded
   before this was added, is taken as it is.
@@ -2547,7 +2551,8 @@ A save that carries no fingerprint, or an empty one, is taken as it is: a script
 added. The admin's own page always sends one.
 
 A form that comes back with something wrong with it stays as it was typed, and so does its fingerprint, whoever saved the record
-meanwhile. It is refused as an old one once it is sent as it should be.
+meanwhile. It is refused as an old one once it is sent as it should be. What the person sees of that is under "Two people at one
+record".
 
 A list can be narrowed by drop-downs above it, beside the bulk actions, as WordPress narrows posts by month and
 category. The resource says what there is to choose, for the person asking, and reads what was chosen:
@@ -3849,6 +3854,33 @@ neither has a package whose box is on the form: what is typed or chosen there co
 Chromium, Firefox and WebKit are tested on a desktop. Safari on an iPhone and an iPad is not checked: Apple's browser there may
 close a tab without a question.
 
+#### Two people at one record
+
+Whoever saves second loses nothing. Their save is refused, since it would put back what the other one changed, and the form goes on
+as one of the record as it is now, field by field:
+
+- **What they left alone** shows what stands there now, whoever changed it.
+- **What they typed or chose** is still there. HTML that the editor writes in its own way is nobody's change.
+- **What both changed** holds theirs, with a line that says so at the field. Before the next save the page asks: "Somebody else
+  changed Title and Content as well. Save yours in their place?" It goes on asking, through other refusals and other people's
+  saves, until the field is saved or holds what stands there now. Where the two changed different things nothing is asked, and both
+  changes stand.
+- **Fields that belong together stay together**, since a half of each would be something that nobody meant: the fields of one box at
+  the side, such as a status and its date or a parent and its order, a field and the one whose choice it shows for (`.when(..)`),
+  and all that a package keeps in one box. A package that has two fields of this kind puts them in one box at the side, or in one
+  of its own. The server judges the whole form as ever.
+- **What the form can't take any more** is left out and named: a field that is gone or closed by now, a choice that isn't offered
+  any more.
+
+A line on top says it, with a link to the record as it is now, in a new tab. Where the resource keeps autosaves what was typed is kept at
+once, and the link leads to the comparison of the two. A password is typed again, as after every try.
+
+Where the record is gone by then or isn't that person's to change any more, the page stays as it was typed and says that, with the
+status it had (`404`, `403`).
+
+**A settings screen** goes on as before: it is drawn anew as things are now, and says that the change is to be made again. Profile does as
+a record's form does.
+
 ### A card with buttons, and a record that is looked at
 
 What a page has beside its list or its form, such as "Send a test" under the settings of what sends, or "Delete all"
@@ -4577,7 +4609,7 @@ tests, the browser tests against the small application in `site/`, a check of wh
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
 server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
-Fifteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Sixteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -4587,11 +4619,11 @@ and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept wh
 page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
 it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes,
 `e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
-one, which another file draws there, and `e2e/unsaved.spec.ts` with a form that is left with words in it. The whole script
-runs those fifteen in Firefox and WebKit as well (by hand, with each file's path:
-`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the crate under
-another brand, packs the crate as it would be published and builds it from the packed files alone, and makes a new
-application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
+one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it, and
+`e2e/meanwhile.spec.ts` with two people at one record. The whole script runs those sixteen in Firefox and WebKit as well (by
+hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
+builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and
+makes a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
 (`tools/fresh-install.sh`). The tests hash a password in the fewest rounds there are; that application hashes in the
 framework's twelve, as a site does.
 The tools for a package's tests ("Testing a package") are compiled for the tests here, in the folder that the example site is

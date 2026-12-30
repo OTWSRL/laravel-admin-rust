@@ -1635,9 +1635,9 @@ impl Invalid {
         Self::field(FORM, message)
     }
 
-    /// The record changed after the form was drawn ([`seen`]). Nothing is saved, and the person
-    /// gets the form again as the record is now: a form saved as it was drawn would put back
-    /// what someone else has since taken away.
+    /// The record changed after the form was drawn ([`seen`]). Nothing is saved: a form saved as it was
+    /// drawn would put back what someone else has since taken away. The person gets the form of the record
+    /// as it is now, with what they typed still in it.
     #[must_use]
     pub fn stale() -> Self {
         Self::field(STALE, "")

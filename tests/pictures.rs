@@ -984,7 +984,8 @@ async fn what_waits_for_a_page_waits_for_its_document_and_a_refused_form_is_draw
     assert!(after.text().contains("On charts"));
     assert!(!document(&app, &after, form).await.text().contains("Item updated."));
 
-    // A save refused because the record was changed since the form was drawn: the same.
+    // A save refused because the record was changed since the form was drawn: what was typed is in the open page alone, so the
+    // form goes on there, with what stands in the record now.
     let stale = app
         .put(form)
         .with_cookies_from(&pias)
@@ -992,12 +993,14 @@ async fn what_waits_for_a_page_waits_for_its_document_and_a_refused_form_is_draw
         .await;
     stale.assert_redirect_to(form);
     let answer = visit(&app, &stale, form).await;
-    assert_loads_as_a_document(&answer, form);
-    let after = document(&app, &answer, form).await;
-    assert!(
-        after.text().contains("was changed after this form was opened"),
-        "the refusal's word was lost"
+    assert_drawn_inside(&answer, "Edit", form);
+    let page = answer.json();
+    assert_eq!(
+        page["props"]["admin"]["notice"]["message"],
+        "Somebody else saved this item after you opened it, so yours isn't saved yet."
     );
+    assert_eq!(page["props"]["values"]["title"], "On charts");
+    assert_ne!(page["props"]["seen"], json!(seen));
     assert_eq!(*essay(), "On charts");
 
     // A save refused for what was typed: the visit that follows it is the form again, inside

@@ -831,8 +831,7 @@ async fn a_box_somebody_else_changed_is_not_overwritten() -> laravel::Result<()>
         account("Ada", true).await?;
         let session = enter(&app, "Ada").await;
         let id = printer("Laser").await?;
-        let stale = "Printer was changed after this form was opened, so nothing was saved. The form shows it as it is \
-                     now: make your change again.";
+        let stale = "Somebody else saved this printer after you opened it, so yours isn't saved yet.";
 
         // Before the form was sent, and between the look at what was sent and the change.
         for meanwhile in [Meanwhile::Nothing, Meanwhile::Changed] {
@@ -847,7 +846,7 @@ async fn a_box_somebody_else_changed_is_not_overwritten() -> laravel::Result<()>
             shared.state().meanwhile = Meanwhile::Nothing;
             assert_eq!(
                 after(&app, &refused, &id).await,
-                (json!(stale), json!({})),
+                (json!(stale), json!({ "_stale": "" })),
                 "{meanwhile:?}"
             );
             assert_eq!(name_of(&id).await?.as_deref(), Some("Laser"), "{meanwhile:?}");
@@ -1421,7 +1420,7 @@ async fn two_who_save_one_box_at_once_come_one_after_the_other() -> laravel::Res
                 assert_eq!(stored.as_deref(), Some("Bob's all"));
             } else {
                 assert!(
-                    second.contains("Printer was changed after this form was opened"),
+                    second.contains("Somebody else saved this printer after you opened it"),
                     "{second}"
                 );
                 assert_eq!(stored.as_deref(), Some("Ada's all"));

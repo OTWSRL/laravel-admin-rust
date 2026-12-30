@@ -1,10 +1,11 @@
 import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Block, cx, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useAutosave, type Said } from '../autosave';
 import { digits } from '../digits';
 import { AdminNotice } from '../layout';
 import { keepsWords } from '../leaving';
+import { merge, type Merged } from '../meanwhile';
 import { usePreview } from '../preview';
 import { sure } from '../sure';
 import type { FormField, Kept, Library, ListResource, NewRecord, OnSite, SharedProps } from '../types';
@@ -413,6 +414,12 @@ function own(record: Record<string, string | undefined>, key: string): string | 
     return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
+/** The key of a refusal that says that somebody else has saved the record since the form was drawn. */
+const STALE = '_stale';
+
+/** What is asked of whoever saves over somebody else's change to the same fields, and names them. */
+const listed = (labels: string[]) => [labels.slice(0, -1).join(', '), ...labels.slice(-1)].filter(Boolean).join(' and ');
+
 /**
  * What the form opens with. The file behind a field may be gone: then the field is empty where another can be chosen, and so is
  * what is saved, though nobody took it off.
@@ -426,30 +433,33 @@ function opening({ fields, values, library }: Pick<Props, 'fields' | 'values' | 
 }
 
 /**
- * A resource's add or edit screen. The form starts afresh whenever the record it shows has changed: after a save,
- * and when a save was refused because someone else changed the record first. What was typed into a form of the
- * record as it was would otherwise be sent again, as a change to the record as it is now. A form that comes back with what
- * was wrong with it stays, whatever the record is by then, and so does the mark of the record it was drawn from.
+ * A resource's add or edit screen. The form starts afresh whenever the record it shows has changed, as after a save. What was
+ * typed into a form of the record as it was would otherwise be sent again, as a change to the record as it is now. A form that
+ * comes back with what was wrong with it stays, whatever the record is by then, and so does the mark of the record it was drawn
+ * from. One that is refused because somebody else saved the record first stays too, and goes on as a form of the record as it is
+ * now, with what this person typed still in it.
  */
 export default function Edit(props: Props) {
     const { sections, card, ...form } = props;
     // The form that adds a record goes on as that of the draft an autosave made of it: the same form, with what is
     // being typed into it.
-    const became = useRef<string | undefined>(undefined);
+    const goesOn = useRef<{ seen?: string; key: string }>({ key: 'new' });
+    const keyOf = (seen: string | undefined) => (seen === undefined || seen === goesOn.current.seen ? goesOn.current.key : seen);
     const { errors } = usePage<SharedProps>().props;
     const drawn = useRef(props);
-    if (props.id !== drawn.current.id || Object.keys(errors).length === 0) drawn.current = props;
+    if (props.id === drawn.current.id && own(errors, STALE) !== undefined)
+        goesOn.current = { seen: props.seen, key: keyOf(drawn.current.seen) };
+    if (props.id !== drawn.current.id || Object.keys(errors).length === 0 || own(errors, STALE) !== undefined) drawn.current = props;
     const { seen } = drawn.current;
-    const key = seen === undefined || seen === became.current ? 'new' : seen;
 
     return (
         <>
             <EditForm
-                key={key}
+                key={keyOf(seen)}
                 {...form}
                 seen={seen}
                 becomes={(seen) => {
-                    became.current = seen;
+                    goesOn.current = { seen, key: 'new' };
                 }}
             />
             {[card, sections].map(
@@ -547,6 +557,42 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             for (let tries = 0; tries < 40 && current.current === null; tries++) await new Promise((next) => setTimeout(next, 50));
         },
     });
+    // Somebody else has saved the record since: what this person typed goes on in the form of the record as it is now. `turns`
+    // counts how often each field that a file draws was handed something else, and so has to be drawn again.
+    const [over, setOver] = useState<(Merged & { turns: Record<string, number> }) | null>(null);
+    const was = useRef({ fields: props.fields, values });
+    const isStale = own(said, STALE) !== undefined;
+    useLayoutEffect(() => {
+        const now = { fields: props.fields, values };
+        if (isStale) {
+            const merged = merge(was.current, now, form.data.values, over?.both ?? []);
+            form.setDefaults({ values });
+            form.setData({ values: merged.values });
+            // An editor and a chosen file hold more than their value says, and stay while there is nothing else to show.
+            const as = (field: FormField | undefined) => JSON.stringify(field);
+            const stays = (field: FormField) =>
+                (field.type === 'richtext' || field.type === 'attachment') &&
+                own(merged.values, field.key) === own(form.data.values, field.key) &&
+                (merged.mine.includes(field.key) || as(field) === as(was.current.fields.find(({ key }) => key === field.key)));
+            const turns = props.fields.map((field) => [field.key, (over?.turns[field.key] ?? 0) + (stays(field) ? 0 : 1)]);
+            setOver({ ...merged, turns: Object.fromEntries(turns) });
+        }
+        was.current = now;
+    }, [seen, isStale && said]);
+    // Once the save that was refused is over, and what the form holds is drawn.
+    const [compares, setCompares] = useState<boolean>();
+    const told = useRef(over);
+    useEffect(() => {
+        if (over === told.current || form.processing) return;
+        told.current = over;
+        void autosave.beside(values).then(setCompares);
+    }, [over, form.processing]);
+    /** Those of `fields` that both changed, and that would be saved over the other's. */
+    const taken = (pressed: Record<string, string>) =>
+        fields.filter((field) => {
+            const mine = own(pressed, field.key) ?? own(form.data.values, field.key) ?? '';
+            return over?.both.includes(field.key) && mine !== (field.type === 'box' ? '' : (own(values, field.key) ?? ''));
+        });
     const preview = usePreview({
         base,
         id,
@@ -568,6 +614,11 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
         event.preventDefault();
         const pressed = chosen.current;
         chosen.current = {};
+        const labels = taken(pressed).map((field) => field.label);
+        if (labels.length === 0) return press(pressed);
+        void sure(`Somebody else changed ${listed(labels)} as well. Save yours in their place?`).then((yes) => yes && pressing.current(pressed));
+    };
+    const press = (pressed: Record<string, string>) => {
         if (held) return;
         const waits = autosave.flying();
         setHeld(waits);
@@ -615,6 +666,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                     saved = true;
                     // What was sent is stored, so there is nothing in it to lose.
                     form.setDefaults(emptied(form.data.values));
+                    setOver(null);
                 },
                 onFinish: () => {
                     forget();
@@ -628,12 +680,18 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
     // What a save that had to wait calls is the form as it is by then.
     const sending = useRef(send);
     sending.current = send;
+    const pressing = useRef(press);
+    pressing.current = press;
+    const others = taken({});
 
     /** One field's box, its problem and its help, without the row or the box round them. */
     const part = (field: FormField): Part => {
         const error = own(errors, field.key);
         const helpId = field.help ? `field-${field.key}-help` : undefined;
         const errorId = error ? `field-${field.key}-error` : undefined;
+        const isOver = others.includes(field);
+        const overId = isOver ? `field-${field.key}-over` : undefined;
+        const turn = over?.turns[field.key] ?? 0;
         // The file that draws it, for a field this one doesn't draw.
         const isAttachment = field.type === 'attachment';
         const file = isAttachment ? library?.src : field.type === 'checklist' || field.type === 'tags' ? boxes : field.src;
@@ -641,7 +699,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             field,
             value: own(form.data.values, field.key) ?? '',
             invalid: Boolean(error),
-            describedBy: [errorId, helpId].filter(Boolean).join(' ') || undefined,
+            describedBy: [errorId, overId, helpId].filter(Boolean).join(' ') || undefined,
             onChange: (value) => form.setData((data) => ({ values: { ...data.values, [field.key]: value } })),
         };
 
@@ -650,12 +708,12 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             props,
             control:
                 field.type === 'richtext' ? (
-                    <RichText {...props} src={editor ?? null} filtered={!unfiltered} library={library ?? null} />
+                    <RichText key={turn} {...props} src={editor ?? null} filtered={!unfiltered} library={library ?? null} />
                 ) : file ? (
                     // Drawn again with what is wrong with it: what it holds is the form's. An attachment's words are
                     // its own.
                     <Block
-                        key={isAttachment ? '' : error}
+                        key={`${turn} ${isAttachment ? '' : error}`}
                         src={file}
                         draw={isAttachment ? 'field' : field.type}
                         options={{ ...field, ...props, library, root, errors, id: `field-${field.key}` }}
@@ -663,11 +721,21 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                 ) : (
                     <Control {...props} />
                 ),
-            problem: error ? (
-                <p className="field-error" id={errorId} role="alert">
-                    {error}
-                </p>
-            ) : null,
+            problem:
+                error || isOver ? (
+                    <>
+                        {error && (
+                            <p className="field-error" id={errorId} role="alert">
+                                {error}
+                            </p>
+                        )}
+                        {isOver && (
+                            <p className="description" id={overId}>
+                                Somebody else changed this as well. What you see here is yours.
+                            </p>
+                        )}
+                    </>
+                ) : null,
         };
     };
     const save = id === null ? title : `Update ${singular}`;
@@ -724,7 +792,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             </form>
         );
     const versions = `${base}/${encodeURIComponent(id ?? '')}/revisions`;
-    const newer = id !== null && props.history?.autosave !== undefined && autosave.said === null;
+    const newer = id !== null && props.history?.autosave !== undefined && autosave.said === null && !over;
     const count = props.history?.revisions ?? 0;
     const revisions = props.history?.unread ? (
         'The revisions could not be read.'
@@ -771,7 +839,20 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                 </a>
             )}
             <hr className="wp-header-end" />
-            <AdminNotice seen={(record) => (record === id ? at : undefined)} noun={resource.noun[0]} />
+            <AdminNotice seen={(record) => (record === id ? at : undefined)} noun={resource.noun[0]}>
+                {over && (
+                    <>
+                        {over.lost.length > 0 && ` What you typed or chose in ${listed(over.lost)} can't be kept: this form doesn't take it any more.`}
+                        {over.mine.length > 0 ? ` ${over.lost.length > 0 ? 'Everything else' : 'What you typed'} is still here. ` : ' The form shows it as it is now.'}
+                        {over.mine.length > 0 && compares !== undefined && (
+                            <a href={compares ? `${versions}?revision=autosave` : window.location.pathname} target="_blank">
+                                {compares ? 'Compare the two' : 'See it as it is now'}
+                                <span className="screen-reader-text"> (opens in a new tab)</span>
+                            </a>
+                        )}
+                    </>
+                )}
+            </AdminNotice>
             {newer && (
                 <Notice type="warning">
                     <p>

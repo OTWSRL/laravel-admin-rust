@@ -179,6 +179,16 @@ export function useAutosave({
 
             return id === null ? null : { id, mark: mine.current };
         },
+        /**
+         * Keeps the words at once, beside a record that somebody else has saved meanwhile, which holds `now`. Answers whether
+         * they are kept: not where they are the record's own.
+         */
+        async beside(now: Values): Promise<boolean> {
+            known.current = JSON.stringify(words(now, latest.current.keeps));
+            keep();
+
+            return (await flight.current?.done) ?? false;
+        },
         /** Stops keeping, and answers once nothing is on its way any more. */
         async rest() {
             resting.current = true;

@@ -656,7 +656,10 @@ async fn a_form_that_somebody_else_changed_meanwhile_is_told_apart_from_one_sent
         house.kept().rooms[0].insert("name".to_owned(), "Reading room".to_owned());
 
         let late = browser.sends(&form, &[("floor", "0")]).await;
-        assert!(late.notice().contains("changed"), "{}", late.notice());
+        assert_eq!(
+            late.notice(),
+            "Somebody else saved this room after you opened it, so yours isn't saved yet."
+        );
         assert!(late.problems().is_empty());
         assert_eq!(house.kept().rooms[0]["name"], "Reading room");
 
@@ -814,7 +817,10 @@ async fn a_box_that_changed_meanwhile_is_told_and_one_that_is_not_shown_is_refus
         house.kept().parking.insert("1".to_owned(), values(&[("places", "9")]));
 
         let late = browser.sends(&form, &[("box-parking-places", "3")]).await;
-        assert!(late.notice().contains("changed"), "{}", late.notice());
+        assert_eq!(
+            late.notice(),
+            "Somebody else saved this room after you opened it, so yours isn't saved yet."
+        );
         assert_eq!(places(), "9");
         // As on the page, a box with what it showed is one that nobody typed into.
         let said = browser

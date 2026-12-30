@@ -366,8 +366,7 @@ async fn a_profile_form_opened_before_a_change_elsewhere_saves_nothing(app: Appl
         page["props"]["admin"]["notice"],
         json!({
             "kind": "error",
-            "message": "Profile was changed after this form was opened, so nothing was saved. The form shows it as it \
-                        is now: make your change again.",
+            "message": "Somebody else saved this profile after you opened it, so yours isn't saved yet.",
         })
     );
     let after = named("Eve").await?;

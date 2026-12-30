@@ -505,7 +505,8 @@ test('the line is in sight wherever the page stands, on one shorter than its win
 
 /**
  * A form that comes back with what was wrong with it stays as it was typed, whatever somebody else saved meanwhile. It is held
- * back once it is sent as it should be, since it was drawn from what no longer stands.
+ * back once it is sent as it should be, since it was drawn from what no longer stands. On a record's form what was typed is still
+ * there then (meanwhile.spec.ts), and a settings screen is drawn anew.
  */
 const WRONG = "That isn't your password.";
 const STALE = 'was changed after this form was opened, so nothing was saved. The form shows it as it is now: make your change again.';
@@ -547,13 +548,13 @@ test('a form that is refused stays as it was typed when somebody else saves its 
     // It holds what was typed over the record as it was, so it isn't saved over theirs.
     await page.getByLabel('Your password').fill(PASSWORD);
     await update.click();
-    await expect(stale(page)).toHaveText(`Printer ${STALE}`);
-    await expect(page.getByLabel('Name')).toHaveValue(`${name}, theirs`);
-    await page.getByLabel('Name').fill(`${name}, both`);
+    await expect(page.getByRole('alert').filter({ hasText: 'Somebody else saved this printer after you opened it' })).toBeVisible();
+    await expect(page.getByLabel('Name')).toHaveValue(`${name}, mine`);
     await page.getByLabel('Your password').fill(PASSWORD);
+    page.once('dialog', (dialog) => void dialog.accept());
     await update.click();
     await expect(page.getByRole('status')).toHaveText('Printer updated.');
-    await expect(page.getByLabel('Name')).toHaveValue(`${name}, both`);
+    await expect(page.getByLabel('Name')).toHaveValue(`${name}, mine`);
     expect(saves()).toBe(3);
     await context.close();
 });
