@@ -2958,13 +2958,14 @@ a page of yours, a [card](#a-page-of-your-own) for example, in the place of its 
 
 ```rust
 fn page_of(&self, action: &str) -> Option<&str> {
-    (action == "print").then_some("stickers/print")   // {admin}/stickers/print?ids=3,7
+    (action == "print").then_some("print-stickers")   // {admin}/print-stickers?ids=3,7
 }
 ```
 
 The page gets the ids of what was ticked, or the one of the row, and does the work itself. It asks what `bulk` asks: who may,
 and which of the ids are there. `bulk` can still be sent the action, by a script or by a page that was open before, and does
-what it does without your page or refuses it. "Delete" on the Users screen is such an action.
+what it does without your page or refuses it. "Delete" on the Users screen is such an action, and "Move" in the example
+site's list of shelves (`site/src/shelves.rs`).
 
 **An attachment field** is a file of the admin's library, by its record's id:
 

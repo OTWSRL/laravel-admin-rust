@@ -18,7 +18,7 @@ use crate::printing::{self, Drawer, Jobs, Printed, Printers};
 use crate::receipts::Receipts;
 use crate::reminders::{self, Reminders};
 use crate::sharing::Sharing;
-use crate::shelves::Shelves;
+use crate::shelves::{Moving, Shelves};
 use crate::signatures::Signatures;
 use crate::signs::{self, Signs};
 use crate::sources::{Reminder, Sources};
@@ -83,6 +83,7 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().resource(Tasks).icon("posts").order(83);
             app.admin().resource(Bookmarks).icon("book").order(84);
             app.admin().resource(Shelves).icon("archive").order(85);
+            app.admin().page(Moving).under("shelves");
             // What the bookmarks' box of genres is made of, and adds to.
             app.admin().resource(Genres).icon("category").order(86);
             // Records with a history, whose form is kept while somebody types, and a page on the site.

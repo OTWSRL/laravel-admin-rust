@@ -72,6 +72,51 @@ test('what is refused is said at its field, and what was typed stays', async ({ 
     await expect(form.getByLabel('Note')).toHaveValue('Twice');
 });
 
+test('an action with a page of its own opens it with what was ticked, and asks nothing before', async ({ page }) => {
+    await signIn(page);
+    await page.goto(`/admin/shelves?s=${run}`);
+    const form = page.locator('.col-left form');
+    for (const name of [`${run} fir`, `${run} yew`]) {
+        await form.getByLabel('Name').fill(name);
+        await form.getByLabel('Room').selectOption({ label: 'The hall' });
+        await form.getByRole('button', { name: 'Add Shelf' }).click();
+        await expect(names(page).filter({ hasText: name })).toBeVisible();
+    }
+    page.on('dialog', (dialog) => {
+        throw new Error(`it asked: ${dialog.message()}`);
+    });
+    const row = (name: string) => page.locator('.wp-list-table tbody tr', { hasText: `${run} ${name}` });
+
+    // Of the ticked ones, from the list above the table.
+    await row('fir').getByRole('checkbox').check();
+    await row('yew').getByRole('checkbox').check();
+    await page.getByLabel('Select bulk action').selectOption('Move');
+    await page.getByRole('button', { name: 'Apply' }).first().click();
+    await expect(page).toHaveURL(/\/admin\/move-shelves\?ids=\d+(,|%2C)\d+$/);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Move Shelves');
+    const content = page.locator('#wpbody-content');
+    await expect(content).toContainText(`${run} fir`);
+    await expect(content).toContainText(`${run} yew`);
+    await page.getByRole('button', { name: 'Move', exact: true }).click();
+    await expect(page.getByText('Choose a room.')).toBeVisible();
+    await page.getByLabel('Move to').selectOption({ label: 'The attic' });
+    await page.getByRole('button', { name: 'Move', exact: true }).click();
+    await expect(page.getByRole('status')).toHaveText('2 shelves were moved to the attic.');
+
+    // And of one, under its row.
+    await page.goto(`/admin/shelves?s=${run}`);
+    await expect(row('fir')).toContainText('The attic');
+    await expect(row('yew')).toContainText('The attic');
+    await row('yew').hover();
+    await row('yew').getByRole('button', { name: 'Move' }).click();
+    await expect(page).toHaveURL(/\/admin\/move-shelves\?ids=\d+$/);
+    await expect(content).not.toContainText(`${run} fir`);
+
+    // Opened from the menu it has nothing to move, and says where that is chosen.
+    await page.goto('/admin/move-shelves');
+    await expect(content).toContainText('Tick the shelves to move in their list');
+});
+
 test('the form is at the left of the list, and above it on a phone', async ({ page }) => {
     await signIn(page);
     await page.goto('/admin/shelves');

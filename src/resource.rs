@@ -1820,8 +1820,8 @@ pub trait Resource: Send + Sync + 'static {
     }
 
     /// The page that the bulk action `action` leads to, by its path below the admin, for one that has more to ask than a
-    /// question: `notes/move`. The admin then doesn't ask anything itself and doesn't run the action, but opens that page,
-    /// with the ids of the ticked records behind its address: `notes/move?ids=3,7`. Without one the action is
+    /// question: `move-notes`. The admin then doesn't ask anything itself and doesn't run the action, but opens that page,
+    /// with the ids of the ticked records behind its address: `move-notes?ids=3,7`. Without one the action is
     /// [run](Self::bulk).
     ///
     /// The page is the resource's own, an [`AdminPage`](crate::AdminPage) or one of
