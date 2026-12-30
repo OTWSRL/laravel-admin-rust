@@ -71,19 +71,31 @@ fn command(folder: &Path, line: &[&str]) -> String {
     told
 }
 
+/// A server that is stopped when it is dropped: a test that fails doesn't come to its own [`stopped`], and a program that
+/// another one started runs on after that one's end.
+struct Server(Option<Child>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(mut server) = self.0.take() {
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+    }
+}
+
 /// Starts the server and waits until it listens.
-fn serve(folder: &Path, port: u16) -> Child {
-    let mut server = program(folder, &["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
+fn serve(folder: &Path, port: u16) -> Server {
+    let server = program(folder, &["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
         .spawn()
         .expect("the server started");
+    let server = Server(Some(server));
     for _ in 0..600 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return server;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = server.kill();
-    let _ = server.wait();
     panic!("the server never listened on {port}");
 }
 
@@ -127,7 +139,8 @@ fn answer_of(stream: &mut TcpStream) -> String {
 }
 
 /// Stops the server and hands back what it wrote.
-fn stopped(mut server: Child) -> String {
+fn stopped(mut server: Server) -> String {
+    let mut server = server.0.take().expect("it runs until here");
     server.kill().expect("the server was stopped");
 
     said(&server.wait_with_output().expect("its output"))
