@@ -2577,7 +2577,7 @@ app.admin().resource(Posts).icon("posts").order(20);
 
 Four building blocks for a resource whose records are files. The media library is a package made of them; any
 other package can take uploads the same way. What a browser runs for them is one file of its own, `media.js`
-(19 kB; 7 kB compressed), which a page fetches only when it shows one of the four. No other page carries it.
+(21 kB; 7 kB compressed), which a page fetches only when it shows one of the four. No other page carries it.
 
 **A row that stands for a file** says so, and the list can then be shown as a grid of tiles, as WordPress's media
 library is:
@@ -2602,6 +2602,19 @@ Row::new(id).cell("title", title).attachment(
 alone, so a resource can leave out what only the table's other columns need. Nothing of an attachment is drawn as
 HTML, and its addresses become a picture's `src` or a link's `href` only when they are `http`, `https` or a path on
 this site.
+
+**Sizes that are made after the upload**, as by a queue worker, are named on the row until they are there:
+
+```rust
+Row::new(id).cell("title", title).attachment(file).sizes_to_come(["thumbnail", "medium"])
+```
+
+"Add Media" then offers each of them as soon as it is made, while the dialog stands open, and chooses `medium` as for any
+other picture unless the person chose a size meanwhile. Without it a picture that was just uploaded goes into the text at its
+full size, which every visitor then loads. The dialog asks for the file again, `GET {admin}/{slug}/pick?id=…`, answered by the
+library's `attachment` for whoever may see the list: only for the picture that is chosen, only while it is chosen, and eight
+times in a minute at the most, the first time after a second and the last after twenty more. So name a size that is on its
+way and no other. A row that names none is never asked about.
 
 **Uploads.** A resource that says what it takes gets an upload screen at `{admin}/{slug}/new`, a box to drop
 files on, in place of a form, and each file is handed to `upload`:
@@ -4206,7 +4219,7 @@ file behind the id and shows it, so a box needs neither `Library` nor `.shows(..
 
 However many files the boxes of a form hold, the library is asked once when the form is drawn, and once more by a save that
 chose another. Without a file it isn't asked. Such a box is drawn by `box-files.js` in the place of `box.js` (0.2 kB more,
-gzipped), and its field by the `media.js` that a form's own field for a file loads (19 kB; 7 kB gzipped). Where the library's
+gzipped), and its field by the `media.js` that a form's own field for a file loads (21 kB; 7 kB gzipped). Where the library's
 pictures come from another site, a click that leads to such a form loads the page as a document, so that its policy can name
 that site ("Pictures from another site").
 

@@ -95,7 +95,14 @@ impl Resource for Files {
             .filter(|(_, name)| {
                 query.filters.get("kind").map(String::as_str) != Some("picture") || name.ends_with(".png")
             })
-            .map(|(id, name)| Row::new(id).cell("name", name).attachment(file(id, name)))
+            .map(|(id, name)| {
+                let to_come: &[&str] = if name == "sea.png" { &["medium"] } else { &[] };
+
+                Row::new(id)
+                    .cell("name", name)
+                    .attachment(file(id, name))
+                    .sizes_to_come(to_come.iter().copied())
+            })
             .collect();
 
         Ok(Listing {
@@ -757,6 +764,113 @@ async fn the_chooser_of_a_field_of_pictures_lists_pictures() -> laravel::Result<
             // Nothing else in its place asks for them.
             for other in ["?pictures=0", "?pictures=", "?pictures=true"] {
                 assert_eq!(pick(other).await["total"], 3, "{other}");
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+#[laravel::test]
+async fn the_chooser_asks_again_for_the_file_of_one_record() -> laravel::Result<()> {
+    let site = a_site();
+    site.app
+        .scope(async || {
+            let (megs, pats) = people(&site.app).await?;
+            let again = async |session: &TestResponse, path: &str| {
+                let sent = site.app.get(path).with_cookies_from(session);
+
+                sent.header("accept", "application/json").await
+            };
+
+            let listed = statements(again(&megs, "/admin/files/pick")).await;
+            asked(&site);
+            let one = statements(async {
+                let answer = again(&megs, "/admin/files/pick?id=1").await;
+                answer.assert_ok();
+                let read = answer.json();
+                assert_eq!(read["file"]["name"], "hills.png");
+                assert_eq!(read["rows"], Value::Null, "the list isn't in the answer: {read}");
+            })
+            .await;
+            assert_eq!(asked(&site), ["1"]);
+            // This library's list runs no statement: what is left is who asks.
+            assert_eq!(one, listed);
+
+            // No such file, and what can't be an id at all: the library isn't asked about that.
+            assert_eq!(
+                again(&megs, "/admin/files/pick?id=9").await.json(),
+                json!({ "file": null })
+            );
+            assert_eq!(asked(&site), ["9"]);
+            for id in ["..", "1%092", &"1".repeat(500)] {
+                let answer = again(&megs, &format!("/admin/files/pick?id={id}")).await;
+                assert_eq!(answer.json(), json!({ "file": null }), "{id}");
+            }
+            assert_eq!(asked(&site), Vec::<String>::new());
+
+            // Whoever may not see the list, nobody at all, and a list that is not the library.
+            again(&pats, "/admin/files/pick?id=1").await.assert_status(403);
+            let nobody = site.app.get("/admin/files/pick?id=1");
+            nobody.header("accept", "application/json").await.assert_status(401);
+            again(&megs, "/admin/silent/pick?id=1").await.assert_status(404);
+            again(&megs, "/admin/silent/pick").await.assert_ok();
+            assert_eq!(asked(&site), Vec::<String>::new());
+
+            // What can't be read is no "there is no such file".
+            site.files.fails.store(true, Ordering::SeqCst);
+            again(&megs, "/admin/files/pick?id=1").await.assert_status(500);
+
+            Ok(())
+        })
+        .await
+}
+
+#[laravel::test]
+async fn a_question_for_one_file_leaves_the_word_that_waits_for_the_next_page() -> laravel::Result<()> {
+    let site = a_site();
+    site.app
+        .scope(async || {
+            let (megs, _) = people(&site.app).await?;
+            let saved = site
+                .app
+                .put("/admin/posters/0/edit")
+                .with_cookies_from(&megs)
+                .form([("values[name]", "A poster")])
+                .await;
+            saved.assert_redirect();
+            for _ in 0..3 {
+                let again = site.app.get("/admin/files/pick?id=1").with_cookies_from(&saved).await;
+                again.assert_ok();
+            }
+            let page = inertia(&site.app, &saved, "/admin/posters/0/edit").await;
+            assert_eq!(page["props"]["admin"]["notice"]["message"], "Item updated.", "{page}");
+            let page = inertia(&site.app, &saved, "/admin/posters/0/edit").await;
+            assert_eq!(page["props"]["admin"]["notice"], Value::Null, "it is said once");
+
+            Ok(())
+        })
+        .await
+}
+
+#[laravel::test]
+async fn only_the_chooser_is_told_which_sizes_are_still_to_come() -> laravel::Result<()> {
+    let site = a_site();
+    site.app
+        .scope(async || {
+            let (megs, _) = people(&site.app).await?;
+            let read = site.app.get("/admin/files/pick").with_cookies_from(&megs).await.json();
+            let to_come: Vec<&Value> = read["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| &row["sizes_to_come"])
+                .collect();
+            assert_eq!(to_come, [&Value::Null, &Value::Null, &json!(["medium"])]);
+            for path in ["/admin/files", "/admin/files?mode=list"] {
+                let page = inertia(&site.app, &megs, path).await;
+                assert_eq!(page["props"]["rows"].as_array().map(Vec::len), Some(3), "{path}");
+                assert!(!page.to_string().contains("sizes_to_come"), "{path}: {page}");
             }
 
             Ok(())

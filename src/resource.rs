@@ -409,6 +409,8 @@ pub struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<Attachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    sizes_to_come: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     without: Vec<String>,
     /// The slug a visitor finds the record by now.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -425,6 +427,7 @@ impl Row {
             cells: BTreeMap::new(),
             locked: false,
             file: None,
+            sizes_to_come: Vec::new(),
             without: Vec::new(),
             at: None,
             preview: false,
@@ -436,6 +439,22 @@ impl Row {
     #[must_use]
     pub fn attachment(mut self, file: Attachment) -> Self {
         self.file = Some(file);
+        self
+    }
+
+    /// Names the smaller sizes of the row's picture that are still being made, as by a queue worker
+    /// after an upload: the names that [`Attachment::size`] will say once they are there. The dialog of
+    /// the library then asks [`Resource::attachment`] for the file again, and offers each size as soon as
+    /// it is in the answer.
+    ///
+    /// It asks for the one picture that is chosen, while it is chosen, with pauses that grow, eight times
+    /// in a minute at the most. So name what is on its way and nothing else: a size that this picture
+    /// doesn't get, or that failed for good, is asked for in vain each time somebody chooses the picture.
+    /// Left out, nothing is asked. It is for the rows of a [`grid`](Resource::grid) and for the answer of
+    /// [`upload`](Resource::upload), and does nothing on a row without a file.
+    #[must_use]
+    pub fn sizes_to_come<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.sizes_to_come = names.into_iter().map(Into::into).collect();
         self
     }
 
@@ -510,8 +529,10 @@ impl Row {
     }
 
     /// The row with the cells of `columns` and no others. A page's data can be read by whoever
-    /// is sent the page, so a cell no column shows is not sent with it.
+    /// is sent the page, so a cell no column shows is not sent with it. Nor are the sizes to come:
+    /// only the library's dialog asks for them.
     pub(crate) fn showing(mut self, columns: &[Column]) -> Self {
+        self.sizes_to_come.clear();
         self.cells
             .retain(|key, _| columns.iter().any(|column| column.key == *key));
         self

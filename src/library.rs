@@ -53,6 +53,11 @@ impl Library {
         })
     }
 
+    /// The library, when it is the resource at `slug`. Whoever calls this has asked for the right to see its list.
+    pub(crate) async fn under(slug: &str) -> laravel::Result<Option<Self>> {
+        Ok(named().await?.filter(|library| library.slug() == slug).map(Self))
+    }
+
     /// The file behind the record `id` of the library, for the person `request` is from, or
     /// `None` where there is no such file. Text that can't be a record's id names none, and the
     /// library isn't asked.

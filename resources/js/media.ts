@@ -37,6 +37,8 @@ export interface Row {
     cells: Record<string, string>;
     locked?: boolean;
     file?: Attachment;
+    /** The names of the picture's smaller sizes that are still being made. */
+    sizes_to_come?: string[];
 }
 
 /** What a resource's upload screen takes. */
@@ -601,6 +603,31 @@ async function page(base: string, pictures: boolean, asked: { s: string; filters
 }
 
 /**
+ * How long the dialog waits before each question for the sizes of a picture that are still being made: often at first,
+ * since most are made within seconds, and a minute in all. Then it asks no more until the picture is chosen again.
+ */
+const SIZES_AFTER = [1000, 1500, 2500, 4000, 6000, 10000, 15000, 20000];
+
+const sizesOf = (file: Attachment | undefined): Size[] => (Array.isArray(file?.sizes) ? file.sizes : []);
+
+/** Takes the sizes of `row` that were made by now, from its library. Answers whether it is worth another question. */
+async function made(base: string, row: Row): Promise<boolean> {
+    const answer = await fetch(`${base}/pick?id=${encodeURIComponent(row.id)}`, {
+        headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'same-origin',
+    });
+    // Who may not ask, or asks for what isn't there, is told the same the next time. What failed may work then.
+    if (!answer.ok) return answer.status >= 500 || answer.status === 429;
+    const { file } = (await answer.json()) as { file?: Attachment | null };
+    if (!file || !row.file) return false;
+    const sizes = sizesOf(file);
+    row.file.sizes = sizes;
+    row.sizes_to_come = row.sizes_to_come?.filter((name) => !sizes.some((size) => size.name === name));
+
+    return true;
+}
+
+/**
  * Opens the library in a dialog, as WordPress's "Add Media" does: its files to choose from, a tab to upload more,
  * and beside them the chosen file with how its picture is to be shown. Resolves with the choice, or with nothing
  * when the dialog is closed.
@@ -644,14 +671,18 @@ export function pick(options: PickOptions): Promise<Picked | null> {
         let drewFilters = false;
         let uploading: Mounted | null = null;
         let typing = 0;
-        // What the person set for the chosen file.
-        let placed: { alt: string; align: Picked['align']; size: string } = { alt: '', align: 'none', size: 'full' };
+        // The wait for the next question for the chosen picture's sizes.
+        let making = 0;
+        // What the person set for the chosen file. `own` is whether the size is theirs, and not the one offered first.
+        let placed: { alt: string; align: Picked['align']; size: string; own: boolean } = { alt: '', align: 'none', size: 'full', own: false };
 
         const finish = (picked: Picked | null) => {
             uploading?.destroy();
             // Nothing is asked for a dialog that is gone: a question between a save and the page it leads to would
             // take that page's notice.
             window.clearTimeout(typing);
+            window.clearTimeout(making);
+            chosen = null;
             document.removeEventListener('keydown', keys, true);
             dialog.remove();
             back.remove();
@@ -687,7 +718,48 @@ export function pick(options: PickOptions): Promise<Picked | null> {
             library.hidden = tab !== 'library';
         };
 
+        /** Offers the sizes of `row` there are, with the person's own choice or the one that is offered first. */
+        const offer = (row: Row, size: HTMLSelectElement) => {
+            const sizes = sizesOf(row.file);
+            const { width, height } = row.file ?? {};
+            size.replaceChildren(
+                ...sizes.map((one) => element('option', { value: one.name }, `${one.label} – ${one.width} × ${one.height}`)),
+                element('option', { value: 'full' }, width && height ? `Full Size – ${width} × ${height}` : 'Full Size'),
+            );
+            if (!placed.own) {
+                // A medium picture is what WordPress offers first. While that is still to come, nothing smaller takes its place.
+                const first = ['medium', ...(row.sizes_to_come?.includes('medium') ? [] : [sizes[sizes.length - 1]?.name])];
+                placed.size = first.find((name) => sizes.some((one) => one.name === name)) ?? 'full';
+            }
+            size.value = placed.size;
+            if (size.value !== placed.size) size.value = 'full';
+            placed.size = size.value;
+        };
+
+        /** Asks for the sizes of `row` that are still being made, for as long as it is the one chosen. */
+        const follow = (row: Row, size: HTMLSelectElement, told: HTMLElement, asked = 0) => {
+            if (!row.sizes_to_come?.length) {
+                if (asked) told.textContent = 'The smaller sizes are ready.';
+                return;
+            }
+            const wait = SIZES_AFTER[asked];
+            told.textContent = wait
+                ? 'The smaller sizes of this picture are being made.'
+                : 'Not all of the smaller sizes are ready yet. Choose the picture again later to see them.';
+            if (!wait) return;
+            making = window.setTimeout(() => {
+                made(options.pick, row)
+                    .catch(() => true)
+                    .then((again) => {
+                        if (chosen !== row || !told.isConnected) return;
+                        offer(row, size);
+                        follow(row, size, told, again ? asked + 1 : SIZES_AFTER.length);
+                    });
+            }, wait);
+        };
+
         const details = () => {
+            window.clearTimeout(making);
             insert.disabled = chosen === null;
             if (!chosen?.file) {
                 side.hidden = true;
@@ -715,16 +787,13 @@ export function pick(options: PickOptions): Promise<Picked | null> {
                 align.value = placed.align;
                 align.addEventListener('change', () => (placed.align = align.value as Picked['align']));
                 const size = element('select', { id: 'admin-picker-size' });
-                for (const one of Array.isArray(file.sizes) ? file.sizes : []) {
-                    size.append(element('option', { value: one.name }, `${one.label} – ${one.width} × ${one.height}`));
-                }
-                size.append(
-                    element('option', { value: 'full' }, file.width && file.height ? `Full Size – ${file.width} × ${file.height}` : 'Full Size'),
-                );
-                size.value = placed.size;
-                if (size.value !== placed.size) size.value = 'full';
-                placed.size = size.value;
-                size.addEventListener('change', () => (placed.size = size.value));
+                size.addEventListener('change', () => {
+                    placed.size = size.value;
+                    placed.own = true;
+                });
+                const told = element('p', { class: 'admin-about', role: 'status' });
+                offer(chosen, size);
+                follow(chosen, size, told);
                 side.append(
                     element('label', { for: 'admin-picker-alt' }, 'Alt Text'),
                     alt,
@@ -732,6 +801,7 @@ export function pick(options: PickOptions): Promise<Picked | null> {
                     align,
                     element('label', { for: 'admin-picker-size' }, 'Size'),
                     size,
+                    told,
                 );
             }
             side.hidden = false;
@@ -741,13 +811,8 @@ export function pick(options: PickOptions): Promise<Picked | null> {
             for (const pressed of tiles.querySelectorAll('button[aria-pressed=true]')) pressed.setAttribute('aria-pressed', 'false');
             button.setAttribute('aria-pressed', 'true');
             chosen = row;
-            // A medium picture is what WordPress offers first; the file's own text is where its text starts.
-            const sizes = Array.isArray(row.file?.sizes) ? row.file.sizes : [];
-            placed = {
-                alt: row.file?.alt ?? '',
-                align: 'none',
-                size: sizes.some((size) => size.name === 'medium') ? 'medium' : (sizes[sizes.length - 1]?.name ?? 'full'),
-            };
+            // The file's own text is where its text starts.
+            placed = { alt: row.file?.alt ?? '', align: 'none', size: 'full', own: false };
             details();
         };
 
@@ -816,7 +881,7 @@ export function pick(options: PickOptions): Promise<Picked | null> {
         insert.addEventListener('click', () => {
             if (!chosen?.file) return;
             const file = chosen.file;
-            const sized = (Array.isArray(file.sizes) ? file.sizes : []).find((size) => size.name === placed.size);
+            const sized = sizesOf(file).find((size) => size.name === placed.size);
             finish({
                 id: chosen.id,
                 file,

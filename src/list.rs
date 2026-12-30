@@ -17,10 +17,12 @@ use crate::card;
 use crate::extension::{self, Unkept};
 use crate::form::{beside_list, edit_address, refuse, stands_beside, unproved};
 use crate::http::{NOTICE, PAGE_TIME, leave, plain_path, settings};
+use crate::library::Library;
 use crate::on_site::{self, SiteAddress};
 use crate::registry::Admin;
 use crate::resource::{
-    Action, AnyResource, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View, is_key,
+    Action, AnyResource, Attachment, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View,
+    is_key,
 };
 use crate::section::Asks;
 use crate::user::AdminUser;
@@ -53,6 +55,9 @@ pub struct ListParams {
     /// `1` has the chooser list pictures alone, for a field that takes no other file.
     #[default]
     pictures: String,
+    /// The one record whose file the chooser asks for again.
+    #[default]
+    id: String,
     #[default = 1]
     #[validate(min_value(1))]
     paged: u64,
@@ -514,6 +519,13 @@ pub(crate) async fn as_a_document(request: &Request, resource: &dyn AnyResource)
     leave(address).map(Some)
 }
 
+/// The file of one record, as a chooser asks for it again while its smaller sizes are being made:
+/// see [`Row::sizes_to_come`].
+#[derive(Serialize)]
+struct Again {
+    file: Option<Attachment>,
+}
+
 /// One page of a library's rows, as a chooser reads them.
 #[derive(Serialize)]
 struct Picked {
@@ -528,6 +540,8 @@ struct Picked {
 /// for the chooser that the editor and a form's attachment field open. It is the list under
 /// another address: the same capability, the same search and filters, the same rows. For a field
 /// that takes pictures alone, the filter that lists them is chosen and no longer offered.
+///
+/// With `?id=` it is the file of that one record, for whoever may see the list, or `null`.
 pub async fn pick(
     Params(slug): Params<String>,
     Query(params): Query<ListParams>,
@@ -537,6 +551,18 @@ pub async fn pick(
     authorize(&request, resource.capability(Action::List)).await?;
     if !resource.grid() {
         laravel::abort!(404);
+    }
+    if !params.id.is_empty() {
+        // Only the library says which file an id stands for.
+        let Some(library) = Library::under(&slug).await? else {
+            laravel::abort!(404);
+        };
+        // The dialog asks this by itself, at any moment: what waits for the person's next page, such as
+        // the word that a change in another tab was saved, goes on waiting.
+        request.session()?.reflash();
+        let file = library.attachment(&request, &params.id).await?;
+
+        return Ok(laravel::http::Json(Again { file }).into_response());
     }
     let mut filters = filters_of(&*resource, &request).await?;
     let mut query = list_query(&*resource, &[], &filters, &params);
@@ -723,6 +749,7 @@ mod tests {
             filter: BTreeMap::new(),
             mode: String::new(),
             pictures: String::new(),
+            id: String::new(),
             paged,
         }
     }

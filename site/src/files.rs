@@ -3,7 +3,9 @@
 //! button and an attachment field choose from. A real one is a package: the media library.
 //! Beside it, a list whose records each hold one file of the library.
 
+use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::notes::place;
 use laravel::http::UploadedFile;
@@ -20,6 +22,27 @@ static FILES: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(|| Mutex::new(Vec::new(
 
 fn files() -> std::sync::MutexGuard<'static, Vec<Kept>> {
     FILES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The smaller sizes of a picture: name, label, width, height, and how long after the upload it is made for a picture
+/// named `slow-…`, as by a queue worker.
+const SIZES: [(&str, &str, u32, u32, Duration); 2] = [
+    ("thumbnail", "Thumbnail", 150, 150, Duration::from_millis(500)),
+    ("medium", "Medium", 300, 225, Duration::from_secs(3)),
+];
+
+/// When the pictures whose sizes are made later were uploaded, by their place among the files.
+static UPLOADED: LazyLock<Mutex<BTreeMap<usize, Instant>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Whether a size that is made `after` the upload is there. One of a picture named `never-…` never is, as where no worker
+/// runs, and every other picture has its sizes at once.
+fn is_made(index: usize, name: &str, after: Duration) -> bool {
+    if name.starts_with("never-") {
+        return false;
+    }
+    let uploaded = UPLOADED.lock().unwrap_or_else(PoisonError::into_inner);
+
+    !name.starts_with("slow-") || uploaded.get(&index).is_none_or(|at| at.elapsed() >= after)
 }
 
 fn is_picture(name: &str) -> bool {
@@ -79,9 +102,12 @@ fn shown(index: usize, name: &str, bytes: &[u8]) -> Attachment {
     let (width, height) = measures(bytes);
 
     // The one picture stands for each of its sizes here: a real library keeps smaller copies.
-    file.picture(width, height)
-        .size("thumbnail", "Thumbnail", format!("{address}?size=thumbnail"), 150, 150)
-        .size("medium", "Medium", format!("{address}?size=medium"), 300, 225)
+    SIZES.iter().filter(|(.., after)| is_made(index, name, *after)).fold(
+        file.picture(width, height),
+        |file, (size, label, width, height, _)| {
+            file.size(*size, *label, format!("{address}?size={size}"), *width, *height)
+        },
+    )
 }
 
 /// The file a record's id names. `None` for an id that names no file, or one that was deleted:
@@ -95,10 +121,15 @@ fn named(id: &str) -> Option<Attachment> {
 }
 
 fn row(index: usize, name: &str, bytes: &[u8]) -> Row {
+    let to_come = SIZES
+        .iter()
+        .filter(|(.., after)| is_picture(name) && !is_made(index, name, *after));
+
     Row::new(index)
         .cell("name", name)
         .cell("size", bytes.len())
         .attachment(shown(index, name, bytes))
+        .sizes_to_come(to_come.map(|(size, ..)| *size))
 }
 
 pub struct Files;
@@ -266,6 +297,10 @@ impl Resource for Files {
         }
         let mut files = files();
         files.push((name.clone(), bytes.clone()));
+        UPLOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(files.len() - 1, Instant::now());
 
         Ok(Ok(row(files.len() - 1, &name, &bytes)))
     }

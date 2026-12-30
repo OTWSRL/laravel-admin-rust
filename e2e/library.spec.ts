@@ -389,3 +389,149 @@ test('someone who may not see the library has no field for it, and their save le
     await open(page, `${name}, by Cara`);
     await expect(picture.picture).toHaveAttribute('alt', `Alternative text of ${kept}.png`);
 });
+
+/** Opens "Add Media" on the form of a new note, and puts `name` into the library from there. */
+async function addMedia(page: Page, name: string) {
+    await page.goto('/admin/notes/new');
+    await page.getByRole('button', { name: 'Add Media' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add Media' });
+    await dialog.getByRole('tab', { name: 'Upload files' }).click();
+    await dialog.locator('input[type=file]').setInputFiles([sendable(`${name}.png`)]);
+    const tile = dialog.getByRole('button', { name, exact: true });
+    await expect(tile).toHaveAttribute('aria-pressed', 'true');
+
+    return { dialog, tile, size: dialog.getByLabel('Size'), insert: dialog.getByRole('button', { name: 'Insert into post' }) };
+}
+
+/** When the library was asked for one file again, in milliseconds since this was called. */
+function questions(page: Page): number[] {
+    const [start, asked] = [Date.now(), [] as number[]];
+    page.on('request', (request) => {
+        const url = new URL(request.url());
+        if (url.pathname.endsWith('/pick') && url.searchParams.has('id')) asked.push(Date.now() - start);
+    });
+
+    return asked;
+}
+
+const offered = (size: Locator) => size.locator('option').evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
+
+test('a picture that was just uploaded is offered in its smaller sizes as soon as they are made', async ({ page }) => {
+    await signIn(page);
+    const asked = questions(page);
+    const { dialog, size, insert } = await addMedia(page, `slow-${run}`);
+    expect(await offered(size)).toEqual(['full']);
+    await expect(size).toHaveValue('full');
+    await expect(dialog.getByText('The smaller sizes of this picture are being made.')).toBeVisible();
+
+    // What is typed and chosen meanwhile stays, and the keyboard with it.
+    const alt = dialog.getByLabel('Alt Text');
+    await alt.fill('The sea at six');
+    await dialog.getByLabel('Alignment').selectOption('right');
+    await alt.focus();
+
+    // The thumbnail is there first, and isn't put in the place of the medium one that is still to come.
+    await expect.poll(() => offered(size)).toEqual(['thumbnail', 'full']);
+    await expect(size).toHaveValue('full');
+    await expect.poll(() => offered(size)).toEqual(['thumbnail', 'medium', 'full']);
+    await expect(size).toHaveValue('medium');
+    await expect(dialog.getByText('The smaller sizes are ready.')).toBeVisible();
+    await expect(alt).toHaveValue('The sea at six');
+    await expect(alt).toBeFocused();
+    await expect(dialog.getByLabel('Alignment')).toHaveValue('right');
+
+    // Everything is there: nothing more is asked.
+    const answered = asked.length;
+    await page.waitForTimeout(5000);
+    expect(asked.length).toBe(answered);
+    expect(answered).toBeLessThanOrEqual(3);
+    await insert.click();
+    await page.getByRole('tab', { name: 'Text' }).click();
+    await expect(page.locator('textarea.admin-editor-source')).toHaveValue(/<img class="alignright size-medium wp-image-\d+" src="\/kept\/\d+\?size=medium" alt="The sea at six" width="300" height="225"/);
+});
+
+test('a size that the person chose stays when the others come', async ({ page }) => {
+    await signIn(page);
+    const { size } = await addMedia(page, `slow-own-${run}`);
+    await expect.poll(() => offered(size)).toEqual(['thumbnail', 'full']);
+    await size.selectOption('thumbnail');
+    await expect.poll(() => offered(size)).toEqual(['thumbnail', 'medium', 'full']);
+    await expect(size).toHaveValue('thumbnail');
+});
+
+test('the library is asked again for the picture that is chosen, and for no other', async ({ page }) => {
+    await signIn(page);
+    // A picture that has its sizes, and a file that is no picture.
+    await upload(page, `ready-${run}.png`, `terms-ready-${run}.pdf`);
+    const asked = questions(page);
+    const { dialog, insert } = await addMedia(page, `slow-left-${run}`);
+    for (const name of [`ready-${run}`, `terms-ready-${run}`]) {
+        await dialog.getByRole('button', { name, exact: true }).click();
+        const before = asked.length;
+        await page.waitForTimeout(3000);
+        expect(asked.length, name).toBe(before);
+    }
+
+    // Chosen again, it is asked for once more: its sizes were made meanwhile.
+    await dialog.getByRole('button', { name: `slow-left-${run}`, exact: true }).click();
+    await expect(dialog.getByLabel('Size')).toHaveValue('medium');
+
+    // And a dialog that is gone asks for nothing.
+    await dialog.getByRole('tab', { name: 'Upload files' }).click();
+    await dialog.locator('input[type=file]').setInputFiles([sendable(`slow-gone-${run}.png`)]);
+    await expect(dialog.getByRole('button', { name: `slow-gone-${run}`, exact: true })).toHaveAttribute('aria-pressed', 'true');
+    const before = asked.length;
+    await insert.click();
+    await expect(dialog).toHaveCount(0);
+    await page.waitForTimeout(3000);
+    expect(asked.length).toBe(before);
+});
+
+test('a picture whose sizes are never made is asked for eight times in a minute, and then no more', async ({ page }) => {
+    await signIn(page);
+    const asked = questions(page);
+    await page.clock.install();
+    const { dialog, size, tile } = await addMedia(page, `never-${run}`);
+    const over = dialog.getByText('Not all of the smaller sizes are ready yet. Choose the picture again later to see them.');
+    for (const [index, pause] of [1000, 1500, 2500, 4000, 6000, 10_000, 15_000, 20_000].entries()) {
+        await expect(over).toHaveCount(0);
+        // The page's own clock goes on by itself as well, so what is held here is that nothing is asked long before.
+        await page.clock.runFor(pause - 700);
+        expect(asked.length, `before pause ${index + 1} is over`).toBe(index);
+        const answered = page.waitForResponse(/\/pick\?id=/);
+        await page.clock.runFor(700);
+        await (await answered).finished();
+        expect(asked.length, `after pause ${index + 1}`).toBe(index + 1);
+    }
+    await expect(over).toBeVisible();
+    await expect(size).toHaveValue('full');
+    await page.clock.runFor(10 * 60_000);
+    expect(asked.length).toBe(8);
+
+    // Whoever chooses it again asks again.
+    await tile.click();
+    await page.clock.runFor(1000);
+    await expect.poll(() => asked.length).toBe(9);
+});
+
+test('where the library no longer answers for a picture, it is asked once', async ({ page }) => {
+    await signIn(page);
+    const asked = questions(page);
+    for (const [status, body] of [[403, ''], [404, ''], [200, '{"file":null}']] as const) {
+        await page.route(/\/pick\?id=/, (route) => route.fulfill({ status, body, contentType: 'application/json' }));
+        const before = asked.length;
+        const { dialog, size } = await addMedia(page, `never-${status}-${run}`);
+        await expect(dialog.getByText('Not all of the smaller sizes are ready yet.')).toBeVisible();
+        await page.waitForTimeout(2500);
+        expect(asked.length - before, String(status)).toBe(1);
+        await expect(size).toHaveValue('full');
+        await page.unroute(/\/pick\?id=/);
+    }
+
+    // What failed for a moment may work the next time.
+    let failed = 0;
+    await page.route(/\/pick\?id=/, (route) => (failed++ ? route.fallback() : route.abort()));
+    const { size } = await addMedia(page, `slow-failed-${run}`);
+    await expect(size).toHaveValue('medium');
+    expect(failed).toBeGreaterThan(1);
+});
