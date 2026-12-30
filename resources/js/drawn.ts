@@ -1,6 +1,7 @@
 // A field of a package's as it is drawn outside the admin's own script: its label, what it is filled in with, its help
 // and a place for what is wrong. The files that draw sections, settings screens and boxes each have it built in.
 
+import { digits } from './digits';
 import type { FormField } from './types';
 
 export function element<K extends keyof HTMLElementTagNameMap>(
@@ -77,12 +78,14 @@ function control(field: FormField, id: string, value: string): { root: HTMLEleme
         return { root: box, value: () => box.value };
     }
     const secret = field.type === 'password';
+    const number = digits(field);
     const box = element('input', {
         id,
-        class: 'regular-text',
-        type: field.type === 'datetime' ? 'datetime-local' : field.type,
+        class: number?.width ?? 'regular-text',
+        type: number ? 'text' : field.type === 'datetime' ? 'datetime-local' : field.type,
         maxlength: String(field.max),
         autocomplete: secret ? 'new-password' : 'off',
+        ...(number && { inputmode: number.keys }),
     });
     box.value = value;
 

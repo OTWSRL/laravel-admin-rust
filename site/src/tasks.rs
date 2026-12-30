@@ -1,6 +1,6 @@
 //! Tasks: a form whose two choices both have to be made, a kind among three and an owner found
-//! by searching. Kept in memory. The browser tests go by it for what a choice shows before one
-//! is made.
+//! by searching, and with a number that may be left out. Kept in memory. The browser tests go by
+//! it for what a choice shows before one is made, and for what is typed for a number.
 
 use std::sync::{LazyLock, Mutex};
 
@@ -9,12 +9,17 @@ use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resour
 
 use crate::notes::{owners, people, place};
 
-/// The tasks. The first is from before "A fax" stopped being a kind: its form shows what it
-/// holds, and keeps it until someone chooses another.
+/// The tasks. The first is from before "A fax" stopped being a kind, and before a task took no
+/// more than a day: its form shows what it holds, and keeps it until someone changes it.
 static TASKS: LazyLock<Mutex<Vec<Values>>> = LazyLock::new(|| {
     Mutex::new(vec![Values::from(
-        [("title", "An old task"), ("kind", "fax"), ("owner", "1")]
-            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        [
+            ("title", "An old task"),
+            ("kind", "fax"),
+            ("owner", "1"),
+            ("minutes", "9000"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
     )])
 });
 
@@ -58,6 +63,7 @@ impl Resource for Tasks {
             // Neither starts on a choice: each has to be made.
             Field::select("kind", "Kind", KINDS).required(),
             Field::lookup("owner", "Owner", owners).required(),
+            Field::number("minutes", "How many minutes it takes").between(1, 1440),
         ])
     }
 

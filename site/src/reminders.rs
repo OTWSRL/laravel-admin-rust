@@ -52,7 +52,10 @@ impl SettingsScreen for Reminders {
                     on(),
                 )
                 .field_when(
-                    Field::text("days", "How many days").required().max(3).initial("3"),
+                    Field::number("days", "How many days")
+                        .between(1, 365)
+                        .required()
+                        .initial("3"),
                     on().and(When::is("every", "other")),
                 ),
             Group::new("Who")
@@ -66,10 +69,6 @@ impl SettingsScreen for Reminders {
     }
 
     async fn save(&self, values: Values, _by: &Person) -> laravel::Result<Result<(), Invalid>> {
-        let days = values.get("days").and_then(|days| days.parse::<u16>().ok());
-        if !days.is_some_and(|days| (1..=365).contains(&days)) {
-            return Ok(Err(Invalid::field("days", "A whole number of days, from 1 to 365.")));
-        }
         *REMINDERS.lock().unwrap_or_else(PoisonError::into_inner) = values;
 
         Ok(Ok(()))

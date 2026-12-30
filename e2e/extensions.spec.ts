@@ -427,7 +427,7 @@ test('a settings screen shows a field for the choices it is for', async ({ page 
     await expect(days).toHaveValue('0');
     await password.fill(PASSWORD);
     await page.getByRole('button', { name: 'Save Changes' }).click();
-    await expect(alert).toHaveText('A whole number of days, from 1 to 365.');
+    await expect(alert).toHaveText("How many days can't be less than 1.");
     await expect(password).toHaveValue('');
     await expect(days).toHaveValue('0');
     await expect(page.getByLabel('Editor')).toBeChecked();
@@ -465,4 +465,72 @@ test('only the pages that show what a package adds fetch the file that draws it'
     await page.goto('/admin/profile');
     await expect(page.getByRole('region', { name: 'Signature' })).toBeVisible();
     expect(files.filter((name) => name === 'panels.js')).toHaveLength(1);
+});
+
+/**
+ * A box of the type `number` is empty to a script that asks it for what it can't read, which is another text in each
+ * engine, and the wheel changes it in one of them. So what is typed here has to reach the server and stand in the box.
+ */
+test('a number is typed into a box that sends what was typed, on a form and on a settings screen', async ({ page }) => {
+    const heard = problems(page);
+    await signIn(page, 'admin@example.test');
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/tasks/new');
+    const minutes = page.getByLabel('How many minutes it takes');
+    await expect(minutes).toHaveAttribute('type', 'text');
+    await expect(minutes).toHaveAttribute('inputmode', 'numeric');
+    // As narrow as WordPress's boxes for a number.
+    expect((await minutes.boundingBox())!.width).toBeLessThan(100);
+    const title = page.getByLabel('Title');
+    await title.fill('Counted');
+    await page.locator('#field-kind').selectOption('call');
+    await page.locator('#field-owner').selectOption({ index: 1 });
+    const add = page.getByRole('button', { name: 'Add Task' });
+    const alert = page.locator('.field-error').filter({ hasText: /./ });
+    for (const [typed, said] of [
+        ['1,000', 'Enter a whole number for How many minutes it takes, in the digits 0 to 9.'],
+        ['ten', 'Enter a whole number for How many minutes it takes, in the digits 0 to 9.'],
+        ['2.5', 'Enter a whole number for How many minutes it takes, in the digits 0 to 9.'],
+        ['0', "How many minutes it takes can't be less than 1."],
+        ['99999999999999999999999999', "How many minutes it takes can't be more than 1440."],
+    ] as const) {
+        await minutes.fill('');
+        await minutes.pressSequentially(typed);
+        await add.click();
+        await expect(alert).toHaveText(said);
+        await expect(minutes).toHaveValue(typed);
+        await expect(minutes).toHaveAttribute('aria-invalid', 'true');
+    }
+    await minutes.fill('45');
+    await minutes.focus();
+    await minutes.hover();
+    await page.mouse.wheel(0, 200);
+    await expect(minutes).toHaveValue('45');
+    await add.click();
+    await page.getByRole('link', { name: 'Counted' }).first().click();
+    await expect(minutes).toHaveValue('45');
+
+    // What a record holds from before the range is shown, and kept while nobody changes it.
+    await page.goto('/admin/tasks/0/edit');
+    await expect(minutes).toHaveValue('9000');
+    await page.getByRole('button', { name: 'Update Task' }).click();
+    await expect(page.getByText('Task updated.')).toBeVisible();
+    await expect(minutes).toHaveValue('9000');
+
+    // A settings screen is drawn by a script of its own.
+    await page.goto('/admin/settings/reminders');
+    await page.getByLabel('Remind about old drafts').check();
+    await page.getByLabel('How often').selectOption('Every few days');
+    const days = page.getByLabel('How many days');
+    await expect(days).toHaveAttribute('type', 'text');
+    await expect(days).toHaveAttribute('inputmode', 'numeric');
+    expect((await days.boundingBox())!.width).toBeLessThan(100);
+    await days.fill('1,5');
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.getByRole('alert').filter({ hasText: /./ })).toHaveText(
+        'Enter a whole number for How many days, in the digits 0 to 9.',
+    );
+    await expect(days).toHaveValue('1,5');
+    expect(heard).toEqual([]);
 });

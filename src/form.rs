@@ -192,6 +192,30 @@ pub(crate) fn date_time(value: &str) -> Option<String> {
     real.then(|| format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}"))
 }
 
+/// A whole number as it is handed on, in one spelling, or what is wrong with it.
+///
+/// Nothing is guessed: `1,000` is a thousand to one person and one to another. Digits that aren't
+/// read are more of them than 64 bits hold, so they are past an end of any range, and which one
+/// their sign says.
+fn whole_number(label: &str, typed: &str, smallest: i64, largest: i64) -> Result<String, String> {
+    if typed.is_empty() {
+        return Ok(String::new());
+    }
+    let digits = typed.strip_prefix('-').unwrap_or(typed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Enter a whole number for {label}, in the digits 0 to 9."));
+    }
+    let number = typed.parse::<i64>().ok();
+    if number.map_or(digits.len() < typed.len(), |number| number < smallest) {
+        return Err(format!("{label} can't be less than {smallest}."));
+    }
+
+    number
+        .filter(|number| *number <= largest)
+        .map(|number| number.to_string())
+        .ok_or_else(|| format!("{label} can't be more than {largest}."))
+}
+
 /// What is wrong with `value` as the field's value, if anything.
 ///
 /// `room` is how much the value may hold: the field's own limit, or what the record holds now
@@ -366,14 +390,15 @@ fn names(field: &Field, most: usize, typed: &str, held: &str) -> Result<String, 
     Ok(names.join(", "))
 }
 
-/// The value of a field that holds several things, as it is handed on, or what is wrong with it.
-fn several(field: &Field, typed: &str, stored: Option<&Values>) -> Result<String, String> {
+/// The value of a field whose reading says what is wrong with it, as it is handed on, or that.
+fn read(field: &Field, typed: &str, stored: Option<&Values>) -> Result<String, String> {
     match &field.kind {
         FieldKind::Checklist(choices) => ticked(&field.label, choices, typed),
         FieldKind::Tags(Names { most, .. }) => {
             let held = stored.and_then(|stored| stored.get(&field.key));
             names(field, *most, typed, held.map_or("", String::as_str))
         }
+        FieldKind::Number { smallest, largest } => whole_number(&field.label, typed.trim(), *smallest, *largest),
         _ => Ok(typed.to_owned()),
     }
 }
@@ -406,9 +431,9 @@ impl Room {
             _ => (0, 0),
         };
         // A list's own reading holds each of its parts to the field's limit, and their number to
-        // the list's.
+        // the list's. A number's holds it to its range.
         let limit = match field.kind {
-            FieldKind::Checklist(_) | FieldKind::Tags(_) => usize::MAX,
+            FieldKind::Checklist(_) | FieldKind::Tags(_) | FieldKind::Number { .. } => usize::MAX,
             _ => field.max,
         };
 
@@ -532,10 +557,14 @@ pub(crate) fn clean_noting(
         // chosen is for what is chosen. A record may hold a value that is no option today (one
         // retired since, or one this person isn't offered), or a lookup's value that something
         // else wrote and that is no plain line; saved untouched, it stays. The record's own is
-        // what goes on.
+        // what goes on. A number from before its range is no other.
         if matches!(
             field.kind,
-            FieldKind::Select(_) | FieldKind::Lookup(_) | FieldKind::Checklist(_) | FieldKind::Tags(_)
+            FieldKind::Select(_)
+                | FieldKind::Lookup(_)
+                | FieldKind::Checklist(_)
+                | FieldKind::Tags(_)
+                | FieldKind::Number { .. }
         ) && let Some(held) = stored.and_then(|stored| stored.get(&field.key))
             && !as_sent(held).is_empty()
             && as_sent(held) == as_sent(&typed)
@@ -577,14 +606,16 @@ pub(crate) fn clean_noting(
                     continue;
                 }
             },
-            FieldKind::Checklist(_) | FieldKind::Tags(_) => match several(field, &typed, stored) {
-                Ok(value) => value,
-                Err(problem) => {
-                    invalid = invalid.and(&field.key, problem);
-                    values.insert(field.key.clone(), String::new());
-                    continue;
+            FieldKind::Checklist(_) | FieldKind::Tags(_) | FieldKind::Number { .. } => {
+                match read(field, &typed, stored) {
+                    Ok(value) => value,
+                    Err(problem) => {
+                        invalid = invalid.and(&field.key, problem);
+                        values.insert(field.key.clone(), String::new());
+                        continue;
+                    }
                 }
-            },
+            }
             // One spelling of each minute, so that what is stored reads as what is shown.
             FieldKind::DateTime => date_time(typed.trim()).unwrap_or_else(|| typed.trim().to_owned()),
             _ => typed.trim().to_owned(),
@@ -2548,6 +2579,152 @@ mod tests {
         ] {
             assert_eq!(date_time(wrong), None, "{wrong:?}");
         }
+    }
+
+    /// What a number field hands on for what was `typed`, or what is wrong.
+    fn number(field: &Field, typed: &str, held: Option<&str>) -> Result<String, String> {
+        let held = held.map(|held| Values::from([("room".to_owned(), held.to_owned())]));
+        let fields = std::slice::from_ref(field);
+
+        clean(fields, sent([("room", typed)]), held.is_none(), held.as_ref(), false)
+            .map(|values| values["room"].clone())
+            .map_err(|invalid| invalid.0["room"].clone())
+    }
+
+    #[test]
+    fn a_number_is_digits_in_one_spelling_and_nothing_is_guessed() {
+        let room = Field::number("room", "Room").between(-20, 1000);
+        for (typed, taken) in [
+            ("", ""),
+            ("  \t ", ""),
+            ("0", "0"),
+            ("1000", "1000"),
+            ("-20", "-20"),
+            (" 12 ", "12"),
+            ("\u{a0}12\u{2003}", "12"),
+            ("007", "7"),
+            ("-007", "-7"),
+            ("-0", "0"),
+            ("000", "0"),
+            ("0000000000000000000000000000000000000012", "12"),
+        ] {
+            assert_eq!(number(&room, typed, None).as_deref(), Ok(taken), "{typed:?}");
+        }
+        for wrong in [
+            "1.5",
+            "1,5",
+            "1.0",
+            "1,000",
+            "1.000",
+            "1'000",
+            "1 000",
+            "1\u{a0}000",
+            "1\u{202f}000",
+            "1e3",
+            "1E3",
+            "0x10",
+            "1_000",
+            "+5",
+            "-",
+            "--5",
+            "5-",
+            "- 5",
+            "−5",
+            "–5",
+            "١٢",
+            "１２",
+            "½",
+            "twelve",
+            "12 people",
+            "NaN",
+            "1\n2",
+            "1\u{0}2",
+            "1\u{200b}2",
+            "\u{202e}12",
+        ] {
+            assert_eq!(
+                number(&room, wrong, None),
+                Err("Enter a whole number for Room, in the digits 0 to 9.".to_owned()),
+                "{wrong:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_past_an_end_of_its_range_is_told_which() {
+        let field = || Field::number("room", "Room");
+        let (long, low) = ("9".repeat(400), format!("-{}", "9".repeat(400)));
+        for (field, typed, wrong) in [
+            (field().between(1, 50), "0", "Room can't be less than 1."),
+            (field().between(1, 50), "-5", "Room can't be less than 1."),
+            (field().between(1, 50), "51", "Room can't be more than 50."),
+            (field().between(1, 50), &long, "Room can't be more than 50."),
+            (field().between(1, 50), &low, "Room can't be less than 1."),
+            // One more than 64 bits hold is no number that is stored in its place.
+            (
+                field().between(i64::MIN, i64::MAX),
+                "9223372036854775808",
+                "Room can't be more than 9223372036854775807.",
+            ),
+            (
+                field().between(i64::MIN, i64::MAX),
+                "-9223372036854775809",
+                "Room can't be less than -9223372036854775808.",
+            ),
+            // What an `integer` column holds, where nobody said a range.
+            (field(), "2147483648", "Room can't be more than 2147483647."),
+            (field(), "-1", "Room can't be less than 0."),
+            // The two the other way round are the same range.
+            (field().between(50, 1), "51", "Room can't be more than 50."),
+            (field().between(50, 1), "0", "Room can't be less than 1."),
+            // `max` is the longest text elsewhere. Here it is the largest number.
+            (field().max(50), "51", "Room can't be more than 50."),
+            // Below the smallest it takes the smallest down to it, so that something is left to type.
+            (field().between(10, 100).max(5), "6", "Room can't be more than 5."),
+            (field().between(10, 100).max(5), "4", "Room can't be less than 5."),
+        ] {
+            assert_eq!(number(&field, typed, None), Err(wrong.to_owned()), "{typed}");
+        }
+        for (field, typed) in [
+            (field().between(1, 50), "1"),
+            (field().between(1, 50), "50"),
+            (field().between(7, 7), "7"),
+            (field(), "2147483647"),
+            (field().between(i64::MIN, i64::MAX), "9223372036854775807"),
+            (field().between(i64::MIN, i64::MAX), "-9223372036854775808"),
+            (field().max(50), "50"),
+            (field().between(10, 100).max(5), "5"),
+        ] {
+            assert_eq!(number(&field, typed, None).as_deref(), Ok(typed));
+        }
+    }
+
+    #[test]
+    fn a_number_is_required_as_any_field_is_and_kept_as_the_record_holds_it() {
+        let room = Field::number("room", "Room").between(1, 50);
+        for empty in ["", "  "] {
+            assert_eq!(
+                number(&room.clone().required(), empty, None),
+                Err("Room is required.".to_owned())
+            );
+            assert_eq!(number(&room, empty, Some("70")).as_deref(), Ok(""), "it may be emptied");
+        }
+        // Stored before the range, or by something else: sent back as it is, it stays.
+        for held in ["70", "007", "1.5", "many"] {
+            assert_eq!(number(&room, held, Some(held)).as_deref(), Ok(held));
+        }
+        // Changed, it is judged, whatever the record holds.
+        assert_eq!(
+            number(&room, "69", Some("70")),
+            Err("Room can't be more than 50.".to_owned())
+        );
+        assert_eq!(
+            number(&room, "1.6", Some("1.5")),
+            Err("Enter a whole number for Room, in the digits 0 to 9.".to_owned())
+        );
+        // A range is a number's, and nothing on another field.
+        let name = Field::text("room", "Room").between(1, 5);
+        assert_eq!(number(&name, "Hall 7", None).as_deref(), Ok("Hall 7"));
     }
 
     #[test]

@@ -33,6 +33,7 @@ impl Extension for Sources {
                 "Checked by",
                 [("ada", "Ada", 0), ("grace", "Grace", 0), ("linus", "Linus", 0)],
             ),
+            Field::number("pages", "Pages read").between(1, 9_999),
         ])
     }
 

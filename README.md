@@ -462,6 +462,9 @@ and takes a user name as well. Its link works for a day too.
 - **An application whose library is a list without a grid no longer starts.** `app.admin().library("files")`, where the
   resource `files` doesn't say `fn grid(&self) -> bool { true }`, was taken for no library, with no word of it: no "Add Media",
   no field for a file. The error names the list. Say yes to `grid` there, and give its rows an `Attachment`, or take the line out.
+- **A `match` on `FieldKind` needs a `_ =>`.** There is a kind more, `Number`, and later versions may have others. So the enum
+  is `#[non_exhaustive]` now: the compiler asks for that arm once, and a later kind stops no package that has it. Only code
+  that goes through the kinds of a field with a `match` of its own has something to write.
 
 ## Upgrading from 0.1
 
@@ -2204,7 +2207,7 @@ impl SettingsScreen for Reminders {
             Group::new("When")
                 .field(Field::checkbox("reminds", "Remind about old drafts"))
                 .field_when(
-                    Field::text("days", "After how many days").required().initial("3"),
+                    Field::number("days", "After how many days").between(1, 365).required().initial("3"),
                     When::is("reminds", "1"),
                 ),
             Group::new("Who").field(Field::checklist("roles", "Roles", role_choices(request).await?)),
@@ -2216,9 +2219,7 @@ impl SettingsScreen for Reminders {
     }
 
     async fn save(&self, values: Values, _by: &Person) -> laravel::Result<Result<(), Invalid>> {
-        if values["days"].parse::<u16>().is_err() {
-            return Ok(Err(Invalid::field("days", "A whole number of days.")));
-        }
+        // The admin has judged each value by its field: `days` is a number from 1 to 365.
         write_reminders(&values).await?;
 
         Ok(Ok(()))
@@ -2235,7 +2236,7 @@ choices only, of drop-downs and tick boxes that stand before it: `When::is("by",
 `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
 one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
 has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
-in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, drop-downs, tick boxes and times: a screen with
+in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, drop-downs, tick boxes and times: a screen with
 another kind, such as a lookup or a file of the library, doesn't open, and the log says which field it is.
 
 **The admin keeps no settings.** It has no table of its own, and an application has its own place for them, so `load`
@@ -3073,7 +3074,7 @@ where what is about no field is under `_form`. Someone signed out is answered `4
 with the header `X-CSRF-Error: token-mismatch`, which can also mean that the session has ended. The next page says
 nothing of it, neither that a record was added nor what was wrong. "+ Add Topic" (below) is such a script.
 
-Field kinds: `text`, `email`, `password`, `textarea`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
+Field kinds: `text`, `email`, `password`, `textarea`, `number`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
 `date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
@@ -3112,6 +3113,32 @@ about is a drop-down or a tick box that stands before the field, and one that do
 field that doesn't show isn't judged, and has no entry in `values`, as a disabled one hasn't. A choice that is `disabled` counts with what the record holds, so an edit form can show the
 fields of a choice that was made for good. A condition on anything else is an error: the form answers `500` and the log
 names the field.
+
+**A whole number** (`Field::number`) is what "How many may come" asks for:
+
+```rust
+Field::number("room", "How many may come").between(1, 500).required(),
+
+// In `create` and `update`, where the admin has judged it. Empty is a field that was left empty.
+let room: Option<i64> = values["room"].parse().ok();
+```
+
+Both ends are included, and `max(500)` sets the largest alone. Without either it is 0 to 2,147,483,647, which is what an
+`integer` column holds on every database; a field with a larger end needs a `big_integer`. On a phone the box brings up the
+number pad.
+
+What the server takes is digits, with a minus where the smallest is below 0. It drops the spaces around them, and hands each
+number on in one spelling: `007` is `7` and `-0` is `0`. Everything else is refused beside the field, and nothing is
+guessed, since `1,000` and `1.000` are a thousand to one person and one to another: a comma, a decimal (`1.0` too), a space
+between the digits, `1e3`, a plus, digits of another script. The words are "Enter a whole number for Room, in the digits 0
+to 9." and, past an end, "Room can't be more than 500." More digits than an `i64` holds are past an end like any others. A
+number the record holds already is kept while nobody changes it, also where it is outside the range by now.
+
+A box in the browser of the type `number` would do less: it hands a script nothing for what it can't read, so a typed
+`1,000` would be saved as an empty field in one browser and as `1000` in another. The admin's box sends what was typed.
+
+A card has no such field, as it has no date: what a card's button brings is a text that nobody has judged. Take a text
+there, and read the number in `act`.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource

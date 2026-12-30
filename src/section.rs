@@ -1236,6 +1236,7 @@ mod tests {
             Field::rich_text("a", "A"),
             Field::checklist("a", "A", [("x", "X", 0)]),
             Field::date_time("a", "A"),
+            Field::number("a", "A"),
         ] {
             assert!(undrawn(field));
         }

@@ -598,7 +598,10 @@ impl Notice {
 }
 
 /// How a field of an add or edit screen is filled in.
+///
+/// A later version may have more kinds. A `match` on them in a package or an application has a `_ =>` for those.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 #[serde(tag = "type", content = "options", rename_all = "lowercase")]
 pub enum FieldKind {
     /// One line of text.
@@ -627,6 +630,13 @@ pub enum FieldKind {
     /// resource reads it in the zone it keeps its times in.
     #[serde(rename = "datetime")]
     DateTime,
+    /// A whole number, from `smallest` to `largest`. See [`Field::number`].
+    Number {
+        /// The smallest the admin accepts.
+        smallest: i64,
+        /// The largest.
+        largest: i64,
+    },
     /// Formatted text, written in an editor with a Visual and a Text tab and stored as HTML.
     ///
     /// As in WordPress, whoever holds the `unfiltered_html` capability (the Administrator and
@@ -934,6 +944,53 @@ impl Field {
         Self::new(key, label, FieldKind::DateTime, 16)
     }
 
+    /// A whole number, such as how many may come: from 0 to 2,147,483,647, which is what an
+    /// `integer` column holds on every database, unless [`between`](Self::between) says otherwise.
+    ///
+    /// Its value is the number in digits, in one spelling, or empty where the field was left empty:
+    ///
+    /// ```
+    /// use otwdesign_admin::{Field, Values};
+    ///
+    /// // In `Resource::fields`:
+    /// let field = Field::number("room", "How many may come").between(1, 500).required();
+    ///
+    /// // In `Resource::create`, where the admin has judged it:
+    /// fn room(values: &Values) -> Option<i64> {
+    ///     values["room"].parse().ok()
+    /// }
+    /// # assert_eq!(room(&Values::from([("room".to_owned(), "40".to_owned())])), Some(40));
+    /// ```
+    ///
+    /// What is typed is digits, with a minus before them where the smallest is below 0. Spaces around
+    /// them are dropped, and `007` is `7`. Anything else is refused beside the field and never
+    /// guessed: `1,000` and `1.000` are a thousand to one person and one to another, and so are
+    /// refused with `1.5`, `1e3` and `+5`. A number the record holds already is kept while the form
+    /// sends it back unchanged, also where it is outside the range by now.
+    pub fn number(key: impl Into<String>, label: impl Into<String>) -> Self {
+        let kind = FieldKind::Number {
+            smallest: 0,
+            largest: i64::from(i32::MAX),
+        };
+        // More than any number has: what is longer is refused for its range, and not cut in the box.
+        Self::new(key, label, kind, 255)
+    }
+
+    /// The smallest and the largest a [`number`](Self::number) may be, both of them included. The
+    /// column it is stored in has to hold them: past 2,147,483,647 that is a `big_integer`.
+    ///
+    /// It does nothing on another field.
+    #[must_use]
+    pub fn between(mut self, smallest: i64, largest: i64) -> Self {
+        if matches!(self.kind, FieldKind::Number { .. }) {
+            self.kind = FieldKind::Number {
+                smallest: smallest.min(largest),
+                largest: smallest.max(largest),
+            };
+        }
+        self
+    }
+
     /// Formatted text, stored as HTML that the admin has cleaned. Up to 16,000 characters of
     /// HTML unless [`max`](Self::max) says otherwise, as a [`textarea`](Self::textarea) takes
     /// and for the same reason: that many fit a MySQL `TEXT` column, which holds 65,535 bytes,
@@ -1018,7 +1075,9 @@ impl Field {
     }
 
     /// Sets the longest value the admin accepts, in characters. For a box of [tags](Self::tags)
-    /// that is each name's length.
+    /// that is each name's length, and for a [number](Self::number) the largest it may be, which
+    /// [`between`](Self::between) sets together with the smallest. The last word counts: a `max`
+    /// below the smallest takes the smallest down to it, and the field takes that one number.
     ///
     /// The column the value is stored in has to hold that many characters at four bytes each,
     /// which is what a character can take in UTF-8: a `TEXT` on MySQL and MariaDB holds 65,535
@@ -1035,7 +1094,20 @@ impl Field {
     /// characters and in bytes, and no longer, so that it can be cut down a part at a time.
     #[must_use]
     pub const fn max(mut self, characters: usize) -> Self {
-        self.max = characters;
+        if let FieldKind::Number { smallest, largest } = &mut self.kind {
+            // `try_from` can't be called here: what a `i64` doesn't hold is as much as it holds.
+            *largest = if characters > i64::MAX as usize {
+                i64::MAX
+            } else {
+                characters as i64
+            };
+            // Else no number would be left that the field takes.
+            if *smallest > *largest {
+                *smallest = *largest;
+            }
+        } else {
+            self.max = characters;
+        }
         self
     }
 

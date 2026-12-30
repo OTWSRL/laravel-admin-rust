@@ -2,6 +2,7 @@ import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Block, cx, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useAutosave, type Said } from '../autosave';
+import { digits } from '../digits';
 import { AdminNotice } from '../layout';
 import { usePreview } from '../preview';
 import { sure } from '../sure';
@@ -384,12 +385,15 @@ function Control({ field, value, invalid, describedBy, onChange }: ControlProps)
                     onChange={(event) => onChange(event.target.value)}
                 />
             );
-        default:
+        default: {
+            const number = digits(field);
+
             return (
                 <input
                     {...shared}
-                    className="regular-text"
-                    type={field.type}
+                    className={number?.width ?? 'regular-text'}
+                    type={number ? 'text' : field.type}
+                    inputMode={number?.keys}
                     maxLength={field.max}
                     // A browser must not offer the administrator's own saved password for someone else.
                     autoComplete={field.type === 'password' ? 'new-password' : 'off'}
@@ -397,6 +401,7 @@ function Control({ field, value, invalid, describedBy, onChange }: ControlProps)
                     onChange={(event) => onChange(event.target.value)}
                 />
             );
+        }
     }
 }
 

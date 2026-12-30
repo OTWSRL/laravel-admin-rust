@@ -197,6 +197,18 @@ test('on a screen laid out like a post, a box stands below the text or at the si
     await sources.getByLabel('Links').fill('https://example.test/a\nhttps://example.test/b');
     await editorStands(page);
     await sources.getByLabel('Grace').check();
+    // A number is typed into a text with a number pad, as narrow as WordPress's, and is judged by the server.
+    const pages = sources.getByLabel('Pages read');
+    await expect(pages).toHaveAttribute('type', 'text');
+    await expect(pages).toHaveAttribute('inputmode', 'numeric');
+    expect((await pages.boundingBox())!.width).toBeLessThan(100);
+    await pages.fill('1,200');
+    await page.getByRole('button', { name: 'Save Draft' }).click();
+    await expect(sources.getByRole('alert').filter({ hasText: /./ })).toHaveText(
+        'Enter a whole number for Pages read, in the digits 0 to 9.',
+    );
+    await expect(pages).toHaveValue('1,200');
+    await pages.fill('1200');
     await page.getByRole('button', { name: 'Save Draft' }).click();
     await expect(page.locator('.notice-success')).toContainText('Note added.');
     await page.goto('/admin/notes');
@@ -206,6 +218,7 @@ test('on a screen laid out like a post, a box stands below the text or at the si
     await expect(sources.getByLabel('Links')).toHaveValue('https://example.test/a\nhttps://example.test/b');
     await expect(sources.getByLabel('Grace')).toBeChecked();
     await expect(sources.getByLabel('Ada')).not.toBeChecked();
+    await expect(pages).toHaveValue('1200');
     expect(heard).toEqual([]);
 
     // On a phone the side stands under the text, and the page is as wide as the screen.
