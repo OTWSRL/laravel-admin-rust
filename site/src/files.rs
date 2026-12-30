@@ -120,9 +120,11 @@ fn named(id: &str) -> Option<Attachment> {
     Some(shown(index, name, bytes))
 }
 
-fn is_theirs(name: &str) -> bool {
-    name.starts_with("theirs-")
-}
+/// What a file's name says of it, for the browser tests. Each ends with two hyphens, so that no test gives a file such a name
+/// without meaning it.
+const LOCKED: &str = "locked--";
+const UNOPENED: &str = "unopened--";
+const NEVER_DELETED: &str = "never-deleted--";
 
 fn row(index: usize, name: &str, bytes: &[u8]) -> Row {
     let to_come = SIZES
@@ -135,11 +137,11 @@ fn row(index: usize, name: &str, bytes: &[u8]) -> Row {
         .attachment(shown(index, name, bytes))
         .sizes_to_come(to_come.map(|(size, ..)| *size));
 
-    // For the browser tests: a file of somebody else's, one that is only deleted, and one that never is.
+    // A file of somebody else's, one that is only deleted, and one that never is.
     match name {
-        _ if is_theirs(name) => row.locked(),
-        _ if name.starts_with("binned-") => row.without_edit(),
-        _ if name.starts_with("stays-") => row.without("delete"),
+        _ if name.starts_with(LOCKED) => row.locked(),
+        _ if name.starts_with(UNOPENED) => row.without_edit(),
+        _ if name.starts_with(NEVER_DELETED) => row.without("delete"),
         _ => row,
     }
 }
@@ -332,7 +334,7 @@ impl Resource for Files {
         let is_kept = |id: &String| {
             place(id)
                 .and_then(|index| files.get(index))
-                .is_some_and(|(name, _)| is_theirs(name) || name.starts_with("stays-"))
+                .is_some_and(|(name, _)| name.starts_with(LOCKED) || name.starts_with(NEVER_DELETED))
         };
         if ids.iter().any(is_kept) {
             laravel::abort!(403);

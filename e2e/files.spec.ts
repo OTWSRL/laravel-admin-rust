@@ -193,7 +193,7 @@ test('a list with a grid is shown as tiles and as a table, and a file is deleted
 test('only what this person may change can be ticked, in the grid and in the table', async ({ page }) => {
     await signIn(page);
     // A file of the person's own, one of somebody else's, one that is deleted and not opened, and one that is never deleted.
-    const [mine, theirs, binned, stays] = [`mine-tick-${run}`, `theirs-tick-${run}`, `binned-tick-${run}`, `stays-tick-${run}`];
+    const [mine, theirs, binned, stays] = [`mine-tick-${run}`, `locked--tick-${run}`, `unopened--tick-${run}`, `never-deleted--tick-${run}`];
     await upload(page, [mine, theirs, binned, stays].map((name) => ({ name: `${name}.png`, buffer: png(60, 60) })));
     const box = (name: string) => page.getByLabel(`Select ${name}`);
     const edit = (name: string) => page.getByRole('link', { name: `Edit ${name}` });
@@ -236,7 +236,7 @@ test('only what this person may change can be ticked, in the grid and in the tab
 
 test('a selection that is refused leaves the list as it stands, and says so', async ({ page }) => {
     await signIn(page);
-    const [mine, stays] = [`mine-refused-${run}`, `stays-refused-${run}`];
+    const [mine, stays] = [`mine-refused-${run}`, `never-deleted--refused-${run}`];
     await upload(page, [mine, stays].map((name) => ({ name: `${name}.png`, buffer: png(60, 60) })));
     await page.goto(`/admin/files?mode=list&s=refused-${run}`);
     const row = (name: string) => page.getByRole('row').filter({ hasText: `${name}.png` });
