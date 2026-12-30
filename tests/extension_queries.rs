@@ -19,6 +19,7 @@ use otwdesign_admin::{
     About, Act, Answer, Card, DashboardBox, Field, Group, Invalid, Person, RegistersAdmin, Section, SettingsScreen,
     Values,
 };
+use serde_json::Value;
 use step::*;
 
 /// A section with one line, kept nowhere.
@@ -133,6 +134,13 @@ const PAGES: [&str; 6] = [
     "/admin/accounts",
 ];
 
+/// How many bytes of data a page carries, its digits left out. A page names ids, and each application borrows a copy of
+/// the database whose server goes on counting from what the tests before it made: an id can be longer or shorter than
+/// the same one was a moment ago. What a package adds has letters.
+fn length(page: &Value) -> usize {
+    page.to_string().bytes().filter(|byte| !byte.is_ascii_digit()).count()
+}
+
 /// What each page runs, and how long its data is, for someone who is signed in at the admin's
 /// own page and, where a step is there, has passed it.
 async fn each_page(app: &Application, step: Option<&Step>) -> laravel::Result<Vec<(Vec<String>, usize)>> {
@@ -157,7 +165,7 @@ async fn each_page(app: &Application, step: Option<&Step>) -> laravel::Result<Ve
     for path in PAGES {
         queries.take();
         let page = browser.page(path).await;
-        cost.push((queries.take(), page.to_string().len()));
+        cost.push((queries.take(), length(&page)));
     }
     if let Some(step) = step {
         assert!(step.heard().is_empty(), "a page asked the step");
