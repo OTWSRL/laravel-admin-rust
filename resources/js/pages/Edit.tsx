@@ -49,6 +49,15 @@ interface ControlProps {
     onChange(value: string): void;
 }
 
+/** A choice of a lookup: the value, and the name it is shown by. */
+type Choice = [string, string];
+
+/** What the form remembers for a lookup: choices that it held before, which may be none of those that the server sent now. */
+interface Remembered {
+    known: Choice[];
+    remember(choice: Choice | undefined): void;
+}
+
 /** What the editor's own file gives the page. */
 interface EditorFile {
     mount(
@@ -186,13 +195,13 @@ function choicesIn(answer: unknown, component: string, key: string): [string, st
  * One of many choices, found by searching. The form came with one page of them. Typing in the box asks the
  * form's own address for its fields again, with the field's key and the text, and shows the choices that come
  * back. Nothing else of the page is asked for or changed: not the address, not the history, not what was typed
- * into the other fields. The choice made so far stays on the list whatever is searched for next.
+ * into the other fields. The choice made so far stays on the list whatever is searched for next. Its name is kept by
+ * the form, since the box is gone while a condition hides it.
  */
-function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) {
+function Lookup({ field, value, invalid, describedBy, onChange, known, remember }: ControlProps & Remembered) {
     const { component, version } = usePage();
     const first = field.options ?? [];
     const [found, setFound] = useState<[string, string][] | null>(null);
-    const [chosen, setChosen] = useState<[string, string] | null>(null);
     const [text, setText] = useState('');
     const [said, setSaid] = useState('');
     // Each search has a number. Only the newest one's answer is shown, whenever the others arrive.
@@ -269,9 +278,7 @@ function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) 
     const held =
         value === '' || listed.some(([option]) => option === value)
             ? null
-            : chosen?.[0] === value
-              ? chosen
-              : (first.find(([option]) => option === value) ?? ([value, value] as [string, string]));
+            : ([...known, ...first].find(([option]) => option === value) ?? ([value, value] as Choice));
     const shown = held ? [held, ...listed] : listed;
     const id = `field-${field.key}`;
 
@@ -311,7 +318,7 @@ function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) 
                 value={value}
                 onChange={(event) => {
                     const picked = event.target.value;
-                    setChosen(shown.find(([option]) => option === picked) ?? null);
+                    remember(shown.find(([option]) => option === picked));
                     onChange(picked);
                 }}
             >
@@ -337,7 +344,7 @@ function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) 
 /** The key of a problem that belongs to the whole form and not to one field. */
 const FORM = '_form';
 
-function Control({ field, value, invalid, describedBy, onChange }: ControlProps) {
+function Control({ field, value, invalid, describedBy, onChange, ...remembered }: ControlProps & Remembered) {
     const shared = {
         id: `field-${field.key}`,
         name: field.key,
@@ -374,7 +381,7 @@ function Control({ field, value, invalid, describedBy, onChange }: ControlProps)
                 </select>
             );
         case 'lookup':
-            return <Lookup field={field} value={value} invalid={invalid} describedBy={describedBy} onChange={onChange} />;
+            return <Lookup field={field} value={value} invalid={invalid} describedBy={describedBy} onChange={onChange} {...remembered} />;
         case 'checkbox':
             return (
                 <input
@@ -516,6 +523,10 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
         return () => keepsWords(false);
     }, [form.isDirty]);
     const [password, setPassword] = useState('');
+    /** By each lookup's key: what was chosen in it, and what it held when somebody else's save changed the choices. */
+    const [known, setKnown] = useState<ReadonlyMap<string, Choice[]>>(new Map());
+    const remember = (key: string, choice: Choice | undefined) =>
+        choice && setKnown((all) => new Map(all).set(key, [choice, ...(all.get(key) ?? [])]));
     // What was wrong with the form as it was last sent is said until it is sent again.
     const [before, setBefore] = useState<typeof said>();
     const errors = form.errors as Record<string, string | undefined>;
@@ -573,6 +584,8 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
         const now = { fields: props.fields, values };
         if (isStale) {
             const merged = merge(was.current, now, form.data.values, over?.both ?? []);
+            for (const { key, type, options } of was.current.fields)
+                if (type === 'lookup') remember(key, options?.find(([option]) => option === own(form.data.values, key)));
             form.setDefaults({ values });
             form.setData({ values: merged.values });
             // An editor and a chosen file hold more than their value says, and stay while there is nothing else to show.
@@ -726,7 +739,11 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                         options={{ ...field, ...props, library, root, errors, id: `field-${field.key}` }}
                     />
                 ) : (
-                    <Control {...props} />
+                    <Control
+                        {...props}
+                        known={known.get(field.key) ?? []}
+                        remember={(choice) => remember(field.key, choice)}
+                    />
                 ),
             problem:
                 error || isOver ? (

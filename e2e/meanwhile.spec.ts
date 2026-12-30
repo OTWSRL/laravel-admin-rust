@@ -219,6 +219,73 @@ test('whoever changed the same field is asked before it is saved over what the o
     await mia.context().close();
 });
 
+test('a choice that both found by searching stands there by its name', async ({ page, browser, baseURL }) => {
+    const mia = await both(page, browser, baseURL);
+    const heard = questions(page);
+    const form = await note([page, mia], `Whose ${run}`);
+    const made = saves({ Ada: page, Mia: mia });
+    /** Chooses somebody who isn't among the hundred that the form came with. */
+    const gives = async (page: Page, name: string) => {
+        const search = page.getByRole('searchbox', { name: 'Search Owner' });
+        const owner = page.locator('#field-owner');
+        await expect(owner.locator('option', { hasText: name })).toHaveCount(0);
+        await search.fill(name);
+        await search.press('Enter');
+        await expect(page.locator('.admin-lookup-said')).toHaveText(/ found\.$/);
+        await owner.selectOption({ label: name });
+        // The list that had the name in it is gone.
+        await search.fill('');
+        await search.press('Enter');
+        await expect(page.locator('.admin-lookup-said')).toHaveText('');
+    };
+    const owner = (page: Page) => page.locator('#field-owner option:checked');
+
+    await gives(mia, 'Hedy Lamarr');
+    await save(mia);
+    await gives(page, 'Grace Hopper');
+    await update(page).click();
+    await expect(refused(page)).toBeVisible();
+    expectTheyMet(made);
+    await expect(owner(page)).toHaveText('Grace Hopper');
+    await expect(page.locator('#field-owner')).toHaveAccessibleDescription(HERS);
+    // Whom Mia chose is there to be chosen, by name too.
+    await expect(page.locator('#field-owner option', { hasText: 'Hedy Lamarr' })).toHaveCount(1);
+
+    heard.yes = true;
+    await save(page);
+    expect(heard.asked).toEqual([question('Owner')]);
+    await expect(owner(page)).toHaveText('Grace Hopper');
+    await mia.goto(form);
+    await expect(owner(mia)).toHaveText('Grace Hopper');
+    await mia.context().close();
+});
+
+test('a choice that goes on with the field it shows for has its name still', async ({ page, browser, baseURL }) => {
+    const mia = await both(page, browser, baseURL);
+    const name = `Kept by ${run}`;
+    const values = { room: name, words: 'Knock first.', notes: '', hangs: '1', keeper: '113' };
+    const keeper = (page: Page) => page.locator('#field-keeper option:checked');
+    await openForBoth([page, mia], 'signs', name, values, (page) => expect(keeper(page)).toHaveText('Grace Hopper'));
+    const made = saves({ Ada: page, Mia: mia });
+
+    const search = mia.getByRole('searchbox', { name: 'Search Looks after it' });
+    await search.fill('Hedy Lamarr');
+    await search.press('Enter');
+    await expect(mia.locator('.admin-lookup-said')).toHaveText(/ found\.$/);
+    await mia.locator('#field-keeper').selectOption({ label: 'Hedy Lamarr' });
+    await update(mia).click();
+    await expect(mia.getByRole('status')).toContainText('Sign updated.');
+    // Whether a sign hangs and who looks after it are one thing: Ada's form goes on with what it had of both.
+    await page.getByLabel('Hangs').uncheck();
+    await update(page).click();
+    await expect(refused(page)).toBeVisible();
+    expectTheyMet(made);
+    await page.getByLabel('Hangs').check();
+    await expect(keeper(page)).toHaveText('Grace Hopper');
+    await expect(page.locator('#field-keeper option', { hasText: 'Hedy Lamarr' })).toHaveCount(1);
+    await mia.context().close();
+});
+
 test('a text that the editor writes in its own way is nobody’s change', async ({ page, browser, baseURL }) => {
     const mia = await both(page, browser, baseURL);
     const heard = questions(page);

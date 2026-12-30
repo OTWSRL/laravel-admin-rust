@@ -12,11 +12,11 @@ use laravel::time::ZonedDateTime;
 use laravel::view::Html;
 use otwdesign_admin::{
     Access, Action, AnyHistory, AnyOnSite, Autosaved, Boxes, Column, Field, History, Invalid, KeptBeside, ListQuery,
-    Listing, OnSite, Resource, Row, SiteAddress, Values, Version, Versions, Which,
+    Listing, OnSite, Resource, Row, SiteAddress, Values, Version, Versions, When, Which, searched,
 };
 
 use crate::models::Account;
-use crate::notes::place;
+use crate::notes::{owners, people, place};
 
 /// What a sign says in several places: the words that are compared.
 const TEXTS: [&str; 3] = ["room", "words", "notes"];
@@ -150,13 +150,25 @@ impl Resource for Signs {
         vec![Column::new("room", "Room"), Column::new("hangs", "Hangs")]
     }
 
-    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+    async fn fields(&self, request: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        let current = id.and_then(place).and_then(|index| {
+            signs()
+                .get(index)
+                .and_then(|sign| sign.now.values.get("keeper").cloned())
+        });
+        let people = owners(searched(request, "keeper").as_deref(), current.as_deref());
+
         Ok(vec![
             Field::text("room", "Room").required(),
             Field::textarea("words", "Words").required(),
             Field::rich_text("notes", "Notes"),
             Field::checkbox("hangs", "Hangs"),
+            Field::lookup("keeper", "Looks after it", people).when(When::is("hangs", "1")),
         ])
+    }
+
+    async fn allows_choice(&self, _: &Request, _: Option<&str>, key: &str, value: &str) -> laravel::Result<bool> {
+        Ok(key == "keeper" && people().any(|(number, _)| number == value))
     }
 
     fn creatable(&self) -> bool {

@@ -3391,8 +3391,8 @@ own address again for its fields, with the field's key and the text in the query
 a hundred characters at most, and a plain line by the rule the field's own value is held to (below). It gives
 `None` on an ordinary visit, for another field's search, where `lookup` or `s` is given twice, and for a text
 the rule refuses. What was typed elsewhere in the form stays as
-it is, the address in the browser doesn't change, and the choice made so far stays on the list whatever is searched
-for next.
+it is, the address in the browser doesn't change, and the choice made so far stays on the list by its name, whatever is
+searched for next, and also where a condition hides the field and shows it again.
 
 ```rust
 use otwdesign_admin::{searched, Field};

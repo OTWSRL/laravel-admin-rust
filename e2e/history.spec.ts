@@ -236,6 +236,62 @@ test('a save lets go of what was kept, and leaves the version before it', async 
     await expect(page.getByText('Revisions: 3 Browse')).toBeVisible();
 });
 
+test('what was found by searching keeps its name while the form holds it', async ({ page }) => {
+    await page.clock.install();
+    await signIn(page);
+    await page.goto('/admin/signs/new');
+    await editorStands(page);
+    const keeper = page.locator('#field-keeper');
+    const hangs = page.getByLabel('Hangs');
+    await expect(keeper).toHaveCount(0);
+    await hangs.check();
+    // None of the hundred that the form came with.
+    await expect(keeper.locator('option', { hasText: 'Grace Hopper' })).toHaveCount(0);
+    const search = page.getByRole('searchbox', { name: 'Search Looks after it' });
+    await search.fill('grace hop');
+    await search.press('Enter');
+    await expect(page.locator('.admin-lookup-said')).toHaveText('1 found.');
+    await keeper.selectOption({ label: 'Grace Hopper' });
+    const chosen = keeper.locator('option:checked');
+
+    // Somebody changes their mind about "Hangs", and changes it back.
+    await hangs.uncheck();
+    await expect(keeper).toHaveCount(0);
+    await hangs.check();
+    await expect(chosen).toHaveText('Grace Hopper');
+
+    // The form comes back with what is wrong with it.
+    await save(page, 'Add Sign');
+    await expect(page.locator('#field-room-error')).toBeVisible();
+    await expect(chosen).toHaveText('Grace Hopper');
+
+    // It becomes that of a draft.
+    await page.getByLabel('Words').fill('Mind the step.');
+    const drafted = page.waitForResponse((response) => response.url().endsWith('/admin/signs/autosave'));
+    await minute(page);
+    await drafted;
+    await expect(page).toHaveURL(/\/admin\/signs\/\d+\/edit$/);
+    await expect(chosen).toHaveText('Grace Hopper');
+    await hangs.uncheck();
+    await hangs.check();
+    await expect(chosen).toHaveText('Grace Hopper');
+    await page.getByRole('textbox', { name: 'Room' }).fill(room('Stairs'));
+    await save(page, 'Update Sign');
+    await expect(page.locator('.notice-success')).toContainText('Sign updated.');
+    await expect(chosen).toHaveText('Grace Hopper');
+
+    // Words that were kept and are restored leave who it is.
+    await page.getByLabel('Words').fill('Mind both steps.');
+    await minute(page);
+    await expect(message(page)).toHaveText(SAVED);
+    await page.goto(page.url());
+    await page.getByRole('link', { name: 'View the autosave' }).click();
+    await page.getByRole('button', { name: 'Restore This Autosave' }).click();
+    await expect(page.locator('.notice-success')).toContainText('Sign restored to autosave from ');
+    await expect(page.getByLabel('Words')).toHaveValue('Mind both steps.');
+    await expect(chosen).toHaveText('Grace Hopper');
+});
+
 test('a new record becomes a draft with the first autosave, and the form goes on with it', async ({ page }) => {
     const sent = autosaves(page);
     await page.clock.install();
