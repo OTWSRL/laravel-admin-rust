@@ -846,6 +846,9 @@ async fn an_administrator_adds_edits_and_deletes_roles(app: Application) -> lara
         ["Administrator", "Editor", "Author", "Contributor", "Subscriber"]
     );
     assert_eq!(list["props"]["rows"][0]["cells"]["capabilities"], "11");
+    // Those that come with the admin are never deleted, and are not offered to be.
+    let kept = |row: &Value| row["without"] == json!(["delete"]);
+    assert!(list["props"]["rows"].as_array().unwrap().iter().all(kept));
     assert!(menu(&list).contains(&"Roles"));
 
     let new = inertia(&app, &session, "/admin/roles/new").await;

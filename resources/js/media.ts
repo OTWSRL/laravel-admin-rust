@@ -36,6 +36,7 @@ export interface Row {
     id: string;
     cells: Record<string, string>;
     locked?: boolean;
+    closed?: boolean;
     file?: Attachment;
     /** The names of the picture's smaller sizes that are still being made. */
     sizes_to_come?: string[];
@@ -214,8 +215,9 @@ export interface GridOptions {
     base: string;
     /** Whether this person may open a record's edit screen at all. */
     editable: boolean;
-    /** The name of the tick box each tile carries for the list's bulk actions, when it has any. */
-    select: string | null;
+    /** The name of the tick box for the list's bulk actions, and which tiles carry one. */
+    select: string;
+    ticks(row: Row): boolean;
     empty: string;
 }
 
@@ -230,13 +232,13 @@ export function grid(host: HTMLElement, options: GridOptions): Mounted {
     for (const row of options.rows) {
         const title = titleOf(row);
         const tile = element('li', { class: 'admin-tile' });
-        if (options.select) {
+        if (options.ticks(row)) {
             tile.append(
                 element('input', { type: 'checkbox', name: options.select, value: row.id, 'aria-label': `Select ${title}` }),
             );
         }
         const inside = face(row.file, title);
-        if (options.editable && !row.locked) {
+        if (options.editable && !row.locked && !row.closed) {
             tile.append(
                 element(
                     'a',
@@ -477,7 +479,7 @@ export function uploader(host: HTMLElement, options: UploaderOptions): Mounted {
                         : element('span', { class: 'admin-thumb' }),
                 );
                 said.replaceChildren(
-                    options.edits && !row.locked
+                    options.edits && !row.locked && !row.closed
                         ? element('a', { href: `${options.base}/${encodeURIComponent(row.id)}/edit` }, 'Edit')
                         : 'Uploaded',
                 );

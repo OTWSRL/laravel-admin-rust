@@ -190,6 +190,50 @@ test('a list with a grid is shown as tiles and as a table, and a file is deleted
     expect(problems).toEqual([]);
 });
 
+test('only what this person may change can be ticked, in the grid and in the table', async ({ page }) => {
+    await signIn(page);
+    // A file of the person's own, one of somebody else's, one that is deleted and not opened, and one that is never deleted.
+    const [mine, theirs, binned, stays] = [`mine-tick-${run}`, `theirs-tick-${run}`, `binned-tick-${run}`, `stays-tick-${run}`];
+    await upload(page, [mine, theirs, binned, stays].map((name) => ({ name: `${name}.png`, buffer: png(60, 60) })));
+    const box = (name: string) => page.getByLabel(`Select ${name}`);
+    const edit = (name: string) => page.getByRole('link', { name: `Edit ${name}` });
+
+    for (const mode of ['grid', 'list']) {
+        await page.goto(`/admin/files?s=tick-${run}${mode === 'list' ? '&mode=list' : ''}`);
+        for (const [name, ticked, opened] of [[mine, 1, 1], [binned, 1, 0], [stays, 0, 1], [theirs, 0, 0]] as const) {
+            await expect(page.getByText(mode === 'grid' ? name : `${name}.png`).or(page.getByTitle(name)).first()).toBeVisible();
+            await expect(box(mode === 'grid' ? name : `${name}.png`), `${name} in the ${mode}`).toHaveCount(ticked);
+            await expect(edit(mode === 'grid' ? name : `${name}.png`), `${name} in the ${mode}`).toHaveCount(opened);
+        }
+    }
+
+    // Under a row, as its box: the file that isn't opened can be deleted, and the other two have nothing.
+    const row = (name: string) => page.getByRole('row').filter({ hasText: `${name}.png` });
+    await expect(row(binned).getByRole('button', { name: 'Delete permanently' })).toHaveCount(1);
+    await expect(row(stays).getByRole('button', { name: 'Delete permanently' })).toHaveCount(0);
+    await expect(row(theirs).getByRole('button', { name: 'Delete permanently' })).toHaveCount(0);
+
+    // "Select all" ticks what has a box, and what it ticked is done.
+    await page.getByRole('checkbox', { name: 'Select all' }).check();
+    await expect(page.locator('tbody input[type=checkbox]:checked')).toHaveCount(2);
+    await page.getByLabel('Select bulk action').selectOption('delete');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByText('2 files permanently deleted.')).toBeVisible();
+    await expect(row(theirs)).toBeVisible();
+    await expect(row(stays)).toBeVisible();
+    await expect(row(mine)).toHaveCount(0);
+
+    // What a browser sends for them all the same is refused as before.
+    const id = await row(stays).getByRole('link', { name: 'Edit' }).first().getAttribute('href');
+    const proof = (await page.context().cookies()).find((cookie) => cookie.name === 'XSRF-TOKEN');
+    const sent = await page.request.post('/admin/files/bulk', {
+        headers: { 'X-XSRF-TOKEN': decodeURIComponent(proof?.value ?? ''), Origin: 'http://127.0.0.1:8765' },
+        form: { action: 'delete', 'ids[]': /files\/(\d+)\/edit/.exec(id ?? '')?.[1] ?? '' },
+    });
+    expect(sent.status()).toBe(403);
+});
+
 test('a file\'s own screen shows the file and offers what may be done to it', async ({ page }) => {
     await signIn(page);
     await upload(page, [{ name: `own-${run}.png`, buffer: png(200, 150) }]);

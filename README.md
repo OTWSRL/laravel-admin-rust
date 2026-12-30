@@ -520,6 +520,10 @@ and takes a user name as well. Its link works for a day too.
 - **A box on another package's form can hold a picture or a file of the library**: "A picture or a file in a box". A package
   that is the library may answer for several files at once, in `Resource::attachments`. One that doesn't is asked for each, as
   before.
+- **A row that is `locked` can't be ticked any more**, and neither can one that all of the list's actions are left off with
+  `without`: "Select all" chose other people's records too, and then the whole selection was refused. A package whose locked rows
+  can be acted on, such as those of a Trash, says `Row::without_edit()` for them in place of `locked()`: they have no "Edit",
+  keep their box, and are offered the actions under a row as well.
 - **There are tools for the tests of a package**, behind the feature `testing`: "Testing a package". Nothing changes for one
   that has its own.
 
@@ -2577,8 +2581,18 @@ own, is the resource's to refuse: `laravel::abort!(403)` from `find`, `update` o
 refusal. The admin undoes nothing a resource did before it refused, so a bulk action looks at every ticked record
 before it changes the first. A `403` for a record that is there and a `404` for one that isn't tell the two
 apart: where a person shouldn't learn that a record exists, answer as for one that doesn't (`None` from `find`
-and `update`). `Row::new(id).locked()` shows a row without a link to its edit screen. That is what the list shows
-and no more: the row keeps its tick box, and the refusal is what keeps the record shut.
+and `update`).
+
+The list says beforehand what this person may do with each row, so nobody is offered what is refused:
+
+| The record | In `list` | The row |
+| --- | --- | --- |
+| Somebody else's, only to be looked at | `Row::new(id).locked()` | no "Edit", no action, no box to tick |
+| Acted on and not opened, as a post in the Trash | `.without_edit()` | no "Edit"; its actions and its box stay |
+| One action is never run on it, as "Delete" on the default category | `.without("delete")` | that action is gone, and the box too where it was the last one |
+
+"Select all" ticks the rows that have a box. All of it is what the list shows and no more: the refusal is what keeps the
+record as it is.
 
 Register it where the menu is filled:
 
@@ -2909,7 +2923,8 @@ offered under each row of the table and beside the button that saves on the reco
 away says `.plain()`, as "Send password reset" on the Users screen does.
 
 For a record it is never run on, as WordPress never deletes its default category, the resource leaves it off that
-record alone. The other actions stay, and so does the action on every other record:
+record alone. The other actions stay, and so does the action on every other record. A row that has no action left can't be
+ticked:
 
 ```rust
 Row::new(id).cell("name", name).without("delete")   // in `list`: no "Delete" under this row

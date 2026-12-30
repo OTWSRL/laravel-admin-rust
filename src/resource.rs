@@ -406,6 +406,8 @@ pub struct Row {
     cells: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     locked: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    closed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<Attachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -426,6 +428,7 @@ impl Row {
             id: id.to_string(),
             cells: BTreeMap::new(),
             locked: false,
+            closed: false,
             file: None,
             sizes_to_come: Vec::new(),
             without: Vec::new(),
@@ -468,22 +471,36 @@ impl Row {
         self.cells.insert(key, text);
     }
 
-    /// Shows the row without a way into its edit screen: someone else's post, for a person
-    /// who may edit only their own. It is what the list shows and nothing more. What keeps the
-    /// record from being opened or saved is the resource, which answers
-    /// `laravel::abort!(403)` from [`find`](Resource::find), [`update`](Resource::update) and
-    /// [`bulk`](Resource::bulk) for a record that isn't this person's.
+    /// Shows a record that this person may look at and not change: someone else's post, for a
+    /// person who may edit only their own. The row has no way into its edit screen, no action
+    /// under it and, as in WordPress, no box to tick, so "Select all" passes it over. For a record
+    /// that can be acted on and not opened there is [`without_edit`](Self::without_edit).
+    ///
+    /// It is what the list shows and nothing more. What keeps the record from being opened, saved
+    /// or deleted is the resource, which answers `laravel::abort!(403)` from
+    /// [`find`](Resource::find), [`update`](Resource::update) and [`bulk`](Resource::bulk) for a
+    /// record that isn't this person's.
     #[must_use]
     pub const fn locked(mut self) -> Self {
         self.locked = true;
         self
     }
 
+    /// Shows the row without a way into its own screen, and with its actions and its box: a post in
+    /// the Trash, which is restored before it is edited. It is what the list shows and nothing more, as
+    /// with [`locked`](Self::locked).
+    #[must_use]
+    pub const fn without_edit(mut self) -> Self {
+        self.closed = true;
+        self
+    }
+
     /// Leaves the action `key` off the ones offered under this row, for a record it is never run
     /// on: "Delete" for WordPress's default category. The record's own screen is told the same by
-    /// [`withholds`](Resource::withholds). It is what the list shows and nothing more: the row can
-    /// still be ticked with others, and what keeps the record is the resource's answer in
-    /// [`bulk`](Resource::bulk).
+    /// [`withholds`](Resource::withholds). A row that has none of the list's actions left has no box
+    /// to tick. With one left it can be ticked, and the action chosen above the list may be any. So it
+    /// is what the list shows and nothing more, and what keeps the record is the resource's answer
+    /// in [`bulk`](Resource::bulk).
     #[must_use]
     pub fn without(mut self, key: impl Into<String>) -> Self {
         self.without.push(key.into());
@@ -519,7 +536,7 @@ impl Row {
     /// address of `site`, and the preview where there are any.
     pub(crate) fn seen_at(mut self, site: Option<&SiteAddress>, previews: bool) -> Self {
         self.at = self.at.and_then(|slug| site?.piece(&slug));
-        self.preview = self.preview && previews && !self.locked;
+        self.preview = self.preview && previews && !self.locked && !self.closed;
         self
     }
 
@@ -2498,7 +2515,29 @@ impl fmt::Debug for dyn AnyResource {
 
 #[cfg(test)]
 mod tests {
-    use super::{Field, checksum, is_key, plain_name};
+    use super::{Field, Row, checksum, is_key, plain_name};
+
+    /// What the list reads of a row: one that says nothing weighs nothing more, and each word is its own.
+    #[test]
+    fn a_row_says_only_what_keeps_it_from_being_opened_or_acted_on() {
+        let told = |row: Row| serde_json::to_value(row).unwrap();
+        let plain = serde_json::json!({ "id": "7", "cells": {} });
+        assert_eq!(told(Row::new(7)), plain);
+        for (row, key, value) in [
+            (Row::new(7).locked(), "locked", serde_json::json!(true)),
+            (Row::new(7).without_edit(), "closed", serde_json::json!(true)),
+            (Row::new(7).without("delete"), "without", serde_json::json!(["delete"])),
+        ] {
+            let mut expected = plain.clone();
+            expected[key] = value;
+            assert_eq!(told(row), expected);
+        }
+        // Nobody previews what they can't open.
+        for row in [Row::new(7).locked(), Row::new(7).without_edit()] {
+            assert_eq!(told(row.previews().seen_at(None, true)).get("preview"), None);
+        }
+        assert_eq!(told(Row::new(7).previews().seen_at(None, true))["preview"], true);
+    }
 
     #[test]
     fn only_a_plain_name_goes_into_the_statement_that_reads_a_text_back() {

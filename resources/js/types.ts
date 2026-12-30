@@ -149,8 +149,10 @@ export interface ListRow {
     id: string;
     /** The text of each column, by the column's key. */
     cells: Record<string, string>;
-    /** Not this person's to open: the row has no way into an edit screen. */
+    /** Not this person's to change: the row has no way into an edit screen, no action and no box. */
     locked?: boolean;
+    /** The row has no way into a screen of its own, and may have actions. */
+    closed?: boolean;
     /** The keys of the actions that are not offered under this row. */
     without?: string[];
     /** The file the row stands for. */

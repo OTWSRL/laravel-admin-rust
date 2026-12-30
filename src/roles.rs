@@ -239,9 +239,15 @@ impl<U: AdminUser> Resource for Roles<U> {
             .skip(skip)
             .take(take)
             .map(|known| {
-                Row::new(known.role.id)
+                let row = Row::new(known.role.id)
                     .cell("name", known.label())
-                    .cell("capabilities", known.capabilities.len())
+                    .cell("capabilities", known.capabilities.len());
+
+                if is_built_in(known.name()) {
+                    row.without("delete")
+                } else {
+                    row
+                }
             })
             .collect();
 

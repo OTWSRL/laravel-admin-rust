@@ -89,7 +89,10 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     const [primary] = resource.columns;
     const editUrl = (row: ListRow) => `${base}/${encodeURIComponent(row.id)}/${resource.editable ? 'edit' : 'card'}`;
     /** Whether the row leads anywhere, and the word for it. */
-    const opens = (row: ListRow) => !row.locked && (resource.editable || resource.viewable);
+    const opens = (row: ListRow) => !row.locked && !row.closed && (resource.editable || resource.viewable);
+    /** Whether the row is offered an action, and a box where it is offered any. */
+    const takes = (row: ListRow, action: ListResource['bulk_actions'][number]) => !row.locked && !row.without?.includes(action.key);
+    const ticks = (row: ListRow) => resource.bulk_actions.some((action) => takes(row, action));
     const open = resource.editable ? 'Edit' : 'View';
     /** Where a visitor finds the row's record, when they do. */
     const seen = (row: ListRow | undefined) =>
@@ -285,7 +288,8 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                         rows,
                         base,
                         editable: resource.editable,
-                        select: hasBulk ? 'ids' : null,
+                        select: 'ids',
+                        ticks,
                         empty: `No ${resource.noun[1]} found.`,
                     }}
                 />
@@ -324,7 +328,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                               </a>,
                           ]
                         : []),
-                    ...(row.locked ? [] : resource.bulk_actions.filter((action) => action.row && !row.without?.includes(action.key))).map((action) => (
+                    ...resource.bulk_actions.filter((action) => action.row && takes(row, action)).map((action) => (
                         <button
                             key={action.key}
                             type="button"
@@ -341,6 +345,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                               name: 'ids',
                               value: (row) => row.id,
                               label: titled,
+                              enabled: ticks,
                           }
                         : undefined
                 }

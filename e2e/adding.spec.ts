@@ -312,9 +312,9 @@ test('an action is left off the one record it is never run on, on the list and o
         await row(name).hover();
         await expect(row(name).locator('.row-actions').getByRole('link').first()).toBeVisible();
         await expect(row(name).getByRole('button', { name: 'Delete' })).toHaveCount(deletes);
+        // Nothing else is done with what is ticked here.
+        await expect(row(name).getByRole('checkbox')).toHaveCount(deletes);
     }
-    // It can be ticked with the others all the same, and the server says what became of it.
-    await expect(row('Unsorted').getByRole('checkbox')).toBeVisible();
     await row('Unsorted').getByRole('link', { name: 'Edit Unsorted', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Edit Genre', level: 1 })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Delete' })).toHaveCount(0);

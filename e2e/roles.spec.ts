@@ -133,15 +133,16 @@ test('a role is added with its capabilities, edited and deleted', async ({ page 
     await expect(page.getByLabel('See the list of users')).not.toBeChecked();
 
     await page.getByRole('link', { name: 'All Roles' }).click();
+    // The five that come with the admin are never deleted, and have no box.
+    await expect(page.locator('tbody input[type=checkbox]')).toHaveCount(1);
     await page.getByRole('checkbox', { name: 'Select support' }).check();
-    await page.getByRole('checkbox', { name: 'Select Subscriber' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
     page.once('dialog', (dialog) => {
         expect(dialog.message()).toBe("Delete the selected roles? This can't be undone.");
         void dialog.accept();
     });
     await page.getByRole('button', { name: 'Apply' }).click();
-    await expect(page.getByRole('status')).toHaveText("1 role deleted. Built-in roles can't be deleted.");
+    await expect(page.getByRole('status')).toHaveText('1 role deleted.');
     await expect(page.locator('.wp-list-table tbody td.column-name .row-title')).toHaveCount(5);
 });
 

@@ -120,16 +120,28 @@ fn named(id: &str) -> Option<Attachment> {
     Some(shown(index, name, bytes))
 }
 
+fn is_theirs(name: &str) -> bool {
+    name.starts_with("theirs-")
+}
+
 fn row(index: usize, name: &str, bytes: &[u8]) -> Row {
     let to_come = SIZES
         .iter()
         .filter(|(.., after)| is_picture(name) && !is_made(index, name, *after));
 
-    Row::new(index)
+    let row = Row::new(index)
         .cell("name", name)
         .cell("size", bytes.len())
         .attachment(shown(index, name, bytes))
-        .sizes_to_come(to_come.map(|(size, ..)| *size))
+        .sizes_to_come(to_come.map(|(size, ..)| *size));
+
+    // For the browser tests: a file of somebody else's, one that is only deleted, and one that never is.
+    match name {
+        _ if is_theirs(name) => row.locked(),
+        _ if name.starts_with("binned-") => row.without_edit(),
+        _ if name.starts_with("stays-") => row.without("delete"),
+        _ => row,
+    }
 }
 
 pub struct Files;
@@ -317,6 +329,14 @@ impl Resource for Files {
             laravel::abort!(403);
         }
         let mut files = files();
+        let is_kept = |id: &String| {
+            place(id)
+                .and_then(|index| files.get(index))
+                .is_some_and(|(name, _)| is_theirs(name) || name.starts_with("stays-"))
+        };
+        if ids.iter().any(is_kept) {
+            laravel::abort!(403);
+        }
         let mut deleted = 0;
         for id in ids {
             if let Some(kept) = id.parse::<usize>().ok().and_then(|index| files.get_mut(index))
