@@ -1,6 +1,7 @@
 //! The admin's settings.
 
 use laravel::config::{Env, Section};
+use laravel::time::tz::TimeZone;
 
 /// The admin's settings, which an application overrides with environment variables or with
 /// `config.section_mut::<AdminConfig>()` in `with_config`.
@@ -73,6 +74,33 @@ pub struct AdminConfig {
     /// [`outside`](crate::outside).
     #[env("ADMIN_NETWORKS_INSIDE", default = "")]
     pub networks_inside: String,
+    /// The time zone the site's people live by, by its name in the time zone database, such as
+    /// `Europe/Rome`: the admin shows times in it, and so do the packages that ask for
+    /// [`time_zone`](crate::time_zone). A name that is none stops the application at its start.
+    #[env("ADMIN_TIMEZONE", default = "UTC")]
+    pub timezone: String,
+}
+
+/// The site's time zone, which `ADMIN_TIMEZONE` names: UTC unless it does.
+///
+/// A package that shows a moment, or takes one from somebody, does it in this zone, so that every screen of a site goes by
+/// one clock:
+///
+/// ```no_run
+/// # fn at(moment: laravel::time::Timestamp) -> String {
+/// let there = moment.to_zoned_datetime(otwdesign_admin::time_zone());
+/// there.strftime("%Y/%m/%d at %-I:%M %P").to_string()
+/// # }
+/// ```
+///
+/// For a field that somebody types a date and a time into, see [`Field::in_zone`](crate::Field::in_zone).
+#[must_use]
+pub fn time_zone() -> TimeZone {
+    // The provider refused a name that is none when the application started.
+    laravel::config()
+        .section::<AdminConfig>()
+        .zone()
+        .unwrap_or(TimeZone::UTC)
 }
 
 /// What the admin does for someone who lost their password: [`AdminConfig::lost_password`], read.
@@ -179,6 +207,11 @@ fn says_names() -> bool {
 }
 
 impl AdminConfig {
+    /// The zone that [`timezone`](Self::timezone) names, when it names one.
+    pub(crate) fn zone(&self) -> Option<TimeZone> {
+        TimeZone::get(&self.timezone).ok()
+    }
+
     /// Reads again the switches the environment sets to nothing, and returns which they were.
     ///
     /// The framework takes a variable set to an empty value, or to a word it reads as none
@@ -398,6 +431,7 @@ mod tests {
             uploads_at_once: "4".to_owned(),
             lost_password: None,
             networks_inside: String::new(),
+            timezone: "UTC".to_owned(),
         }
     }
 

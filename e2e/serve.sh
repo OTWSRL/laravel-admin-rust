@@ -108,6 +108,7 @@ ADMIN_LOGO=/brand/logo.svg
 ADMIN_ICON=/brand/logo.svg
 ADMIN_COLOR="#0a7d5c"
 ADMIN_FOOTER="Kept by the example site."
+ADMIN_TIMEZONE=Europe/Rome
 ENV
 cd "$run"
 

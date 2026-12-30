@@ -56,7 +56,7 @@ const CURRENT: &str = "current_password";
 /// the current password asked for before the new one.
 fn fields() -> Vec<Field> {
     let mut fields = Vec::with_capacity(4);
-    for field in users::identity_fields() {
+    for field in users::identity_fields(false) {
         match field.kind {
             FieldKind::Email => fields.push(
                 field
@@ -69,7 +69,7 @@ fn fields() -> Vec<Field> {
                         .optional()
                         .help("Needed to set a new password."),
                 );
-                fields.push(field);
+                fields.push(field.optional());
             }
             _ => fields.push(field),
         }

@@ -565,11 +565,7 @@ async fn nobody_changes_their_own_role(app: Application) -> laravel::Result<()> 
     for (name, id, role) in [("Sia", sia.id, "site-manager"), ("Ada", ada.id, ADMINISTRATOR)] {
         let session = enter(&app, name).await;
         let own = inertia(&app, &session, &format!("/admin/users/{id}/edit")).await;
-        assert_eq!(
-            keys(&own),
-            ["name", "email", "password", "direct_grants"],
-            "{name} isn't offered a role"
-        );
+        assert_eq!(keys(&own), ["name", "email", "password"], "{name} isn't offered a role");
 
         // Asked for anyway, it is dropped with every other field the form doesn't have.
         save_user(&app, &session, id, name, SUBSCRIBER)
@@ -584,6 +580,24 @@ async fn nobody_changes_their_own_role(app: Application) -> laravel::Result<()> 
             json!({ "kind": "error", "message": "You can't delete your own account." })
         );
         assert_eq!(named(name).await?.id, id);
+    }
+
+    // What they hold apart from the role is shown to them as theirs, and to another as that person's.
+    sia.give_permission_to("list_packages").await?;
+    let edit = format!("/admin/users/{}/edit", sia.id);
+    for (name, says) in [
+        ("Sia", "You have them beside those of your role."),
+        (
+            "Ada",
+            "This user has them beside those of their role. Another role leaves them in place.",
+        ),
+    ] {
+        let session = enter(&app, name).await;
+        let form = inertia(&app, &session, &edit).await;
+        let fields = form["props"]["fields"].as_array().unwrap();
+        let direct = fields.iter().find(|field| field["key"] == "direct_grants").unwrap();
+        assert_eq!(direct["help"], says, "{name}");
+        assert_eq!(form["props"]["values"]["direct_grants"], "list_packages", "{name}");
     }
 
     Ok(())

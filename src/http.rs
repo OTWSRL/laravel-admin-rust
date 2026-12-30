@@ -2215,6 +2215,7 @@ mod tests {
             uploads_at_once: "4".to_owned(),
             lost_password: None,
             networks_inside: String::new(),
+            timezone: "UTC".to_owned(),
         }
     }
 

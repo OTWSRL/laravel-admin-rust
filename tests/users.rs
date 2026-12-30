@@ -397,9 +397,14 @@ async fn the_edit_screen_shows_a_user_without_the_password_and_saves_changes(app
             "email": "bob@example.test",
             "password": "",
             "role": "_none",
-            "direct_grants": "None",
-            "remove_direct_grants": "",
         })
+    );
+    // The stored password stays where none is typed, and the form says so.
+    let password = &page["props"]["fields"][2];
+    assert_eq!(password["required"], false);
+    assert_eq!(
+        password["help"],
+        "At least 8 characters. Leave it empty to keep the current password."
     );
     assert!(
         !shown.text().contains(bob.password.as_str()),
@@ -993,10 +998,19 @@ async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Applicat
     let eve = by_name("Eve").await?;
     assert!(direct_grants(&eve).await?.is_empty());
     assert_eq!(eve.get_role_names().await?, [SUBSCRIBER]);
-    assert_eq!(
-        visit(&app, &session, &path).await["props"]["values"]["direct_grants"],
-        "None"
-    );
+    // There is nothing left to say, and nothing to take away.
+    let edit = visit(&app, &session, &path).await;
+    for key in ["direct_grants", "remove_direct_grants"] {
+        assert_eq!(edit["props"]["values"][key], Value::Null, "{key}");
+        assert!(
+            edit["props"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|field| field["key"] != key),
+            "{key}"
+        );
+    }
     assert_eq!(
         direct_grants(&by_name("Bob").await?).await?,
         ["list_packages"],
@@ -1022,6 +1036,82 @@ async fn what_a_user_holds_directly_is_shown_and_can_be_taken_away(app: Applicat
     );
     assert_eq!(tried(&app, &session, &own, form).await, json!({}));
     assert_eq!(direct_grants(&by_name("Ada").await?).await?, ["list_packages"]);
+
+    Ok(())
+}
+
+/// The sign-in form says to nobody why it doesn't let them in. So whoever leaves somebody without a way in is told.
+#[laravel::test(app = create)]
+async fn who_cannot_sign_in_after_a_save_is_said_to_whoever_saved(app: Application) -> laravel::Result<()> {
+    people().await?;
+    role_with("reader", &["list_users"]).await?;
+    let session = sign_in(&app, "ada@example.test").await;
+    let said = async |answered: &TestResponse, path: &str| {
+        visit(&app, answered, path).await["props"]["admin"]["notice"]["message"].clone()
+    };
+    for (name, role, words) in [
+        (
+            "Nora",
+            "_none",
+            "User added. Without a role they can't sign in to the admin.",
+        ),
+        (
+            "Rita",
+            "reader",
+            "User added. Their role doesn't let them in to the admin.",
+        ),
+        ("Sam", SUBSCRIBER, "User added."),
+        ("Al", ADMINISTRATOR, "User added."),
+    ] {
+        let form = with(
+            user_form(name, &format!("{name}@example.test"), "a long password"),
+            "values[role]",
+            role,
+        );
+        let added = app.post("/admin/users").with_cookies_from(&session).form(form).await;
+        added.assert_redirect_to("/admin/users");
+        assert_eq!(said(&added, "/admin/users").await, words, "{name}");
+        // It is what the sign-in form does.
+        let entered = app
+            .post("/admin/login")
+            .form([
+                ("email", format!("{}@example.test", name.to_lowercase())),
+                ("password", "a long password".to_owned()),
+            ])
+            .await;
+        let next = if words == "User added." {
+            "/admin"
+        } else {
+            "/admin/login"
+        };
+        entered.assert_redirect_to(next);
+    }
+
+    // Of a save it is said where that save did it.
+    let sam = by_name("Sam").await?;
+    let path = format!("/admin/users/{}/edit", sam.id);
+    let mut told = Vec::new();
+    for role in ["reader", "reader", "_none", SUBSCRIBER] {
+        let form = with(user_form("Sam", "sam@example.test", ""), "values[role]", role);
+        let saved = app.put(&path).with_cookies_from(&session).form(form).await;
+        saved.assert_redirect_to(&path);
+        told.push(said(&saved, &path).await);
+    }
+    assert_eq!(
+        told,
+        [
+            "User updated. Their role doesn't let them in to the admin.",
+            "User updated.",
+            "User updated. Without a role they can't sign in to the admin.",
+            "User updated.",
+        ]
+    );
+    // Somebody whom the application lets in by themselves is let in without a role.
+    sam.give_permission_to("access_admin").await?;
+    let form = with(user_form("Sam", "sam@example.test", ""), "values[role]", "_none");
+    let saved = app.put(&path).with_cookies_from(&session).form(form).await;
+    saved.assert_redirect_to(&path);
+    assert_eq!(said(&saved, &path).await, "User updated.");
 
     Ok(())
 }

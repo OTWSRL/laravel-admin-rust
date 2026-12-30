@@ -130,15 +130,14 @@ export function useAutosave({
             body: JSON.stringify({ values: sent, ...(id === null && { form: (form.current ??= name()) }) }),
         });
         if (!answer.ok) return { text: await wrong(answer), wrong: true };
-        const kept = (await answer.json()) as { id?: string; mark?: string };
+        const kept = (await answer.json()) as { id?: string; mark?: string; at: string };
         if (id === null && kept.id !== undefined) await latest.current.became(kept.id);
         known.current = JSON.stringify(sent);
         mark.current = mine.current = kept.mark ?? null;
         // Words that are the record's own again are kept nowhere, and there is nothing to say of them.
         if (id !== null && kept.mark === undefined) return null;
-        const now = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
-        return { text: `Draft saved at ${now}.`, wrong: false };
+        return { text: `Draft saved at ${kept.at}.`, wrong: false };
     };
 
     // Each time the form has changed. Nothing is sent by this: a clock is set, if none runs.

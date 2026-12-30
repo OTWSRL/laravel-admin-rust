@@ -438,7 +438,7 @@ async fn asked(console: &mut Console) -> laravel::Result<Option<NewUser>> {
             Some(serde_json::Value::from(password_given.as_str()).to_string()),
         ),
     ]);
-    let read = clean(&identity_fields(), sent, true, None, false).and_then(|values| {
+    let read = clean(&identity_fields(true), sent, true, None, false).and_then(|values| {
         let password = password(&values)?.ok_or_else(|| Invalid::field("password", "Password is required."))?;
 
         Ok(NewUser {

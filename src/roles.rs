@@ -201,7 +201,7 @@ impl<U: AdminUser> Resource for Roles<U> {
         let mut title = Field::text("name", "Name")
             .required()
             .max(MAX_NAME)
-            .help("Lowercase letters, digits, `-` and `_`, starting with a letter.");
+            .help("Lowercase letters, digits, hyphens and underscores, starting with a letter.");
         if name.is_some_and(is_built_in) {
             title = title.disabled().help(if administrator {
                 "The Administrator role always holds every capability."

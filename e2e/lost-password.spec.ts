@@ -225,7 +225,7 @@ test('a manager has a link sent from the list and from the edit screen', async (
     const row = page.getByRole('row').filter({ hasText: email });
     await row.hover();
     await row.getByRole('button', { name: 'Send password reset' }).click();
-    await expect(page.getByRole('status')).toHaveText(`A link to set a new password is on its way to ${name}.`);
+    await expect(page.getByRole('status')).toHaveText(`The site is sending ${name} a link to set a new password.`);
     const [mail] = await mailsTo(email, 1);
     expect(mail!.text).toContain('Someone who manages the users of this site sent you a link');
 
@@ -234,7 +234,7 @@ test('a manager has a link sent from the list and from the edit screen', async (
     await row.getByRole('link', { name: 'Edit', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Edit User' })).toBeVisible();
     await page.getByRole('button', { name: 'Send password reset' }).click();
-    await expect(page.getByRole('status')).toHaveText(`A link to set a new password is on its way to ${name}.`);
+    await expect(page.getByRole('status')).toHaveText(`The site is sending ${name} a link to set a new password.`);
     await mailsTo(email, 2);
 
     // Ticked, as any bulk action is run.
@@ -242,7 +242,7 @@ test('a manager has a link sent from the list and from the edit screen', async (
     await row.getByRole('checkbox').check();
     await page.locator('select[name="action"]').first().selectOption('send_reset');
     await page.getByRole('button', { name: 'Apply' }).first().click();
-    await expect(page.getByRole('status')).toHaveText(`A link to set a new password is on its way to ${name}.`);
+    await expect(page.getByRole('status')).toHaveText(`The site is sending ${name} a link to set a new password.`);
     await mailsTo(email, 3);
 
     // Not offered for oneself: one's own password is on one's Profile.

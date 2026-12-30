@@ -71,6 +71,8 @@ struct Inner {
     /// The roles of the user this request's form is about, beside the one the form shows: noted
     /// when the user is read, for the form's own words. They live as long as the request does.
     beside: Mutex<Vec<String>>,
+    /// Whether that user was given capabilities directly, noted at the same time.
+    has_direct: AtomicBool,
     /// The user this request's form is about, when a package has a section to show about them.
     about: Mutex<Option<Person>>,
     /// The address and the first role of the user this request's form is about, as they were read for that.
@@ -280,6 +282,7 @@ impl Access {
             roles: Mutex::default(),
             let_in_by: None,
             beside: Mutex::default(),
+            has_direct: AtomicBool::new(false),
             about: Mutex::default(),
             address_and_role: Mutex::default(),
             waits: AtomicBool::new(false),
@@ -547,6 +550,16 @@ impl Access {
     /// The roles noted in this request, none when its form shows all there are.
     pub(crate) fn roles_beside(&self) -> Vec<String> {
         self.0.beside.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Notes that the user this request's form is about was given capabilities directly.
+    pub(crate) fn note_direct(&self) {
+        self.0.has_direct.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether that was noted in this request.
+    pub(crate) fn has_direct(&self) -> bool {
+        self.0.has_direct.load(Ordering::Relaxed)
     }
 
     /// Notes the user this request's form is about, for the sections beside the form.
@@ -2543,6 +2556,7 @@ mod tests {
             roles: Mutex::default(),
             let_in_by: None,
             beside: Mutex::default(),
+            has_direct: AtomicBool::new(false),
             about: Mutex::default(),
             address_and_role: Mutex::default(),
             waits: AtomicBool::new(false),

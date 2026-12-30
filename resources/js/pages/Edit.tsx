@@ -3,13 +3,14 @@ import { Block, cx, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, 
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useAutosave, type Said } from '../autosave';
 import { digits } from '../digits';
-import { AdminNotice } from '../layout';
+import { AdminNotice, headed } from '../layout';
 import { keepsWords } from '../leaving';
 import { merge, type Merged } from '../meanwhile';
 import { usePreview } from '../preview';
 import { sure } from '../sure';
 import { type Action, type FormField, type Kept, type Library, type NewRecord, type OnSite, pageOf, type SharedProps } from '../types';
 import { holds } from '../when';
+import { momentOf } from '../zone';
 
 interface Props extends NewRecord {
     resource: { slug: string; label: string; noun: [string, string] };
@@ -531,7 +532,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
     const [before, setBefore] = useState<typeof said>();
     const errors = form.errors as Record<string, string | undefined>;
     const base = `${root}/${resource.slug}`;
-    const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
+    const singular = headed(resource.noun[0]);
     const title = id === null ? `Add ${singular}` : `Edit ${singular}`;
     // The fields that show for the choices made. The server asks the same of what it is sent.
     const showing = new Map<string, string>();
@@ -1212,7 +1213,7 @@ function publishing(
     const now = part(field).props.value;
     // A date in the same box that lies ahead is when it will be published. One that is left empty stays as it is stored.
     const ahead = (at: (date: FormField) => string) =>
-        inside.some((date) => date.type === 'datetime' && Date.parse(at(date)) > Date.now());
+        inside.some((date) => date.type === 'datetime' && momentOf(at(date), date.zone) > Date.now());
     const held = (date: FormField) => (stored && own(stored, date.key)) ?? '';
     const isAhead = ahead((date) => part(date).props.value || held(date));
     // Once it is published, there is one button, and it saves the form as it stands. It says so where that takes the record

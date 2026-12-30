@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use laravel::db::{self, AssertSqlSafe, Driver, Transaction};
 use laravel::http::UploadedFile;
 use laravel::prelude::Request;
+use laravel::time::tz::TimeZone;
 use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
@@ -822,6 +823,9 @@ pub struct Field {
     /// For which choices the field shows, when it doesn't always: see [`when`](Self::when).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub when: Option<When>,
+    /// The time zone a date and a time are typed in, by its name: see [`in_zone`](Self::in_zone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 impl Field {
@@ -843,6 +847,7 @@ impl Field {
             buttons: None,
             adds: None,
             when: None,
+            zone: None,
         }
     }
 
@@ -1005,6 +1010,36 @@ impl Field {
     /// A date and a time of day. Its value is `2026-12-22T14:30`, or empty.
     pub fn date_time(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::DateTime, 16)
+    }
+
+    /// Says in which time zone the resource reads the date and the time that are typed here: the site's own
+    /// ([`time_zone`](crate::time_zone)), unless the package has a reason for another.
+    ///
+    /// The page then goes by that zone too, wherever the person is who looks at it. The button of the "Publish" box says
+    /// "Schedule" while the date in it lies ahead there, and "Draft saved at .." is the time there. Without this the button
+    /// goes by the clock of the person's own computer.
+    ///
+    /// ```
+    /// use otwdesign_admin::{Field, time_zone};
+    ///
+    /// // In `Resource::fields`:
+    /// # fn fields() -> Field {
+    /// Field::date_time("held_on", "Held on").in_zone(&time_zone())
+    /// # }
+    /// ```
+    ///
+    /// On the two days of a year when the clocks change, one time of day is skipped or comes twice. The page reads such a
+    /// time as Laravel's `DateTime::to_zoned_datetime` does, and so should the resource: of a time that comes twice it is
+    /// the first, and one that is skipped is read as if the clocks hadn't gone forward yet.
+    ///
+    /// It is for a [`date_time`](Self::date_time) and does nothing on another field, nor with a zone that has no name in
+    /// the time zone database.
+    #[must_use]
+    pub fn in_zone(mut self, zone: &TimeZone) -> Self {
+        if matches!(self.kind, FieldKind::DateTime) {
+            self.zone = zone.iana_name().map(str::to_owned);
+        }
+        self
     }
 
     /// A whole number, such as how many may come: from 0 to 2,147,483,647, which is what an

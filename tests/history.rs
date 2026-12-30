@@ -16,6 +16,7 @@ use laravel::http::middleware::Timeout;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::time::tz::TimeZone;
 use laravel::time::{Timestamp, ZonedDateTime};
 use otwdesign_admin::{
     Access, Action, AnyHistory, Asks, Autosaved, Column, Field, History, Invalid, KeptBeside, ListQuery, Listing,
@@ -86,6 +87,8 @@ struct State {
     /// The keys of the fields this person's form doesn't have, and of those it only shows.
     without: Vec<&'static str>,
     disabled: Vec<&'static str>,
+    /// The zone in which this person types the date of a letter. Without one the form has no date.
+    dated_in: Option<TimeZone>,
     /// Everything this was asked, in order.
     asked: Vec<String>,
     /// How many seconds the last change was given.
@@ -139,6 +142,7 @@ impl Default for State {
             asks: Asks::Never,
             without: Vec::new(),
             disabled: Vec::new(),
+            dated_in: None,
             asked: Vec::new(),
             left: None,
         }
@@ -186,9 +190,7 @@ impl Letters {
 }
 
 fn at(second: i64) -> ZonedDateTime {
-    Timestamp::from_second(second)
-        .unwrap()
-        .to_zoned_datetime(laravel::time::tz::TimeZone::UTC)
+    Timestamp::from_second(second).unwrap().to_zoned_datetime(TimeZone::UTC)
 }
 
 fn me(request: &Request) -> String {
@@ -263,6 +265,12 @@ impl Resource for Letters {
             Field::select("state", "State", [("new", "New"), ("sent", "Sent")]).required(),
         ]
         .into_iter()
+        .chain(
+            state
+                .dated_in
+                .as_ref()
+                .map(|zone| Field::date_time("on", "Sent on").in_zone(zone)),
+        )
         .filter(|field| !state.without.iter().any(|key| field.key == *key))
         .map(|field| {
             if state.disabled.iter().any(|key| field.key == *key) {
@@ -547,6 +555,39 @@ async fn the_form_is_told_what_there_is_beside_the_record() -> laravel::Result<(
         // A resource without a history says nothing of one.
         let page = inertia(&app, &session, "/admin/users/new").await;
         assert!(page["props"].get("history").is_none(), "{}", page["props"]["history"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// "Draft saved at .." is the time where the form's own dates are typed, and the site's where it has none.
+#[laravel::test]
+async fn a_form_that_is_kept_is_told_what_time_it_is_there() -> laravel::Result<()> {
+    let letters = letters(|_| {});
+    let app = with(&letters).with_env("ADMIN_TIMEZONE", "Europe/Rome").create();
+    app.scope(async || {
+        app.travel_to("2026-12-22T23:05:00Z".parse::<Timestamp>().unwrap());
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let kept_at = async |path: &str, title: &str| {
+            let typed = json!({ "title": title, "text": "", "note": "" });
+            let kept = post(&app, &session, path, json!({ "values": typed, "form": NAME })).await;
+            kept.assert_ok();
+
+            kept.json()["at"].clone()
+        };
+        assert_eq!(kept_at("/admin/letters/7/autosave", "One").await, "12:05 am");
+        letters.state().dated_in = TimeZone::get("America/New_York").ok();
+        assert_eq!(kept_at("/admin/letters/7/autosave", "Two").await, "6:05 pm");
+        assert_eq!(kept_at("/admin/letters/autosave", "Three").await, "6:05 pm");
+        let page = inertia(&app, &session, EDIT).await;
+        let fields = page["props"]["fields"].as_array().unwrap();
+        assert_eq!(fields.last().unwrap()["zone"], "America/New_York");
+        assert!(
+            fields[..4].iter().all(|field| field.get("zone").is_none()),
+            "{fields:?}"
+        );
 
         Ok(())
     })
@@ -1142,7 +1183,7 @@ async fn a_new_form_becomes_one_draft_however_often_it_is_sent() -> laravel::Res
         let first = keep(&ada, json!(NAME), "Dear").await;
         first.assert_ok();
         let id = first.json()["id"].as_str().unwrap().to_owned();
-        assert_eq!(first.json(), json!({ "id": id }));
+        assert_eq!(first.json()["mark"], Value::Null, "there is nothing beside a new one");
         assert_eq!(letters.asked(), ["autosave None note=|text=|title=Dear"]);
 
         // Its answer was lost. What the form says by now is kept beside the draft it became.

@@ -71,7 +71,7 @@ async fn a_manager_has_a_link_sent_and_never_sees_it() -> laravel::Result<()> {
         let said = notice(&app, &pressed).await;
         assert_eq!(
             said,
-            (true, "A link to set a new password is on its way to Ben.".to_owned())
+            (true, "The site is sending Ben a link to set a new password.".to_owned())
         );
         let letter = post.letter().await;
         assert_eq!(letter.to, "ben@example.test");
@@ -112,7 +112,7 @@ async fn several_get_one_each_and_oneself_and_who_cannot_sign_in_none() -> larav
             said,
             (
                 true,
-                "Links to set a new password are on their way to 3 users. Whoever can't sign in to the admin gets none. \
+                "The site is sending 3 users a link to set a new password. Whoever can't sign in to the admin gets none. \
                  Your own account was left out: set your password on your profile."
                     .to_owned()
             )
@@ -317,8 +317,8 @@ async fn where_mail_reaches_nobody_the_manager_is_told() -> laravel::Result<()> 
                 notice(&app, &pressed).await,
                 (
                     false,
-                    "This site can't send email at the moment, so no link was sent. Edit the user to set a new \
-                     password for them."
+                    "This site can't send email at the moment, so no link was sent. You can set a new \
+                     password for them in the form on Edit User."
                         .to_owned()
                 )
             );
@@ -331,7 +331,7 @@ async fn where_mail_reaches_nobody_the_manager_is_told() -> laravel::Result<()> 
         let pressed = send(&app, &adas, &["Ben"]).await;
         assert_eq!(
             notice(&app, &pressed).await,
-            (true, "A link to set a new password is on its way to Ben.".to_owned())
+            (true, "The site is sending Ben a link to set a new password.".to_owned())
         );
         assert_eq!(post.letter().await.to, "ben@example.test");
 

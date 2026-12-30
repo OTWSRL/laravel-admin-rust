@@ -72,8 +72,9 @@ test('a user is edited, and a new password is the one that signs in', async ({ p
     const password = page.locator('#field-password');
     await expect(password).toHaveValue('');
     await expect(password).toHaveAttribute('autocomplete', 'new-password');
-    await expect(page.locator('#field-direct_grants')).toHaveValue('None');
-    await expect(page.locator('#field-direct_grants')).toBeDisabled();
+    // Nobody gave them a capability beside their role's, so the form doesn't speak of any.
+    await expect(page.locator('#field-role')).toBeVisible();
+    await expect(page.locator('#field-direct_grants')).toHaveCount(0);
 
     await page.getByLabel('Name').fill('Zed Zulu II');
     await page.getByRole('button', { name: 'Update User' }).click();

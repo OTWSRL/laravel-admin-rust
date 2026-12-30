@@ -558,8 +558,8 @@ fn notice(to: &str) -> Message {
 }
 
 /// Says to a manager that no link can be sent, where the site's mail reaches nobody.
-pub(crate) const NO_MAIL_FOR_MANAGERS: &str = "This site can't send email at the moment, so no link was sent. Edit the user to \
-                                               set a new password for them.";
+pub(crate) const NO_MAIL_FOR_MANAGERS: &str = "This site can't send email at the moment, so no link was sent. You can set a \
+                                               new password for them in the form on Edit User.";
 
 /// The turn somebody took for a link, and what their row says since.
 #[derive(Debug, Clone)]

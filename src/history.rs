@@ -18,11 +18,13 @@ use laravel::auth::Auth;
 use laravel::http::Json;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
+use laravel::time::tz::TimeZone;
 use laravel::time::{ToSpan, ZonedDateTime};
 use serde::Serialize;
 use tokio::time::timeout_at;
 
 use crate::access::{Access, authorize};
+use crate::config::time_zone;
 use crate::confirm;
 use crate::extension::left_alone;
 use crate::form::{
@@ -1003,6 +1005,22 @@ struct Answer {
     /// The mark it is kept under. Without one it says what the record says.
     #[serde(skip_serializing_if = "Option::is_none")]
     mark: Option<String>,
+    /// The time of day it was kept at, where the form's own dates are typed.
+    at: String,
+}
+
+/// The time of day it is now in the zone the form's dates are typed in, or in the site's where it has none: `2:41 pm`.
+fn time_of_day(fields: &[Field]) -> String {
+    let typed_in = fields.iter().find_map(|field| field.zone.as_deref());
+    let zone = typed_in
+        .and_then(|name| TimeZone::get(name).ok())
+        .unwrap_or_else(time_zone);
+
+    laravel::now()
+        .timestamp()
+        .to_zoned_datetime(zone)
+        .strftime("%-I:%M %P")
+        .to_string()
 }
 
 fn said_to_a_script(status: u16, message: &str) -> Response {
@@ -1032,15 +1050,17 @@ fn unfinished(slug: &str, history: &dyn AnyHistory, fields: &[Field]) -> laravel
         .collect())
 }
 
-/// Hands on what was typed, judged as a save's is. `found` is the record it was typed over.
+/// Hands on what was typed, judged as a save's is. `record` is the one it was typed over, by its id.
 async fn keep(
     resource: &dyn AnyResource,
     history: &dyn AnyHistory,
     request: &mut Request,
-    (id, found): (Option<&str>, Option<&Values>),
-    fields: &[Field],
+    record: Option<(&str, &Values)>,
     sent: Save,
 ) -> laravel::Result<Result<Answer, Response>> {
+    let (id, found) = record.unzip();
+    let form = fields_of(resource, request, id).await?;
+    let fields = &unfinished(resource.slug(), history, &form)?[..];
     let sent = sent.values.unwrap_or_default();
     // What is kept takes the place of what was. A text that isn't there was not emptied by anybody.
     if fields.iter().any(|field| !sent.contains_key(&field.key)) {
@@ -1067,7 +1087,11 @@ async fn keep(
                 && new.as_deref().is_none_or(bounded)
                 && mark.as_deref().is_none_or(plain_mark) =>
         {
-            Ok(Ok(Answer { id: new, mark }))
+            Ok(Ok(Answer {
+                id: new,
+                mark,
+                at: time_of_day(&form),
+            }))
         }
         Ok(Some(Ok(_))) => Err(laravel::Error::msg(format!(
             "the admin resource `{}` kept a form and answered with a new record where one was edited, with none where \
@@ -1091,19 +1115,6 @@ fn answered(kept: Result<Answer, Response>) -> Response {
     }
 }
 
-/// Keeps what was typed beside the record `id`.
-async fn keep_beside(
-    resource: &dyn AnyResource,
-    history: &dyn AnyHistory,
-    request: &mut Request,
-    (id, found): (&str, &Values),
-    sent: Save,
-) -> laravel::Result<Result<Answer, Response>> {
-    let fields = unfinished(resource.slug(), history, &fields_of(resource, request, Some(id)).await?)?;
-
-    keep(resource, history, request, (Some(id), Some(found)), &fields, sent).await
-}
-
 /// `POST {admin}/{resource}/{id}/autosave`: keeps what was typed into a record's form, for whoever typed it.
 pub async fn autosave(Params((slug, id)): Params<(String, String)>, mut request: Request) -> laravel::Result<Response> {
     let resource = resource(&request, &slug).await?;
@@ -1125,7 +1136,7 @@ pub async fn autosave(Params((slug, id)): Params<(String, String)>, mut request:
         return Ok(refused(misshapen()));
     };
 
-    keep_beside(&*resource, history, &mut request, (&id, &found), sent)
+    keep(&*resource, history, &mut request, Some((&id, &found)), sent)
         .await
         .map(answered)
 }
@@ -1165,11 +1176,10 @@ pub async fn autosave_new(Params(slug): Params<String>, mut request: Request) ->
     if let Some(id) = laravel::cache::get::<String>(&known).await?
         && let Some(found) = resource.find(&request, &id).await?
     {
-        let kept = keep_beside(&*resource, history, &mut request, (&id, &found), sent).await?;
+        let kept = keep(&*resource, history, &mut request, Some((&id, &found)), sent).await?;
         return Ok(answered(kept.map(|answer| Answer { id: Some(id), ..answer })));
     }
-    let fields = unfinished(&slug, history, &fields_of(&*resource, &request, None).await?)?;
-    let kept = keep(&*resource, history, &mut request, (None, None), &fields, sent).await?;
+    let kept = keep(&*resource, history, &mut request, None, sent).await?;
     // The draft is there by now, whatever the cache store says: without its name a lost answer would
     // cost a second draft, and an error here would cost one for certain.
     if let Ok(Answer { id: Some(id), .. }) = &kept

@@ -121,6 +121,8 @@ export interface FormField {
     attachment?: Attachment;
     /** For which choices it shows, when it doesn't always. */
     when?: When;
+    /** The time zone a date and a time are typed in. */
+    zone?: string;
     /** Where a package's box is fetched from, its fields and what they hold. What else it is told is for that file (box.ts). */
     src?: string;
     fields?: FormField[];

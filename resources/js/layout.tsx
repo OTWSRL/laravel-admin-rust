@@ -15,6 +15,9 @@ function storedPreference(): MenuPreference {
     return value === 'folded' || value === 'unfolded' ? value : 'auto';
 }
 
+/** A noun as a heading or a button writes it: "media file" is "Media File". */
+export const headed = (noun: string) => noun.replace(/(^| )\S/g, (letter) => letter.toUpperCase());
+
 /** A menu item's address: the admin's root, then the item's path. */
 function itemUrl(root: string, item: MenuItem): string {
     return item.path ? `${root}/${item.path}` : root;

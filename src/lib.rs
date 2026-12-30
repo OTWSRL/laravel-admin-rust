@@ -76,7 +76,7 @@ pub use belongings::{Belongings, Given, Piece};
 pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
-pub use config::{AdminConfig, LostPassword};
+pub use config::{AdminConfig, LostPassword, time_zone};
 pub use dashboard::DashboardBox;
 pub use extension::{Boxes, Cells, Extension};
 pub use form::takes_files;
@@ -465,6 +465,13 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                  the application's own page: a plain path on this site that isn't the admin's, such as \
                  `/forgot-password`, or an address that starts with `https://`",
                 settings.lost_password.as_deref().unwrap_or_default()
+            )));
+        }
+        if settings.zone().is_none() {
+            return Err(laravel::Error::msg(format!(
+                "ADMIN_TIMEZONE is `{}`, which is no time zone's name. Name one from the time zone database, such as \
+                 `Europe/Rome`, or leave it unset for UTC.",
+                settings.timezone
             )));
         }
         if !settings.has_pictures_here() {

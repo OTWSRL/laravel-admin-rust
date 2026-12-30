@@ -352,7 +352,7 @@ async fn asked(console: &mut Console, question: String) -> laravel::Result<Optio
 
     // The form's own reading of the field. The page sends a password as a JSON string, so that the
     // framework's trimming leaves it alone, and so does this.
-    let field: Vec<_> = identity_fields()
+    let field: Vec<_> = identity_fields(false)
         .into_iter()
         .filter(|field| field.key == "password")
         .collect();

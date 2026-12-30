@@ -1022,7 +1022,13 @@ pub(crate) async fn fields_of(
     request: &Request,
     id: Option<&str>,
 ) -> laravel::Result<Vec<Field>> {
-    let fields = resource.fields(request, id).await?;
+    let mut fields = resource.fields(request, id).await?;
+    // The password somebody has stays where none is typed: an edit form doesn't call it required.
+    if id.is_some() {
+        for field in fields.iter_mut().filter(|field| field.kind == FieldKind::Password) {
+            field.required = false;
+        }
+    }
     if let Some(field) = fields.iter().find(|field| !is_key(&field.key)) {
         return Err(laravel::Error::msg(format!(
             "the admin resource `{}` has a field named `{}`, but a field's name is lowercase letters, digits and `_`, \

@@ -15,17 +15,20 @@ use crate::access::{
 };
 use crate::behind::{FOR_A_PACKAGE, Made, given_up, one_after_another, one_change};
 use crate::belongings::{Gives, NotGiven, WAITS, an_uneven_pause, gives_nothing};
-use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
+use crate::capability::{
+    ACCESS_ADMIN, ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label,
+};
 use crate::config::LostPassword;
-use crate::http::settings;
+use crate::http::{enters, settings};
 use crate::lost_password;
 use crate::mail::leaves_site;
 use crate::new_hash::{self, NewHash};
 use crate::registry::Admin;
 use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
-    seen, shown,
+    say_saved, seen, shown,
 };
+use crate::roles::Known;
 use crate::sign_in::Held;
 use crate::unmade::Unmade;
 use crate::user::{AdminUser, EmailChangedByManager, NewUser, UserChanges, UserColumn};
@@ -100,12 +103,6 @@ impl<U: AdminUser> Person<U> {
 
     /// What the edit form shows of this user. A save compares it with what its form showed.
     fn shown(&self) -> Values {
-        let direct = if self.direct.is_empty() {
-            "None".to_owned()
-        } else {
-            self.direct_grants()
-        };
-
         Values::from([
             ("name".to_owned(), self.user.admin_name()),
             ("email".to_owned(), self.user.admin_email()),
@@ -113,7 +110,7 @@ impl<U: AdminUser> Person<U> {
                 "role".to_owned(),
                 self.roles.first().cloned().unwrap_or_else(|| NO_ROLE.to_owned()),
             ),
-            (DIRECT.to_owned(), direct),
+            (DIRECT.to_owned(), self.direct_grants()),
             // For the form's fingerprint: something that changes with the password, and not even its hash.
             ("password".to_owned(), password_mark(&self.user).to_string()),
         ])
@@ -337,15 +334,52 @@ pub(crate) async fn forget_grants<U: AdminUser>(user: &U) -> laravel::Result<()>
 }
 
 /// The fields that say who a user is and how they sign in: the same on the Users screen and on
-/// a person's own Profile, so that neither takes what the other refuses.
-pub(crate) fn identity_fields() -> Vec<Field> {
+/// a person's own Profile, so that neither takes what the other refuses. `adding` is a form for somebody new, who has no
+/// password yet.
+pub(crate) fn identity_fields(adding: bool) -> Vec<Field> {
+    let keeps = if adding {
+        ""
+    } else {
+        " Leave it empty to keep the current password."
+    };
+
     vec![
         Field::text("name", "Name").required(),
         Field::email("email", "Email").required(),
-        Field::password("password", "Password").help(format!(
-            "At least {MIN_PASSWORD} characters. When editing, leave it empty to keep the current password."
-        )),
+        Field::password("password", "Password").help(format!("At least {MIN_PASSWORD} characters.{keeps}")),
     ]
+}
+
+/// What is said to a manager of the user `id`, whom they gave `role` or none, where that leaves them no way in to the admin: the
+/// sign-in form won't say why. The save is made by now, so nothing here fails it.
+async fn no_way_in<U: AdminUser>(access: &Access, id: &str, role: Option<&str>) -> Option<&'static str> {
+    let look = async || -> laravel::Result<_> {
+        let lets_in = |known: &Known| role == Some(ADMINISTRATOR) || known.capabilities.contains(ACCESS_ADMIN);
+        // The names are at hand, and settle it for whoever has a way in.
+        if let Some(role) = role
+            && access
+                .roles()
+                .await?
+                .iter()
+                .any(|known| known.name() == role && lets_in(known))
+        {
+            return Ok(None);
+        }
+        // They may have another: a capability of their own, or a rule of the application's.
+        let Some(key) = key::<U>(id) else { return Ok(None) };
+        let user: Option<U> = Builder::<U>::first(&U::admin_users().filter(U::META.key.eq(key))).await?;
+        let Some(user) = user else { return Ok(None) };
+
+        Ok((!enters(&user).await?).then_some(match role {
+            None => "Without a role they can't sign in to the admin.",
+            Some(_) => "Their role doesn't let them in to the admin.",
+        }))
+    };
+
+    look().await.unwrap_or_else(|error: laravel::Error| {
+        tracing::error!(user = %id, %error, "Admin: a user was saved, and whether they may enter the admin can't be read");
+        None
+    })
 }
 
 /// The role the form asks for: `None` when the form has no role field, `Some(None)` for no role.
@@ -496,9 +530,9 @@ async fn send_links<U: AdminUser>(access: Access, keys: Vec<U::Key>) -> laravel:
                 "Set your own password on your profile. No link was sent.",
             ));
         }
-        [one] => format!("A link to set a new password is on its way to {}.", one.admin_name()),
+        [one] => format!("The site is sending {} a link to set a new password.", one.admin_name()),
         several => format!(
-            "Links to set a new password are on their way to {} users. Whoever can't sign in to the admin gets none.",
+            "The site is sending {} users a link to set a new password. Whoever can't sign in to the admin gets none.",
             several.len()
         ),
     };
@@ -673,7 +707,7 @@ impl<U: AdminUser> Resource for Users<U> {
         if !access.manages().await? {
             laravel::abort!(403);
         }
-        let mut fields = identity_fields();
+        let mut fields = identity_fields(id.is_none());
         let own = id == Some(access.user_id());
         if !own {
             let roles = access.roles().await?;
@@ -703,11 +737,17 @@ impl<U: AdminUser> Resource for Users<U> {
                 ))
             });
         }
-        if id.is_some() {
-            fields.push(Field::text(DIRECT, "Capabilities given directly").disabled().help(
-                "Given to this user in Spatie, apart from their role, in the guard the admin uses. A role \
-                         change leaves them in place.",
-            ));
+        // As in WordPress, only where there are any.
+        if access.has_direct() {
+            fields.push(
+                Field::text(DIRECT, "Capabilities given directly")
+                    .disabled()
+                    .help(if own {
+                        "You have them beside those of your role."
+                    } else {
+                        "This user has them beside those of their role. Another role leaves them in place."
+                    }),
+            );
             if !own {
                 fields.push(Field::checkbox(REMOVE_DIRECT, "Remove the capabilities given directly"));
             }
@@ -752,6 +792,9 @@ impl<U: AdminUser> Resource for Users<U> {
             laravel::abort!(403);
         }
         let person: Option<Person<U>> = find(id).await?;
+        if person.as_ref().is_some_and(|person| !person.direct.is_empty()) {
+            access.note_direct();
+        }
         if let Some(person) = &person
             && person.roles.len() > 1
         {
@@ -792,6 +835,7 @@ impl<U: AdminUser> Resource for Users<U> {
             password,
         };
         let line = laravel::resolve::<Admin>().await?.rooms().hashing.clone();
+        let sender = access.clone();
         let created = to_the_end(Room::Managers(access.clone()), |allowed| async move {
             let role = role.as_deref();
             let change = || async {
@@ -827,7 +871,14 @@ impl<U: AdminUser> Resource for Users<U> {
         .await;
 
         Ok(match written(created)? {
-            Ok(Ok((_, user))) => Ok(U::META.key.get(&user).to_string()),
+            Ok(Ok((_, user))) => {
+                let id = U::META.key.get(&user).to_string();
+                if let Some(but) = no_way_in::<U>(&sender, &id, asked_role(values).flatten()).await {
+                    say_saved(request, format!("User added. {but}"));
+                }
+
+                Ok(id)
+            }
             Ok(Err(invalid)) | Err(invalid) => Err(invalid),
         })
     }
@@ -848,6 +899,7 @@ impl<U: AdminUser> Resource for Users<U> {
         let typed_email = values.get("email").cloned().unwrap_or_default();
         // What this person's form of this user shows, for the look behind the lock.
         let fields = Resource::fields(self, request, Some(id)).await?;
+        let typed = values;
         let (values, id, drawn) = (values.clone(), id.to_owned(), seen(request).map(str::to_owned));
         let hold = if access.leaves_address(&typed_email) {
             Hold::AsItIs
@@ -983,7 +1035,15 @@ impl<U: AdminUser> Resource for Users<U> {
         };
 
         Ok(match written(saved)? {
-            Ok(Saved::Done(_)) => Some(Ok(())),
+            Ok(Saved::Done(change)) => {
+                if change.role
+                    && let Some(but) = no_way_in::<U>(&sender, &change.user, asked_role(typed).flatten()).await
+                {
+                    say_saved(request, format!("User updated. {but}"));
+                }
+
+                Some(Ok(()))
+            }
             Ok(Saved::Gone) => None,
             Ok(Saved::Refused(invalid)) | Err(invalid) => Some(Err(invalid)),
         })

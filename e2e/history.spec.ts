@@ -34,7 +34,7 @@ async function minute(page: Page) {
     await page.clock.runFor(61_000);
 }
 const message = (page: Page) => page.locator('.autosave-message');
-const SAVED = /^Draft saved at \d\d:\d\d\.$/;
+const SAVED = /^Draft saved at 1?\d:\d\d [ap]m\.$/;
 
 /** Adds a sign and opens its form, with the page's clock in this test's hands. */
 async function sign(page: Page, name: string, words = 'Knock first.') {

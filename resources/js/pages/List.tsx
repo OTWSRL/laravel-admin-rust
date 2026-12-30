@@ -1,7 +1,7 @@
 import { Head, router, usePage } from '@inertiajs/react';
 import { Block, Button, ListTable, Notice, PASSWORD, PasswordBox, TableNav, Views, asTyped, type Column } from '../kit';
 import { useState, type FormEvent } from 'react';
-import { AdminNotice } from '../layout';
+import { AdminNotice, headed } from '../layout';
 import { sure } from '../sure';
 import { useBare } from '../typed';
 import { type Action, type ListResource, type ListRow, type ListShown, type NewRecord, pageOf, type SharedProps } from '../types';
@@ -98,7 +98,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     const seen = (row: ListRow | undefined) =>
         row?.at === undefined ? undefined : resource.site?.replace('{slug}', () => row.at!);
     const titled = (row: ListRow) => (primary && cell(row, primary.key)) || row.id;
-    const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
+    const singular = headed(resource.noun[0]);
 
     const columns: Column<ListRow>[] = resource.columns.map((column) => {
         const current = shown.orderby === column.key ? (shown.order ?? 'asc') : undefined;

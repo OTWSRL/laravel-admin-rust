@@ -802,12 +802,12 @@ test('someone who may add no files any more is told so at the first one', async 
     await page.locator('#field-role').selectOption('administrator');
     await page.getByRole('button', { name: 'Add User' }).click();
     await expect(page.getByRole('status')).toHaveText('User added.');
-    const becomes = async (role: string) => {
+    const becomes = async (role: string, but = '') => {
         await page.goto(`/admin/users?s=${email}`);
         await page.getByRole('link', { name }).first().click();
         await page.locator('#field-role').selectOption(role);
         await page.getByRole('button', { name: 'Update User' }).click();
-        await expect(page.getByRole('status')).toHaveText('User updated.');
+        await expect(page.getByRole('status')).toHaveText(`User updated.${but}`);
     };
 
     const context = await browser.newContext();
@@ -822,7 +822,7 @@ test('someone who may add no files any more is told so at the first one', async 
         await drop(sends, 'one.pdf', 1000);
         await expect(said.nth(0)).toHaveText('Sorry, you are not allowed to upload files.');
         // Whoever isn't let in at all is no more to the page than somebody whose session has ended.
-        await becomes('_none');
+        await becomes('_none', " Without a role they can't sign in to the admin.");
         await drop(sends, 'two.pdf', 1000);
         await expect(said.nth(1)).toHaveText(TURNED_AWAY);
     } finally {

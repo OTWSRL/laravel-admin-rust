@@ -508,6 +508,13 @@ and takes a user name as well. Its link works for a day too.
   `opens_added`, "After a save". One that does neither goes on as it did.
 - **A published record whose date is moved ahead says `Schedule` on its button**, and one that waits for its date `Publish` where that is moved into the past,
   where the form has a `post_status`. Both said `Update`.
+- **The site has a time zone**, `ADMIN_TIMEZONE`, which is UTC unless it is set, and packages read it with `time_zone()`: "The
+  site's time zone". "Draft saved at .." said the time of the person's own computer, in 24 hours. It says the site's now, as `2:41 pm`, or that
+  of the form's own dates where a package names one with `Field::in_zone`. A site whose packages have a zone of their own set
+  goes on by those, and can set the one in their place.
+- **Fewer promises in the admin's words.** "Send password reset" says that the site is sending a link, where it said that one is on
+  its way, and a user who is left without a way in to the admin is named so to whoever saved them. A user's form shows
+  "Capabilities given directly" only where there are any. A test that goes by those words finds the new ones.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -844,6 +851,7 @@ dependencies, not providers.
 | `ADMIN_ICON` | the brand's | The browser tab's icon: a picture the site serves, such as `/images/icon.png`. |
 | `ADMIN_COLOR` | the brand's | The colour of buttons, links and the current menu item, as `#rrggbb`. In a `.env` file put it in quotes: `"#0a7d5c"`. |
 | `ADMIN_FOOTER` | the brand's | The line at the foot of every screen, in place of "Thank you for creating with …". |
+| `ADMIN_TIMEZONE` | `UTC` | The time zone the site's people live by, such as `Europe/Rome`: see "The site's time zone". |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
 | `ADMIN_LOST_PASSWORD` | the admin's page | Where "Lost your password?" leads: an own page, such as `/forgot-password` or `https://id.example.com/lost`; `false` for no link and no page; `true` for the admin's page beside an `ADMIN_LOGIN` (see "A lost password"). |
 | `ADMIN_NETWORKS_INSIDE` | none | Networks that are the site's own though their addresses are in public space, such as `203.0.113.0/24, 2001:db8:1::/48`: no address that somebody typed is asked there (see "Asking an address that somebody typed"). An entry that can't be read stops the application from starting. |
@@ -860,6 +868,11 @@ settings are: it is read as the side that asks more of people, which is `false` 
 set to nothing is `false` in the same way. A line that is
 taken out gives the default. What an application sets in its own code, with `config.section_mut::<AdminConfig>()`
 in `with_config`, comes after the environment and stands.
+
+**The site's time zone.** `ADMIN_TIMEZONE` names it as the time zone database does, and a name that is none stops the
+application at its start. The admin says "Draft saved at .." by it, and `otwdesign_admin::time_zone()` gives it to every
+package, so that all screens of a site go by one clock. A package that has a setting of its own for it goes by that one where
+it is set. Moments are stored as moments, so another zone changes how dates read and moves none.
 
 The first segment of `ADMIN_PATH` can't be one the framework serves addresses of its own under: `vendor`,
 `_workflow`, `_laravel`, `_inertia`, `broadcasting` or `storage`. The application doesn't start on one. The admin
@@ -3447,7 +3460,11 @@ there, and read the number in `act`.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
-reads it in the zone it keeps its times in. Years 1000 to 9999 are taken, which a `DATETIME` column holds on every
+reads it in the site's zone, `otwdesign_admin::time_zone()`, unless it has a reason for another, and says so with
+`.in_zone(&zone)`. The page then goes by that zone as well, wherever the person is: whether the button says `Schedule`, and
+what time a draft was saved at. Without `in_zone` the button goes by the clock of the person's own computer. On the days when the clocks change
+the page reads a time as `DateTime::to_zoned_datetime` does: of one that comes twice it is the first, and one that is
+skipped is read as if the clocks hadn't gone forward yet. Years 1000 to 9999 are taken, which a `DATETIME` column holds on every
 database; a MySQL or MariaDB `TIMESTAMP` column holds 1970 to 2038 only, and a resource that stores into one
 checks the year itself.
 
@@ -3892,7 +3909,7 @@ vec![
     Field::rich_text("body", "Body"),                   // the editor
     Field::textarea("excerpt", "Excerpt"),              // a box of its own in the main column
     Field::select("status", "Status", statuses).side("Publish"),
-    Field::date_time("at", "Publish on").side("Publish"),
+    Field::date_time("at", "Publish on").in_zone(&time_zone()).side("Publish"),
     Field::select("parent", "Parent", pages).side("Page Attributes"),
 ]
 ```
@@ -4815,7 +4832,7 @@ tests, the browser tests against the small application in `site/`, a check of wh
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
 server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
-Seventeen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Eighteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -4826,8 +4843,9 @@ page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a fo
 it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes,
 `e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
 one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it,
-`e2e/meanwhile.spec.ts` with two people at one record, and `e2e/away.spec.ts` with a form that is answered while it is still
-on its way, since nobody is signed in any more. The whole script runs those seventeen in Firefox and WebKit as well (by
+`e2e/meanwhile.spec.ts` with two people at one record, `e2e/away.spec.ts` with a form that is answered while it is still
+on its way, since nobody is signed in any more, and `e2e/zone.spec.ts` with the days on which the clocks change. The
+whole script runs those eighteen in Firefox and WebKit as well (by
 hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and
 makes a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it

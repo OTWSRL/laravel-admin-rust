@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use laravel::prelude::Request;
 use otwdesign_admin::{
     Action, Boxes, Column, Field, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS, Resource, Row, Values,
-    say_saved, searched,
+    say_saved, searched, time_zone,
 };
 
 /// The notes, starting with one whose text holds code, as someone trusted with any HTML may
@@ -155,7 +155,9 @@ impl Resource for Notes {
                 .initial("draft")
                 .side("Publish")
                 .post_status("draft", "pending", "published"),
-            Field::date_time("at", "Publish on").side("Publish"),
+            Field::date_time("at", "Publish on")
+                .in_zone(&time_zone())
+                .side("Publish"),
             Field::lookup("owner", "Owner", owners).side("Owner"),
         ])
     }
