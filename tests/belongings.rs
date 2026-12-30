@@ -19,8 +19,8 @@ use otwdesign_admin::{Belongings, Given, Invalid, Person, Piece, RegistersAdmin}
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
-/// A note somebody keeps.
-#[model]
+/// A note somebody keeps. Other tests make a table called `notes`, on the same servers.
+#[model(table = "kept_notes")]
 struct Note {
     id: i64,
     owner_id: i64,
@@ -182,7 +182,7 @@ async fn keeps(owner: &Account, many: usize) -> laravel::Result<()> {
     while left > 0 {
         let some = left.min(500);
         let rows = vec![format!("({}, 'note')", owner.id); some].join(", ");
-        runs(format!("insert into notes (owner_id, text) values {rows}")).await?;
+        runs(format!("insert into kept_notes (owner_id, text) values {rows}")).await?;
         left -= some;
     }
 
@@ -852,7 +852,7 @@ async fn a_package_that_gives_nothing_is_not_asked_for_ever() -> laravel::Result
         assert_eq!(kept().await?, of([("Bob", A_LOT)]));
 
         // The same with fewer and a slow package: the deletion is late, and late again.
-        runs("delete from notes".to_owned()).await?;
+        runs("delete from kept_notes".to_owned()).await?;
         keeps(&bob, 3_500).await?;
         notes.takes(900);
         let answer = confirm(&app, &session, &page, eve.id).await;
@@ -1006,7 +1006,7 @@ async fn nothing_is_given_to_somebody_who_goes_meanwhile() -> laravel::Result<()
             let kept = kept().await?;
             assert_eq!(kept.get("nobody"), Some(&given), "{kept:?}");
             assert_eq!(kept.get("Bob").copied().unwrap_or_default(), many - given);
-            runs("delete from notes".to_owned()).await?;
+            runs("delete from kept_notes".to_owned()).await?;
             Account::query().filter(Account::name.eq("Bob")).delete().await?;
         }
 
@@ -1087,7 +1087,7 @@ async fn two_who_delete_at_one_moment_leave_nothing_with_nobody() -> laravel::Re
             assert_eq!(kept_by.values().sum::<usize>(), many, "{round}");
 
             // Each to the other.
-            runs("delete from notes".to_owned()).await?;
+            runs("delete from kept_notes".to_owned()).await?;
             keeps(&eve, many).await?;
             keeps(&dan, many).await?;
             let (of_eve, of_dan) = (page_of(&[&eve]), page_of(&[&dan]));
@@ -1106,7 +1106,7 @@ async fn two_who_delete_at_one_moment_leave_nothing_with_nobody() -> laravel::Re
             assert!(!kept_by.contains_key("nobody"), "{round}: {kept_by:?}");
             assert_eq!(kept_by.values().sum::<usize>(), 2 * many, "{round}");
 
-            runs("delete from notes".to_owned()).await?;
+            runs("delete from kept_notes".to_owned()).await?;
             Account::query()
                 .filter(Account::name.is_in(["Bob", "Eve", "Dan"]))
                 .delete()
