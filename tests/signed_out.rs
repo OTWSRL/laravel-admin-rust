@@ -200,6 +200,9 @@ fn a_copy_with(name: &str, sessions: &str, cache: &str, connections: u32) -> App
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_ENV", "staging")
+        // The page of an error that is for developers reads the program's symbols first, which takes a good part of a second,
+        // or more beside a build, and these tests look at the clock.
+        .with_env("APP_DEBUG", "false")
         // The same for every copy, and as long as a key is.
         .with_env("APP_KEY", format!("base64:{}=", "A".repeat(43)))
         .with_env("APP_URL", HERE)
