@@ -4422,8 +4422,8 @@ while let Some(chunk) = chunks.next().await {
 | --- | --- |
 | `Outside::https()` | `https://`, a name of the internet such as `www.example.com`, and no port. Such a request can reach the site itself, at its public address: it is asked there what anybody can ask it. |
 | `Outside::any()` | `http://` too, and any port. The site's own machine isn't asked then, not at its public address either. |
-| `.or(own)` | The same, and the servers that whoever runs the site named, wherever they are and at the port they were named with. |
-| `.from_strangers()` | The same for an address out of a mail, a comment or another server's answer. It reaches none of those servers, and of such names sixteen are looked up at once in one copy, so that nobody keeps a person's address waiting. |
+| `.or(own)` | The same, and the servers that whoever runs the site named, wherever they are and at the port they were named with. Said twice, the second list of servers is taken and not the first. A network that either of them closes is closed. |
+| `.from_strangers()` | The same for an address out of a mail, a comment or another server's answer. It reaches none of those servers, whether `.or(own)` stands before it or after it, and the networks that `own` closes stay closed. Of such names sixteen are looked up at once in one copy, so that nobody keeps a person's address waiting. |
 
 - **A name is judged where its connection is made**, by every address it stands for at that moment, and the connection goes to one of
   those. A name that led to the internet as the form was saved and leads inside a minute later is not connected to. No proxy of the

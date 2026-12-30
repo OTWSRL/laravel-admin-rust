@@ -100,17 +100,24 @@ impl Outside {
 
     /// The same, and the servers that whoever runs the site named as their `own`: with `http://`, at any port, by a number or by
     /// one word, wherever they are.
+    ///
+    /// Said twice, the servers of the second list are taken and those of the first aren't. A network that either of them closes
+    /// is closed.
     pub fn or(self, own: Own) -> Self {
+        let mut own = if self.strangers { own.without_servers() } else { own };
+        own.networks.extend(self.own.networks);
+
         Self { own, ..self }
     }
 
     /// The same for an address that came from outside: in a mail, a comment, the answer of another server. No servers of
-    /// anybody's [`Own`] are reached with it. And of such names a few are looked up at once, all others are refused meanwhile,
-    /// so that nobody who sends the site many keeps a person's address from being looked up.
+    /// anybody's [`Own`] are reached with it, whether they are named before this or after it, and its networks stay closed.
+    /// And of such names a few are looked up at once, all others are refused meanwhile, so that nobody who sends the site many
+    /// keeps a person's address from being looked up.
     pub fn from_strangers(self) -> Self {
         Self {
             strangers: true,
-            own: Own::none(),
+            own: self.own.without_servers(),
             ..self
         }
     }
@@ -441,6 +448,14 @@ impl Own {
         }
 
         Ok(self)
+    }
+
+    /// The networks alone. No sentence names the setting then: nobody can name a server there that would be taken.
+    fn without_servers(self) -> Self {
+        Self {
+            networks: self.networks,
+            ..Self::none()
+        }
     }
 
     /// Whether the server `host` on `port` is one of them, for what is asked by `scheme` or not over HTTP at all.
@@ -1093,9 +1108,62 @@ mod tests {
             ] {
                 assert!(!rule.read(typed).is_ok_and(|read| read.is_own()), "{typed}");
             }
-            let strange = rule.from_strangers();
-            assert_eq!(refused(&strange, "http://127.0.0.1:9971/x"), Some(Refused::NotAName));
         }
+    }
+
+    /// The rule for strangers' addresses beside `own`, in whatever order it is put together.
+    fn strange(own: &Own) -> [Outside; 4] {
+        [
+            any().or(own.clone()).from_strangers(),
+            any().from_strangers().or(own.clone()),
+            https().or(own.clone()).from_strangers(),
+            https().from_strangers().or(own.clone()),
+        ]
+    }
+
+    #[test]
+    fn an_address_from_strangers_reaches_no_server_of_ones_own() {
+        for own in [
+            hosts("127.0.0.1:9971,files:8080,files.example.com:8080"),
+            origins("http://127.0.0.1:9971,http://files:8080,http://files.example.com:8080"),
+        ] {
+            for rule in strange(&own) {
+                for typed in ["http://127.0.0.1:9971/x", "http://files:8080/a"] {
+                    assert!(https().or(own.clone()).read(typed).unwrap().is_own(), "{typed}");
+                    assert!(rule.read(typed).is_err(), "{typed}");
+                }
+                // By a name of the internet it is anybody's server: where the name leads is judged.
+                assert!(
+                    !rule
+                        .read("http://files.example.com:8080/a")
+                        .is_ok_and(|read| read.is_own())
+                );
+                let address = rule.read("https://www.example.com/a").unwrap();
+                for other in ["http://127.0.0.1:9971/x", "http://files:8080/a"] {
+                    assert!(!address.rule.may_go(&Url::parse(other).unwrap()), "{other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_network_that_was_closed_stays_closed_in_whatever_order_a_rule_is_put_together() {
+        let networks = Own::none().networks(SETTING, "52.95.0.0/16").unwrap();
+        let beside_servers = hosts("files:8080").networks(SETTING, "52.95.0.0/16").unwrap();
+        for own in [networks, beside_servers] {
+            let twice = [https(), any()].map(|rule| rule.or(own.clone()).or(hosts("files:8080")));
+            for rule in strange(&own).into_iter().chain(twice) {
+                assert_eq!(rule.judge(at(&["52.95.110.1"]), false, |_| false), Err(INSIDE));
+                assert!(rule.judge(at(&["9.9.9.10"]), false, |_| false).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_lists_of_ones_own_servers_the_second_is_taken() {
+        let rule = any().or(hosts("files:8080")).or(hosts("printer:631"));
+        assert_eq!(refused(&rule, "http://files:8080/"), Some(Refused::NotAName));
+        assert!(rule.read("http://printer:631/").unwrap().is_own());
     }
 
     /// A server of one's own at one port can have one for everybody beside it, by the same name.
@@ -1484,6 +1552,46 @@ mod tests {
                 let rule = any().or(hosts(&format!("127.0.0.1:{port},127.0.0.1:{inside}")));
                 let address = rule.read(&format!("http://127.0.0.1:{port}/")).unwrap();
                 assert_eq!(asked(&address).await, Some(302));
+                assert_eq!(called.load(Ordering::SeqCst), 0);
+
+                Ok(())
+            })
+            .await
+    }
+
+    /// What a stranger's address is refused with names no setting: no server that is named there would be taken for it.
+    #[laravel::test]
+    async fn an_address_from_strangers_that_leads_inside_is_refused_though_the_server_is_ones_own()
+    -> laravel::Result<()> {
+        let (port, called) = server(YES).await;
+        let (files, office) = ("ours.example.test", "closed.example.test");
+        let _inside = leads(files, Some(&["127.0.0.1"]));
+        let _closed = leads(office, Some(&["52.95.110.1"]));
+        let own = hosts(&format!("{files}:{port},127.0.0.1:{port}"))
+            .networks(SETTING, "52.95.0.0/16")
+            .unwrap();
+        site("")
+            .scope(async || {
+                let there = format!("http://{files}:{port}/");
+                let ours = any().or(own.clone()).read(&there).unwrap();
+                assert_eq!(asked(&ours).await, Some(200), "the server is there");
+                assert_eq!(called.swap(0, Ordering::SeqCst), 1);
+
+                let number = format!("http://127.0.0.1:{port}/");
+                for rule in [
+                    any().or(own.clone()).from_strangers(),
+                    any().from_strangers().or(own.clone()),
+                ] {
+                    let address = rule.read(&there).unwrap();
+                    let why = address.addresses().await.unwrap_err();
+                    assert_eq!(why, Refused::NotOutside(None));
+                    assert!(!why.said().contains(SETTING), "{why}");
+                    assert_eq!(asked(&address).await, None);
+                    assert!(address.client().get(&number).send().await.is_err());
+
+                    let closed = rule.read(&format!("https://{office}/")).unwrap();
+                    assert_eq!(closed.addresses().await, Err(Refused::NotOutside(None)));
+                }
                 assert_eq!(called.load(Ordering::SeqCst), 0);
 
                 Ok(())
