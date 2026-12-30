@@ -4171,14 +4171,14 @@ stops there, with that command, when one does not start: it never runs with an e
 names a Firefox to start when the installed build isn't the one this version of Playwright looks for.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
-format, lint, the Rust tests and the links on SQLite, the other brand and the packed crate. Run it before a push, and the whole
-script before a release. The servers are containers from
+format, lint, the documentation, the Rust tests and the links on SQLite, the other brand and the packed crate. Run it before a
+push, and the whole script before a release. The servers are containers from
 `tests/databases.yml`, so Docker has to be running, with all of them started as said below: the script itself
 never starts or stops them.
 
 `./test-all.sh --part <part>` runs one of five parts of the whole script, for a machine that ends a run after a while:
 `postgres`, `mysql` and `mariadb`, the Rust tests and the links on that server; `browsers`, the browser tests and the two
-administrators; and `rust`, everything else: format, lint, the Rust tests and the links on SQLite, PostgreSQL 11, the other
+administrators; and `rust`, everything else: format, lint, the documentation, the Rust tests and the links on SQLite, PostgreSQL 11, the other
 brand, the packed crate and a new application. What all of them need is run in each. A release needs the five of them on one
 commit, which the last line of each names. All empty the same two databases, so they run at the same time only where each has
 servers of its own. A step that is in no part stops the script before it runs anything

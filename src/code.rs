@@ -8,7 +8,7 @@
 //! wrong codes are counted in the application's cache store, by account.
 //!
 //! Whoever has only the password must not be able to use up the person's own tries either. So a
-//! browser that passed before has a count of its own ([`own_value`]), and so has each address that
+//! browser that passed before has a count of its own (`own_value`), and so has each address that
 //! codes nobody could guess come from.
 
 use std::sync::atomic::{AtomicBool, Ordering};

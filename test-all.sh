@@ -3,7 +3,7 @@
 # It stops at the first failure and exits with that step's status.
 #
 # ./test-all.sh --quick runs the part that needs no database server and no browser, in a few
-# minutes: the frontend's types and build, format, lint, the Rust tests on SQLite, two copies of the
+# minutes: the frontend's types and build, format, lint, the documentation, the Rust tests on SQLite, two copies of the
 # example site with links to a new password on SQLite, the crate under another brand and the crate
 # as it is packed. It is the check before a push; the whole
 # script is the check before a release.
@@ -76,7 +76,7 @@ parts_of() {
         "Links to a new password at the same moment, on mysql") echo mysql-long ;;
         "Links to a new password at the same moment, on mariadb") echo mariadb-long ;;
         # On SQLite, and on a server that has no part of its own.
-        "Rust: format, lint" | \
+        "Rust: format, lint, documentation" | \
             "Rust tests on "* | \
             "Links to a new password at the same moment, on "* | \
             "What a change, a look and a migration ask of their server, on PostgreSQL 11" | \
@@ -186,10 +186,12 @@ fi
 # The built files carry other people's code, whose licences ask to travel with it.
 node tools/third-party.mjs --check
 
-step "Rust: format, lint"
+step "Rust: format, lint, documentation"
 if here; then
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
+    # As docs.rs makes the pages. A link in them that leads nowhere is an error here.
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features laravel/database-sqlite
 fi
 
 # The crate as it would be published.

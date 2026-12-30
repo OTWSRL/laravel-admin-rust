@@ -1811,7 +1811,7 @@ pub async fn login<U: AdminUser>(
 
 /// `POST {admin}/logout`: signs the user out, of the site as well, since they share a session.
 ///
-/// It ends the session, and leaves whose it was to [`Leaves`], which goes on once the session is out of its store.
+/// It ends the session, and leaves whose it was to `Leaves`, which goes on once the session is out of its store.
 pub async fn logout<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
