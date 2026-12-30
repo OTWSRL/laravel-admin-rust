@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { save } from './saves';
 
 async function signIn(page: Page, email: string) {
     await page.goto('/admin');
@@ -61,12 +62,8 @@ test('an administrator changes a role, and never their own', async ({ page, brow
     await expect(dev.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
     await expect(menu(dev).getByRole('link', { name: 'Roles' })).toBeVisible();
 
-    // The notice of the first save is still on the page, so the save's own answer is what says this
-    // one landed. Leaving the page before it would leave the save unsent.
-    const saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await page.locator('#field-role').selectOption('Subscriber');
-    await page.getByRole('button', { name: 'Update User' }).click();
-    await saved;
+    await save(page, 'Update User');
     await page.getByRole('link', { name: 'All Users' }).click();
     await page.getByRole('searchbox', { name: 'Search Users' }).fill('dev das');
     await page.getByRole('button', { name: 'Search Users' }).click();
@@ -170,10 +167,8 @@ test('holding every capability for users and roles is still not managing them', 
     await expect(page.getByRole('status')).toHaveText('Role added.');
     await menu(page).getByRole('link', { name: 'Users' }).click();
     await page.getByRole('link', { name: 'Edit Fay Fox' }).click();
-    let saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await page.locator('#field-role').selectOption('helpers');
-    await page.getByRole('button', { name: 'Update User' }).click();
-    await saved;
+    await save(page, 'Update User');
 
     // Fay sees the list of users, which that capability alone opens, and nothing that changes anyone.
     const theirs = await browser.newContext();
@@ -188,10 +183,8 @@ test('holding every capability for users and roles is still not managing them', 
     await theirs.close();
 
     // Left as it was found: Fay with no role, and the role gone.
-    saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await page.locator('#field-role').selectOption('_none');
-    await page.getByRole('button', { name: 'Update User' }).click();
-    await saved;
+    await save(page, 'Update User');
     await menu(page).getByRole('link', { name: 'Roles' }).click();
     await page.getByRole('checkbox', { name: 'Select helpers' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
@@ -203,10 +196,8 @@ test('holding every capability for users and roles is still not managing them', 
 test('someone who is no longer let in can go back to nothing', async ({ page, browser, baseURL }) => {
     const refused = 'Sorry, you are not allowed to access this page.';
     const setRole = async (role: string) => {
-        const saved = page.waitForResponse((response) => response.request().method() === 'PUT');
         await page.locator('#field-role').selectOption(role);
-        await page.getByRole('button', { name: 'Update User' }).click();
-        await saved;
+        await save(page, 'Update User');
     };
 
     // An administrator is added, signs in and looks at the lists. The password is theirs alone, and exists

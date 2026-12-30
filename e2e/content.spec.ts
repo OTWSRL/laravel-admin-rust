@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { save } from './saves';
 
 async function signIn(page: Page, email = 'admin@example.test') {
     await page.goto('/admin');
@@ -11,14 +12,6 @@ async function signIn(page: Page, email = 'admin@example.test') {
 
 /** A title no earlier run of these tests left behind: the notes are kept while the server runs. */
 const run = Date.now().toString(36);
-
-/** Saves the form and waits for the save's own answer and the page it leads to. */
-async function save(page: Page, button: string) {
-    const answered = page.waitForResponse((response) => ['POST', 'PUT'].includes(response.request().method()));
-    await page.getByRole('button', { name: button }).click();
-    const answer = await answered;
-    await answer.request().redirectedTo()?.response();
-}
 
 /** The Visual tab's text: TinyMCE keeps it in a frame of its own. */
 const visualOf = (page: Page) => page.frameLocator('iframe.tox-edit-area__iframe').locator('body');
@@ -311,10 +304,8 @@ test('someone whose HTML is filtered is told so, and what they save is filtered'
     await expect(page.getByRole('status')).toHaveText('Role added.');
     await menu.getByRole('link', { name: 'Users' }).click();
     await page.getByRole('link', { name: 'Edit Eli Evans' }).click();
-    let saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await page.locator('#field-role').selectOption('note-writers');
-    await page.getByRole('button', { name: 'Update User' }).click();
-    await saved;
+    await save(page, 'Update User');
 
     const theirs = await browser.newContext();
     const eli = await theirs.newPage();
@@ -344,10 +335,8 @@ test('someone whose HTML is filtered is told so, and what they save is filtered'
     await theirs.close();
 
     // Left as it was found: Eli with no role, and the role gone.
-    saved = page.waitForResponse((response) => response.request().method() === 'PUT');
     await page.locator('#field-role').selectOption('_none');
-    await page.getByRole('button', { name: 'Update User' }).click();
-    await saved;
+    await save(page, 'Update User');
     await menu.getByRole('link', { name: 'Roles' }).click();
     await page.getByRole('checkbox', { name: 'Select note-writers' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
