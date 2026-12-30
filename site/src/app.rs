@@ -15,7 +15,9 @@ use crate::models::Account;
 use crate::notes::Notes;
 use crate::outbox::{self, Outbox};
 use crate::printing::{self, Drawer, Jobs, Printed, Printers};
+use crate::receipts::Receipts;
 use crate::reminders::{self, Reminders};
+use crate::sharing::Sharing;
 use crate::shelves::Shelves;
 use crate::signatures::Signatures;
 use crate::signs::{self, Signs};
@@ -90,6 +92,11 @@ pub fn configure() -> ApplicationBuilder {
             app.admin()
                 .extend("signs", Keys("signs"))
                 .extend("shelves", Keys("shelves"));
+            // Boxes that hold a file of the library: any file, on the same two, and a picture at the side of a bookmark.
+            app.admin()
+                .extend("signs", Receipts("signs"))
+                .extend("shelves", Receipts("shelves"))
+                .extend("bookmarks", Sharing);
             // And two boxes on the form of a note, which is laid out as a post's is.
             app.admin().extend("notes", Sources).extend("notes", Reminder);
             // The names the bookmarks' box of tags suggests.

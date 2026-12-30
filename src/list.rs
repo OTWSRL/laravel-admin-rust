@@ -270,11 +270,14 @@ pub async fn index(
     let may_add = manages && access.can(resource.capability(Action::Create)).await?;
     let uploads = resource.uploads().is_some() && may_add;
     // The form for a new record stands on this page, or a button leads to its own.
-    let adding = if stands_beside(&*resource, &access).await? {
-        Some(beside_list(&*resource, &request, &access).await?)
-    } else {
-        None
-    };
+    let mut adding = None;
+    if stands_beside(&*resource, &access).await? {
+        match beside_list(&*resource, &request, &access).await? {
+            Ok(form) => adding = Some(form),
+            Err(document) => return Ok(document),
+        }
+    }
+    let librarys = adding.as_ref().and_then(|adding| adding.librarys.clone());
     let creatable = (resource.creatable() && may_add && adding.is_none()) || uploads;
     let editable = manages && resource.editable() && access.can(resource.capability(Action::Edit)).await?;
     let viewable = !editable && resource.viewable();
@@ -338,7 +341,7 @@ pub async fn index(
     }
     let page = inertia::render("List", props).into_response();
 
-    pictures(page, &request, &*resource, None).await
+    pictures(page, &request, &*resource, librarys.as_deref()).await
 }
 
 /// Puts onto `page`, a page of `resource`'s own that is about to be answered as a document,

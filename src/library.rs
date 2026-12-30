@@ -69,6 +69,33 @@ impl Library {
         self.0.attachment(request, id).await
     }
 
+    /// The files behind the records `ids` of the library, each by its id, for the person `request` is from: what
+    /// [`attachment`](Self::attachment) says of each of them, in one question for up to 200. An id without a file isn't in
+    /// the answer, and an id that is named twice is asked for once.
+    ///
+    /// It is for a form that shows several files. A page that anybody may open asks with
+    /// [`for_visitors`](Self::for_visitors), and a list has its own files on its rows.
+    ///
+    /// # Errors
+    ///
+    /// The library's own error, when it can't say. Pass it on: none of them is known to be gone.
+    pub async fn attachments(
+        &self,
+        request: &Request,
+        ids: &[String],
+    ) -> laravel::Result<BTreeMap<String, Attachment>> {
+        let asked: BTreeSet<&String> = ids.iter().filter(|id| bounded(id)).collect();
+        let asked: Vec<String> = asked.into_iter().cloned().collect();
+        let mut files = BTreeMap::new();
+        for ids in asked.chunks(AT_ONCE) {
+            let answer = self.0.attachments(request, ids).await?;
+            // Its answer is held to the question, as every library's is.
+            files.extend(answer.into_iter().filter(|(id, _)| ids.contains(id)));
+        }
+
+        Ok(files)
+    }
+
     /// **The ids come from your own published records, and never from the request.** It answers with the files that the
     /// records `ids` of the library stand for, each by its id, for a page of the site that anybody may open. Nobody's rights
     /// are asked. A page that passed on an id from its address would hand out every file that the library shows to visitors,
@@ -133,7 +160,7 @@ impl Library {
     }
 }
 
-/// The most files that a page asks for at once. Their ids are named in one statement.
+/// The most files that the library is asked for at once. Their ids are named in one statement.
 const AT_ONCE: usize = 200;
 
 /// The resource that the application named as its library.

@@ -67,6 +67,7 @@ fn dist_holds_what_the_frontend_builds_and_the_brands_pictures_and_nothing_else(
     let pictures = folder().join("public");
     let mut expected: Vec<String> = [
         "app.js",
+        "box-files.js",
         "box.js",
         "editor.js",
         "fields.js",

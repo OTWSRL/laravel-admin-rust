@@ -138,7 +138,7 @@ test('what is typed into a box stays while an autosave makes the form that of a 
     await page.goto(page.url().replace(/edit$/, 'revisions'));
     await page.getByRole('button', { name: 'Previous' }).click();
     await page.getByRole('button', { name: 'Restore This Revision' }).click();
-    await expect(page.locator('.notice-success')).toContainText('“Lock and key” was left as it is.');
+    await expect(page.locator('.notice-success')).toContainText('“Lock and key” and “What it cost” were left as they are.');
     await expect(page.getByLabel('Words')).toHaveValue('Mind the step.');
     await expect(holder).toHaveValue('Grace H.');
     expect(heard).toEqual([]);

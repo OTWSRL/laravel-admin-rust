@@ -1842,6 +1842,33 @@ pub trait Resource: Send + Sync + 'static {
         async move { Err(laravel::Error::msg(message)) }
     }
 
+    /// The files behind the records `ids`, for the person `request` is from: what [`attachment`](Self::attachment) answers
+    /// for each of them, each with the id that it was asked for by. A form that shows several files asks so
+    /// ([`Library::attachments`](crate::Library::attachments)), up to 200 at once and each once.
+    ///
+    /// Left out, they are asked for one by one. A library whose files are in a table reads them in one statement here, and
+    /// answers as it does for one: an id that names no file is left out, and a file that can't be reached at the moment is
+    /// in the answer all the same, without an address.
+    ///
+    /// It isn't [`for_visitors`](Self::for_visitors), which is for pages that anybody may open and leaves out what isn't for
+    /// everybody.
+    fn attachments(
+        &self,
+        request: &Request,
+        ids: &[String],
+    ) -> impl Future<Output = laravel::Result<Vec<(String, Attachment)>>> + Send {
+        async move {
+            let mut files = Vec::new();
+            for id in ids {
+                if let Some(file) = self.attachment(request, id).await? {
+                    files.push((id.clone(), file));
+                }
+            }
+
+            Ok(files)
+        }
+    }
+
     /// The files behind the records `ids`, for a page of the site that anybody may open: how the resource named with
     /// [`Admin::library`](crate::Admin::library) says which of its files are for everybody. A page asks through
     /// [`Library::for_visitors`](crate::Library::for_visitors), and nobody's rights are asked: there may be nobody.
@@ -2240,6 +2267,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>>;
     fn grid(&self) -> bool;
     fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>>;
+    fn attachments<'a>(&'a self, request: &'a Request, ids: &'a [String]) -> Pending<'a, Vec<(String, Attachment)>>;
     fn for_visitors<'a>(&'a self, ids: &'a [String]) -> Pending<'a, Vec<(String, Attachment)>>;
     fn pictures(&self) -> Option<(&str, &str)>;
     fn uploads(&self) -> Option<Uploads>;
@@ -2347,6 +2375,10 @@ impl<R: Resource> AnyResource for R {
 
     fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>> {
         Box::pin(Resource::attachment(self, request, id))
+    }
+
+    fn attachments<'a>(&'a self, request: &'a Request, ids: &'a [String]) -> Pending<'a, Vec<(String, Attachment)>> {
+        Box::pin(Resource::attachments(self, request, ids))
     }
 
     fn for_visitors<'a>(&'a self, ids: &'a [String]) -> Pending<'a, Vec<(String, Attachment)>> {

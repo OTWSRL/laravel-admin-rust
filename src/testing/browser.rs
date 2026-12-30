@@ -115,22 +115,26 @@ impl<'a> Browser<'a> {
     ///
     /// When the answer isn't a screen, such as one for somebody who may not see it.
     pub async fn page(&mut self, path: &str) -> Value {
-        let reply = self.visit(path).await;
-        reply.assert_ok();
-
-        reply.json()
+        self.visit(path).await.screen()
     }
 
-    /// Asks for a screen as the admin's script does.
+    /// Asks for a screen as the admin's script does. One that shows pictures of another site is answered with nothing but
+    /// its own address, and the script opens that as a new page: a browser takes the sites it may load pictures from with a
+    /// whole page only.
     async fn visit(&mut self, path: &str) -> Reply {
+        let address = self.address(path);
         let version = self.app.scope(async || crate::http::version()).await;
         let request = self
             .app
-            .get(self.address(path))
+            .get(&address)
             .header("x-inertia", "true")
             .header("x-inertia-version", version);
+        let reply = self.send(request).await;
+        if reply.header("x-inertia-location") == Some(&address) {
+            return self.get(&address).await;
+        }
 
-        self.send(request).await
+        reply
     }
 
     /// The list at `path`, such as `site-notices`, or `site-notices?view=waiting` for one of its views.
@@ -154,6 +158,8 @@ impl<'a> Browser<'a> {
     /// where `box-warranty` is what is wrong with the whole box. The rest of the box goes along as it was, and a box in which
     /// nothing is changed is sent as one that nobody typed into.
     ///
+    /// A field that takes a file of the library ([`Field::attachment`](crate::Field::attachment)) holds the file's id.
+    ///
     /// # Panics
     ///
     /// When there is no form for this person.
@@ -164,8 +170,7 @@ impl<'a> Browser<'a> {
         if let (Some(list), true) = (list, reply.status().is_redirection()) {
             reply = self.visit(list).await;
         }
-        reply.assert_ok();
-        let mut props = reply.json()["props"].take();
+        let mut props = reply.screen()["props"].take();
         let mut drawn = ["adding", "options"]
             .into_iter()
             .find(|part| props[part]["values"].is_object())
@@ -660,6 +665,13 @@ impl Reply {
         let shown = self.answered()["card"].take();
 
         shown.is_object().then_some(OpenCard { buttons, shown })
+    }
+
+    /// The screen that was asked for, whether it came as a whole page or as what a page is drawn from.
+    fn screen(&self) -> Value {
+        self.assert_ok();
+
+        json!(self.assert_inertia().page())
     }
 
     /// What was wrong, from the session of a form, or from the answer to a button or an upload.

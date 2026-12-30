@@ -12,9 +12,9 @@ use laravel::http::client::Attachment;
 use laravel::testing::prelude::*;
 use otwdesign_admin::testing::{Browser, PASSWORD, Queries, User, site, user, user_in};
 use otwdesign_admin::{
-    About, Act, Action, Answer, Asks, Boxes, BulkAction, Button, Card, Column, DashboardBox, Extension, Field, Group,
-    Invalid, ListQuery, Listing, Notice, Person, Press, RegistersAdmin, Resource, Row, Section, SettingsScreen,
-    Uploads, Values,
+    About, Act, Action, Answer, Asks, Attachment as Photo, Boxes, BulkAction, Button, Card, Column, DashboardBox,
+    Extension, Field, Group, Invalid, ListQuery, Listing, Notice, Person, Press, RegistersAdmin, Resource, Row,
+    Section, SettingsScreen, Uploads, Values,
 };
 
 /// What the package keeps, in memory.
@@ -28,6 +28,10 @@ struct Kept {
     /// What stands in the box "Parking" of each room, by the room's id, and how often it was stored.
     parking: BTreeMap<String, Values>,
     times_parking_was_stored: u32,
+    /// What stands in the box "Sign at the door" of each room, by the room's id.
+    signs: BTreeMap<String, Values>,
+    /// The site that the photos are shown from, when it is another one.
+    photos_are_at: Option<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -227,6 +231,81 @@ impl Extension for Parking {
         kept.times_parking_was_stored += 1;
 
         Ok(Ok(()))
+    }
+}
+
+/// The sign at the door of a room: a box with some words and a photo.
+struct Sign(House);
+
+impl Extension for Sign {
+    fn id(&self) -> &str {
+        "sign"
+    }
+
+    fn title(&self) -> Option<&str> {
+        Some("Sign at the door")
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![
+            Field::text("words", "Words"),
+            Field::attachment("photo", "Photo").pictures(),
+        ])
+    }
+
+    async fn load(&self, id: &str) -> laravel::Result<Values> {
+        Ok(self.0.kept().signs.get(id).cloned().unwrap_or_default())
+    }
+
+    async fn save(&self, id: &str, values: &Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        if values["photo"] == "3" {
+            return Ok(Err(Invalid::field("photo", "The hall has no door.")));
+        }
+        self.0.kept().signs.insert(id.to_owned(), values.clone());
+
+        Ok(Ok(()))
+    }
+}
+
+/// The library: photos of the house, and one file that isn't a picture.
+struct Photos(House);
+
+impl Resource for Photos {
+    fn slug(&self) -> &str {
+        "photos"
+    }
+
+    fn label(&self) -> &str {
+        "Photos"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "see_photos"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("name", "Name")]
+    }
+
+    fn grid(&self) -> bool {
+        true
+    }
+
+    async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
+        Ok(self.0.kept().photos_are_at.map(str::to_owned).into_iter().collect())
+    }
+
+    async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Photo>> {
+        Ok(match id {
+            "1" => Some(Photo::new("/photos/1", "door.png", "image/png").picture(640, 480)),
+            "2" => Some(Photo::new("/photos/2", "rules.pdf", "application/pdf")),
+            "3" => Some(Photo::new("/photos/3", "hall.png", "image/png").picture(640, 480)),
+            _ => None,
+        })
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
     }
 }
 
@@ -908,4 +987,83 @@ async fn the_admin_may_have_another_address() -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// The site with a library in it, and a package whose box on the form of the rooms takes a file of that.
+fn with_signs(house: &House) -> Application {
+    let (photos, sign) = (Photos(house.clone()), Sign(house.clone()));
+
+    with(house)
+        .with_services(move |app| {
+            let admin = app.admin();
+            admin.capability("see_photos", "See photos");
+            admin.resource(photos);
+            admin.library("photos");
+            admin.extend("rooms", sign);
+        })
+        .create()
+}
+
+#[laravel::test]
+async fn a_file_in_a_box_goes_by_its_id() -> laravel::Result<()> {
+    // Photos that are shown from another site make the admin answer with a whole page in place of a part of one.
+    for photos_are_at in [None, Some("https://photos.example.com")] {
+        let house = House::default();
+        house.kept().photos_are_at = photos_are_at;
+        let app = with_signs(&house);
+        app.scope(async || {
+            let eve = user("Eve", &["access_admin", "see_rooms", "keep_rooms", "see_photos"]).await?;
+            let mut browser = Browser::of(&app, &eve).await.with_password(PASSWORD);
+            let sign = || house.kept().signs["1"].clone();
+
+            let new = browser.form("rooms/new").await;
+            assert_eq!(new.value("box-sign-photo"), "");
+            let room = [("name", "Library"), ("key", "open"), ("box-sign-photo", "1")];
+            assert_eq!(browser.sends(&new, &room).await.notice(), "Room added.");
+            assert_eq!(sign(), values(&[("words", ""), ("photo", "1")]));
+
+            // It stays where it is while something else in the box is changed.
+            let said = browser.saves("rooms/1/edit", &[("box-sign-words", "Quiet")]).await;
+            assert_eq!(said.notice(), "Room updated.");
+            let form = browser.form("rooms/1/edit").await;
+            assert_eq!(form.value("box-sign-photo"), "1");
+            assert_eq!(form.value("box-sign-words"), "Quiet");
+
+            for (id, words) in [
+                ("8", "Choose a picture for Photo from the library."),
+                ("2", "Choose a picture for Photo from the library."),
+                // The package's own words.
+                ("3", "The hall has no door."),
+            ] {
+                let refused = browser.saves("rooms/1/edit", &[("box-sign-photo", id)]).await;
+                assert_eq!(refused.problem("box-sign-photo"), words, "{id}");
+                assert_eq!(refused.problems().len(), 1, "{:?}", refused.problems());
+            }
+            assert_eq!(sign(), values(&[("words", "Quiet"), ("photo", "1")]));
+
+            // Cal keeps the rooms and may not see the photos. The field isn't in the box, and the photo stays in it.
+            let mut cals = Browser::of(&app, &cal().await?).await.with_password(PASSWORD);
+            let form = cals.form("rooms/1/edit").await;
+            assert_eq!(form.value("box-sign-photo"), "");
+            assert_eq!(form.value("box-sign-words"), "Quiet");
+            let refused = cals.sends(&form, &[("box-sign-photo", "1")]).await;
+            assert_eq!(
+                refused.problem("box-sign-photo"),
+                "Choose a picture for Photo from the library."
+            );
+            let said = cals.sends(&form, &[("box-sign-words", "Come in")]).await;
+            assert_eq!(said.notice(), "Room updated.");
+            assert_eq!(sign(), values(&[("words", "Come in"), ("photo", "1")]));
+
+            // Taken out again.
+            let said = browser.saves("rooms/1/edit", &[("box-sign-photo", "")]).await;
+            assert_eq!(said.notice(), "Room updated.");
+            assert_eq!(sign(), values(&[("words", "Come in"), ("photo", "")]));
+
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
 }

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::Limited;
@@ -26,7 +27,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use crate::access::{Access, ManyWait, NoRoom, authorize};
 use crate::card;
 use crate::confirm;
-use crate::extension::{self, Again, Boxes, Part, Read, Unkept};
+use crate::extension::{self, Again, Boxes, OnForm, Part, Read, Unkept};
 use crate::history;
 use crate::html::{bare, blank, filter_html, left_open};
 use crate::http::{NOTICE, PAGE_TIME, local, settings};
@@ -660,33 +661,57 @@ pub(crate) fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]
 
 /// What a person is told of an attachment field's value that names no file they may choose for
 /// it, whatever the reason is.
-fn no_such_file(field: &Field) -> String {
+pub(crate) fn no_such_file(field: &Field) -> String {
     let file = if field.pictures { "picture" } else { "file" };
 
     format!("Choose a {file} for {} from the library.", field.label)
 }
 
-/// Whether `value` names a file this person may choose for the attachment field `field`: the
-/// library is there for them, it has a file behind that id, and it is a picture where the field
-/// takes no other.
-async fn of_the_library(request: &Request, field: &Field, value: &str) -> laravel::Result<bool> {
+/// A file that somebody chose for an attachment field, and the name the field has in the whole form.
+pub(crate) struct Chosen<'a> {
+    pub(crate) name: String,
+    pub(crate) field: &'a Field,
+    pub(crate) id: &'a str,
+}
+
+/// What is wrong with the files `chosen` for a form's attachment fields: each that isn't this person's to choose. It is
+/// theirs when the library is there for them, has a file behind that id, and the file is a picture where the field takes
+/// no other. The library is asked once for all of them, and not at all without any.
+pub(crate) async fn not_of_the_library(request: &Request, chosen: &[Chosen<'_>]) -> laravel::Result<Invalid> {
+    if chosen.is_empty() {
+        return Ok(Invalid::default());
+    }
     let library = match Access::of(request) {
         Some(access) => Library::of(&access).await?,
         None => None,
     };
-    let file = match library {
-        Some(library) => library.attachment(request, value).await?,
-        None => None,
+    let files = match library {
+        Some(library) => {
+            let ids: Vec<String> = chosen.iter().map(|chosen| chosen.id.to_owned()).collect();
+
+            library.attachments(request, &ids).await?
+        }
+        None => BTreeMap::new(),
+    };
+    let is_theirs = |chosen: &Chosen<'_>| {
+        files
+            .get(chosen.id)
+            .is_some_and(|file| file.picture || !chosen.field.pictures)
     };
 
-    Ok(file.is_some_and(|file| file.picture || !field.pictures))
+    Ok(chosen
+        .iter()
+        .filter(|chosen| !is_theirs(chosen))
+        .fold(Invalid::default(), |invalid, chosen| {
+            invalid.and(&chosen.name, no_such_file(chosen.field))
+        }))
 }
 
 /// A lookup's value that its resource doesn't say is this person's to choose, and an attachment
 /// field's that the library has no file for, as the form's problem with that field. A lookup's
 /// choices are one page of many and a library's files too, so the admin can't hold the value to
-/// them: the resource or the library is asked, for each such field that is read and holds
-/// something.
+/// them: the resource is asked for each such field that is read and holds something, and the library
+/// once for all of its own.
 ///
 /// `stored` is the record an edit form was drawn from. A value sent back exactly as the record
 /// holds it is not asked about: nothing would change, and a rule on what may be chosen is for
@@ -700,6 +725,7 @@ async fn not_a_choice(
     stored: Option<&Values>,
 ) -> laravel::Result<Option<Invalid>> {
     let mut invalid = Invalid::default();
+    let mut chosen = Vec::new();
     for field in fields {
         if !matches!(field.kind, FieldKind::Lookup(_) | FieldKind::Attachment) {
             continue;
@@ -713,13 +739,16 @@ async fn not_a_choice(
         }
         // The words a value of the wrong shape gets: the answer doesn't say which it was.
         if field.kind == FieldKind::Attachment {
-            if !of_the_library(request, field, value).await? {
-                invalid = invalid.and(&field.key, no_such_file(field));
-            }
+            chosen.push(Chosen {
+                name: field.key.clone(),
+                field,
+                id: value,
+            });
         } else if !resource.allows_choice(request, id, &field.key, value).await? {
             invalid = invalid.and(&field.key, format!("Choose one of the options for {}.", field.label));
         }
     }
+    let invalid = invalid.with(not_of_the_library(request, &chosen).await?);
 
     Ok((!invalid.0.is_empty()).then_some(invalid))
 }
@@ -799,8 +828,8 @@ fn boxes_for(fields: &[Field]) -> Option<String> {
 }
 
 /// What a form is told of the admin's library, when one of its fields can use it.
-#[derive(Serialize)]
-struct Chooser {
+#[derive(Clone, Serialize)]
+pub(crate) struct Chooser {
     /// Where the page fetches the chooser and the attachment field's own drawing from.
     src: String,
     /// The library's address inside the admin, when this person may see its list: where the
@@ -834,10 +863,16 @@ async fn library_shown(
     request: &Request,
     resource: &dyn AnyResource,
     fields: &[Field],
-) -> laravel::Result<Option<std::sync::Arc<dyn AnyResource>>> {
-    if !shows_library(fields) {
-        return Ok(None);
+) -> laravel::Result<Option<Arc<dyn AnyResource>>> {
+    if shows_library(fields) {
+        librarys_for(request, resource).await
+    } else {
+        Ok(None)
     }
+}
+
+/// The library whose files a form of `resource` shows: see [`library_shown`].
+async fn librarys_for(request: &Request, resource: &dyn AnyResource) -> laravel::Result<Option<Arc<dyn AnyResource>>> {
     let admin = laravel::resolve::<Admin>().await?;
     let Some(library) = admin
         .library_slug()
@@ -853,10 +888,32 @@ async fn library_shown(
     })
 }
 
+/// The library whose files a form shows, once its boxes are known: `known`, what its own fields say, or that of a box
+/// with a file in it. `Err` is the answer in place of the page, for a visit that has to load as a document because of
+/// such a box: see [`as_a_document`].
+pub(crate) async fn library_with(
+    request: &Request,
+    resource: &dyn AnyResource,
+    known: Option<Arc<dyn AnyResource>>,
+    boxes: &OnForm,
+) -> laravel::Result<Result<Option<Arc<dyn AnyResource>>, Response>> {
+    if known.is_some() || !boxes.show_files() {
+        return Ok(Ok(known));
+    }
+    let library = librarys_for(request, resource).await?;
+    if let Some(library) = &library
+        && let Some(document) = as_a_document(request, &**library).await?
+    {
+        return Ok(Err(document));
+    }
+
+    Ok(Ok(library))
+}
+
 /// The library as this form may use it: for a form with formatted text or an attachment field,
 /// and for nobody who may not see the library's own list. What a person is offered here is
 /// what the library's own routes would let them do: each of those asks again.
-async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Option<Chooser>> {
+pub(crate) async fn library_for(request: &Request, fields: &[Field]) -> laravel::Result<Option<Chooser>> {
     let attaches = fields.iter().any(|field| field.kind == FieldKind::Attachment);
     let writes = fields.iter().any(|field| field.kind == FieldKind::RichText);
     if !attaches && !writes {
@@ -1074,6 +1131,9 @@ pub(crate) struct NewRecord {
     values: Values,
     #[serde(skip_serializing_if = "Option::is_none")]
     boxes: Option<String>,
+    /// The library, where a package's box on the form shows its files.
+    #[serde(skip)]
+    pub(crate) librarys: Option<Arc<dyn AnyResource>>,
 }
 
 /// What each field starts with on a form that adds a record. A password never has a value.
@@ -1102,12 +1162,13 @@ pub(crate) async fn stands_beside(resource: &dyn AnyResource, access: &Access) -
         && access.can(resource.capability(Action::List)).await?)
 }
 
-/// The form that adds a record, for the list it stands beside.
+/// The form that adds a record, for the list it stands beside. `Err` is the answer in place of the page: see
+/// [`library_with`].
 pub(crate) async fn beside_list(
     resource: &dyn AnyResource,
     request: &Request,
     access: &Access,
-) -> laravel::Result<NewRecord> {
+) -> laravel::Result<Result<NewRecord, Response>> {
     let mut fields = fields_of(resource, request, None).await?;
     offer_adding(request, &mut fields).await?;
     if let Some(field) = fields.iter().find(|field| {
@@ -1127,12 +1188,17 @@ pub(crate) async fn beside_list(
     let mut values = first_values(&fields);
     let boxes = boxes_for(&fields);
     let packages = extension::on_form(request, access, resource, None, &fields).await?;
+    let librarys = match library_with(request, resource, None, &packages).await? {
+        Ok(librarys) => librarys,
+        Err(document) => return Ok(Err(document)),
+    };
 
-    Ok(NewRecord {
+    Ok(Ok(NewRecord {
         fields: packages.beside(fields, &mut values),
         values,
         boxes,
-    })
+        librarys,
+    }))
 }
 
 /// `GET {admin}/{resource}/new`: the screen that adds a record.
@@ -1191,6 +1257,10 @@ pub async fn new(Params(slug): Params<String>, request: Request) -> laravel::Res
     let boxes = boxes_for(&fields);
     let kept = history::told_of_a_new_one(&*resource, &access, &fields).await?;
     let packages = extension::on_form(&request, &access, &*resource, None, &fields).await?;
+    let librarys = match library_with(&request, &*resource, librarys, &packages).await? {
+        Ok(librarys) => librarys,
+        Err(document) => return Ok(document),
+    };
     let mut props = props! {
         resource => About::of(&slug, &*resource),
         editor => editor_for(&fields),
@@ -1276,7 +1346,7 @@ async fn typed_in_boxes<U: AdminUser>(
     };
     let again: Again = {
         let access = access.clone();
-        std::sync::Arc::new(move || {
+        Arc::new(move || {
             let access = access.clone();
 
             Box::pin(async move { access.now::<U>().await })
@@ -1434,6 +1504,10 @@ pub async fn edit(Params((slug, id)): Params<(String, String)>, request: Request
     let boxes = boxes_for(&fields);
     let kept = history::told(&*resource, &request, &id, &fields).await?;
     let packages = extension::on_form(&request, &access, &*resource, Some(&id), &fields).await?;
+    let librarys = match library_with(&request, &*resource, librarys, &packages).await? {
+        Ok(librarys) => librarys,
+        Err(document) => return Ok(document),
+    };
     let seen = packages.seen(seen);
     let mut props = props! {
         resource => About::of(&slug, &*resource),

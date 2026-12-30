@@ -468,6 +468,9 @@ and takes a user name as well. Its link works for a day too.
 - **A page of the site can show the library's files**, whichever library there is: `Library::for_visitors(&ids)`, "A file of the
   library, on a page for visitors". A package that is the library says which of its files are for everybody, in
   `Resource::for_visitors`. One that says nothing goes on as it did, and visitors get none of its files this way.
+- **A box on another package's form can hold a picture or a file of the library**: "A picture or a file in a box". A package
+  that is the library may answer for several files at once, in `Resource::attachments`. One that doesn't is asked for each, as
+  before.
 - **There are tools for the tests of a package**, behind the feature `testing`: "Testing a package". Nothing changes for one
   that has its own.
 
@@ -2799,8 +2802,9 @@ when the form had no such field, and then what is stored stays as it is.
 - **`Library::of(&access)`** is the library when the application has one and this person may see its list, which is
   what lets them choose from it. It runs no query of its own.
 - **`library.attachment(request, id)`** is the file behind an id, an `Attachment`, or `None` when there is none. It
-  costs what the library's answer costs, so ask only on a form, and only for an id the record holds. A page of the site
-  asks for all of its files in one go: see below.
+  costs what the library's answer costs, so ask only on a form, and only for an id the record holds. A form with several
+  files asks once, with **`library.attachments(request, &ids)`**: a map from each id to its `Attachment`, without those
+  that name no file. A page of the site asks for all of its files in one go too, for nobody in particular: see below.
 - **The admin holds a new value to the library.** Before `create` and `update` it asks for the file behind the
   value, as the person who saves: an id that names no file, one from someone who may not see the library, and in a
   field of `pictures()` any file that is no picture are refused beside the field ("Choose a picture for Cover from
@@ -2863,6 +2867,13 @@ async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Atta
     Ok(File::find(id).await?.map(|file| file.attachment()))
 }
 
+// The same for several ids, each with its id: a form with more than one file asks once.
+async fn attachments(&self, _: &Request, ids: &[String]) -> laravel::Result<Vec<(String, Attachment)>> {
+    let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+    let files = File::query().filter(File::id.is_in(ids)).get().await?;
+    Ok(files.iter().map(|file| (file.id.to_string(), file.attachment())).collect())
+}
+
 // Which of its own filters lists pictures alone, and that choice's value: for a field of `pictures()`.
 fn pictures(&self) -> Option<(&str, &str)> { Some(("kind", "image")) }
 
@@ -2880,6 +2891,8 @@ async fn for_visitors(&self, ids: &[String]) -> laravel::Result<Vec<(String, Att
   error.
   Mark a picture with `Attachment::picture`: that is how a field of `pictures()` knows one. A library that leaves
   the method out answers with an error that names it, the first time a form asks.
+- **`attachments`** may be left out: `attachment` is then asked for one after the other. It answers what that does, for the
+  same people, and takes up to 200 ids. It isn't `for_visitors`, which leaves out what isn't for everybody.
 - **An id is never used again.** Forms may hold the id of a file that was deleted, and would show the new one in its
   place. A key made with the framework's `table.id()` counts on, on SQLite, PostgreSQL, MySQL 8 and MariaDB;
   a number your own code makes from what is there at the moment does not.
@@ -3959,9 +3972,10 @@ Pages has a whole one (`site/src/seo.rs`), and that of Media another for its lib
 application's own is extended in the same way.
 
 - **What stands in a box** is what [a settings screen](#a-settings-screen) has, but for a password: one line or
-  several, an email address, a drop-down, tick boxes, a date, and `Field::when` for one that shows by another's
-  choice. A picture from the library, formatted text and tags can't be in one. Its fields are checked as the form's
-  own are, and what is wrong with one stands at it.
+  several, an email address, a number, a drop-down, tick boxes, a date, and `Field::when` for one that shows by another's
+  choice. It can hold [a picture or a file of the library](#a-picture-or-a-file-in-a-box) too, which a settings screen can't.
+  Formatted text and tags can't be in one. Its fields are checked as the form's own are, and what is wrong with one stands
+  at it.
 - **Saved together, or not at all.** `save` is called for a box somebody changed, and for each record that is added
   from a form. `Err(Invalid::field(..))` from it refuses the whole save, and an error undoes it. So do three seconds,
   which all boxes of a form have together. No mail is sent and no service called from there: a database that ends a
@@ -3977,8 +3991,9 @@ application's own is extended in the same way.
 - **In the Trash** a record keeps what is stored for it. **Deleted for good**, it takes it along, from the list or by
   a command, and when `gone` fails nothing is deleted. `Err(Invalid::form("It is still on loan.").into())` refuses it
   with words.
-- **Revisions, autosaves and previews** hold the record's own words and no box's. What is typed into a box stays on
-  the form while it is open. On such a screen the box says so under its fields, and the message of a restored version
+- **Revisions, autosaves and previews** hold the record's own words and no box's. What is typed or chosen in a box stays on
+  the form while it is open, and is kept once the form is saved, never before. A preview shows the record with what was last
+  saved in the box. On such a screen the box says so under its fields, and the message of a restored version
   names the boxes that were left as they are.
 - **When it fails** or takes longer than five seconds to say what it shows, a line stands in its box, a "—" in its
   column, and the record can be edited as ever. The log says why.
@@ -3988,6 +4003,39 @@ application's own is extended in the same way.
 It costs the form one statement for each extension with a box there, the list one for each with a column, and a save
 that changed nothing in a box none. The box is drawn by `box.js` (5 kB; 2 kB gzipped), which only a form that has one
 fetches. Without an extension there is no statement and no byte of page data more.
+
+### A picture or a file in a box
+
+The picture that is shown where a page is shared, the receipt for what a record stands for: a box takes a file of the admin's
+library, from whichever package the library is.
+
+```rust
+async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+    Ok(vec![Field::attachment("picture", "Picture for sharing").pictures()])
+}
+```
+
+`load` answers with the file's id as text, `save` is handed it, and it is empty for none. That is all: the admin finds the
+file behind the id and shows it, so a box needs neither `Library` nor `.shows(..)`. The example site has two
+(`site/src/sharing.rs` and `site/src/receipts.rs`).
+
+- **What is chosen is judged as on a form of the resource's own**: a file that this person may choose from the library, and a
+  picture for a field of `pictures()`. An id that is sent back as it is stored isn't asked about. Whoever chose another is
+  asked again inside the change whether they may still see the library.
+- **Whoever may not see the library has no such field**, as WordPress has no "Set featured image" for somebody who can't upload.
+  Nothing on their page says that there is a file, and an id that they send all the same is refused. When they save something
+  else in the box, `save` is handed the id that is stored, and `required()` doesn't hold them up. So `save` can store all of
+  `values`, whoever saves. A box that has nothing but files isn't there for them. The same goes for a site without a library.
+- **A file that was deleted** leaves the field empty. Its id stays where it is until somebody saves a change in that box.
+- **When the library can't answer**, the boxes that hold a file say that they can't be shown, and the rest of the form can be
+  saved. A new choice can't be judged then, so nothing is saved, with words that say so.
+- **On the site**, show it with `Library::for_visitors`: "A file of the library, on a page for visitors", above.
+
+However many files the boxes of a form hold, the library is asked once when the form is drawn, and once more by a save that
+chose another. Without a file it isn't asked. Such a box is drawn by `box-files.js` in the place of `box.js` (0.2 kB more,
+gzipped), and its field by the `media.js` that a form's own field for a file loads (19 kB; 7 kB gzipped). Where the library's
+pictures come from another site, a click that leads to such a form loads the page as a document, so that its policy can name
+that site ("Pictures from another site").
 
 ### A person's page has sections
 
@@ -4095,6 +4143,7 @@ async fn whoever_may_write_a_notice_adds_one(app: Application) -> laravel::Resul
 | open a list | `browser.list("site-notices?view=waiting")`, then `column("title")`, `ids()`, `total()` |
 | save a form | `browser.saves("site-notices/7/edit", &[("title", "Open")])`; a settings screen is `settings/house` |
 | fill in a field of a box that a package adds to another's form | `&[("box-warranty-until", "2040")]`: `box-`, the extension's `id`, `-` and the field's key. It is the same name in `form.value(..)` and in `problem(..)`; `problem("box-warranty")` is for the whole box |
+| choose a file of the library in a field | `&[("picture", "7")]`: the file's id, in a box too. `""` takes it out |
 | do something while it is open | `let form = browser.form(..)`, then `browser.sends(&form, ..)`; `form.by_hand()` is without the mark of what the page showed |
 | run a bulk action | `browser.bulk("site-notices", "delete", &[7, 8])` |
 | press a button | `let card = browser.card("site-notices")`, then `browser.presses(&card, "send", &[("to", "ada@example.test")])` |
@@ -4255,8 +4304,8 @@ them. Ask for them inside the change: they are then written to by the addresses 
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
   tags), `panels.js` (the code page, sections, cards and settings screens), `password.js` (the page behind the link
 of a lost password), `revisions.js` (the screen that compares two versions of a record), `frame.js` (a page with HTML
-of a package's own) and `box.js` (a box another package has on a form), each of the last eight built on its own so
-that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
+of a package's own), `box.js` (a box another package has on a form) and `box-files.js` (the same for a box with a file of
+the library in it), each of the last nine built on its own so that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
 without Node; a change to `resources/` or `brand/` is committed with the `dist/` it builds. The published crate
 carries `resources/` and the files that build it beside `dist/`, so whoever has the built script has its source. The
 built files hold other people's code under their own licences (TinyMCE under the GPL, with what it carries inside it;
@@ -4275,7 +4324,7 @@ tests, the browser tests against the small application in `site/`, a check of wh
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
 server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
-Thirteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Fourteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -4283,9 +4332,9 @@ opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package 
 and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it,
 `e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, `e2e/own-page.spec.ts` with a
 page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
-it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes, and
-`e2e/boxes.spec.ts` with a box that a file of its own draws. The whole script runs those thirteen in Firefox and WebKit
-as well (by hand, with each file's path:
+it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes,
+`e2e/boxes.spec.ts` with a box that a file of its own draws, and `e2e/box-files.spec.ts` with a file of the library in
+one, which another file draws there. The whole script runs those fourteen in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the crate under
 another brand, packs the crate as it would be published and builds it from the packed files alone, and makes a new
 application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it

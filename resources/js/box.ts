@@ -1,17 +1,23 @@
 // The box a package has on the form of another package's record: its fields, drawn from what the server says of them.
 //
-// This file is built on its own, as dist/box.js, and only a form that has such a box fetches it. To the form the box
-// is one field, whose value is what stands in the box as JSON, and empty for as long as nobody has changed anything in
-// it: then the server stores nothing for it. What is wrong with a field in it comes with the form's other problems.
+// This file is built on its own, and only a form that has such a box fetches it. It is built twice: as dist/box.js, and
+// as dist/box-files.js for a box with a field that takes a file of the library, so that no other box pays for that. To
+// the form the box is one field, whose value is what stands in the box as JSON, and empty for as long as nobody has
+// changed anything in it: then the server stores nothing for it. What is wrong with a field in it comes with the form's
+// other problems.
 //
 // Nothing here is what keeps a site safe: who may see the box and what a value may be are the server's to judge. All
 // that a package says is drawn as text.
 
+import { ofTheLibrary } from './box-file';
 import { drawn, element, own, type Drawn } from './drawn';
-import type { FormField } from './types';
+import type { FormField, Library } from './types';
 import { holds } from './when';
 
-interface Options {
+/** Whether this is dist/box-files.js. The build says so, and leaves out of dist/box.js all that is for files. */
+declare const WITH_FILES: boolean;
+
+export interface Options {
     id: string;
     key: string;
     label: string;
@@ -22,6 +28,8 @@ interface Options {
     /** What the fields hold on the server. */
     first: Record<string, string>;
     place: string;
+    /** The admin's library, for a box with a field that takes a file of it. */
+    files?: Library;
     /** Whether the form's earlier versions, autosaves and previews are without it. */
     apart?: boolean;
     /** What is wrong with the whole form, by field. */
@@ -74,7 +82,14 @@ export function box(host: HTMLElement, first: Options) {
     };
     const draw = () => {
         const make = (values: Record<string, string>) => {
-            fields = new Map(options.fields.map((field) => [field.key, drawn(field, `${options.id}-${field.key}`, own(values, field.key))]));
+            fields = new Map(
+                options.fields.map((field) => [
+                    field.key,
+                    WITH_FILES && field.type === 'attachment'
+                        ? ofTheLibrary(field, own(values, field.key), options)
+                        : drawn(field, `${options.id}-${field.key}`, own(values, field.key)),
+                ]),
+            );
         };
         make(options.first);
         untouched = says();

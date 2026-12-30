@@ -872,7 +872,8 @@ export interface FieldOptions {
     disabled: boolean;
     /** The library, when this person may choose from it. */
     library: { pick?: string; uploads?: Uploads | null } | null;
-    onChange(value: string): void;
+    /** `file` is the one behind the value, where one was chosen. */
+    onChange(value: string, file?: Attachment): void;
 }
 
 /** A form's file: what it is now, and, where the form lets it be changed, the library to choose another from. */
@@ -917,7 +918,7 @@ export function field(host: HTMLElement, options: FieldOptions): Mounted {
                     if (!picked) return;
                     value = picked.id;
                     shown = picked.file;
-                    options.onChange(value);
+                    options.onChange(value, shown);
                     draw();
                 });
             });

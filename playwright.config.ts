@@ -16,11 +16,12 @@ export const PASSWORD = 'e2e-only-password-1';
  * script (e2e/own-page.spec.ts), with a form that is answered before anybody read it, or not at all
  * (e2e/leaving.spec.ts), with an answer that is read a line at a time while it comes (e2e/dashboard.spec.ts), and with a
  * box that a file of its own draws and that a draft made of the form leaves as it is (e2e/boxes.spec.ts).
- * With E2E_ENGINES=all those thirteen also run in Firefox and in WebKit, and fail where one of those is not installed.
+ * A picture of the library in such a box is drawn by a second file (e2e/box-files.spec.ts).
+ * With E2E_ENGINES=all those fourteen also run in Firefox and in WebKit, and fail where one of those is not installed.
  * ./test-all.sh runs them that way, and says first how to install an engine that is missing. E2E_FIREFOX names a
  * Firefox to start when the installed build isn't the one this version of Playwright looks for.
  */
-const everyEngine = /(adding|boxes|dashboard|extensions|history|leaving|library|lost-password|on-site|own-page|places|pictures|printing)\.spec\.ts/;
+const everyEngine = /(adding|box-files|boxes|dashboard|extensions|history|leaving|library|lost-password|on-site|own-page|places|pictures|printing)\.spec\.ts/;
 const others =
     process.env.E2E_ENGINES === 'all'
         ? [

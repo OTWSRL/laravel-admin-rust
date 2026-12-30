@@ -7,8 +7,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use laravel::http::Json;
 use laravel::prelude::*;
 use otwdesign_admin::{
-    Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, authorize, capability::ACCESS_ADMIN,
-    searched,
+    Action, Boxes, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, authorize,
+    capability::ACCESS_ADMIN, searched,
 };
 
 use crate::genres;
@@ -154,14 +154,31 @@ impl Resource for Bookmarks {
         Ok(place(id).and_then(|index| bookmarks.get(index)).cloned())
     }
 
-    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        let mut bookmarks = BOOKMARKS.lock().unwrap_or_else(PoisonError::into_inner);
-        bookmarks.push(values.clone());
-
-        Ok(Ok((bookmarks.len() - 1).to_string()))
+    /// What other packages keep for a bookmark is kept with it.
+    fn extendable(&self) -> bool {
+        true
     }
 
-    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        let index = {
+            let mut bookmarks = BOOKMARKS.lock().unwrap_or_else(PoisonError::into_inner);
+            bookmarks.push(values.clone());
+
+            bookmarks.len() - 1
+        };
+        // The box of this example refuses nothing. In a database this stands in the transaction that adds the bookmark.
+        Boxes::of(request).save(index).await?;
+
+        Ok(Ok(index.to_string()))
+    }
+
+    async fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> laravel::Result<Option<Result<(), Invalid>>> {
+        Boxes::of(request).save(id).await?;
         let mut bookmarks = BOOKMARKS.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(bookmark) = place(id).and_then(|index| bookmarks.get_mut(index)) else {
             return Ok(None);

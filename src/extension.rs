@@ -69,11 +69,15 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::access::Access;
 use crate::behind::FOR_A_PACKAGE;
-use crate::form::{clean, first_values, misshapen, unanswered, unreadable_choice};
+use crate::form::{
+    Chooser, Chosen, clean, first_values, library_for, misshapen, no_such_file, not_of_the_library, unanswered,
+    unreadable_choice,
+};
 use crate::http::local;
+use crate::library::Library;
 use crate::registry::Admin;
 use crate::resource::{
-    AnyResource, Column, FORM, Field, FieldKind, Invalid, Place, Row, Values, fingerprint, is_key, shown,
+    AnyResource, Attachment, Column, FORM, Field, FieldKind, Invalid, Place, Row, Values, fingerprint, is_key, shown,
 };
 use crate::section::{SHOW_TAKES, standing};
 use crate::sign_in::{Pending, Person};
@@ -132,8 +136,10 @@ pub trait Extension: Send + Sync + 'static {
     /// none there is no box on that form.
     ///
     /// They are what [a settings screen](crate::SettingsScreen) draws, but for a password: one line or
-    /// several, an email address, a drop-down, a tick box or several, a date. A field shows by another's
-    /// choice with [`Field::when`]. Their names are the extension's own: it doesn't matter
+    /// several, an email address, a number, a drop-down, a tick box or several, a date. And a picture or a
+    /// file of the library, [`Field::attachment`]: its value is the file's id, and the admin shows the file
+    /// behind it. Whoever may not see the library has no such field. A field shows by another's choice with
+    /// [`Field::when`]. Their names are the extension's own: it doesn't matter
     /// what the resource's fields are called.
     fn fields(&self, request: &Request, id: Option<&str>) -> impl Future<Output = laravel::Result<Vec<Field>>> + Send {
         let _ = (request, id);
@@ -163,8 +169,9 @@ pub trait Extension: Send + Sync + 'static {
     ///
     /// `values` passed the form's own checks: each has its field's type and length, no control
     /// characters, and one of the choices where there are some. Fields that were hidden by a choice
-    /// or are disabled are not in it. It is called for a box that was changed, and for the box of
-    /// each record that is added from a form, changed or not.
+    /// or are disabled are not in it. A file of the library is one that this person may choose, or the one
+    /// that is stored: that is handed on also for whoever has no such field. It is called for a box that
+    /// was changed, and for the box of each record that is added from a form, changed or not.
     ///
     /// `Err(Invalid)` refuses the whole save: neither the record nor the box is stored, and the words stand
     /// at the field they name ([`Invalid::field`]), or under the box ([`Invalid::form`]). An error does the
@@ -353,11 +360,7 @@ fn problem(fields: &[Field]) -> Option<String> {
         }
         if matches!(
             field.kind,
-            FieldKind::Password
-                | FieldKind::Lookup(_)
-                | FieldKind::Tags(_)
-                | FieldKind::RichText
-                | FieldKind::Attachment
+            FieldKind::Password | FieldKind::Lookup(_) | FieldKind::Tags(_) | FieldKind::RichText
         ) {
             return Some(format!("the field `{key}`, of a kind a box doesn't draw"));
         }
@@ -410,6 +413,35 @@ async fn asked(
     Ok(Some((fields, held)))
 }
 
+/// Whether any of `fields` takes a file of the admin's library.
+fn take_files(fields: &[Field]) -> bool {
+    fields.iter().any(|field| field.kind == FieldKind::Attachment)
+}
+
+/// The library that a box of `fields` chooses from, as `access` may see it. Nothing is asked for a box without a file.
+async fn library_of(fields: &[Field], access: &Access) -> laravel::Result<Option<Library>> {
+    if take_files(fields) {
+        Library::of(access).await
+    } else {
+        Ok(None)
+    }
+}
+
+/// What `held` says of the fields that aren't files. It is all that is said to whoever may not see the library: neither
+/// the values nor the [fingerprint] of a form tell them which file is there, or that there is one.
+fn without_files(fields: &[Field], held: &Values) -> Values {
+    let files: BTreeSet<&String> = fields
+        .iter()
+        .filter(|field| field.kind == FieldKind::Attachment)
+        .map(|field| &field.key)
+        .collect();
+
+    held.iter()
+        .filter(|(key, _)| !files.contains(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// A box as the form's page is told of it: a field of the form that a file of its own draws.
 #[derive(Serialize)]
 pub(crate) struct Drawn {
@@ -426,6 +458,9 @@ pub(crate) struct Drawn {
     fields: Vec<Field>,
     /// What the fields hold.
     first: Values,
+    /// The library, for a box with a field that takes a file of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Chooser>,
     /// Whether the form's earlier versions, autosaves and previews are without it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     apart: bool,
@@ -447,7 +482,69 @@ pub(crate) enum Part {
     Box(Box<Drawn>),
 }
 
+impl Drawn {
+    /// The files that its fields hold, by their ids.
+    fn held_files(&self) -> impl Iterator<Item = &String> {
+        self.fields
+            .iter()
+            .filter(|field| field.kind == FieldKind::Attachment)
+            .filter_map(|field| self.first.get(&field.key))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Has each of its fields show its file of `files`. One whose file is gone is empty, and is saved so once somebody
+    /// changes something in the box.
+    fn shows(&mut self, files: &BTreeMap<String, Attachment>) {
+        for field in &mut self.fields {
+            if field.kind != FieldKind::Attachment {
+                continue;
+            }
+            let held = self.first.entry(field.key.clone()).or_default();
+            field.attachment = files.get(held).cloned();
+            if field.attachment.is_none() {
+                held.clear();
+            }
+        }
+    }
+}
+
 impl OnForm {
+    /// Whether a box shows files of the library, or lets somebody choose one.
+    pub(crate) fn show_files(&self) -> bool {
+        self.drawn.iter().any(|drawn| drawn.files.is_some())
+    }
+
+    /// Has the boxes show the files they hold: the library is asked once, for the files of all of them. Where it can't
+    /// answer, a box that holds one can't be shown.
+    async fn show(&mut self, request: &Request, library: &Library, resource: &str, until: Instant) {
+        let ids: Vec<String> = self.drawn.iter().flat_map(Drawn::held_files).cloned().collect();
+        let files = if ids.is_empty() {
+            Ok(BTreeMap::new())
+        } else {
+            by(until, || Box::pin(library.attachments(request, &ids))).await
+        };
+        match files {
+            Ok(files) => self.drawn.iter_mut().for_each(|drawn| drawn.shows(&files)),
+            Err(error) => {
+                tracing::error!(
+                    resource,
+                    error = format!("{error:#}"),
+                    "Admin: the library couldn't say which files the boxes on a form hold, and the form is answered with \
+                     a line in the place of each that holds one"
+                );
+                for drawn in &mut self.drawn {
+                    if drawn.held_files().next().is_some() {
+                        drawn.fields.clear();
+                        drawn.first.clear();
+                        drawn.files = None;
+                    } else {
+                        drawn.shows(&BTreeMap::new());
+                    }
+                }
+            }
+        }
+    }
+
     /// The form's fields with the boxes behind them, and a value for each box: empty, until somebody types into it.
     pub(crate) fn beside(self, fields: Vec<Field>, values: &mut Values) -> Vec<Part> {
         for drawn in &self.drawn {
@@ -487,13 +584,14 @@ pub(crate) async fn on_form(
     let has_side =
         own.iter().any(|field| field.place == Place::Side) && own.iter().any(|field| field.place == Place::Title);
     let until = seconds(SHOW_TAKES);
+    let mut library = None;
     for extension in &extensions {
         let extension = &**extension;
         let Some(title) = extension.title() else { continue };
         if !is_for(extension, access).await? {
             continue;
         }
-        let (fields, first) = match asked(extension, request, id, until).await {
+        let (mut fields, mut first) = match asked(extension, request, id, until).await {
             Ok(Some(asked)) => asked,
             Ok(None) => continue,
             Err(error) => {
@@ -506,6 +604,19 @@ pub(crate) async fn on_form(
                 (Vec::new(), Values::new())
             }
         };
+        let mut files = None;
+        if take_files(&fields) {
+            library = library_of(&fields, access).await?;
+            if library.is_some() {
+                files = library_for(request, &fields).await?;
+            } else {
+                first = without_files(&fields, &first);
+                fields.retain(|field| field.kind != FieldKind::Attachment);
+                if fields.is_empty() {
+                    continue;
+                }
+            }
+        }
         if id.is_some() && !fields.is_empty() {
             on_form.seen += &format!(".{}={}", extension.id(), fingerprint(&first));
         }
@@ -516,14 +627,26 @@ pub(crate) async fn on_form(
             kind: "box",
             place: if at_side { Place::Side } else { Place::Row },
             group: at_side.then(|| title.to_owned()),
-            src: local(&laravel::url::vendor_asset("admin", "box.js")).to_owned(),
+            src: drawn_from(files.is_some()),
             fields,
             first,
+            files,
             apart: resource.history().is_some(),
         });
     }
+    if let Some(library) = library {
+        on_form.show(request, &library, resource.slug(), until).await;
+    }
 
     Ok(on_form)
+}
+
+/// Where the page fetches the file that draws a box from: one that knows how a file is chosen, or the smaller one that
+/// doesn't. Which of them it is the page is told, so that a box without a file costs nothing for those that have one.
+fn drawn_from(with_files: bool) -> String {
+    let file = if with_files { "box-files.js" } else { "box.js" };
+
+    local(&laravel::url::vendor_asset("admin", file)).to_owned()
 }
 
 /// The fingerprint of the record in what a form says it showed, and those of its boxes: what [`OnForm::seen`] put
@@ -542,6 +665,8 @@ pub(crate) type Again = Arc<dyn Fn() -> Pending<'static, Access> + Send + Sync>;
 struct Filled {
     of: Arc<dyn AnyExtension>,
     values: Values,
+    /// Whether somebody chose a file of the library in it.
+    has_new_file: bool,
     /// On a record that is there: the fields of the box, and the fingerprint of what they held when the values were
     /// judged.
     judged_by: Option<(Vec<Field>, String)>,
@@ -599,6 +724,7 @@ pub(crate) async fn read(
     let extensions = laravel::resolve::<Admin>().await?.extensions_of(resource.slug());
     let until = seconds(SHOW_TAKES);
     let mut boxes = Vec::new();
+    let mut chosen = Vec::new();
     let mut wrong = Invalid::default();
     for key in sent {
         let typed = values.remove(&key).flatten().filter(|typed| !typed.is_empty());
@@ -643,8 +769,14 @@ pub(crate) async fn read(
                 continue;
             }
         };
-        let now = fingerprint(&held);
-        if id.is_some() && showed.get(extension.id()).is_some_and(|showed| **showed != now) {
+        let sees_files = library_of(&fields, access).await?.is_some();
+        // A form told them of the files only when they might see the library. Has that changed, the form has too.
+        let shown = if sees_files || !take_files(&fields) {
+            fingerprint(&held)
+        } else {
+            fingerprint(&without_files(&fields, &held))
+        };
+        if id.is_some() && showed.get(extension.id()).is_some_and(|showed| **showed != shown) {
             return Ok(Read::Stale);
         }
         let typed: BTreeMap<String, Option<String>> = match typed.as_deref().map(serde_json::from_str) {
@@ -659,18 +791,44 @@ pub(crate) async fn read(
                 .collect(),
         };
         let is_new = id.is_none();
-        match clean(&fields, typed, is_new, (!is_new).then_some(&held), false) {
+        match judged(&fields, typed, &held, (is_new, sees_files)) {
             Ok(values) => {
                 let is_as_it_was = |(key, value): (&String, &String)| held.get(key) == Some(value);
                 if is_new || !values.iter().all(is_as_it_was) {
+                    let known = chosen.len();
+                    chosen.extend(
+                        files_chosen(&fields, &values, &held)
+                            .map(|(field, file)| (extension, field.clone(), file.clone())),
+                    );
                     boxes.push(Filled {
                         of: Arc::clone(extension),
                         values,
-                        judged_by: (!is_new).then_some((fields, now)),
+                        has_new_file: chosen.len() > known,
+                        judged_by: (!is_new).then(|| (fields, fingerprint(&held))),
                     });
                 }
             }
             Err(invalid) => wrong = wrong.with(at_the_box(extension.id(), invalid)),
+        }
+    }
+    if !chosen.is_empty() {
+        let files: Vec<Chosen<'_>> = chosen
+            .iter()
+            .map(|(extension, field, id)| Chosen {
+                name: at(extension.id(), &field.key),
+                field,
+                id,
+            })
+            .collect();
+        match by(until, || Box::pin(not_of_the_library(request, &files))).await {
+            Ok(invalid) => wrong = wrong.with(invalid),
+            Err(error) => {
+                let what = "the library couldn't say whether a file may be chosen in a box, and the box wasn't stored";
+                for (extension, ..) in &chosen {
+                    say(&***extension, resource.slug(), &error, what);
+                    wrong = wrong.and(FORM, Unkept::saved(&***extension).to_string());
+                }
+            }
         }
     }
     if boxes.is_empty() || !wrong.0.is_empty() {
@@ -689,6 +847,79 @@ pub(crate) async fn read(
     ))
 }
 
+/// The values of a box that were `typed`, judged by its `fields` as the form's own are. `held` is what the box holds.
+///
+/// A file that a request leaves out is the one that is there. So is every file for whoever may not see the library: their
+/// form has no such field, and what they save beside it leaves the file where it is. An id that they send is refused, also
+/// the one that is there: another answer to it would tell them which that is.
+fn judged(
+    fields: &[Field],
+    mut typed: BTreeMap<String, Option<String>>,
+    held: &Values,
+    (is_new, sees_files): (bool, bool),
+) -> Result<Values, Invalid> {
+    let files = || fields.iter().filter(|field| field.kind == FieldKind::Attachment);
+    let there = |field: &Field| held.get(&field.key).cloned().unwrap_or_default();
+    let stored = (!is_new).then_some(held);
+    if sees_files || !take_files(fields) {
+        for field in files() {
+            let sent = typed.entry(field.key.clone()).or_default();
+            if sent.is_none() {
+                *sent = Some(there(field));
+            }
+        }
+
+        return clean(fields, typed, is_new, stored, false);
+    }
+    let mut sent = Values::new();
+    for field in files() {
+        let value = typed.remove(&field.key).flatten().unwrap_or_default();
+        sent.insert(field.key.clone(), value.trim().to_owned());
+    }
+    // Nobody has to fill in a field that they don't have.
+    let theirs: Vec<Field> = fields
+        .iter()
+        .cloned()
+        .map(|mut field| {
+            field.required &= field.kind != FieldKind::Attachment;
+            field
+        })
+        .collect();
+    let mut values = clean(&theirs, typed, is_new, stored, false)?;
+    let mut invalid = Invalid::default();
+    for field in files() {
+        // It isn't among them where it is hidden by a choice, or disabled.
+        let Some(value) = values.get_mut(&field.key) else {
+            continue;
+        };
+        if sent[&field.key].is_empty() {
+            *value = there(field);
+        } else {
+            invalid = invalid.and(&field.key, no_such_file(field));
+        }
+    }
+
+    if invalid.0.is_empty() { Ok(values) } else { Err(invalid) }
+}
+
+/// The files among `values` that aren't the ones the box holds, each with its field: those that somebody chose.
+fn files_chosen<'a>(
+    fields: &'a [Field],
+    values: &'a Values,
+    held: &'a Values,
+) -> impl Iterator<Item = (&'a Field, &'a String)> {
+    fields
+        .iter()
+        .filter(|field| field.kind == FieldKind::Attachment)
+        .filter_map(|field| Some((field, values.get(&field.key)?)))
+        .filter(|(field, id)| !id.is_empty() && held.get(&field.key) != Some(*id))
+}
+
+/// The name that the field `key` in the box of `id` has in the whole form.
+fn at(id: &str, key: &str) -> String {
+    format!("{BOX}{id}-{key}")
+}
+
 /// What is wrong in the box of `id`, by the names its fields have in the whole form.
 fn at_the_box(id: &str, Invalid(problems): Invalid) -> Invalid {
     Invalid(
@@ -698,7 +929,7 @@ fn at_the_box(id: &str, Invalid(problems): Invalid) -> Invalid {
                 let key = if key == FORM {
                     format!("{BOX}{id}")
                 } else {
-                    format!("{BOX}{id}-{key}")
+                    at(id, &key)
                 };
 
                 (key, problem)
@@ -826,18 +1057,21 @@ impl Boxes {
     /// # Errors
     ///
     /// Fails when a package refuses what was typed or can't store it, when somebody else saved the box meanwhile, or
-    /// when the person lost a capability the box takes. Hand the error on as it is: it ends the transaction, and
-    /// the admin has the words for it.
+    /// when the person lost a capability the box takes, or the library that they chose a file from. Hand the error on as
+    /// it is: it ends the transaction, and the admin has the words for it.
     pub async fn save(&self, id: impl ToString) -> laravel::Result<()> {
         let Some(sent) = &self.0 else {
             return Ok(());
         };
         let id = id.to_string();
         sent.are_stored.store(false, Ordering::Release);
-        if sent.boxes.iter().any(|filled| filled.of.capability().is_some()) {
+        let asks_again = |filled: &Filled| filled.of.capability().is_some() || filled.has_new_file;
+        if sent.boxes.iter().any(asks_again) {
             let now = (sent.again)().await?;
             for filled in &sent.boxes {
-                if !is_for(&*filled.of, &now).await? {
+                let may =
+                    is_for(&*filled.of, &now).await? && (!filled.has_new_file || Library::of(&now).await?.is_some());
+                if !may {
                     laravel::abort!(403);
                 }
             }
@@ -1145,7 +1379,6 @@ mod tests {
             (vec![two(), two()], "two fields named `title`"),
             (vec![Field::password("key", "Key")], "`key`, of a kind"),
             (vec![Field::rich_text("body", "Body")], "`body`, of a kind"),
-            (vec![Field::attachment("logo", "Logo")], "`logo`, of a kind"),
             (
                 vec![two().when(crate::When::is("kind", "x"))],
                 "shows by the value of `kind`",

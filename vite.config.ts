@@ -8,7 +8,8 @@ import { build, defineConfig, type Plugin } from 'vite';
  * add: the page that asks for a code, sections and settings screens; dist/password.js, which the page that sets a new
  * password loads and nothing else does; dist/revisions.js, the screen that compares two versions of a record;
  * dist/frame.js, what puts a package's own HTML into the admin's frame; and dist/box.js, the box a package has on
- * another's form. No other page pays for any of them. Each is a build of its own and not another entry of the first:
+ * another's form. That one is built a second time, as dist/box-files.js, for a box that takes a file of the library:
+ * only there is WITH_FILES true, and no other box pays for it. No other page pays for any of them. Each is a build of its own and not another entry of the first:
  * they share nothing, and the admin's script stays one file.
  */
 function onDemand(): Plugin {
@@ -16,17 +17,18 @@ function onDemand(): Plugin {
         name: 'admin-on-demand',
         apply: 'build',
         async closeBundle() {
-            for (const name of ['editor', 'media', 'fields', 'panels', 'password', 'revisions', 'frame', 'box']) {
+            for (const name of ['editor', 'media', 'fields', 'panels', 'password', 'revisions', 'frame', 'box', 'box-files']) {
                 await build({
                     configFile: false,
                     base: '/vendor/admin/',
                     publicDir: false,
                     logLevel: 'warn',
+                    define: { WITH_FILES: String(name === 'box-files') },
                     build: {
                         outDir: 'dist',
                         emptyOutDir: false,
                         rolldownOptions: {
-                            input: `resources/js/${name}.ts`,
+                            input: `resources/js/${name === 'box-files' ? 'box' : name}.ts`,
                             // The page calls what the file exports, so the file keeps it.
                             preserveEntrySignatures: 'strict',
                             output: { format: 'es', entryFileNames: `${name}.js`, codeSplitting: false },
