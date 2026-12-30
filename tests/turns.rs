@@ -5,6 +5,8 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,8 +23,8 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::{
-    Access, Action, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace, Uploads,
-    made_within,
+    Access, Action, BeginAgain, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace,
+    Uploads, change_within, made_within,
 };
 use tokio::sync::oneshot;
 
@@ -98,6 +100,46 @@ async fn saves(request: Request, what: String, under: Under) -> laravel::Result<
         return Ok(what);
     }
     let person = access.user_id();
+    if what == "tried" {
+        // From the first try to the last it is under way.
+        let tries = AtomicU32::new(0);
+        let made = access.tried_within(LONG, async |_| {
+            let one = tries.fetch_add(1, Ordering::SeqCst) + 1;
+            if one == 1 {
+                under.begins(person);
+            }
+            sleep((TAKES / 3).milliseconds()).await;
+            if one < 3 {
+                return Err(BeginAgain.into());
+            }
+            under.ends(person);
+
+            Ok(())
+        });
+        made.await?.said(|(), _| ())?;
+
+        return Ok(what);
+    }
+    if what == "held" {
+        let made = access.tried_held_within::<Account, _>(LONG, async |_, _| {
+            under.begins(person);
+            let whose = i64::from_str(person)?;
+            // Another change of the same person, which is next to hold them.
+            laravel::task::background(change_within(5, async move {
+                let theirs = db::table("accounts").filter(db::col("id").eq(whose));
+                theirs.lock_for_update().value::<i64>("id").await?;
+                let roles = db::table("model_has_roles").filter(db::col("model_id").eq(whose));
+
+                roles.delete().await.map(drop)
+            }))?;
+            sleep(TAKES.milliseconds()).await;
+
+            Err::<(), _>(BeginAgain.into())
+        });
+        made.await?.said(|(), _| ())?;
+
+        return Ok(what);
+    }
     if what == "together" {
         let one = async || {
             access
@@ -313,6 +355,47 @@ async fn one_persons_changes_go_a_few_at_a_time_and_nobody_elses_wait() -> larav
     }
 
     Ok(())
+}
+
+/// One that is made again from its start keeps its turn from the first try to the last: nobody behind it is let in between two.
+#[laravel::test]
+async fn a_change_that_is_tried_again_has_one_turn() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let under = Under::default();
+    let app = served("turns_tried", 3, &under).await?;
+    app.scope(async || {
+        account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        for answer in at_once(&app, &adas, "tried", 4).await.0 {
+            answer.assert_ok();
+        }
+        assert_eq!(under.most(), [1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// It holds the account of whoever is asking anew each time, and asks who they are by then: somebody whose role was taken
+/// between two tries has no second one.
+#[laravel::test]
+async fn a_change_that_is_tried_again_asks_again_who_is_asking() -> laravel::Result<()> {
+    if !on_a_server() {
+        return Ok(());
+    }
+    let under = Under::default();
+    let app = served("turns_held", 10, &under).await?;
+    app.scope(async || {
+        account("Ada", true).await?;
+        let adas = enter(&app, "Ada").await;
+        at_once(&app, &adas, "held", 1).await.0[0].assert_forbidden();
+        assert_eq!(under.most(), [1], "it was begun once");
+
+        Ok(())
+    })
+    .await
 }
 
 /// Three people who send as many as they may at the same moment leave three connections of six to everything else.

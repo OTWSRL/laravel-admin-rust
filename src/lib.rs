@@ -49,6 +49,7 @@ mod sign_in;
 mod tables;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod unmade;
 mod user;
 mod users;
 mod whose;
@@ -65,7 +66,7 @@ use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use spatie_permission::Role;
 
 pub use access::{Access, authorize, look_in_turn};
-pub use behind::{Made, NotKnown, change_within, made_within, silent_connections, transaction_within};
+pub use behind::{Made, NotKnown, change_within, made_within, silent_connections, transaction_within, tried_within};
 pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
@@ -91,6 +92,7 @@ pub use section::{About, Act, Answer, Asks, Button, Card, CardItem, Section};
 pub use settings::{Group, SettingsScreen, When};
 pub use sign_in::{Checked, Held, Person, Sending, SignInStep, Visit, Way, Ways};
 pub use tables::begin_again;
+pub use unmade::{BeginAgain, Unmade};
 pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChanges, UserColumn};
 
 /// The framework, under a name the crate's macros can reach whatever the application calls it.

@@ -19,7 +19,7 @@ use laravel::prelude::*;
 use laravel::task::{sleep, spawn};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{Access, NotKnown, RegistersAdmin, change_within, made_within, transaction_within};
+use otwdesign_admin::{Access, NotKnown, RegistersAdmin, change_within, made_within, transaction_within, tried_within};
 
 /// What becomes of the next message that says the words it is told of.
 const PASSES: u8 = 0;
@@ -587,13 +587,56 @@ async fn what_a_change_held_is_free_when_the_network_is_silent_at_its_end() -> l
     .await
 }
 
+/// One that is made again from its start where another change was in its way isn't made again where it may be there already.
+#[laravel::test]
+async fn a_change_that_may_have_been_made_is_not_tried_again() -> laravel::Result<()> {
+    on_a_line("admin_tried_once", 10, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let id = account("Ada", true).await?.id;
+        line.at("COMMIT", LOSES);
+        let marked = tried_within(8, async |_| {
+            theirs(id)
+                .update(values! { name: db::raw!("concat(name, ' and')") })
+                .await
+        });
+        let answer = marked
+            .await?
+            .said(|_, kept| assert_eq!(kept, Some("not known: the database did not say")));
+        assert!(answer.expect_err("nobody can say it").is::<NotKnown>());
+        assert_eq!(named(id).await?, "Ada and");
+
+        Ok(())
+    })
+    .await
+}
+
 /// SQLite waits to keep a change until nobody reads the file any more, where that has a journal of the old kind.
 /// Whoever asked is told that nobody knows, and it is made once the reader is through.
 #[test]
 fn a_change_that_sqlite_is_not_through_with_is_told_as_one_that_may_have_been_made() -> laravel::Result<()> {
+    sqlite_is_not_through_with(async || {
+        change_within(2, async { db::table("notes").update(values! { n: 1 }).await.map(drop) }).await
+    })
+}
+
+/// And it is made that once.
+#[test]
+fn a_change_that_sqlite_is_not_through_with_is_not_tried_again() -> laravel::Result<()> {
+    sqlite_is_not_through_with(async || {
+        let made = tried_within(2, async |_| {
+            db::table("notes").update(values! { n: db::raw!("n + 1") }).await
+        });
+
+        made.await?.said(|_, _| ()).map(drop)
+    })
+}
+
+fn sqlite_is_not_through_with(change: impl AsyncFn() -> laravel::Result<()>) -> laravel::Result<()> {
+    static ONE_FILE: Mutex<()> = Mutex::new(());
     if on_a_server() {
         return Ok(());
     }
+    let _alone = ONE_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file = std::env::temp_dir().join(format!("admin-kept-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&file);
     let copy = || {
@@ -632,8 +675,7 @@ fn a_change_that_sqlite_is_not_through_with_is_told_as_one_that_may_have_been_ma
         let writer = writes.scope(async || {
             let _ = waits.await;
             let begun = Instant::now();
-            let change = change_within(2, async { db::table("notes").update(values! { n: 1 }).await.map(drop) });
-            let answer = change.await.expect_err("nobody can say that it was made");
+            let answer = change().await.expect_err("nobody can say that it was made");
             assert!(answer.is::<NotKnown>(), "{answer:#}");
             assert!(begun.elapsed() < Duration::from_secs(9), "{:?}", begun.elapsed());
             let _ = let_go.send(());

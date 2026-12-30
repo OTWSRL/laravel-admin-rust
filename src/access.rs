@@ -884,26 +884,75 @@ impl Access {
         seconds: u16,
         change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
     ) -> laravel::Result<crate::Made<T>> {
-        let allowed = Allowed {
-            answer_by: self.answer_by(),
-            whose: Some(Arc::from(self.user_id())),
-            turn: Arc::new(Mutex::new(Some(self.a_turn(rooms).await?))),
-            ..Allowed::default()
-        };
+        let allowed = self.allowed_in_turn(rooms).await?;
 
         crate::behind::made_for(&allowed, seconds, async |tx| {
-            // The first of all that waits for the commit. Where the server is asked to keep the change it is over by then.
-            let of_this = allowed.clone();
-            tx.after_commit(async move || {
-                of_this.is_made();
-
-                Ok(())
-            })
-            .await?;
+            allowed.is_made_with(tx).await?;
 
             change(tx).await
         })
         .await
+    }
+
+    /// Makes a change of a package's for this request as [`made_within`](Self::made_within) does, in turn and for `seconds` or
+    /// what the request has left, and from its start again where another change was in its way, as
+    /// [`tried_within`](crate::tried_within) does. That says what may be in `change` and what may not.
+    ///
+    /// ```ignore
+    /// access.tried_within(8, async move |_| store(&printer).await)
+    ///     .await?
+    ///     .said(|_, kept| tracing::info!(actor = access.user_id(), kept, "Printers: one was changed"))
+    /// ```
+    ///
+    /// The turn is one, from the first try to the last: nobody behind this change waits for longer than for any other.
+    ///
+    /// # Errors
+    ///
+    /// As [`made_within`](Self::made_within).
+    pub async fn tried_within<T>(
+        &self,
+        seconds: u16,
+        change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
+    ) -> laravel::Result<crate::Made<T>> {
+        crate::behind::in_no_other()?;
+        let admin = laravel::resolve::<crate::Admin>().await?;
+        let allowed = self.allowed_in_turn(admin.rooms()).await?;
+
+        crate::behind::tried_for(&allowed, seconds, async |tx: &mut Transaction<'_>| {
+            allowed.is_made_with(tx).await?;
+
+            change(tx).await
+        })
+        .await
+    }
+
+    /// The same for a change that holds the account of the person behind the request, as
+    /// [`made_held_within`](Self::made_held_within) does. Each try holds it anew, and is given who they are by then.
+    ///
+    /// # Errors
+    ///
+    /// As [`made_held_within`](Self::made_held_within).
+    pub async fn tried_held_within<U: AdminUser, T>(
+        &self,
+        seconds: u16,
+        change: impl AsyncFnOnce(&mut Transaction<'_>, Self) -> laravel::Result<T> + Clone,
+    ) -> laravel::Result<crate::Made<T>> {
+        self.tried_within(seconds, async |tx: &mut Transaction<'_>| {
+            let now = self.now_held::<U>().await?;
+
+            change(tx, now).await
+        })
+        .await
+    }
+
+    /// The leave for a change of a package's, once it is its turn.
+    async fn allowed_in_turn(&self, rooms: &crate::registry::Rooms) -> laravel::Result<Allowed> {
+        Ok(Allowed {
+            answer_by: self.answer_by(),
+            whose: Some(Arc::from(self.user_id())),
+            turn: Arc::new(Mutex::new(Some(self.a_turn(rooms).await?))),
+            ..Allowed::default()
+        })
     }
 
     /// Waits for the turn of a change of a package's, for as long as whoever asked does.
@@ -1221,6 +1270,19 @@ impl Allowed {
     /// Whether what the application does after a change made with this goes on still, with nobody waiting for it.
     pub(crate) fn has_gone_on(&self) -> bool {
         self.has_gone_on.load(Ordering::Acquire)
+    }
+
+    /// Has `tx` say that the change is made once it is kept. It is the first of all that waits for the commit. Where the
+    /// server is asked to keep the change that is said by then.
+    async fn is_made_with(&self, tx: &mut Transaction<'_>) -> laravel::Result<()> {
+        let of_this = self.clone();
+
+        tx.after_commit(async move || {
+            of_this.is_made();
+
+            Ok(())
+        })
+        .await
     }
 
     /// For a change that is made: the next one of a package's may begin.

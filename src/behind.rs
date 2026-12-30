@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use laravel::config::app::Environment;
 use laravel::db::{self, AfterCommitError, AssertSqlSafe, Connection, Driver, Transaction, TransactionOutcome};
-use laravel::task::spawn;
+use laravel::task::{sleep, spawn};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::access::{Allowed, lock};
 use crate::section::standing;
+use crate::unmade::{Unmade, waited_for_the_writer};
 
 /// How long a change to users or roles has for all of it, in seconds: the wait for the lock that they all take, and what
 /// it does behind it. One that has the lock may be in its last moment as it is given up, and the server lets go of it
@@ -162,6 +163,41 @@ async fn until<T>(end: Instant, seconds: i64, work: impl Future<Output = laravel
 
             Err(laravel::Error::new(504, TookTooLong(seconds)))
         }
+    }
+}
+
+/// How long a change may take, however often it is tried.
+#[derive(Clone, Copy)]
+struct Time {
+    /// What it has in all, in seconds, as whoever asked is told.
+    seconds: i64,
+    /// How much of that it may hold what others wait for.
+    held: i64,
+    end: Instant,
+}
+
+impl Time {
+    /// `seconds` from now, or what is left of the time whoever asked is answered in.
+    fn of(allowed: &Allowed, (seconds, held): (u16, i64)) -> laravel::Result<Self> {
+        let seconds = i64::from(allowed.seconds_left(seconds)?);
+
+        Ok(Self {
+            seconds,
+            held,
+            end: Instant::now() + whole(seconds),
+        })
+    }
+
+    /// What a server that knows whole seconds is told of what is left.
+    fn ends(&self) -> Ends {
+        let left = self.end.saturating_duration_since(Instant::now());
+        let left = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+
+        Ends::of(i64::try_from(left).unwrap_or(self.seconds), self.held)
+    }
+
+    fn is_nearly_over(&self) -> bool {
+        self.end.saturating_duration_since(Instant::now()) < WORTH_A_TRY
     }
 }
 
@@ -501,7 +537,16 @@ async fn one_change_in<T>(
     limits: (u16, i64),
     change: impl AsyncFnOnce(&Server, &mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    let (mut under_way, came_to) = within_limits(allowed, limits, Stage::Begun, change).await?;
+    one_try(allowed, Time::of(allowed, limits)?, change).await
+}
+
+/// Makes a change that has `time`. One that fails is undone by the time this answers.
+async fn one_try<T>(
+    allowed: &Allowed,
+    time: Time,
+    change: impl AsyncFnOnce(&Server, &mut Transaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<Made<T>> {
+    let (mut under_way, came_to) = within_limits(allowed, time, Stage::Begun, change).await?;
     let made = match came_to {
         Ok(value) => is_kept(&mut under_way).await.map(|known| Made { value, known }),
         Err(error) => Err(error),
@@ -514,6 +559,54 @@ async fn one_change_in<T>(
     }
 
     made
+}
+
+/// How often a change is made from its start before the database's no to it is the answer.
+const TRIES: u32 = 5;
+/// The shortest time in which a change is begun once more: what a server is told of it is in whole seconds.
+const WORTH_A_TRY: Duration = Duration::from_secs(1);
+/// How long a change that SQLite didn't let begin waits before it asks again. Its connection has waited before that for as
+/// long as it is set to, which may be not at all.
+const ASKS_AGAIN: Duration = Duration::from_millis(20);
+
+/// Makes a change that has `seconds` in all, from its start again each time another one was in its way. The one before is
+/// undone by then, and `allowed` holds its turn from the first to the last.
+pub(crate) async fn tried_for<T>(
+    allowed: &Allowed,
+    seconds: u16,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
+) -> laravel::Result<Made<T>> {
+    let time = Time::of(allowed, (seconds, seconds.into()))?;
+    let mut tries = 0;
+    loop {
+        let mut has_begun = false;
+        let change = change.clone();
+        let made = one_try(allowed, time, async |_, tx| {
+            has_begun = true;
+
+            change(tx).await
+        })
+        .await;
+        let Err(error) = &made else {
+            return made;
+        };
+        // A change that has only waited to begin has had no try.
+        let has_waited = !has_begun && waited_for_the_writer(error);
+        tries += u32::from(!has_waited);
+        let is_over = !has_waited && (tries == TRIES || Unmade::of(error) != Some(Unmade::InTheWay));
+        if is_over || time.is_nearly_over() {
+            return made;
+        }
+        if has_waited {
+            sleep(ASKS_AGAIN).await;
+        } else {
+            tracing::debug!(
+                actor = allowed.whose(),
+                tries,
+                "Admin: another change was in the way of one, which is made again from its start"
+            );
+        }
+    }
 }
 
 /// Does `look`, a read that goes through whole tables, for `seconds` at most, and ends it at the server too: a
@@ -553,8 +646,8 @@ async fn looked<T>(
     let seen = if !in_a_transaction {
         at_most(seconds.into(), look).await
     } else {
-        let limits = (seconds, seconds.into());
-        match within_limits(allowed, limits, Stage::Over, async |_, _| look.await).await {
+        let time = Time::of(allowed, (seconds, seconds.into()))?;
+        match within_limits(allowed, time, Stage::Over, async |_, _| look.await).await {
             Ok((mut under_way, seen)) => {
                 drop(under_way.undone());
 
@@ -579,16 +672,15 @@ fn is_whole(database: &Connection) -> bool {
     !database.in_transaction() && laravel::config().app.env != Environment::Testing
 }
 
-/// Does `work` in a transaction of its own that has `seconds`, and hands over both: it is neither kept nor undone yet.
+/// Does `work` in a transaction of its own that has `time`, and hands over both: it is neither kept nor undone yet.
 async fn within_limits<T>(
     allowed: &Allowed,
-    (seconds, held): (u16, i64),
+    time: Time,
     stage: Stage,
     work: impl AsyncFnOnce(&Server, &mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<(UnderWay, laravel::Result<T>)> {
     let database = db::default_connection()?;
-    let seconds = i64::from(allowed.seconds_left(seconds)?);
-    let end = Instant::now() + whole(seconds);
+    let (ends, Time { seconds, end, .. }) = (time.ends(), time);
     let is_whole = is_whole(&database);
     let mut under_way = UnderWay {
         allowed: allowed.clone(),
@@ -601,7 +693,7 @@ async fn within_limits<T>(
     let came_to = under_way.tx.as_mut().expect(BEGUN).scope(async |tx| {
         let done = async {
             if is_whole {
-                told.told(&database, &Ends::of(seconds, held)).await?;
+                told.told(&database, &ends).await?;
             }
 
             // On the heap: it stands in what is around it more than once, and a thread's stack is 2 MB.
@@ -960,7 +1052,52 @@ pub async fn made_within<T>(
     made_for(&Allowed::default(), seconds, change).await
 }
 
-/// The same for whom it is `allowed`.
+/// Makes a change of a package's as [`made_within`] does, and from its start again where another change was in its way: the
+/// database ended it to break a deadlock or since another one overtook what it had read, or it found itself that what it went
+/// by no longer stands ([`BeginAgain`](crate::BeginAgain)).
+///
+/// ```ignore
+/// let (from, to) = (3, 7);
+/// tried_within(8, async move |_| {
+///     take_from(from, 10).await?;
+///     add_to(to, 10).await
+/// })
+/// .await?
+/// .said(|(), kept| tracing::info!(from, to, kept, "Accounts: ten were moved"))
+/// ```
+///
+/// **Nothing belongs in `change` but statements on the application's default connection.** All of them are undone before it is
+/// made again, and nothing else is: a mail, a file, a request to another service, a row on another connection and a count in
+/// memory are there twice then. Do that with what this answers, or in `db::after_commit`, which is run once, for the try that is
+/// kept. Look at everything the change goes by inside it, so that each try sees what is so by then, and hand on the error of a
+/// statement that failed: one that goes on after it is told that by the framework, in an error that doesn't say why. Each try
+/// gets a clone of `change` as it was handed over.
+///
+/// All tries have `seconds` together. One is begun while at least a second of that is left, and there are five at the most;
+/// after them the error of the last one is the answer, for which [`Unmade`](crate::Unmade) has a word. What waited for a
+/// row until a limit of the database's was over isn't made again, since it would wait as long once more. Nor is a change that may
+/// have been made already. On SQLite a change waits for the one writer there is before it begins, and goes on waiting for as
+/// long as it has.
+///
+/// Changes that hold several rows still take them in one order, each of them the same: then no deadlock comes about, and
+/// nobody waits until the database has noticed one.
+///
+/// For a change that somebody asked for with a request use [`Access::tried_within`](crate::Access::tried_within), which counts
+/// them.
+///
+/// # Errors
+///
+/// As [`made_within`].
+pub async fn tried_within<T>(
+    seconds: u16,
+    change: impl AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
+) -> laravel::Result<Made<T>> {
+    in_no_other()?;
+
+    tried_for(&Allowed::default(), seconds, change).await
+}
+
+/// [`made_within`] for whom it is `allowed`.
 pub(crate) async fn made_for<T>(
     allowed: &Allowed,
     seconds: u16,

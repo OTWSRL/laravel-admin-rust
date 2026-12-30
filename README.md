@@ -456,6 +456,9 @@ and takes a user name as well. Its link works for a day too.
   from being added beside it. One that counts such rows, to allow no more than so many, holds a row of its own for that.
   A package that asks `person.is_there()` only because it writes a row about somebody asks `person.stays_there()` instead:
   no new password or role waits for that. `is_there()` itself is as it was.
+- **For packages: a change that another one was in the way of can be made again by itself.** `tried_within`,
+  `access.tried_within` and `access.tried_held_within` do it for whoever made that loop on their own, and `Unmade::of(&error)`
+  says why a change came to nothing. See "A change that another one was in the way of can be made again by itself". `made_within` and its kin are as they were.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -1185,7 +1188,7 @@ let in is refused after five seconds, and nothing is changed. A listener that ma
 refused, and whoever saved waits those five seconds. It belongs in a job.
 
 **What follows a change of a package's isn't counted:** after a post, after a code of the second step, and after all that is
-made with `change_within`, `transaction_within` or `made_within`. What a person changes with a request has a turn until it
+made with `change_within`, `transaction_within`, `made_within` or `tried_within`. What a person changes with a request has a turn until it
 is made (see `access.made_within` below), and nothing after that. Most listeners hold no connection, and with a count one
 that hangs would keep everybody from saving. So a site's own slow code that runs in the request after a save and keeps a
 database connection can, when about as many saves as the pool has connections come while it runs, bring the whole site to a
@@ -1291,15 +1294,66 @@ need is made in one that ends there too:
   somebody else's account too, it waits for that one while it holds its sender's. If that person is changing the sender's at the same moment, by
   such a change or as a manager on Users, each waits for the other: the database ends one of the two, which is answered `500`
   with nothing of it made, and it may be sent again.
+- `tried_within(5, async |tx| { .. })`, `access.tried_within(..)` and `access.tried_held_within::<User, _>(..)` are the last three
+  for a change that is made again by itself where another one was in its way (see below).
 
 These aren't counted with the admin's own changes (see above). A listener of another change may make one with
-`change_within`, `transaction_within` or `made_within`.
+`change_within`, `transaction_within`, `made_within` or `tried_within`.
 
 **All of them run at read committed on PostgreSQL**, on the application's default connection, also where your database is set to
 `repeatable read` or `serializable`: only so
 does a change see what was so after it waited for a row. What those levels keep apart they don't. Two changes that look at the same
 moment whether something is there yet, and add it, both find nothing and both add it: a unique index keeps them apart, or a row that
 each locks first, as at the level each server comes with. A `db::transaction` of your own runs at the level you set.
+
+**A change that another one was in the way of can be made again by itself.** Two changes that each hold a row the other needs would
+wait for each other for ever, so the database ends one of them, with nothing of it kept. `access.tried_within` begins that one again
+from its start, instead of having a person send it again:
+
+```rust
+let saved = access.tried_within(5, async |_| {
+    let held = Printer::query().filter(Printer::id.eq(id)).lock_for_update().first();
+    let Some(printer) = held.await? else { return Ok(None) };
+    write(printer, values).await?;
+
+    Ok(Some(()))
+});
+
+match saved.await.and_then(|made| made.said(|_, _| ())) {
+    Ok(saved) => Ok(saved.map(Ok)),
+    Err(error) => match Unmade::of(&error) {
+        Some(Unmade::NotKnown) => Ok(Some(Err(Invalid::form("Look how the printer stands now before you send this again.")))),
+        Some(_) => Ok(Some(Err(Invalid::form("Others were at that printer. Nothing was changed: send it again.")))),
+        None => Err(error),
+    },
+}
+```
+
+- **Only statements on the application's default connection belong in it.** They are undone before it begins again, and nothing else
+  is: a mail, a file, a request to a store or a row on another connection would be there twice. Those go behind the change, or in
+  `db::after_commit`, which runs once.
+- Everything it goes by is read inside it, so that each try sees what is so by then. One that finds for itself that something it
+  chose before is taken says so with `return Err(BeginAgain.into())`.
+- **All tries have the seconds together** that you give it, and within a request no more than the request has left. One is begun
+  while a second of them is left, and there are five at the most. In `access.tried_within` they have one turn, so those behind it
+  wait for no longer than for any other change.
+- Changes that hold several rows still take them in one order, by their keys. Then none is ended, and nobody waits until the database
+  has noticed that two wait for each other, which takes PostgreSQL a second.
+
+What is done with an error, and the word `Unmade::of` has for it:
+
+| What was in the way | How the database says it | Made again | `Unmade` |
+| --- | --- | --- | --- |
+| Two changes wait for each other | `40P01`; 1213 on MySQL and MariaDB | yes | `InTheWay` |
+| Another change overtook what this one had read | `40001`; 1020 on MariaDB; 517 on SQLite; your own `BeginAgain` | yes | `InTheWay` |
+| A connection that shares its cache has the table, on SQLite | 6 | yes | `InTheWay` |
+| Another change was writing, on SQLite, before this one began | 5 | it goes on waiting for as long as it has | `WaitedInVain` or `OutOfTime` |
+| The wait for a row was longer than the server allows | `55P03` (`lock_timeout`); 1205 (`innodb_lock_wait_timeout`); 5 on SQLite inside the change | no: it would wait as long once more | `WaitedInVain` |
+| Its time is over, or that of a statement | a `504`; `57014`, 3024, 1969 | no | `OutOfTime` |
+| Nobody knows whether it is kept | a `504` with `NotKnown` | no: it may be there twice then | `NotKnown` |
+| Anything else, and what fails after a change is kept | | no | none |
+
+After the last try the last error is the answer. Without `tried_within` such a change is a `500`, with nothing of it made.
 
 **Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
 its connections but three: one is for the pages, one for a change to users and roles, and one for a look or for what people
