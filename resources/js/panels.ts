@@ -915,9 +915,11 @@ export function settings(host: HTMLElement, first: Settings): Mounted<Settings> 
 
     return {
         update(now) {
-            // What was typed stays while the screen shows the settings it was typed over: a save that was refused.
-            const fresh = now.seen !== options.seen || now.action !== options.action;
-            options = now;
+            // What was typed stays while the screen shows the settings it was typed over, and in a save that was refused, whatever
+            // the settings are by then: it goes on with the mark of those it was typed over.
+            const refused = now.action === options.action && Object.keys(now.errors).length > 0;
+            const fresh = !refused && (now.seen !== options.seen || now.action !== options.action);
+            options = refused ? { ...now, seen: options.seen } : now;
             if (fresh) draw();
             else problems();
         },

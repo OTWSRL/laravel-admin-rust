@@ -2478,6 +2478,9 @@ against it, and in one case of 65,536 another password has the same.
 A save that carries no fingerprint, or an empty one, is taken as it is: a script, or a page loaded before this was
 added. The admin's own page always sends one.
 
+A form that comes back with something wrong with it stays as it was typed, and so does its fingerprint, whoever saved the record
+meanwhile. It is refused as an old one once it is sent as it should be.
+
 A list can be narrowed by drop-downs above it, beside the bulk actions, as WordPress narrows posts by month and
 category. The resource says what there is to choose, for the person asking, and reads what was chosen:
 

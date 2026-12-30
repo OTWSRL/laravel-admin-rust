@@ -416,20 +416,26 @@ function own(record: Record<string, string | undefined>, key: string): string | 
 /**
  * A resource's add or edit screen. The form starts afresh whenever the record it shows has changed: after a save,
  * and when a save was refused because someone else changed the record first. What was typed into a form of the
- * record as it was would otherwise be sent again, as a change to the record as it is now.
+ * record as it was would otherwise be sent again, as a change to the record as it is now. A form that comes back with what
+ * was wrong with it stays, whatever the record is by then, and so does the mark of the record it was drawn from.
  */
 export default function Edit(props: Props) {
     const { sections, card, ...form } = props;
     // The form that adds a record goes on as that of the draft an autosave made of it: the same form, with what is
     // being typed into it.
     const became = useRef<string | undefined>(undefined);
-    const key = props.seen === undefined || props.seen === became.current ? 'new' : props.seen;
+    const { errors } = usePage<SharedProps>().props;
+    const drawn = useRef(props);
+    if (props.id !== drawn.current.id || Object.keys(errors).length === 0) drawn.current = props;
+    const { seen } = drawn.current;
+    const key = seen === undefined || seen === became.current ? 'new' : seen;
 
     return (
         <>
             <EditForm
                 key={key}
                 {...form}
+                seen={seen}
                 becomes={(seen) => {
                     became.current = seen;
                 }}

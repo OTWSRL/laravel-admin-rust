@@ -3,13 +3,15 @@ import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { PASSWORD } from '../playwright.config';
+import { savedMeanwhile } from './meanwhile';
 
 /**
  * Forms that the application answers without reading them: "Log Out", and whatever is sent once the session is over. A
  * browser sends such a form a moment after the headers in front of it. Where the application is through before that and
  * closes the connection, Chromium has the answer all the same, and Safari has none and stays where it is. It is a race,
  * so each of these is done several times (see playwright.config.ts for running Firefox and WebKit). And forms that get no
- * answer at all, further down, and those whose answer is that they took too long.
+ * answer at all, further down, those whose answer is that they took too long, and those that come back to a page whose record is
+ * another one by then.
  */
 
 const TIMES = 6;
@@ -497,4 +499,90 @@ test('the line is in sight wherever the page stands, on one shorter than its win
         await text.evaluate((body) => body.ownerDocument.defaultView!.scrollTo(0, 100_000));
         await expect(says).toBeInViewport({ ratio: 1 });
     }
+});
+
+/**
+ * A form that comes back with what was wrong with it stays as it was typed, whatever somebody else saved meanwhile. It is held
+ * back once it is sent as it should be, since it was drawn from what no longer stands.
+ */
+const WRONG = "That isn't your password.";
+const STALE = 'was changed after this form was opened, so nothing was saved. The form shows it as it is now: make your change again.';
+const stale = (page: Page) => page.getByRole('alert').filter({ hasText: 'was changed after this form was opened' });
+
+test('a form that is refused stays as it was typed when somebody else saves its record meanwhile', async ({ page, browser, baseURL }) => {
+    await signIn(page);
+    const name = `Twice ${Date.now().toString(36)}`;
+    await page.goto('/admin/printers/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Add Printer' }).click();
+    // The newest is on the last page, which is where a page past the end leads.
+    await expect(page).toHaveURL('/admin/printers');
+    await page.goto('/admin/printers?paged=99');
+    await page.getByRole('link', { name: `Edit ${name}` }).click();
+    await expect(page.getByLabel('Name')).toHaveValue(name);
+
+    const context = await browser.newContext({ baseURL });
+    const other = await context.newPage();
+    await signIn(other);
+    await other.goto(page.url());
+    const theirs = async () => {
+        await other.getByLabel('Name').fill(`${name}, theirs`);
+        await other.getByLabel('Your password').fill(PASSWORD);
+        await other.getByRole('button', { name: 'Update Printer' }).click();
+        await expect(other.getByRole('status')).toHaveText('Printer updated.');
+    };
+    const saves = await savedMeanwhile(page, page.url(), theirs);
+
+    await page.getByLabel('Name').fill(`${name}, mine`);
+    await page.getByLabel('Your password').fill('not it');
+    const update = page.getByRole('button', { name: 'Update Printer' });
+    await update.click();
+    await expect(page.getByText(WRONG)).toBeVisible();
+    await expect(page.getByLabel('Your password')).toHaveValue('');
+    await expect(page.getByLabel('Name')).toHaveValue(`${name}, mine`);
+
+    // It holds what was typed over the record as it was, so it isn't saved over theirs.
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await update.click();
+    await expect(stale(page)).toHaveText(`Printer ${STALE}`);
+    await expect(page.getByLabel('Name')).toHaveValue(`${name}, theirs`);
+    await page.getByLabel('Name').fill(`${name}, both`);
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await update.click();
+    await expect(page.getByRole('status')).toHaveText('Printer updated.');
+    await expect(page.getByLabel('Name')).toHaveValue(`${name}, both`);
+    expect(saves()).toBe(3);
+    await context.close();
+});
+
+test('a settings screen that is refused stays as it was typed when somebody else saved it meanwhile', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/settings/reminders');
+    const other = await page.context().newPage();
+    await other.goto(page.url());
+    const reminds = (of: Page) => of.getByLabel('Remind about old drafts');
+    const administrators = (of: Page) => of.getByRole('checkbox', { name: 'Administrator' });
+    const [was, had] = [await reminds(page).isChecked(), await administrators(page).isChecked()];
+    await reminds(page).setChecked(!was);
+
+    await administrators(other).setChecked(!had);
+    await other.getByLabel('Your password').fill(PASSWORD);
+    await other.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(other.getByRole('status')).toBeVisible();
+
+    const save = page.getByRole('button', { name: 'Save Changes' });
+    for (const time of [1, 2]) {
+        await page.getByLabel('Your password').fill(`wrong ${time}`);
+        await save.click();
+        await expect(page.getByText(WRONG)).toBeVisible();
+        await expect(reminds(page)).toBeChecked({ checked: !was });
+        await expect(administrators(page)).toBeChecked({ checked: had });
+    }
+
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await save.click();
+    await expect(stale(page)).toHaveText(`Reminders ${STALE}`);
+    await expect(reminds(page)).toBeChecked({ checked: was });
+    await expect(administrators(page)).toBeChecked({ checked: !had });
 });

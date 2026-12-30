@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { savedMeanwhile } from './meanwhile';
 import { editorStands } from './still';
 
 /** What the autosave and the compare screen do in a browser, on the door signs: a record that is no post. */
@@ -129,6 +130,39 @@ test('a formatted text the editor would write otherwise is no change of the form
         })
         .toBe(2);
     expect(sent[1]!.values.notes).toContain(' or five');
+});
+
+test('a form that is refused goes on being kept, and what was kept stands beside what somebody else saved', async ({ page, browser, baseURL }) => {
+    const sent = autosaves(page);
+    await sign(page, 'Loft');
+    const context = await browser.newContext({ baseURL });
+    const other = await context.newPage();
+    await signIn(other);
+    await other.goto(page.url());
+    await other.getByLabel('Words').fill('Theirs.');
+    const saves = await savedMeanwhile(page, page.url(), async () => {
+        await save(other, 'Update Sign');
+        await expect(other.getByRole('status')).toHaveText('Sign updated.');
+    });
+    const [name, words] = [page.getByRole('textbox', { name: 'Room' }), page.getByLabel('Words')];
+    await name.fill('');
+    await words.fill('Mine.');
+    await page.getByRole('button', { name: 'Update Sign' }).click();
+    await expect(page.locator('#field-room-error')).toBeVisible();
+    await expect(words).toHaveValue('Mine.');
+    await words.fill('Mine, longer.');
+    await minute(page);
+    await expect(message(page)).toHaveText(SAVED);
+    expect(sent.at(-1)!.values.words).toBe('Mine, longer.');
+
+    // Once it is sent as it should be, it isn't saved over theirs, and nothing that was typed is lost.
+    await name.fill(room('Loft'));
+    await page.getByRole('button', { name: 'Update Sign' }).click();
+    await expect(page.getByRole('alert').filter({ hasText: 'was changed after this form was opened' })).toBeVisible();
+    await expect(words).toHaveValue('Theirs.');
+    await expect(page.getByText('There is an autosave')).toBeVisible();
+    expect(saves()).toBe(2);
+    await context.close();
 });
 
 test('a form that was left says that there is an autosave, which can be compared and restored', async ({ page }) => {
