@@ -49,6 +49,7 @@ mod sign_in;
 mod tables;
 mod user;
 mod users;
+mod whose;
 
 use std::marker::PhantomData;
 
@@ -787,5 +788,17 @@ fn why_sessions_go_on(config: &Config) -> Option<&'static str> {
              Everybody signs in once more.",
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::prelude::*;
+
+    /// An application with nothing in it, for a test of something that is counted for the connection it runs under.
+    pub(crate) fn application() -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create()
     }
 }

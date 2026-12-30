@@ -2039,7 +2039,7 @@ mod tests {
     }
 
     /// Neither is a failure: nothing was changed, and whoever sent it is told so above what they typed.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn what_was_refused_for_the_moment_is_told_as_a_message() {
         let full = crate::access::Turns::of_nobody_waiting();
         let turn = full.take_one_of(1, "7").await.unwrap();

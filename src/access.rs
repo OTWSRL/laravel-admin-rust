@@ -28,6 +28,7 @@ use crate::registry::{MayHold, MaySave};
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
 use crate::user::AdminUser;
+use crate::whose::Whose;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
@@ -1461,7 +1462,7 @@ pub(crate) enum Room {
 /// it.
 #[derive(Debug, Clone)]
 pub(crate) struct Turns {
-    lines: Arc<Mutex<HashMap<String, Line>>>,
+    lines: Arc<Mutex<HashMap<Whose, Line>>>,
     /// How many of one person's wait at the most.
     wait: usize,
 }
@@ -1542,7 +1543,7 @@ impl Turns {
     /// Fails with a `429` at once when as many as may wait do so already.
     pub(crate) async fn take_one_of(&self, at_once: usize, person: &str) -> laravel::Result<Turn> {
         // Joined before the wait, so that a client who leaves while waiting leaves the line too.
-        let (turns, standing) = match self.join(at_once, person) {
+        let (turns, standing) = match self.join(at_once, Whose::is(person)) {
             Ok(joined) => joined,
             Err(IsFull { said }) => {
                 // Once for all who find it full. Each has its answer, and whoever sends thousands fills no log.
@@ -1572,9 +1573,9 @@ impl Turns {
         })
     }
 
-    fn join(&self, at_once: usize, person: &str) -> Result<(Arc<Semaphore>, Standing), IsFull> {
+    fn join(&self, at_once: usize, whose: Whose) -> Result<(Arc<Semaphore>, Standing), IsFull> {
         let mut lines = lock(&self.lines);
-        let line = lines.entry(person.to_owned()).or_insert_with(|| Line {
+        let line = lines.entry(whose.clone()).or_insert_with(|| Line {
             turns: Arc::new(Semaphore::new(at_once)),
             standing: 0,
             said: false,
@@ -1587,7 +1588,7 @@ impl Turns {
         line.standing += 1;
         let standing = Standing {
             turns: self.clone(),
-            person: person.to_owned(),
+            whose,
         };
 
         Ok((Arc::clone(&line.turns), standing))
@@ -1597,7 +1598,7 @@ impl Turns {
     /// empty.
     fn is_said(&self, person: &str) -> bool {
         lock(&self.lines)
-            .get_mut(person)
+            .get_mut(&Whose::is(person))
             .is_some_and(|line| std::mem::replace(&mut line.said, true))
     }
 
@@ -1624,7 +1625,7 @@ pub(crate) struct Turn {
 /// A place in a person's line, waiting or at its head.
 struct Standing {
     turns: Turns,
-    person: String,
+    whose: Whose,
 }
 
 impl Drop for Standing {
@@ -1632,12 +1633,12 @@ impl Drop for Standing {
     /// are those of the saves on their way and no more.
     fn drop(&mut self) {
         let mut lines = lock(&self.turns.lines);
-        let Some(line) = lines.get_mut(&self.person) else {
+        let Some(line) = lines.get_mut(&self.whose) else {
             return;
         };
         line.standing -= 1;
         if line.standing == 0 {
-            lines.remove(&self.person);
+            lines.remove(&self.whose);
         }
     }
 }
@@ -1958,7 +1959,7 @@ mod tests {
     /// What a save of someone's own profile is given, by the function the save calls: one
     /// person's second save waits for their first, and takes no place while it waits, so two
     /// other people's saves both find one.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn a_save_of_ones_own_stands_in_its_persons_line_before_it_takes_a_place() {
         let rooms = crate::registry::Rooms::beside(10);
         let first = own_in_a_moment(&rooms, "7").await.expect("nobody was before it");
@@ -1984,7 +1985,7 @@ mod tests {
     /// One manager's changes to users and roles go one after another, so whoever sends many has one of the three places,
     /// and somebody else can take the account away meanwhile. A fourth manager's waits for a place behind those before it,
     /// and not behind what they send after that.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn one_managers_changes_keep_no_other_manager_out() {
         let soon = 20.milliseconds();
         let rooms = crate::registry::Rooms::beside(10);
@@ -2022,7 +2023,7 @@ mod tests {
 
     /// What somebody sends of their own, as whoever has a session of theirs does, keeps no new password by a link waiting:
     /// it ends that session.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn a_full_line_of_somebodys_own_saves_keeps_no_new_password_of_theirs_waiting() {
         let rooms = crate::registry::Rooms::beside(10);
         let first = a_place_of_ones_own(&rooms, &rooms.own, "7").await.expect("a place");
@@ -2139,7 +2140,7 @@ mod tests {
     /// What packages change for people: so many of one person's at once, and of everybody's all but three of the pool, or
     /// all but one in a small one. One person has about half of them at the most, where there is more than one.
     /// Whoever leaves while they wait leaves no line behind.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn packages_changes_go_a_few_at_a_time() {
         for (pool, of_one, of_all) in [
             (1, 1, 1),
@@ -2169,7 +2170,7 @@ mod tests {
 
     /// Files on their way to a store are some of what packages have at once. Whoever records one in a change for its sender
     /// finds a turn for that beside all of them, in the smallest pool as well.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn files_on_their_way_leave_a_turn_to_record_them() {
         for (pool, files) in [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (8, 3), (10, 4), (20, 9)] {
             let rooms = crate::registry::Rooms::beside(pool);
@@ -2186,7 +2187,7 @@ mod tests {
 
     /// The two counts are of one pool. Whoever fills both, in whichever order and with files on their way to a store among
     /// them, leaves the pages a connection. In a pool of six or more neither takes the last from the other.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn packages_changes_and_the_admins_own_together_leave_the_pages_a_connection() {
         for pool in 3..=12 {
             for (packages_first, with_files) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -2241,7 +2242,7 @@ mod tests {
     /// However many saves of packages', saves of people's own and looks go on, in whichever order they came: in a pool of six
     /// or more somebody can be removed meanwhile. Whatever the saves of packages wait for, and however slow a store is, a look
     /// finds a connection too.
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn whatever_goes_on_leaves_a_change_of_people_its_connection() {
         let soon = 20.milliseconds();
         for pool in 6..=12 {
@@ -2416,7 +2417,7 @@ mod tests {
         .await;
     }
 
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn three_look_at_once_and_one_person_once() {
         let rooms = crate::registry::Rooms::beside(10);
         let in_a_moment = async |person: &'static str| {
@@ -2496,7 +2497,7 @@ mod tests {
         .await;
     }
 
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn one_persons_saves_take_turns_and_nobody_waits_for_someone_elses() {
         let turns = Turns::of_saves();
         let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
@@ -2515,7 +2516,7 @@ mod tests {
         assert_eq!(turns.lines(), 0, "no line is kept for nobody");
     }
 
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn a_save_that_leaves_while_it_waits_leaves_the_line() {
         let turns = Turns::of_saves();
         let first = in_a_moment(&turns, "7").await.expect("nobody was before it");
@@ -2531,7 +2532,7 @@ mod tests {
         assert!(in_a_moment(&turns, "7").await.is_some());
     }
 
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn a_save_that_panics_gives_its_turn_back() {
         let turns = Turns::of_saves();
         let turn = in_a_moment(&turns, "7").await.expect("nobody was before it");
@@ -2544,7 +2545,7 @@ mod tests {
         assert!(in_a_moment(&turns, "7").await.is_some());
     }
 
-    #[laravel::test]
+    #[laravel::test(app = crate::tests::application)]
     async fn the_turns_go_in_the_order_the_saves_arrived() {
         use std::pin::Pin;
         use std::task::{Context, Poll, Waker};

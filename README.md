@@ -2650,8 +2650,9 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   their uploads are on their way, everyone else's uploads to that copy are told to come back. They are people who
   may add files there. The log says when every place of a copy is taken, not more than once a minute, with the
   count and with who holds the places: `Admin: every place for an upload on its way is taken in this copy`, and
-  `holders`, the ids of the users whose uploads hold them, each with how many. The line says nothing of any
-  request. It is written apart from the upload that was turned away, so it does not begin, as other lines of
+  `holders`, the ids of the users whose uploads hold them, each with how many. An application that runs requests
+  under another connection (`db::using_connection`) finds that connection's name in front, as in `customer/7`. The
+  line says nothing of any request. It is written apart from the upload that was turned away, so it does not begin, as other lines of
   the framework's log do, with that request's id, method, path and route. Whoever runs the site then knows
   whom to ask, or whose role to change. More places need a larger temporary folder;
   another copy has places of its own.

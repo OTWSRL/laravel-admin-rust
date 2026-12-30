@@ -11,8 +11,9 @@ use common::*;
 use futures_util::StreamExt;
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::{Middleware, Next};
 use laravel::model;
-use laravel::prelude::Request;
+use laravel::prelude::{Request, Response};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -436,6 +437,16 @@ const HERE: &str = "http://here.test";
 
 /// An application as it is served, on a database of its own called `name`, with no more than `connections` to it.
 async fn served(name: &str, connections: u32, boxes: &[Staff]) -> laravel::Result<Application> {
+    served_with(name, connections, boxes, |app| app).await
+}
+
+/// The same with what `has` puts into it.
+async fn served_with(
+    name: &str,
+    connections: u32,
+    boxes: &[Staff],
+    has: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
+) -> laravel::Result<Application> {
     on_a_database_of_its_own(name).await?;
     let url = if on_a_server() {
         on_the_server(name)
@@ -444,7 +455,7 @@ async fn served(name: &str, connections: u32, boxes: &[Staff]) -> laravel::Resul
         format!("sqlite://{}?mode=rwc", file.display())
     };
     let boxes = boxes.to_vec();
-    let app = Application::configure()
+    let app = has(Application::configure())
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_URL", HERE)
         .with_env("DB_CONNECTION", database().0)
@@ -600,6 +611,69 @@ fn a_box_that_hangs_is_asked_for_two_people_at_a_time() -> laravel::Result<()> {
             Ok(())
         })
         .await
+    })
+}
+
+/// The connection of a customer whose rows are in a database of their own.
+const CUSTOMER: &str = "customer";
+
+/// Runs a request that names the customer under the customer's connection.
+#[derive(Clone)]
+struct ForACustomer;
+
+impl Middleware for ForACustomer {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if request.header(CUSTOMER).is_some() {
+            return Ok(db::using_connection(CUSTOMER, next.run(request)).await);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// An application that has a database for a customer: whoever has the same number there is somebody else, and what hangs
+/// for the people of the one is there for those of the other.
+#[test]
+fn a_box_that_hangs_at_one_database_is_asked_for_at_another() -> laravel::Result<()> {
+    runs()?.block_on(async {
+        let slow = Staff::new("slow").does(Does::Waits);
+        let theirs = served("admin_boxes_of_a_customer", 3, &[]).await?;
+        let database = &theirs.config().database;
+        let customer = database.connections[&database.default].clone();
+        let app = served_with("admin_boxes_beside_a_customer", 3, std::slice::from_ref(&slow), |app| {
+            app.with_config(move |config, _| {
+                config.database.connections.insert(CUSTOMER.into(), customer);
+            })
+            .with_middleware(|middleware, _| {
+                middleware.prepend(ForACustomer);
+            })
+        })
+        .await?;
+        let ours = enter(&app, "Ada").await;
+        let their_ada = app
+            .post("/admin/login")
+            .header(CUSTOMER, "1")
+            .form([("email", "ada@example.test"), ("password", PASSWORD)])
+            .await;
+        let bens = enter(&app, "Ben").await;
+        let asks = |session, customer: bool| {
+            let mut request = app.get(BOXES).with_cookies_from(session);
+            if customer {
+                request = request.header(CUSTOMER, "1");
+            }
+            async move {
+                request.await.assert_ok();
+            }
+        };
+        let (first, second, third) = (asks(&ours, false), asks(&their_ada, true), asks(&bens, false));
+        let counts = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            slow.begun()
+        };
+        let (.., begun) = tokio::join!(first, second, third, counts);
+        assert_eq!(begun, 3, "one of Ada's here, one of the customer's Ada, and Ben's");
+
+        Ok(())
     })
 }
 

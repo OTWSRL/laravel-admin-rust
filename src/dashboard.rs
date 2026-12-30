@@ -33,10 +33,12 @@
 //! app.admin().dashboard(Unanswered);
 //! ```
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::auth::Auth;
+use laravel::db;
 use laravel::http::Streamed;
 use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
@@ -58,7 +60,8 @@ use crate::user::AdminUser;
 /// there: the name of one has no dot (`is_slug`).
 pub(crate) const AT: &str = "dashboard.boxes";
 
-/// How many people one box is asked for at a time, in one copy of the application, and for each of them once. Whoever
+/// How many people of one database one box is asked for at a time, in one copy of the application, and for each of them
+/// once. Whoever
 /// comes after waits, within the same five seconds: so a box that is slow has this many connections to the database and
 /// no more, however many people open the Dashboard, and whoever loads it again and again has one of them.
 const AT_ONCE: usize = 2;
@@ -158,7 +161,8 @@ pub(crate) struct Kept {
     shows: Arc<dyn AnyBox>,
     /// A person's own requests for it, one after another.
     turns: Turns,
-    places: Arc<Semaphore>,
+    /// The places at each database that the application runs requests under, by the connection's name.
+    places: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl fmt::Debug for Kept {
@@ -172,7 +176,7 @@ impl Kept {
         Self {
             shows: Arc::new(shows),
             turns: Turns::of_looks(),
-            places: Arc::new(Semaphore::new(AT_ONCE)),
+            places: Mutex::default(),
         }
     }
 
@@ -186,6 +190,17 @@ impl Kept {
 
     pub(crate) fn capability(&self) -> &str {
         self.shows.capability()
+    }
+
+    /// The places at the database that this runs under. Only a connection that the application is set up with has any.
+    fn places(&self) -> laravel::Result<Arc<Semaphore>> {
+        let connection = db::default_connection()?;
+        let mut each = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let places = each
+            .entry(connection.name().to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE)));
+
+        Ok(Arc::clone(places))
     }
 }
 
@@ -206,7 +221,7 @@ impl HasCard for Asked {
         Box::pin(async move {
             // Their own turn first, so that nobody has more than one of the places.
             let turn = self.one.turns.take_one_of(1, self.access.user_id()).await?;
-            let place = Arc::clone(&self.one.places).acquire_owned().await?;
+            let place = self.one.places()?.acquire_owned().await?;
             let (shows, request) = (Arc::clone(&self.one.shows), Arc::clone(&self.request));
             // Whoever waited for the place and left is gone by now. From here on it goes on by itself, and has the place.
             // When it panics, the task has ended with an error like any other.

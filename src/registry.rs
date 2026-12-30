@@ -23,6 +23,7 @@ use crate::resource::{Action, AnyResource, Resource};
 use crate::section::{AnySection, Asks, Section};
 use crate::settings::{AnyScreen, SettingsScreen};
 use crate::sign_in::{self, AnyStep, SignInStep, Steps};
+use crate::whose::Whose;
 
 /// The admin's own pages, which neither a resource nor a page of a package's can be named after.
 pub(crate) const RESERVED: [&str; 4] = ["login", "logout", "confirm", "profile"];
@@ -240,7 +241,7 @@ pub(crate) struct Uploading(Arc<Mutex<OnTheirWay>>);
 #[derive(Debug, Default)]
 struct OnTheirWay {
     all: usize,
-    each: BTreeMap<String, usize>,
+    each: BTreeMap<Whose, usize>,
     /// When the log last said that every place is taken.
     said: Option<Instant>,
 }
@@ -253,9 +254,10 @@ impl Uploading {
     /// The place is given back when the last copy of what is returned is dropped.
     pub(crate) fn take(&self, person: &str, places: usize) -> Option<UploadPlace> {
         let mut say = None;
+        let whose = Whose::is(person);
         let taken = {
             let mut on_their_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let theirs = on_their_way.each.get(person).copied().unwrap_or(0);
+            let theirs = on_their_way.each.get(&whose).copied().unwrap_or(0);
             if theirs >= UPLOADS_EACH {
                 None
             } else if on_their_way.all >= places {
@@ -270,10 +272,10 @@ impl Uploading {
                 None
             } else {
                 on_their_way.all += 1;
-                on_their_way.each.insert(person.to_owned(), theirs + 1);
+                on_their_way.each.insert(whose.clone(), theirs + 1);
                 Some(UploadPlace(Arc::new(Taken {
                     among: Arc::clone(&self.0),
-                    person: person.to_owned(),
+                    whose,
                     may_hold: OnceLock::new(),
                 })))
             }
@@ -298,12 +300,12 @@ struct Holders {
 }
 
 impl Holders {
-    fn of(each: &BTreeMap<String, usize>) -> Self {
+    fn of(each: &BTreeMap<Whose, usize>) -> Self {
         Self {
             named: each
                 .iter()
                 .take(NAMED)
-                .map(|(person, held)| (person.clone(), *held))
+                .map(|(whose, held)| (whose.to_string(), *held))
                 .collect(),
             others: each.len().saturating_sub(NAMED),
         }
@@ -348,7 +350,7 @@ impl Holders {
 #[derive(Debug)]
 struct Taken {
     among: Arc<Mutex<OnTheirWay>>,
-    person: String,
+    whose: Whose,
     /// Leave for the database connection that the file has while it goes to a store, once it is there whole.
     may_hold: OnceLock<MayHold>,
 }
@@ -357,10 +359,10 @@ impl Drop for Taken {
     fn drop(&mut self) {
         let mut on_their_way = self.among.lock().unwrap_or_else(PoisonError::into_inner);
         on_their_way.all = on_their_way.all.saturating_sub(1);
-        match on_their_way.each.get_mut(&self.person) {
+        match on_their_way.each.get_mut(&self.whose) {
             Some(theirs) if *theirs > 1 => *theirs -= 1,
             _ => {
-                on_their_way.each.remove(&self.person);
+                on_their_way.each.remove(&self.whose);
             }
         }
     }
