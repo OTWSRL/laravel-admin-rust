@@ -570,6 +570,47 @@ test('an older search that is answered late does not replace a newer one', async
     expect(asked).toEqual(['/admin/notes/new?lookup=owner&s=al', '/admin/notes/new?lookup=owner&s=alan']);
 });
 
+test('Enter asks nothing while the same words are on their way, and asks again once they are answered', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    const asked: (string | null)[] = [];
+    let answers: () => void = () => undefined;
+    let ends: 'continue' | 'abort' = 'continue';
+    await page.route(/lookup=owner/, async (route) => {
+        asked.push(new URL(route.request().url()).searchParams.get('s'));
+        await new Promise<void>((resolve) => (answers = resolve));
+        await route[ends]().catch(() => undefined);
+    });
+    const search = page.getByRole('searchbox', { name: 'Search Owner' });
+    const said = page.locator('.admin-lookup-said');
+
+    // The box asks by itself when nobody types for a moment, and then Enter is pressed.
+    await search.fill('alan');
+    await expect.poll(() => asked).toEqual(['alan']);
+    await search.press('Enter');
+    // A blank behind them makes no other words of them.
+    await search.fill('alan ');
+    await search.press('Enter');
+    // Whatever it had asked would be on its way before the page has drawn again.
+    await page.evaluate(() => new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn))));
+    answers();
+    await expect(said).toHaveText('15 found.');
+    expect(asked).toEqual(['alan']);
+
+    // It is answered, so Enter looks once more, and this time in vain.
+    ends = 'abort';
+    await search.press('Enter');
+    await expect.poll(() => asked).toEqual(['alan', 'alan']);
+    answers();
+    await expect(said).toHaveText('The search could not be run. Reload the page and try again.');
+
+    ends = 'continue';
+    await search.press('Enter');
+    await expect.poll(() => asked).toEqual(['alan', 'alan', 'alan']);
+    answers();
+    await expect(said).toHaveText('15 found.');
+});
+
 test('a disabled choice is shown without a search box', async ({ page }) => {
     await signIn(page);
     await page.goto('/admin/notes');

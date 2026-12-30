@@ -198,32 +198,36 @@ function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) 
     // Each search has a number. Only the newest one's answer is shown, whenever the others arrive.
     const turn = useRef(0);
     const waiting = useRef<number | undefined>(undefined);
-    const flying = useRef<AbortController | null>(null);
+    /** The search that is on its way, by its words. */
+    const flying = useRef<{ wanted: string; stop: AbortController } | null>(null);
     useEffect(
         () => () => {
             window.clearTimeout(waiting.current);
-            flying.current?.abort();
+            flying.current?.stop.abort();
         },
         [],
     );
 
     const ask = (typed: string) => {
         window.clearTimeout(waiting.current);
-        flying.current?.abort();
-        const mine = ++turn.current;
         // No longer than the box takes, however the text got into it.
         const wanted = typed.trim().slice(0, SEARCH_MAX);
+        // Enter just after the wait is over, say: the same would be asked twice.
+        if (flying.current?.wanted === wanted) return;
+        flying.current?.stop.abort();
+        flying.current = null;
+        const mine = ++turn.current;
         if (wanted === '') {
             // An empty box shows what the form came with.
             setFound(null);
             setSaid('');
             return;
         }
-        const control = new AbortController();
-        flying.current = control;
+        const stop = new AbortController();
+        flying.current = { wanted, stop };
         const query = new URLSearchParams({ lookup: field.key, s: wanted });
         fetch(`${window.location.pathname}?${query}`, {
-            signal: control.signal,
+            signal: stop.signal,
             credentials: 'same-origin',
             headers: {
                 Accept: 'text/html, application/xhtml+xml',
@@ -253,6 +257,9 @@ function Lookup({ field, value, invalid, describedBy, onChange }: ControlProps) 
             })
             .catch(() => {
                 if (mine === turn.current) setSaid('The search could not be run. Reload the page and try again.');
+            })
+            .finally(() => {
+                if (mine === turn.current) flying.current = null;
             });
     };
 
