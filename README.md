@@ -2510,6 +2510,9 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   request came in on is still stored, not whether it is still signed in as this person: the admin's sign-out and
   the framework's take the session away, and an application whose own sign-out keeps the session and forgets
   the user in it ends the session there as well, or is not noticed here.
+- **What another tab puts in the session while an upload is on its way is written over when it ends.** The framework
+  reads the session as a request begins and writes all of it back at the end. So a notice in the other tab may not be
+  seen, and a password that was typed again there is asked for once more.
 - **Where your own code asks again.** `Access::of(request)` is the person as the request arrived, and the
   admin's second look was for the moment it was made. Your own `upload`, like an `update` or a `bulk` that waits
   for a lock or does something slow, asks once more with the same call. The look holds nothing, by design: a
