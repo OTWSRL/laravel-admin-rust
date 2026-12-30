@@ -232,6 +232,17 @@ body {
     display: none;
 }
 
+/* While the editor starts, its place is all but empty for a moment, and the text it was made from stands under it for
+   another. Firefox and Safari scroll a page that gets shorter, and leave it there. So the place keeps its height until
+   the editor is in it, whose height is the person's to change, and that text takes no room. */
+.cms-admin .rich-text:not(:empty, :has(.tox-tinymce)) {
+    min-height: 453px;
+}
+
+.cms-admin .admin-editor-visual > textarea {
+    display: none;
+}
+
 /* One column on a narrow screen, as WordPress goes at 850px. */
 @media only screen and (max-width: 850px) {
     #poststuff {

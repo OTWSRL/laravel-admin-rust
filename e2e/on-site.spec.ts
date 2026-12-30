@@ -224,6 +224,34 @@ test('a form that is opened again is previewed as it stands, and not with the wo
     await expect(tab.getByText('Knock first.')).toBeVisible();
 });
 
+test('nothing below the editor moves while it starts', async ({ page }) => {
+    await signIn(page);
+    let waits = Promise.resolve();
+    await page.route('**/vendor/admin/editor.js*', async (route) => {
+        await waits;
+        await route.continue();
+    });
+    for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 800 });
+        let come = () => {};
+        waits = new Promise((done) => (come = done));
+        // Firefox counts the editor's file as part of the page.
+        await page.goto('/admin/signs/0/edit', { waitUntil: 'commit' });
+        await button(page).scrollIntoViewIfNeeded();
+        const place = async () => Math.round((await button(page).boundingBox())!.y);
+        const before = await place();
+        come();
+        await editorStands(page);
+        expect(await place(), `${width} wide`).toBe(before);
+    }
+    // Whoever makes the editor smaller has no gap under it.
+    const rich = page.locator('.rich-text');
+    const height = async () => (await rich.boundingBox())!.height;
+    const whole = await height();
+    await rich.locator('.tox-tinymce').evaluate((one) => (one.style.height = '300px'));
+    expect(whole - (await height())).toBe(120);
+});
+
 test('a browser that opens no tab is told of, and the form is as it was', async ({ page }) => {
     await sign(page, 'Porch', false);
     await edit(page, 'Porch');
