@@ -203,9 +203,8 @@ mod tests {
     /// SQLite's one writer was at work for as long as the connection waits: the change never began.
     #[laravel::test]
     async fn a_change_that_could_not_begin_changed_nothing() -> laravel::Result<()> {
-        let folder = std::env::temp_dir().join(format!("admin-stays-{}", std::process::id()));
-        std::fs::create_dir_all(&folder)?;
-        let file = folder.join("busy.sqlite");
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("busy.sqlite");
         // As one that is served: in the environment `testing` a change is a part of a test's own transaction.
         let app = laravel::Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -228,7 +227,6 @@ mod tests {
                 Ok::<_, laravel::Error>(OnThePage::of(&error, &*Became::here().await))
             })
             .await;
-        std::fs::remove_dir_all(&folder)?;
         let nothing = OnThePage {
             words: NOTHING.into(),
             is_unmade: true,

@@ -1370,7 +1370,9 @@ mod tests {
     /// SQLite computes in this process, and stops when nobody waits any more.
     #[laravel::test]
     async fn a_look_that_computes_in_this_process_ends_at_its_limit() -> laravel::Result<()> {
-        let file = std::env::temp_dir().join(format!("a-look-{}.sqlite", std::process::id()));
+        // It goes with this test, once the application is gone: SQLite keeps two more files beside one that is open.
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("a-look.sqlite");
         let app = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("DB_CONNECTION", "sqlite")
@@ -1401,7 +1403,6 @@ mod tests {
             Ok::<_, laravel::Error>(())
         })
         .await?;
-        std::fs::remove_file(file)?;
 
         Ok(())
     }

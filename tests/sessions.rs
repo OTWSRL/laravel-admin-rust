@@ -5,16 +5,19 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::*;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 
-/// A host whose own home page is there too.
-fn with_sessions(driver: &str, accepted: &str) -> ApplicationBuilder {
+/// A host whose own home page is there too. Sessions in files are kept in `folder`, and not in this repository.
+fn with_sessions(driver: &str, accepted: &str, folder: &Path) -> ApplicationBuilder {
+    let folder = folder.to_owned();
+
     bare()
         .with_envs([("ADMIN_COOKIE_SESSIONS", accepted), ("SESSION_DRIVER", driver)])
-        // The site's own page keeps one there, and not in this repository.
-        .with_config(|config, _| config.session.files = std::env::temp_dir().join("admin-sessions"))
+        .with_config(move |config, _| config.session.files = folder.clone())
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/", async || "The site's own home page.");
@@ -31,6 +34,7 @@ fn switched_off() -> Vec<String> {
 async fn the_admin_answers_nothing_on_sessions_that_signing_out_cannot_end() -> laravel::Result<()> {
     keep_the_log();
     switched_off();
+    let folder = tempfile::tempdir()?;
 
     // The framework's default driver outside of tests keeps the session in the cookie alone. The
     // application starts on it all the same: its console commands have to run before anyone has
@@ -41,7 +45,7 @@ async fn the_admin_answers_nothing_on_sessions_that_signing_out_cannot_end() -> 
         ("file", "false", "laravel::session::table!();"),
         ("file", "true", "laravel::session::table!();"),
     ] {
-        let app = with_sessions(driver, accepted).create();
+        let app = with_sessions(driver, accepted, folder.path()).create();
         app.boot().await?;
         let said = switched_off();
         assert_eq!(said.len(), 1, "the start says so, once: {said:?}");
@@ -108,7 +112,7 @@ async fn the_admin_answers_nothing_on_sessions_that_signing_out_cannot_end() -> 
 
     // A store on the server is fine, and so is an application that says it accepts the cookie.
     for (driver, accepted) in [("database", "false"), ("cookie", "true")] {
-        let app = with_sessions(driver, accepted).create();
+        let app = with_sessions(driver, accepted, folder.path()).create();
         app.boot().await?;
         assert!(switched_off().is_empty(), "{driver}");
         // Only the cookie's page is asked for: this host's database has no table of sessions.

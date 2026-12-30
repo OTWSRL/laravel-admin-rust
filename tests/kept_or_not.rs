@@ -722,13 +722,11 @@ fn a_change_that_sqlite_is_not_through_with_is_not_tried_again() -> laravel::Res
 }
 
 fn sqlite_is_not_through_with(change: impl AsyncFn() -> laravel::Result<()>) -> laravel::Result<()> {
-    static ONE_FILE: Mutex<()> = Mutex::new(());
     if on_a_server() {
         return Ok(());
     }
-    let _alone = ONE_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = std::env::temp_dir().join(format!("admin-kept-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&file);
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("kept.sqlite");
     let copy = || {
         let url = format!(
             "sqlite://{}?mode=rwc&journal_mode=delete&busy_timeout=30000",
@@ -737,7 +735,7 @@ fn sqlite_is_not_through_with(change: impl AsyncFn() -> laravel::Result<()>) -> 
 
         served("sqlite", &url).with_env("DB_MAX_CONNECTIONS", "1").create()
     };
-    let told = tokio::runtime::Runtime::new()?.block_on(async {
+    tokio::runtime::Runtime::new()?.block_on(async {
         let (writes, reads) = (copy(), copy());
         writes
             .scope(async || {
@@ -780,10 +778,7 @@ fn sqlite_is_not_through_with(change: impl AsyncFn() -> laravel::Result<()>) -> 
         read?;
 
         wrote
-    });
-    let _ = std::fs::remove_file(&file);
-
-    told
+    })
 }
 
 /// The clock runs out just as the server has been told a change's limits: the connection has its own again all the
