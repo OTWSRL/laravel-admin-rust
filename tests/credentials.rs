@@ -336,19 +336,22 @@ async fn a_refusal_takes_as_long_for_nobodys_address() -> laravel::Result<()> {
         let ada = account("Ada", true).await?;
         let ben = account("Ben", true).await?;
         keeps(&ben, &old).await?;
-        let least = async |email: &str| {
-            let mut least = Duration::MAX;
-            for _ in 0..4 {
+        let asked = [
+            ("an account", &*ada.email),
+            ("nobody", "nobody@example.test"),
+            ("an old hash", &*ben.email),
+        ];
+        let mut least = [Duration::MAX; 3];
+        // In turns, so that whatever else the machine does meanwhile meets all three.
+        for _ in 0..4 {
+            for (least, (_, email)) in least.iter_mut().zip(asked) {
                 let begun = Instant::now();
                 typed(&app, "/admin/login", email, "a guess").await.assert_guest();
-                least = least.min(begun.elapsed());
+                *least = begun.elapsed().min(*least);
             }
-
-            least
-        };
-        let hers = least(&ada.email).await;
-        for (whose, email) in [("nobody", "nobody@example.test"), ("an old hash", &ben.email)] {
-            let took = least(email).await;
+        }
+        let hers = least[0];
+        for (took, (whose, _)) in least.into_iter().zip(asked).skip(1) {
             assert!(
                 took * 2 > hers && hers * 2 > took,
                 "{whose}: {took:?}, and {hers:?} for an account"
