@@ -504,6 +504,10 @@ and takes a user name as well. Its link works for a day too.
   pressed "Update". It stays now and says what comes first, and so it is where a code is needed. Nothing is to be done for it. A
   test of an application's own that sends a change as the admin's page does, with `X-Inertia` and the script's own
   `X-Inertia-Version`, gets a `401` in the place of the way to the sign-in page. See "Signed out while a form is open".
+- **A resource can say what the page says after a save, and have whoever added a record go on in its form**: `say_saved` and
+  `opens_added`, "After a save". One that does neither goes on as it did.
+- **A published record whose date is moved ahead says `Schedule` on its button**, and one that waits for its date `Publish` where that is moved into the past,
+  where the form has a `post_status`. Both said `Update`.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -3345,6 +3349,27 @@ Someone who may add and may not see the list still gets the screen, and so does 
 `confirms_password` or takes `uploads`. A form with a `rich_text`, an `attachment` or a `lookup` needs a screen of
 its own: beside a list it is an error, which the list's page answers with a `500` and names in the log.
 
+**After a save.** The page says "Note added." or "Note updated.", and whoever added a record is back at the list, as with a user in
+WordPress. A resource can say more, and can have them go on in the record's own form, as with a post:
+
+```rust
+fn opens_added(&self) -> bool { true }
+
+async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    // .. the record's row is held, and says what it was ..
+    if note.status != "published" && values["status"] == "published" {
+        say_saved(request, "Note published.");
+    }
+    // ..
+}
+```
+
+`say_saved` is called in `create` and `update`, where the resource knows what the record was at that moment, whatever others
+saved since the form was opened. The page says it in place of its own sentence. Of a save that is refused or fails nothing is
+said. Find out what to say where the record's row is held, and say it when the change is kept: one that is made again
+(`tried_within`) could find something else the second time. Called twice, the last words stand. They are plain text. Someone who
+may add and not edit goes to the list also where `opens_added` says yes.
+
 **From a script.** `POST {admin}/{resource}` with `Accept: application/json` adds a record as the form does, behind
 the same sign-in, the same check that it comes from the site's own pages (send the `XSRF-TOKEN` cookie's value as
 `X-XSRF-TOKEN`), the same capability and the same rules, and answers in JSON: `201` with
@@ -3876,7 +3901,9 @@ A select at the side can be the status of what the screen saves:
 `Field::select("status", ..).side("Publish").post_status("draft", "pending", "published")`. The Publish box then
 has WordPress's buttons in place of one: `Save Draft` (or `Save as Pending`) beside `Publish`; `Schedule` when a
 date in the same box lies ahead; `Submit for Review` for someone whose choices don't include the published value;
-and `Update` alone once the record is published. The buttons choose among the values the field offers that
+and `Update` alone once the record is published. A published record says `Schedule` as well where its date is moved ahead, which
+takes it off the site until then, and one that waits for its date says `Publish` where that is moved into the past. A date that
+is emptied counts as the one that is stored. The buttons choose among the values the field offers that
 person and nothing else.
 
 The editor itself looks and works as WordPress's classic one, with WordPress's own icons: the Visual and Text tabs at its top right, the

@@ -37,7 +37,7 @@ use crate::on_site;
 use crate::registry::{Admin, Largest, UploadPlace};
 use crate::resource::{
     Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Offered,
-    Seen, Uploads, Values, for_the_page, is_key, say_unchecked, seen_on_form, shown,
+    Seen, Uploads, Values, Words, for_the_page, is_key, say_unchecked, seen_on_form, shown,
 };
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
@@ -795,8 +795,10 @@ pub(crate) fn edit_address(slug: &str, id: &str) -> String {
     settings().url(&format!("{}/edit", record_path(slug, id)))
 }
 
-/// What is said of a record that was saved. It names the record where the site shows such: the page links to it there.
-fn done(resource: &dyn AnyResource, request: &Request, id: &str, message: String) -> Notice {
+/// What is said of a record that was `added` or `updated`: the resource's own words where it has any. It names the record where
+/// the site shows such: the page links to it there.
+fn done(resource: &dyn AnyResource, request: &Request, id: &str, done: &str) -> Notice {
+    let message = Words::of(request).unwrap_or_else(|| format!("{} {done}.", capitalised(resource.noun().0)));
     let said = match Boxes::of(request).left_out() {
         Some(but) => Notice::error(format!("{message} {but}")),
         None => Notice::success(message),
@@ -1333,6 +1335,7 @@ async fn add_record<U: AdminUser>(
     }
 
     boxes.into_request(request);
+    request.extensions_mut().insert(Words::default());
 
     Ok(contained(resource.create(request, &values).await)?.and_then(|id| id))
 }
@@ -1456,16 +1459,22 @@ pub async fn create<U: AdminUser>(
         Ok(id) => id,
         Err(invalid) => return Ok(refuse(form, &invalid).into_response()),
     };
-    let added = format!("{} added.", capitalised(resource.noun().0));
-    request.session()?.flash(NOTICE, done(&*resource, &request, &id, added));
-    // Back to the list for whoever may see it. Someone who may only add, or add and edit, goes
-    // where they are let in, so the message has a page to show on.
+    request
+        .session()?
+        .flash(NOTICE, done(&*resource, &request, &id, "added"));
+    // Back to the list for whoever may see it, or on to the record's own form where the resource says so. Someone who may
+    // only add, or add and edit, goes where they are let in, so the message has a page to show on.
     let access = authorize(&request, resource.capability(Action::Create)).await?;
+    let edits = async || -> laravel::Result<bool> {
+        Ok(resource.editable() && bounded(&id) && access.can(resource.capability(Action::Edit)).await?)
+    };
     let next = if beside {
         form
+    } else if resource.opens_added() && edits().await? {
+        edit_address(&slug, &id)
     } else if access.can(resource.capability(Action::List)).await? {
         settings().url(&slug)
-    } else if resource.editable() && bounded(&id) && access.can(resource.capability(Action::Edit)).await? {
+    } else if edits().await? {
         edit_address(&slug, &id)
     } else {
         form
@@ -1639,6 +1648,7 @@ pub(crate) async fn put<U: AdminUser>(
         request.extensions_mut().insert(KeptAsStored(kept));
     }
     boxes.into_request(request);
+    request.extensions_mut().insert(Words::default());
 
     Ok(match contained(resource.update(request, id, &values).await)? {
         Ok(Some(Ok(()))) => Put::Done,
@@ -1686,10 +1696,9 @@ pub async fn update<U: AdminUser>(
     }
     // What was kept of this form until now is the record's.
     history::ended(&*resource, &access, &request, (&id, autosaved.as_deref())).await;
-    let updated = format!("{} updated.", capitalised(noun));
     request
         .session()?
-        .flash(NOTICE, done(&*resource, &request, &id, updated));
+        .flash(NOTICE, done(&*resource, &request, &id, "updated"));
 
     Ok(Redirect::to(form))
 }

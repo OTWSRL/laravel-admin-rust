@@ -91,7 +91,7 @@ pub use registry::{Admin, MenuItem, RegistersAdmin, Unfit, UploadPlace};
 pub use resource::{
     Action, Adds, Attachment, BulkAction, Column, Field, FieldKind, Filter, Invalid, ListQuery, Listing,
     MAX_LOOKUP_OPTIONS, MAX_PER_PAGE, Names, Notice, Place, PostStatus, Resource, Row, Size, Sort, Uploads, Values,
-    View, fingerprint, kept_as_stored, searched, seen, shown, stored_as_written,
+    View, fingerprint, kept_as_stored, say_saved, searched, seen, shown, stored_as_written,
 };
 pub use roles::role_choices;
 pub use section::{About, Act, Answer, Asks, Button, Card, CardItem, Section};

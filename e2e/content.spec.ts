@@ -220,7 +220,7 @@ test('a screen with a title is laid out as WordPress lays out a post', async ({ 
     // Publish publishes, whatever the Status box still says, and what is published has one button: Update.
     await expect(page.locator('#submitdiv').getByLabel('Status')).toHaveValue('draft');
     await save(page, 'Publish');
-    await expect(page.getByRole('status')).toHaveText('Note updated.');
+    await expect(page.getByRole('status')).toHaveText('Note published.');
     await expect(page.locator('#submitdiv').getByLabel('Status')).toHaveValue('published');
     await expect(page.locator('#submitdiv').getByRole('button', { name: 'Update' })).toBeVisible();
     await expect(page.locator('#submitdiv').getByRole('button', { name: 'Save Draft' })).toHaveCount(0);
@@ -381,6 +381,48 @@ test('a list is narrowed by its drop-downs, and stays narrowed', async ({ page }
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     await expect(page).toHaveURL('/admin/notes');
     await expect(titles.filter({ hasText: out })).toHaveCount(1);
+});
+
+test('the button of a record that is published says where a date takes it, and the page what became of it', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    const title = `Dated ${run}`;
+    await page.getByLabel('Title').fill(title);
+    await save(page, 'Save Draft');
+    await page.getByRole('link', { name: `Edit ${title}`, exact: true }).click();
+    const main = page.locator('#publishing-action button');
+    const date = page.getByLabel('Publish on');
+    const said = page.getByRole('status');
+    await expect(main).toHaveText('Publish');
+    await main.click();
+    await expect(said).toHaveText('Note published.');
+
+    // It is out. A date ahead takes it off until then, and no date or a past one changes nothing of that.
+    for (const [typed, says] of [
+        ['', 'Update'],
+        ['2099-01-01T09:00', 'Schedule'],
+        ['2001-01-01T09:00', 'Update'],
+        ['2099-01-01T09:00', 'Schedule'],
+    ] as const) {
+        await date.fill(typed);
+        await expect(main).toHaveText(says);
+    }
+    // As a draft it is only saved.
+    await page.getByLabel('Status').selectOption('Draft');
+    await expect(main).toHaveText('Update');
+    await page.getByLabel('Status').selectOption('Published');
+    await main.click();
+    await expect(said).toHaveText('Note updated.');
+
+    // It waits for its date.
+    for (const [typed, says] of [
+        ['2098-01-01T09:00', 'Update'],
+        ['2001-01-01T09:00', 'Publish'],
+        ['', 'Update'],
+    ] as const) {
+        await date.fill(typed);
+        await expect(main).toHaveText(says);
+    }
 });
 
 test('a row that is not theirs has no way in, and the record says no', async ({ page }) => {

@@ -1210,17 +1210,19 @@ function publishing(
     const offered = (value: string) => field.options?.some(([option]) => option === value) ?? false;
     const was = stored ? own(stored, field.key) : undefined;
     const now = part(field).props.value;
-    // Once it is published, there is one button, and it saves the form as it stands.
-    if (was === published) return { main: 'Update', chooses: {}, beside: null };
-    const beside = now === pending ? 'Save as Pending' : now === draft ? 'Save Draft' : null;
-    if (offered(published)) {
-        // A date in the same box that lies ahead is when it will be published.
-        const ahead = inside.some((other) => {
-            const at = other.type === 'datetime' ? Date.parse(part(other).props.value) : Number.NaN;
-            return !Number.isNaN(at) && at > Date.now();
-        });
-        return { main: ahead ? 'Schedule' : 'Publish', chooses: { [field.key]: published }, beside };
+    // A date in the same box that lies ahead is when it will be published. One that is left empty stays as it is stored.
+    const ahead = (at: (date: FormField) => string) =>
+        inside.some((date) => date.type === 'datetime' && Date.parse(at(date)) > Date.now());
+    const held = (date: FormField) => (stored && own(stored, date.key)) ?? '';
+    const isAhead = ahead((date) => part(date).props.value || held(date));
+    // Once it is published, there is one button, and it saves the form as it stands. It says so where that takes the record
+    // off the site until its date, or puts it there before.
+    if (was === published) {
+        const isOther = now === published && isAhead !== ahead(held);
+        return { main: !isOther ? 'Update' : isAhead ? 'Schedule' : 'Publish', chooses: {}, beside: null };
     }
+    const beside = now === pending ? 'Save as Pending' : now === draft ? 'Save Draft' : null;
+    if (offered(published)) return { main: isAhead ? 'Schedule' : 'Publish', chooses: { [field.key]: published }, beside };
     if (offered(pending)) return { main: 'Submit for Review', chooses: { [field.key]: pending }, beside: now === draft ? 'Save Draft' : null };
 
     return { main: save, chooses: {}, beside: null };

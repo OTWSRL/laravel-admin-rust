@@ -51,10 +51,8 @@ test('a choice that has to be made starts on none, and what the form shows is wh
     expect([await showing(page, 'kind'), await showing(page, 'owner')]).toEqual(['A call', 'Ada Allen']);
     sent = await save(page, 'Add Task');
     expect([sent.kind, sent.owner]).toEqual(['call', '1']);
-    await expect(page.getByRole('link', { name: title })).toBeVisible();
 
     // Its edit form holds both, shows both, and no longer offers "none" for what has to be chosen.
-    await page.getByRole('link', { name: title }).first().click();
     await expect(page.getByRole('heading', { name: 'Edit Task', level: 1 })).toBeVisible();
     await expect(page.locator('#field-kind')).toHaveValue('call');
     await expect(page.locator('#field-owner')).toHaveValue('1');
@@ -84,8 +82,42 @@ test('the one choice a search finds can be chosen, with the pointer and with the
         expect(await showing(page, 'owner')).toBe('Grace Hopper');
         const sent = await save(page, 'Add Task');
         expect(sent.owner).not.toBe('');
-        await expect(page.getByRole('link', { name: title })).toBeVisible();
+        await expect(page.getByRole('heading', { name: 'Edit Task', level: 1 })).toBeVisible();
+        await expect(page.getByLabel('Title')).toHaveValue(title);
     }
+});
+
+test('whoever adds a task goes on in its form, which says what became of it', async ({ page }) => {
+    const asked: string[] = [];
+    page.on('dialog', (dialog) => {
+        asked.push(dialog.message());
+        void dialog.accept();
+    });
+    await signIn(page);
+    await page.goto('/admin/tasks/new');
+    const title = `Goes on ${run}`;
+    await page.getByLabel('Title').fill(title);
+    await page.locator('#field-kind').selectOption('call');
+    await page.locator('#field-owner').selectOption({ label: 'Ada Allen' });
+    await save(page, 'Add Task');
+    const said = page.getByRole('status');
+    await expect(said).toHaveText('Task added, and given to Ada Allen.');
+    await expect(page).toHaveURL(/\/admin\/tasks\/\d+\/edit$/);
+    const form = page.url();
+
+    // It is the form of that task now: a save changes it, and adds none.
+    await page.locator('#field-owner').selectOption({ label: 'Ada Bartik' });
+    await save(page, 'Update Task');
+    await expect(said).toHaveText('Task handed to Ada Bartik.');
+    await page.getByLabel('Title').fill(`${title}, today`);
+    await save(page, 'Update Task');
+    await expect(said).toHaveText('Task updated.');
+    await expect(page).toHaveURL(form);
+    // Nothing typed is left behind, and the step back leads to the form that adds one.
+    await page.getByRole('link', { name: 'All Tasks' }).click();
+    await expect(page.getByRole('heading', { name: 'Tasks', level: 1 })).toBeVisible();
+    await expect(page.locator('.row-title', { hasText: title })).toHaveCount(1);
+    expect(asked).toEqual([]);
 });
 
 test('a choice that may be left open stays open when nothing is chosen', async ({ page }) => {

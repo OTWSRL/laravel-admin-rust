@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use std::sync::{Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use laravel::db::{self, AssertSqlSafe, Driver, Transaction};
 use laravel::http::UploadedFile;
@@ -1264,7 +1264,7 @@ impl Field {
     /// The box then has WordPress's buttons in place of one: `Save Draft` (or `Save as
     /// Pending`) beside `Publish`, `Schedule` when a date in the same box lies ahead, `Submit
     /// for Review` for someone whose choices don't include the published value, and `Update`
-    /// once the record is published.
+    /// once the record is published, or `Schedule` and `Publish` where its date is moved ahead or into the past.
     ///
     /// The buttons only choose among the values the field offers this person. What may be
     /// saved is still the resource's to decide, as with any select.
@@ -1316,6 +1316,52 @@ pub(crate) struct Seen(pub(crate) String);
 #[must_use]
 pub fn seen(request: &Request) -> Option<&str> {
     request.extension::<Seen>().map(|seen| seen.0.as_str())
+}
+
+/// What the resource said of the save it is making, for the page that comes after it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Words(Arc<Mutex<Option<String>>>);
+
+impl Words {
+    fn held(&self) -> MutexGuard<'_, Option<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What was said of the save `request` asked for, which is over. It is said once.
+    pub(crate) fn of(request: &Request) -> Option<String> {
+        request.extension::<Self>()?.held().take()
+    }
+}
+
+/// Says what the page after this save says, in place of "Post updated." and "Post added.": for a resource that knows
+/// more of what became of the record, such as that it is published now. The link to the record's page on the site stands
+/// behind it as ever.
+///
+/// It is called in [`create`](Resource::create) and [`update`](Resource::update), which hold the record's row and so
+/// know what it was before, whatever others saved meanwhile. The page says it once they have said yes: of a save that is
+/// refused, or fails, it says nothing. What is to be said is found out where the row is held, and said when the change is
+/// kept. One that is made again ([`tried_within`](crate::tried_within)) could find something else the second time:
+///
+/// ```ignore
+/// let is_new = otwdesign_admin::tried_within(5, async |_| {
+///     // .. the row is held, read and written ..
+///     Ok(was != "published" && now == "published")
+/// })
+/// .await?
+/// .known_to_be()?;
+/// if is_new {
+///     say_saved(request, "Post published.");
+/// }
+/// ```
+///
+/// Called twice in one request, the last words stand. With a request that saves nothing in the admin, such as one that a
+/// command or a job makes for itself, it does nothing. Neither is an error, and it can't fail a save.
+///
+/// The words are plain text, one short sentence, in the page's own language.
+pub fn say_saved(request: &Request, words: impl Into<String>) {
+    if let Some(said) = request.extension::<Words>() {
+        *said.held() = Some(words.into());
+    }
 }
 
 /// The formatted texts of this save that were handed on as the record holds them, for someone
@@ -1875,6 +1921,15 @@ pub trait Resource: Send + Sync + 'static {
         false
     }
 
+    /// Whether somebody who added a record goes on in its own form, as with a post in WordPress, and not back to the list,
+    /// as with a user. It is for records that are written on: whoever saves a draft goes on with it.
+    ///
+    /// It takes a resource whose records [can be edited](Self::editable) by whoever adds them. Someone who may not edit any goes
+    /// to the list as ever, and a form that stands [beside the list](Self::adds_beside_list) stays there.
+    fn opens_added(&self) -> bool {
+        false
+    }
+
     /// Whether records can be edited: each row then links to its edit screen, which
     /// [`find`](Self::find) fills and [`update`](Self::update) saves.
     fn editable(&self) -> bool {
@@ -2365,6 +2420,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn fields<'a>(&'a self, request: &'a Request, id: Option<&'a str>) -> Pending<'a, Vec<Field>>;
     fn creatable(&self) -> bool;
     fn adds_beside_list(&self) -> bool;
+    fn opens_added(&self) -> bool;
     fn editable(&self) -> bool;
     fn viewable(&self) -> bool;
     fn asks(&self) -> Asks;
@@ -2463,6 +2519,10 @@ impl<R: Resource> AnyResource for R {
 
     fn adds_beside_list(&self) -> bool {
         Resource::adds_beside_list(self)
+    }
+
+    fn opens_added(&self) -> bool {
+        Resource::opens_added(self)
     }
 
     fn editable(&self) -> bool {
@@ -2589,7 +2649,9 @@ impl fmt::Debug for dyn AnyResource {
 
 #[cfg(test)]
 mod tests {
-    use super::{Field, Row, checksum, is_key, plain_name};
+    use laravel::prelude::Request;
+
+    use super::{Field, Row, Words, checksum, is_key, plain_name, say_saved};
 
     /// What the list reads of a row: one that says nothing weighs nothing more, and each word is its own.
     #[test]
@@ -2611,6 +2673,16 @@ mod tests {
             assert_eq!(told(row.previews().seen_at(None, true)).get("preview"), None);
         }
         assert_eq!(told(Row::new(7).previews().seen_at(None, true))["preview"], true);
+    }
+
+    /// As with one that a command or a job makes for itself.
+    #[test]
+    fn words_that_are_said_where_nothing_is_saved_are_no_error() {
+        let request = Request::from_http(laravel_http::axum::http::Request::new(
+            laravel_http::axum::body::Body::empty(),
+        ));
+        say_saved(&request, "Post published.");
+        assert_eq!(Words::of(&request), None);
     }
 
     #[test]

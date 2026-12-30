@@ -5,7 +5,7 @@
 use std::sync::{LazyLock, Mutex};
 
 use laravel::prelude::Request;
-use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, searched};
+use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, say_saved, searched};
 
 use crate::notes::{owners, people, place};
 
@@ -29,6 +29,14 @@ pub struct Tasks;
 
 fn tasks() -> std::sync::MutexGuard<'static, Vec<Values>> {
     TASKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The name of whoever a task is given to.
+fn owner(values: &Values) -> String {
+    people()
+        .find(|(number, _)| values.get("owner") == Some(number))
+        .map(|(_, name)| name)
+        .unwrap_or_default()
 }
 
 impl Resource for Tasks {
@@ -75,6 +83,11 @@ impl Resource for Tasks {
         true
     }
 
+    /// Whoever adds a task plans it: they go on in its form.
+    fn opens_added(&self) -> bool {
+        true
+    }
+
     async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
         let tasks = tasks();
         let rows = tasks
@@ -100,18 +113,28 @@ impl Resource for Tasks {
         Ok(key == "owner" && people().any(|(number, _)| number == value))
     }
 
-    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+    async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        say_saved(request, format!("Task added, and given to {}.", owner(values)));
         let mut tasks = tasks();
         tasks.push(values.clone());
 
         Ok(Ok((tasks.len() - 1).to_string()))
     }
 
-    async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
+    async fn update(
+        &self,
+        request: &Request,
+        id: &str,
+        values: &Values,
+    ) -> laravel::Result<Option<Result<(), Invalid>>> {
         let mut tasks = tasks();
         let Some(task) = place(id).and_then(|index| tasks.get_mut(index)) else {
             return Ok(None);
         };
+        // Read where the task is held: of two people who hand it on, each is told of their own.
+        if task.get("owner") != values.get("owner") {
+            say_saved(request, format!("Task handed to {}.", owner(values)));
+        }
         *task = values.clone();
 
         Ok(Some(Ok(())))

@@ -539,7 +539,7 @@ test('a number is typed into a box that sends what was typed, on a form and on a
     await page.mouse.wheel(0, 200);
     await expect(minutes).toHaveValue('45');
     await add.click();
-    await page.getByRole('link', { name: 'Counted' }).first().click();
+    await expect(page.getByRole('heading', { name: 'Edit Task', level: 1 })).toBeVisible();
     await expect(minutes).toHaveValue('45');
 
     // What a record holds from before the range is shown, and kept while nobody changes it.

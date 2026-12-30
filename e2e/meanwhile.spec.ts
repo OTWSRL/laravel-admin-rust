@@ -403,7 +403,7 @@ test('what belongs together stays together: a status and its date, and what a pa
     // The one publishes it, while the other gives the draft a date.
     await sources(mia).getByLabel('Pages read').fill('12');
     await mia.getByRole('button', { name: 'Publish', exact: true }).click();
-    await expect(mia.getByRole('status')).toHaveText('Note updated.');
+    await expect(mia.getByRole('status')).toHaveText('Note published.');
     await page.getByLabel('Publish on').fill('2031-05-04T10:30');
     await sources(page).getByLabel('Links').fill('https://example.test/a');
     await page.getByRole('button', { name: 'Save Draft' }).click();

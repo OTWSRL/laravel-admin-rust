@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use laravel::prelude::Request;
 use otwdesign_admin::{
     Action, Boxes, Column, Field, Filter, Invalid, ListQuery, Listing, MAX_LOOKUP_OPTIONS, Resource, Row, Values,
-    searched,
+    say_saved, searched,
 };
 
 /// The notes, starting with one whose text holds code, as someone trusted with any HTML may
@@ -246,6 +246,9 @@ impl Resource for Notes {
             return Ok(None);
         };
         refuse_kept(note)?;
+        if values["status"] == "published" && note["status"] != "published" {
+            say_saved(request, "Note published.");
+        }
         *note = values.clone();
 
         Ok(Some(Ok(())))
