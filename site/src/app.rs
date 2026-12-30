@@ -135,6 +135,7 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().capability(printing::READ, "See what was printed");
             app.admin().resource(Printers).icon("admin-generic").order(87);
             app.admin().resource(Jobs).under("printers");
+            app.admin().belongings(Jobs);
             // Boxes on the Dashboard: one of a package that has screens too, and one that has nothing else.
             app.admin().dashboard(Printed).dashboard(Weather);
             app.admin().mail_driver("drawer", Drawer);

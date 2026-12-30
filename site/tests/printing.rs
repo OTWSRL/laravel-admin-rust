@@ -5,12 +5,13 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::Application;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use otwdesign_admin::Belongings;
 use otwdesign_admin::capability::ADMINISTRATOR;
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
 
 use app::models::Account;
-use app::printing::DRAWER;
+use app::printing::{DRAWER, Jobs};
 
 const PASSWORD: &str = "example-only-password-1";
 
@@ -25,21 +26,23 @@ fn configure(mailer: &str) -> ApplicationBuilder {
         .refresh_database()
 }
 
-async fn enter(app: &Application) -> laravel::Result<TestResponse> {
+/// An administrator, signed in, and their id.
+async fn enter(app: &Application, name: &str, email: &str) -> laravel::Result<(TestResponse, String)> {
     otwdesign_admin::install().await?;
-    let ada = laravel::model::create!(Account {
-        name: "Ada",
-        email: "ada@example.test",
+    let account = laravel::model::create!(Account {
+        name: name,
+        email: email,
         password: PASSWORD,
         staff: true,
     })
     .await?;
-    ada.assign_role(ADMINISTRATOR).await?;
-
-    Ok(app
+    account.assign_role(ADMINISTRATOR).await?;
+    let session = app
         .post("/admin/login")
-        .form([("email", "ada@example.test"), ("password", PASSWORD)])
-        .await)
+        .form([("email", email), ("password", PASSWORD)])
+        .await;
+
+    Ok((session, account.id.to_string()))
 }
 
 async fn press(app: &Application, session: &TestResponse, path: &str, body: Value) -> TestResponse {
@@ -54,7 +57,7 @@ async fn a_printer_is_set_up_tried_and_taken_away() -> laravel::Result<()> {
     for (mailer, reaches) in [("log", false), ("drawer", true)] {
         let app = configure(mailer).create();
         app.scope(async || {
-            let session = enter(&app).await?;
+            let (session, ada) = enter(&app, "Ada", "ada@example.test").await?;
             let printer = |pin: &str| {
                 vec![
                     ("values[name]", format!("Hall, {mailer}")),
@@ -110,6 +113,22 @@ async fn a_printer_is_set_up_tried_and_taken_away() -> laravel::Result<()> {
                 .collect();
             let expected = [("ada@example.test".to_owned(), None)];
             assert_eq!(letters, if reaches { &expected[..] } else { &[] }, "{mailer}");
+
+            // Somebody else prints as well. When they are deleted it is said, and given to whoever is chosen.
+            let (bens, ben) = enter(&app, "Ben", "ben@example.test").await?;
+            for page in ["One", "Two"] {
+                let test = json!({ "action": "test", "values": { "page": page } });
+                press(&app, &bens, &card, test).await.assert_ok();
+            }
+            let asks = format!("/admin/users/delete?ids={ben}");
+            let page = app.get(&asks).with_cookies_from(&session).await.text();
+            assert!(page.contains("2 print jobs"), "{page}");
+            let gives = json!({ "action": "delete", "values": { "to": ada } });
+            press(&app, &session, &asks, gives).await.assert_ok();
+            let list = app.get("/admin/users").with_cookies_from(&session).await.text();
+            assert!(list.contains("1 user deleted. 2 items were given to Ada."), "{list}");
+            let hers = Belongings::of(&Jobs, &[ada]).await?;
+            assert_eq!(hers, ["3 print jobs"]);
 
             let gone = app
                 .post("/admin/printers/bulk")

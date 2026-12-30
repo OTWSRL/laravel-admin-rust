@@ -13,6 +13,7 @@ use laravel::routing::Router;
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::belongings::{AnyBelongings, Belongings};
 use crate::capability::{self, ACCESS_ADMIN, Capability};
 use crate::dashboard::{self, DashboardBox};
 use crate::extension::{AnyExtension, Extends, Extension};
@@ -125,6 +126,7 @@ pub struct Admin {
     screens: Added<dyn AnyScreen>,
     cards: Added<dyn AnyPage>,
     extensions: Added<Extends>,
+    belongings: Added<dyn AnyBelongings>,
     previewed: Added<dyn AnyResource>,
     mail_checks: MailChecks,
     /// The names of the lines that mails stand in.
@@ -1150,6 +1152,20 @@ impl Admin {
             .each(|one| (one.resource == resource).then(|| Arc::clone(&one.with)))
     }
 
+    /// Adds what people have in a package's tables: the page that asks before somebody is deleted says how much is theirs, and
+    /// gives it to somebody else where it is told to. See [`Belongings`].
+    ///
+    /// They are asked in the order they were added. The application doesn't start when two have one id.
+    pub fn belongings(&mut self, belongings: impl Belongings) -> &mut Self {
+        self.belongings.add(Arc::new(belongings));
+        self
+    }
+
+    /// Those added so far and from here on.
+    pub(crate) fn all_belongings(&self) -> Vec<Arc<dyn AnyBelongings>> {
+        self.belongings.all()
+    }
+
     /// The pages added so far and from here on.
     pub(crate) fn cards(&self) -> Added<dyn AnyPage> {
         self.cards.clone()
@@ -1537,8 +1553,10 @@ impl Admin {
             .iter()
             .map(|screen| ("settings screen", screen.slug(), screen.label()));
         let addresses = pages.iter().map(|page| ("page", page.slug(), page.label()));
+        let belongings = self.belongings.all();
+        let belongings = belongings.iter().map(|one| ("belongings", one.id(), one.id()));
         let mut named: BTreeMap<(&str, &str), &str> = BTreeMap::new();
-        for (what, name, title) in sections.chain(shown).chain(screens).chain(addresses) {
+        for (what, name, title) in sections.chain(shown).chain(screens).chain(addresses).chain(belongings) {
             if !is_slug(name) {
                 problems.push(format!(
                     "the admin's {what} `{title}` is named `{name}`, and needs a name of lowercase letters, digits, `-` \
@@ -1547,7 +1565,11 @@ impl Admin {
             } else if let Some(earlier) = named.insert((what, name), title) {
                 problems.push(format!(
                     "two of the admin's {what}{} are named `{name}`: `{earlier}` and `{title}`",
-                    if what.ends_with('x') { "es" } else { "s" }
+                    match what.chars().last() {
+                        Some('x') => "es",
+                        Some('s') => "",
+                        _ => "s",
+                    }
                 ));
             }
         }

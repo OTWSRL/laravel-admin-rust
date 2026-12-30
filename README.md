@@ -527,6 +527,9 @@ and takes a user name as well. Its link works for a day too.
   keep their box, and are offered the actions under a row as well.
 - **There are tools for the tests of a package**, behind the feature `testing`: "Testing a package". Nothing changes for one
   that has its own.
+- **"Delete" on the Users screen leads to a page** that asks once more, where the browser asked before, and there what is
+  somebody's can be given to somebody else. A package that keeps such things says so: "What somebody has, when they are deleted".
+  With none that does, the page names them and has the button. A script that sends the action itself deletes as before.
 
 ## Upgrading from 0.1
 
@@ -731,6 +734,7 @@ However many capabilities, roles, screens or packages there are, it stays two.
 | Roles, and a role's form | 4 |
 | Users | 10, and on a server four more on PostgreSQL and six on MySQL and MariaDB: it is a look (`look_in_turn`) |
 | A user's form | 9 |
+| The page that asks before users are deleted | 5, and what the packages ask that say what is theirs; where there is something, a look for who may get it as well |
 
 The page for a lost password and the one behind the link run none, and neither does the answer to somebody who asks for a
 link: six run beside it, once the answer is on its way, for somebody who gets one. Opening a link runs three and setting
@@ -2949,6 +2953,19 @@ async fn withholds(&self, _: &Request, id: &str) -> laravel::Result<Vec<String>>
 Both are what is shown and nothing more. The row can still be ticked with others, and a request can name it all the
 same, so `bulk` is what refuses, with the notice that says so.
 
+**A page behind an action.** Some actions want more than a yes: what is to be printed, who gets what is deleted. Such a one opens
+a page of yours, a [card](#a-page-of-your-own) for example, in the place of its question:
+
+```rust
+fn page_of(&self, action: &str) -> Option<&str> {
+    (action == "print").then_some("stickers/print")   // {admin}/stickers/print?ids=3,7
+}
+```
+
+The page gets the ids of what was ticked, or the one of the row, and does the work itself. It asks what `bulk` asks: who may,
+and which of the ids are there. `bulk` can still be sent the action, by a script or by a page that was open before, and does
+what it does without your page or refuses it. "Delete" on the Users screen is such an action.
+
 **An attachment field** is a file of the admin's library, by its record's id:
 
 ```rust
@@ -4357,7 +4374,73 @@ section](#a-section-on-profile-and-edit-user), which is on Profile as well, wher
 and has buttons and a password question of its own. The application doesn't start with a box for `users`, and says so.
 
 `gone` isn't asked for people, nor for the records of a list whose package doesn't take boxes. What is kept for one
-goes with them by a foreign key with `cascade_on_delete`, or by a listener of the model's `Deleted` event.
+goes with them by a foreign key with `cascade_on_delete`, or by a listener of the model's `Deleted` event. What should
+outlive them has [an owner after them](#what-somebody-has-when-they-are-deleted).
+
+### What somebody has, when they are deleted
+
+"Delete" on the Users screen leads to a page that names whoever was chosen and says what is theirs: "12 posts, 1 page". It
+stays as it is, and is nobody's then, unless whoever deletes them chooses somebody to give it to. WordPress asks the same.
+The admin knows no posts. It asks each package that says it has such things:
+
+```rust
+use laravel::model::update;
+use otwdesign_admin::{Belongings, Given, Person, Piece, RegistersAdmin};
+
+struct Notes;
+
+impl Belongings for Notes {
+    fn id(&self) -> &str {
+        "notes"
+    }
+
+    /// What is theirs, all of them together, in the words the page shows.
+    async fn of(&self, users: &[String]) -> laravel::Result<Vec<String>> {
+        let users: Vec<i64> = users.iter().filter_map(|user| user.parse().ok()).collect();
+
+        Ok(match Note::query().filter(Note::owner_id.is_in(users)).count().await? {
+            0 => vec![],
+            1 => vec!["1 note".to_owned()],
+            many => vec![format!("{many} notes")],
+        })
+    }
+
+    /// Gives the next of them away, a thousand at the most.
+    async fn give(&self, from: &str, to: &Person, piece: &Piece) -> laravel::Result<Given> {
+        let (from, to): (i64, i64) = (from.parse()?, to.id().parse()?);
+        let behind: i64 = piece.behind().unwrap_or("0").parse()?;
+        let ids: Vec<i64> = Note::query()
+            .filter(Note::owner_id.eq(from) & Note::id.gt(behind))
+            .order_by(Note::id.asc())
+            .limit(piece.at_most() as u64)
+            .pluck(Note::id)
+            .await?;
+        let theirs = Note::query().filter(Note::id.is_in(ids.clone()) & Note::owner_id.eq(from));
+        let given = update!(theirs { owner_id: to }).await?;
+
+        Ok(piece.given(given, &ids))
+    }
+}
+
+app.admin().belongings(Notes);
+```
+
+- **`give` hands over every row that `of` counted.** Where a list shows some of them apart, name them: "12 posts", "2 posts in
+  the Trash".
+- **It runs in the admin's transaction**, mostly the very one that deletes them. Of more than five thousand rows the rest is
+  given before it, each piece of a thousand in a transaction of its own, for ten seconds at the most. Then the page says how
+  many were given, and the next press goes on. They are deleted once nothing is left.
+- **Go through the rows by their keys**, and let `piece.given(..)` answer: it says how far you came, and that there may be more
+  only where a whole piece was found. A package that names the same place twice is stopped.
+- **The one who gets them is there and stays** until that transaction is through. It is whoever was chosen of those on the Users
+  screen. To refuse, fail with words for the page: `Err(Invalid::form("Eve keeps no notes.").into())`. After that, and after any
+  other error, that person isn't deleted, and nobody chosen after them. What was given in a piece before it stays given.
+- **What somebody adds while they are being deleted** can come after the last look, and is nobody's then, as everything of
+  theirs was before there was this page.
+- **It is for the Users screen.** Your own code that deletes a user, and a command, asks nobody, as before.
+
+Such a page can stand behind an action of your own list as well: see "A page behind an action", below "An action for one
+record".
 
 ### A screen that others may add to
 

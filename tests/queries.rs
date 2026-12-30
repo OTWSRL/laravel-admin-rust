@@ -61,7 +61,7 @@ async fn document(app: &Application, session: &TestResponse, queries: &Queries, 
 
 /// What each page may run. The signed-in user is one query and their grants are one more, on
 /// every page; the rest is the page's own. Raising a number here is a decision, not a fix.
-const BUDGET: [(&str, usize); 9] = [
+const BUDGET: [(&str, usize); 10] = [
     ("/admin", 2),
     ("/admin/packages", 2),
     // A person's own profile is drawn from the user the request already carries.
@@ -74,6 +74,9 @@ const BUDGET: [(&str, usize); 9] = [
     // Roles: two. The count: one. The page of users with their roles, through Spatie: five.
     ("/admin/users", 10),
     ("/admin/users/new", 4),
+    // Roles: two. Those who are to go: one. What is theirs is the packages' to ask, and who gets it one more, where there is
+    // something.
+    ("/admin/users/delete?ids={user}", 5),
     // Roles: two. The user with their roles and direct grants, through Spatie: five.
     ("/admin/users/{user}/edit", 9),
 ];

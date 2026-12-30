@@ -985,7 +985,7 @@ fn is_the_databases(error: &laravel::Error) -> bool {
 }
 
 /// What an extension refused, when `error` says that it did.
-fn refused(error: &laravel::Error) -> Option<Invalid> {
+pub(crate) fn refused(error: &laravel::Error) -> Option<Invalid> {
     let refused = error.downcast_ref::<InvalidInput>()?;
 
     Some(

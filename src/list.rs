@@ -21,8 +21,7 @@ use crate::library::Library;
 use crate::on_site::{self, SiteAddress};
 use crate::registry::Admin;
 use crate::resource::{
-    Action, AnyResource, Attachment, BulkAction, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Row, Sort, View,
-    is_key,
+    Action, AnyResource, Attachment, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Offered, Row, Sort, View, is_key,
 };
 use crate::section::Asks;
 use crate::stays::Became;
@@ -191,7 +190,7 @@ struct About<'a> {
     noun: (&'a str, &'a str),
     columns: Vec<Column>,
     searchable: bool,
-    bulk_actions: Vec<BulkAction>,
+    bulk_actions: Vec<Offered>,
     creatable: bool,
     editable: bool,
     /// Whether a row that isn't editable leads to a page that shows it.
@@ -270,7 +269,7 @@ pub async fn index(
     let mut bulk_actions = Vec::new();
     for action in resource.bulk_actions() {
         if manages && access.can(resource.capability(Action::Bulk(&action.key))).await? {
-            bulk_actions.push(action);
+            bulk_actions.push(Offered::by(&*resource, action));
         }
     }
     let may_add = manages && access.can(resource.capability(Action::Create)).await?;
@@ -738,7 +737,7 @@ pub async fn bulk<U: AdminUser>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource::{Listing, MAX_ID, Resource};
+    use crate::resource::{BulkAction, Listing, MAX_ID, Resource};
 
     struct Things;
 

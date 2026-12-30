@@ -139,6 +139,25 @@ impl BulkAction {
     }
 }
 
+/// A [`BulkAction`] as a page is told of it, with the address of the page it leads to.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Offered {
+    #[serde(flatten)]
+    action: BulkAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+}
+
+impl Offered {
+    pub(crate) fn by(resource: &dyn AnyResource, action: BulkAction) -> Self {
+        let page = resource
+            .page_of(&action.key)
+            .map(|page| crate::http::settings().url(page));
+
+        Self { action, page }
+    }
+}
+
 /// Something a person does with a resource. The resource names the capability each one needs,
 /// and the admin lets nobody through who doesn't hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +642,12 @@ impl Notice {
     /// Names the record the message is about.
     pub(crate) fn about(mut self, id: &str) -> Self {
         self.record = Some(id.to_owned());
+        self
+    }
+
+    /// The same with `more` behind it.
+    pub(crate) fn and(mut self, more: &str) -> Self {
+        self.message.push_str(more);
         self
     }
 
@@ -1794,6 +1819,20 @@ pub trait Resource: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The page that the bulk action `action` leads to, by its path below the admin, for one that has more to ask than a
+    /// question: `notes/move`. The admin then doesn't ask anything itself and doesn't run the action, but opens that page,
+    /// with the ids of the ticked records behind its address: `notes/move?ids=3,7`. Without one the action is
+    /// [run](Self::bulk).
+    ///
+    /// The page is the resource's own, an [`AdminPage`](crate::AdminPage) or one of
+    /// [`Admin::routes`](crate::Admin::routes), and asks for everything it needs again: anybody can type its address, with
+    /// any ids. [`bulk`](Self::bulk) still gets the action from a list that was opened before the page was there.
+    fn page_of(&self, action: &str) -> Option<&str> {
+        let _ = action;
+
+        None
+    }
+
     /// The ways of narrowing the list, shown as links above it. The resource then honours
     /// [`ListQuery::view`].
     fn views(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<View>>> + Send {
@@ -2318,6 +2357,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn searchable(&self) -> bool;
     fn per_page(&self) -> u64;
     fn bulk_actions(&self) -> Vec<BulkAction>;
+    fn page_of(&self, action: &str) -> Option<&str>;
     fn shown_as(&self, key: &str) -> Option<&str>;
     fn capability(&self, action: Action<'_>) -> &str;
     fn views<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<View>>;
@@ -2391,6 +2431,10 @@ impl<R: Resource> AnyResource for R {
 
     fn bulk_actions(&self) -> Vec<BulkAction> {
         Resource::bulk_actions(self)
+    }
+
+    fn page_of(&self, action: &str) -> Option<&str> {
+        Resource::page_of(self, action)
     }
 
     fn shown_as(&self, key: &str) -> Option<&str> {

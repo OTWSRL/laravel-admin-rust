@@ -59,10 +59,10 @@ async fn a_manager_has_a_link_sent_and_never_sees_it() -> laravel::Result<()> {
         let ben = account("Ben", true).await?;
         let adas = enter(&app, "Ada").await;
 
-        // Offered under the rows of the others, and on their screens.
+        // Offered under the rows of the others, and on their screens. Nobody deletes their own account either.
         let list = inertia(&app, &adas, "/admin/users").await;
         assert!(offers(&list["props"]["resource"]["bulk_actions"]));
-        assert_eq!(row(&list, "Ada")["without"], json!(["send_reset"]));
+        assert_eq!(row(&list, "Ada")["without"], json!(["send_reset", "delete"]));
         assert_eq!(row(&list, "Ben")["without"], Value::Null);
         let edit = inertia(&app, &adas, &format!("/admin/users/{}/edit", ben.id)).await;
         assert!(offers(&edit["props"]["actions"]), "{}", edit["props"]["actions"]);

@@ -14,6 +14,7 @@
 mod access;
 mod account;
 mod behind;
+mod belongings;
 mod brand;
 pub mod by_mail;
 pub mod capability;
@@ -22,6 +23,7 @@ pub mod code;
 mod config;
 pub mod confirm;
 mod dashboard;
+mod deletion;
 mod extension;
 mod first_admin;
 mod form;
@@ -70,6 +72,7 @@ use spatie_permission::Role;
 
 pub use access::{Access, authorize, look_in_turn};
 pub use behind::{Made, NotKnown, change_within, made_within, silent_connections, transaction_within, tried_within};
+pub use belongings::{Belongings, Given, Piece};
 pub use capability::Capability;
 pub use card::Press;
 pub use code::has_passed_sign_in_step;
@@ -373,6 +376,8 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         page::routes::<U>(route, &cards.all());
                         // The application's own pages, behind all that the admin's are behind.
                         pages.register(route);
+                        // Before a resource's own addresses, which these look like.
+                        deletion::routes::<U>(route);
                         route.get("/{resource}", list::index);
                         route.post("/{resource}", form::create::<U>).middleware(page());
                         route

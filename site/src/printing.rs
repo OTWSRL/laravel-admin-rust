@@ -8,6 +8,7 @@
 //! - What was printed is looked at and not changed ([`Resource::viewable`]), by whoever typed their
 //!   password lately ([`confirm::is_typed`]), and a card under the list forgets all of it.
 //! - A box on the Dashboard says how much was printed and on how many printers ([`DashboardBox`]).
+//! - What somebody printed is given to somebody else when they are deleted, if whoever deletes them says so ([`Belongings`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -16,8 +17,8 @@ use laravel::mail::{self, Email, Message, SentMessage, Transport};
 use laravel::prelude::*;
 use otwdesign_admin::mail::{MailCheck, Private, reaches_people};
 use otwdesign_admin::{
-    Access, Action, Answer, Asks, BulkAction, Button, Card, CardItem, Column, DashboardBox, Field, Invalid, ListQuery,
-    Listing, Notice, Press, Resource, Row, Values, When, confirm,
+    Access, Action, Answer, Asks, Belongings, BulkAction, Button, Card, CardItem, Column, DashboardBox, Field, Given,
+    Invalid, ListQuery, Listing, Notice, Person, Piece, Press, Resource, Row, Values, When, confirm,
 };
 
 use crate::models::Account;
@@ -46,6 +47,8 @@ impl Kept {
 struct Job {
     printer: String,
     page: String,
+    /// The id of whoever printed it.
+    by: String,
 }
 
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
@@ -316,6 +319,7 @@ impl Resource for Printers {
                 if press.value("page").trim().is_empty() {
                     return Ok(Answer::refused(Invalid::field("page", "Say what to print.")));
                 }
+                let by = access(request)?.user_id().to_owned();
                 let mut kept = kept();
                 let number = kept.number();
                 kept.jobs.insert(
@@ -323,6 +327,7 @@ impl Resource for Printers {
                     Job {
                         printer: printer["name"].clone(),
                         page: press.value("page").to_owned(),
+                        by,
                     },
                 );
 
@@ -350,6 +355,45 @@ impl Resource for Printers {
 }
 
 pub struct Jobs;
+
+/// Whose the print jobs are. They are kept in memory: a package that keeps its things in a table changes the rows there, in the
+/// transaction it is called in.
+impl Belongings for Jobs {
+    fn id(&self) -> &str {
+        "print-jobs"
+    }
+
+    async fn of(&self, users: &[String]) -> laravel::Result<Vec<String>> {
+        Ok(
+            match kept().jobs.values().filter(|job| users.contains(&job.by)).count() {
+                0 => Vec::new(),
+                1 => vec!["1 print job".to_owned()],
+                many => vec![format!("{many} print jobs")],
+            },
+        )
+    }
+
+    async fn give(&self, from: &str, to: &Person, piece: &Piece) -> laravel::Result<Given> {
+        let mut kept = kept();
+        let behind = piece
+            .behind()
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_default();
+        let theirs = kept
+            .jobs
+            .iter_mut()
+            .filter(|(number, job)| **number > behind && job.by == from);
+        let given: Vec<u32> = theirs
+            .take(piece.at_most())
+            .map(|(number, job)| {
+                to.id().clone_into(&mut job.by);
+                *number
+            })
+            .collect();
+
+        Ok(piece.given(given.len(), &given))
+    }
+}
 
 impl Resource for Jobs {
     fn slug(&self) -> &str {

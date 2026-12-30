@@ -2,14 +2,19 @@
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use laravel::db::Builder;
 use laravel::hash::{MAX_PASSWORD_BYTES, Password};
 use laravel::prelude::Request;
 use spatie_permission::{GrantModel, Permission, Role, Scope, Subject};
+use tokio::time::Instant;
 
-use crate::access::{Access, Hold, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_the_end};
-use crate::behind::{one_after_another, one_change};
+use crate::access::{
+    Access, Allowed, Hold, Room, look_in_turn, manager_now, manager_of, password_mark, registrar, to_the_end,
+};
+use crate::behind::{Made, one_after_another, one_change};
+use crate::belongings::{Gives, NotGiven, WAITS, an_uneven_pause};
 use crate::capability::{ADMINISTRATOR, CREATE_USERS, DELETE_USERS, EDIT_USERS, LIST_USERS, SUBSCRIBER, role_label};
 use crate::config::LostPassword;
 use crate::http::settings;
@@ -21,10 +26,18 @@ use crate::resource::{
     Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values, View, fingerprint,
     seen, shown,
 };
+use crate::sign_in::Held;
+use crate::unmade::Unmade;
 use crate::user::{AdminUser, EmailChangedByManager, NewUser, UserChanges, UserColumn};
 
 /// The fewest characters a password set on the Users screen may have.
 pub(crate) const MIN_PASSWORD: usize = 8;
+
+/// The key of the action that deletes people.
+const DELETE: &str = "delete";
+
+/// The page that asks before it does, below the admin.
+pub(crate) const DELETION: &str = "users/delete";
 
 /// The key of the action that has a link to set a new password mailed to people.
 const SEND_RESET: &str = "send_reset";
@@ -65,8 +78,8 @@ pub(crate) fn key<U: AdminUser>(id: &str) -> Option<U::Key> {
 }
 
 /// A user with the roles they have and the capabilities given to them directly.
-struct Person<U> {
-    user: U,
+pub(crate) struct Person<U> {
+    pub(crate) user: U,
     roles: Vec<String>,
     direct: BTreeSet<String>,
 }
@@ -540,7 +553,7 @@ async fn listed<U: AdminUser>(whoever: String, query: ListQuery) -> laravel::Res
                 .cell("email", person.user.admin_email())
                 .cell("role", shown.join(", "));
             if person.id() == whoever {
-                row.without(SEND_RESET)
+                row.without(SEND_RESET).without(DELETE)
             } else {
                 row
             }
@@ -595,7 +608,10 @@ impl<U: AdminUser> Resource for Users<U> {
     }
 
     fn bulk_actions(&self) -> Vec<BulkAction> {
-        let delete = BulkAction::new("delete", "Delete").confirm("Delete the selected users? This can't be undone.");
+        // Without the page that asks, which says whose they are, this one deletes and leaves what was theirs.
+        let delete = BulkAction::new(DELETE, "Delete")
+            .on_row()
+            .confirm("Delete the selected users? This can't be undone.");
         let send = BulkAction::new(SEND_RESET, "Send password reset").on_row().plain();
 
         [delete].into_iter().chain(mails_links().then_some(send)).collect()
@@ -605,7 +621,15 @@ impl<U: AdminUser> Resource for Users<U> {
     async fn withholds(&self, request: &Request, id: &str) -> laravel::Result<Vec<String>> {
         let own = Access::of(request).is_some_and(|access| access.user_id() == id);
 
-        Ok(own.then(|| SEND_RESET.to_owned()).into_iter().collect())
+        Ok(if own {
+            vec![SEND_RESET.to_owned(), DELETE.to_owned()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn page_of(&self, action: &str) -> Option<&str> {
+        (action == DELETE).then_some(DELETION)
     }
 
     fn creatable(&self) -> bool {
@@ -709,60 +733,15 @@ impl<U: AdminUser> Resource for Users<U> {
         };
         let keys: Vec<U::Key> = ids.iter().filter_map(|id| key::<U>(id)).collect();
         match action {
-            "delete" => {}
+            DELETE => {}
             SEND_RESET if mails_links() => return send_links::<U>(access, keys).await,
             _ => laravel::abort!(403),
         }
         // Each is a change of its own, and what the application does once somebody is deleted is done for each: of
         // several in one change, the framework stops at the first for whom that fails.
-        let deleted = to_the_end(Room::Managers(access.clone()), |allowed| async move {
-            let (mut deleted, mut with_them) = (Deleted::default(), keys.clone());
-            for key in keys {
-                let one = one_after_another(&allowed, async || delete::<U>(&access, key, &with_them).await).await;
-                with_them.clear();
-                // Said once the deletion is kept, and by the task that made it: one that is taken
-                // back leaves no record, and one that is kept can't be left without.
-                let said = one.and_then(|one| {
-                    one.said(|one, kept| {
-                        if let One::Gone { actor, user } = one {
-                            tracing::info!(actor = %actor, user = %user, kept, "Admin: a user was deleted");
-                        }
-                    })
-                });
-                match said {
-                    Ok(One::Gone { .. }) => deleted.gone += 1,
-                    Ok(One::NotThere) => {}
-                    Ok(One::Own) => deleted.own = true,
-                    Ok(One::LastManager) => {
-                        deleted.last_manager = true;
-                        if deleted.gone == 0 {
-                            break;
-                        }
-                    }
-                    Err(error) if access.waited_in_vain(&error) => {
-                        deleted.waited = true;
-                        break;
-                    }
-                    Err(error) if deleted.gone == 0 => return Err(error),
-                    Err(error) => {
-                        laravel::report(error);
-                        deleted.stopped = true;
-                        break;
-                    }
-                }
-                // What the application does for this one goes on, and may hold a connection. It is not
-                // joined by the next one's.
-                if allowed.has_gone_on() {
-                    deleted.stopped = true;
-                    break;
-                }
-            }
+        let deleted = delete_each::<U>(&access, keys, None).await?;
 
-            Ok(deleted)
-        })
-        .await?;
-
-        Ok(deleted.told(ids.len()))
+        Ok(deleted.told(ids.len(), None))
     }
 
     async fn find(&self, request: &Request, id: &str) -> laravel::Result<Option<Values>> {
@@ -1013,16 +992,140 @@ impl<U: AdminUser> Resource for Users<U> {
 
 /// What came of deleting one of the ticked users.
 enum One {
-    Gone { actor: String, user: String },
+    Gone { actor: String, user: String, given: usize },
     NotThere,
     Own,
     LastManager,
 }
 
+/// How long what people have is given away before they are deleted, in one press: what is left of its time is the deletion's.
+const GIVES_FOR: Duration = Duration::from_secs(10);
+
+/// Deletes the users `keys`, for a manager, each in a change of its own: of several in one change, the framework stops at the first
+/// for whom what the application does afterwards fails. With `gives`, what is theirs is given away first.
+pub(crate) async fn delete_each<U: AdminUser>(
+    access: &Access,
+    keys: Vec<U::Key>,
+    gives: Option<Gives>,
+) -> laravel::Result<Deleted> {
+    let (access, until) = (access.clone(), Instant::now() + GIVES_FOR);
+
+    to_the_end(Room::Managers(access.clone()), |allowed| async move {
+        let (mut deleted, mut with_them) = (Deleted::default(), keys.clone());
+        for key in keys {
+            let one = delete_one::<U>(
+                (&allowed, &access),
+                (&key, &with_them),
+                (gives.as_ref(), until),
+                &mut deleted.given,
+            )
+            .await;
+            with_them.clear();
+            // Said once the deletion is kept, and by the task that made it: one that is taken
+            // back leaves no record, and one that is kept can't be left without.
+            let said = one.and_then(|one| {
+                one.said(|one, kept| {
+                    if let One::Gone { actor, user, given } = one {
+                        let to = gives.as_ref().filter(|_| *given > 0).map(|gives| gives.to.id());
+                        let given = to.map(|_| *given);
+                        tracing::info!(actor = %actor, user = %user, given, to, kept, "Admin: a user was deleted");
+                    }
+                })
+            });
+            match said {
+                Ok(One::Gone { given, .. }) => {
+                    deleted.gone += 1;
+                    deleted.given += given;
+                }
+                Ok(One::NotThere) => {}
+                Ok(One::Own) => deleted.own = true,
+                Ok(One::LastManager) => {
+                    deleted.last_manager = true;
+                    if deleted.gone == 0 {
+                        break;
+                    }
+                }
+                Err(error) if error.is::<NotGiven>() => {
+                    deleted.not_given = Some(error.to_string());
+                    break;
+                }
+                Err(error) if access.waited_in_vain(&error) || error.is::<Held>() => {
+                    deleted.waited = true;
+                    break;
+                }
+                // Whoever may not any more is told no more.
+                Err(error) if deleted.gone == 0 && (deleted.given == 0 || error.status().as_u16() == 403) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    laravel::report(error);
+                    deleted.stopped = true;
+                    break;
+                }
+            }
+            // What the application does for this one goes on, and may hold a connection. It is not
+            // joined by the next one's.
+            if allowed.has_gone_on() {
+                deleted.stopped = true;
+                break;
+            }
+        }
+
+        Ok(deleted)
+    })
+    .await
+}
+
+/// Deletes one user. What is theirs is given away in the change that deletes them. Is it more than others are to wait for, most
+/// of it is given before that, `until` then, and `given` counts it.
+async fn delete_one<U: AdminUser>(
+    (allowed, access): (&Allowed, &Access),
+    (key, with_them): (&U::Key, &[U::Key]),
+    (gives, until): (Option<&Gives>, Instant),
+    given: &mut usize,
+) -> laravel::Result<Made<One>> {
+    let began = Instant::now();
+    loop {
+        let deleted = one_after_another(allowed, async || {
+            delete::<U>(access, key.clone(), with_them, gives).await
+        })
+        .await;
+        let (Err(error), Some(gives)) = (&deleted, gives) else {
+            return deleted;
+        };
+        if matches!(error.downcast_ref::<NotGiven>(), Some(NotGiven::More)) {
+            let (user, mut in_pieces) = (key.to_string(), 0);
+            let walked = gives
+                .in_pieces::<U>((allowed, access), &user, until, &mut in_pieces)
+                .await;
+            if in_pieces > 0 {
+                tracing::info!(
+                    actor = access.user_id(),
+                    user = %user,
+                    given = in_pieces,
+                    to = gives.to.id(),
+                    "Admin: what a user has was given to somebody else, before they are deleted"
+                );
+                *given += in_pieces;
+            }
+            walked?;
+        } else if error.is::<Held>() && began.elapsed() < WAITS {
+            an_uneven_pause().await;
+        } else if Unmade::of(error) != Some(Unmade::InTheWay) || began.elapsed() >= WAITS {
+            return deleted;
+        }
+    }
+}
+
 /// Deletes one user, for a manager, inside a change. Everything that decides is read here, behind the lock, and
 /// nowhere before it. `with_them` are the ones who are to go with this one: together they may be all who could
 /// manage, and then nobody is deleted.
-async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]) -> laravel::Result<One> {
+async fn delete<U: AdminUser>(
+    access: &Access,
+    key: U::Key,
+    with_them: &[U::Key],
+    gives: Option<&Gives>,
+) -> laravel::Result<One> {
     let (actor, now) = manager_of::<U>(access, Some((key.clone(), Hold::Whole))).await?;
     let me = actor.auth_id().to_string();
     if !with_them.is_empty() {
@@ -1047,15 +1150,23 @@ async fn delete<U: AdminUser>(access: &Access, key: U::Key, with_them: &[U::Key]
     if person.is_administrator() && !a_manager_remains::<U>(&now, std::slice::from_ref(&user)).await? {
         return Ok(One::LastManager);
     }
+    let given = match gives {
+        Some(gives) => gives.with_the_deletion(&user).await?,
+        None => 0,
+    };
     person.user.admin_delete().await?;
 
-    Ok(One::Gone { actor: me, user })
+    Ok(One::Gone { actor: me, user, given })
 }
 
 /// What came of deleting the ticked users.
 #[derive(Default)]
-struct Deleted {
-    gone: usize,
+pub(crate) struct Deleted {
+    pub(crate) gone: usize,
+    /// How many things of theirs were given to somebody else.
+    pub(crate) given: usize,
+    /// Why what somebody has wasn't given away, and they weren't deleted.
+    pub(crate) not_given: Option<String>,
     own: bool,
     last_manager: bool,
     /// It ended before all of them were asked for.
@@ -1065,8 +1176,32 @@ struct Deleted {
 }
 
 impl Deleted {
-    fn told(&self, of: usize) -> Notice {
+    /// Whether the same can be asked for again, to go on where this one ended.
+    pub(crate) const fn goes_on(&self) -> bool {
+        self.waited || self.not_given.is_some() || (self.stopped && self.gone == 0)
+    }
+
+    /// What is said of it, for `of` users whose things went to `to`.
+    pub(crate) fn told(&self, of: usize, to: Option<&str>) -> Notice {
+        let given = to.filter(|_| self.given > 0).map_or_else(String::new, |to| {
+            let items = if self.given == 1 { "item was" } else { "items were" };
+
+            format!(" {} {items} given to {to}.", self.given)
+        });
+
+        self.told_of_them(of).and(&given)
+    }
+
+    fn told_of_them(&self, of: usize) -> Notice {
         let noun = |count: usize| if count == 1 { "user" } else { "users" };
+        if let Some(why) = &self.not_given {
+            let first = match self.gone {
+                0 => "No users were deleted.".to_owned(),
+                gone => format!("{gone} of {of} {} deleted.", noun(of)),
+            };
+
+            return Notice::error(format!("{first} {why}"));
+        }
         if self.waited {
             let first = match self.gone {
                 0 => "No users were deleted.".to_owned(),

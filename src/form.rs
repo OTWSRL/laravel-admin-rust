@@ -36,8 +36,8 @@ use crate::list::{ListParams, as_a_document, as_it_was, blocks, pictures, resour
 use crate::on_site;
 use crate::registry::{Admin, Largest, UploadPlace};
 use crate::resource::{
-    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Seen,
-    Uploads, Values, for_the_page, is_key, say_unchecked, seen_on_form, shown,
+    Action, AnyResource, BulkAction, FORM, Field, FieldKind, Invalid, KeptAsStored, MAX_ID, Names, Notice, Offered,
+    Seen, Uploads, Values, for_the_page, is_key, say_unchecked, seen_on_form, shown,
 };
 use crate::section::{self, Asks};
 use crate::settings::{OWN_PASSWORD, When};
@@ -984,14 +984,14 @@ async fn row_actions(
     resource: &dyn AnyResource,
     access: &Access,
     withholds: &[String],
-) -> laravel::Result<Vec<BulkAction>> {
+) -> laravel::Result<Vec<Offered>> {
     let offered = |action: &BulkAction| action.row && !withholds.contains(&action.key);
     let mut actions = Vec::new();
     for action in resource.bulk_actions().into_iter().filter(offered) {
         if access.can(resource.capability(Action::Bulk(&action.key))).await?
             && access.can(resource.capability(Action::List)).await?
         {
-            actions.push(action);
+            actions.push(Offered::by(resource, action));
         }
     }
 
