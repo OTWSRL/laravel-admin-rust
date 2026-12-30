@@ -959,6 +959,7 @@ async fn until_somebody_waits() -> laravel::Result<()> {
 #[laravel::test]
 async fn nothing_is_given_to_somebody_who_goes_meanwhile() -> laravel::Result<()> {
     if !on_a_server() {
+        eprintln!("One writer at a time on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
         return Ok(());
     }
     let notes = Notes::default();
@@ -1004,6 +1005,7 @@ async fn nothing_is_given_to_somebody_who_goes_meanwhile() -> laravel::Result<()
 #[laravel::test]
 async fn whatever_has_an_account_after_the_pieces_is_waited_for() -> laravel::Result<()> {
     if !on_a_server() {
+        eprintln!("One writer at a time on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
         return Ok(());
     }
     let notes = Notes::default();
