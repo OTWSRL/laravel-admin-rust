@@ -82,6 +82,30 @@ test('when nothing is answered at all, each box says so and the page stands', as
     await expect(page.getByText('Welcome, Ada Admin')).toBeVisible();
 });
 
+test('an entry that leads nowhere stands as one that is a link does', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    // As it is answered to somebody who may see what was printed, and may not set up printers.
+    await page.route('**/admin/dashboard.boxes', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, body: (await response.text()).replace(/"href":"[^"]*\/printers",?/, '') });
+    });
+    await page.reload();
+    const printing = box(page, 'Printing');
+    await expect(printing.getByRole('listitem')).toHaveCount(2);
+    await expect(printing.getByRole('link')).toHaveCount(1);
+    const [link, words] = await printing.getByRole('listitem').evaluateAll((entries) =>
+        entries.map((entry) => {
+            const text = document.createRange();
+            text.selectNodeContents(entry.firstElementChild!.lastChild!);
+            const [icon, said] = [entry.querySelector('svg')!.getBoundingClientRect(), text.getBoundingClientRect()];
+
+            return { gap: said.left - icon.right, lower: said.top + said.height / 2 - icon.top - icon.height / 2 };
+        }),
+    );
+    expect(words!.gap).toBeCloseTo(link!.gap, 1);
+    expect(words!.lower).toBeCloseTo(link!.lower, 1);
+});
+
 test('a person has the boxes of what they may see', async ({ page }) => {
     await signIn(page, 'dev@example.test');
     await expect(box(page, 'Weather').getByText('Sunny, 21 °C.')).toBeVisible();

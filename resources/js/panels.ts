@@ -45,7 +45,7 @@ const STYLE = `
 .cms-login .login-links form.login-plain .button-link{text-decoration:none}
 .form-table tr[hidden]{display:none!important}
 .panel-warns svg{color:#d63638!important}
-.at-a-glance a{display:inline-flex;align-items:center;gap:5px;overflow-wrap:anywhere}
+.at-a-glance li>*{display:inline-flex;align-items:center;gap:5px;overflow-wrap:anywhere}
 .at-a-glance svg{flex:none}
 .at-a-glance+.at-a-glance{margin-top:1em}
 .dashboard-widgets{orphans:1;widows:1}
