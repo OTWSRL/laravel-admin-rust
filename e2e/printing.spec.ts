@@ -154,6 +154,101 @@ async function print(page: Page, text: string) {
     await expect(page.getByRole('heading', { name: 'Print job', exact: true, level: 1 })).toBeVisible();
 }
 
+test('what a button of a card said goes once the form over it is saved', async ({ page }) => {
+    await signIn(page);
+    await addPrinter(page, named('Said'));
+    const card = page.getByRole('region', { name: 'Printer' });
+    const [says, print] = [card.getByLabel('What it says'), card.getByRole('button', { name: 'Print', exact: true })];
+    const [wrong, right] = [card.getByText('Say what to print.'), card.getByText('Printed.')];
+    const update = page.getByRole('button', { name: 'Update Printer' });
+    const untold = { message: "It can't be told whether it was done.", nothing_changed: false };
+    const unknown = [
+        [(route: Route) => route.abort(), 'The connection was lost'],
+        [(route: Route) => route.fulfill({ status: 504, json: untold }), untold.message],
+    ] as const;
+    for (const [typed, answer, other] of [['', wrong, right], ['<p>Once more</p>', right, wrong]] as const) {
+        await says.fill(typed);
+        await print.click();
+        await expect(answer).toBeVisible();
+        await says.pressSequentially(' and more');
+        const since = await says.inputValue();
+
+        // A form that is refused saves nothing, and what the button said is as true as before.
+        await page.getByLabel('Your password').fill('not it');
+        await update.click();
+        await expect(page.getByText("That isn't your password.")).toBeVisible();
+        await expect(answer).toBeVisible();
+
+        // Nor is anything known of a save that wasn't answered, or that can't be told of.
+        for (const [answers, says] of unknown) {
+            await page.route('**/printers/*/edit', answers);
+            await page.getByLabel('Your password').fill(PASSWORD);
+            await update.click();
+            await expect(page.locator('.lost')).toContainText(says);
+            await expect(answer).toBeVisible();
+            await page.unroute('**/printers/*/edit');
+        }
+
+        await page.getByLabel('Your password').fill(PASSWORD);
+        await update.click();
+        await expect(page.getByRole('status').filter({ hasText: 'Printer updated.' })).toBeVisible();
+        await expect(answer).toHaveCount(0);
+        await expect(other).toHaveCount(0);
+        // What was typed into the card since stays, and it works as before.
+        await expect(says).toHaveValue(since);
+    }
+    await print.click();
+    await expect(right).toBeVisible();
+});
+
+test('what a button of a card said goes as well where somebody else saved the record first', async ({ page, browser, baseURL }) => {
+    await signIn(page);
+    const name = named('Both');
+    await addPrinter(page, name);
+    const other = await (await browser.newContext({ baseURL })).newPage();
+    await signIn(other);
+    await other.goto(page.url());
+    await expect(other.getByLabel('Name')).toHaveValue(name);
+    const card = page.getByRole('region', { name: 'Printer' });
+    const [says, printed] = [card.getByLabel('What it says'), card.getByText('Printed.')];
+    await card.getByRole('button', { name: 'Print', exact: true }).click();
+    await expect(printed).toBeVisible();
+    await says.fill('<p>The next one</p>');
+    const save = async (of: Page, as: string) => {
+        await of.getByLabel('Name').fill(as);
+        await of.getByLabel('Your password').fill(PASSWORD);
+        await of.getByRole('button', { name: 'Update Printer' }).click();
+    };
+    await save(other, `${name}, theirs`);
+    await expect(other.getByRole('status')).toHaveText('Printer updated.');
+
+    // The form is that of the printer as it is now, and what the button said was said of it as it was.
+    await save(page, `${name}, mine`);
+    await expect(page.getByRole('alert').filter({ hasText: 'Somebody else saved this printer' })).toContainText('What you typed is still here.');
+    await expect(page.getByLabel('Name')).toHaveValue(`${name}, mine`);
+    await expect(printed).toHaveCount(0);
+    await expect(page.locator('.notice')).toHaveCount(1);
+    await expect(says).toHaveValue('<p>The next one</p>');
+
+    page.once('dialog', (dialog) => void dialog.accept());
+    await save(page, `${name}, mine`);
+    await expect(page.getByRole('status')).toHaveText('Printer updated.');
+    await expect(page.locator('.notice')).toHaveCount(1);
+    await expect(says).toHaveValue('<p>The next one</p>');
+
+    // And where the printer is there no more, though its form is.
+    await card.getByRole('button', { name: 'Print', exact: true }).click();
+    await expect(printed).toBeVisible();
+    other.on('dialog', (dialog) => void dialog.accept());
+    await other.getByLabel('Your password').fill(PASSWORD);
+    await other.getByRole('button', { name: 'Delete' }).click();
+    await expect(other.getByRole('status')).toHaveText(/Printers deleted: 1/);
+    await save(page, `${name}, once more`);
+    await expect(page.locator('.lost').getByRole('alert')).toContainText("This printer isn't there any more, so nothing was saved.");
+    await expect(printed).toHaveCount(0);
+    await other.context().close();
+});
+
 test('what a typed password opened is not left standing, on the page or behind Back', async ({ page }) => {
     await page.clock.install();
     await signIn(page);

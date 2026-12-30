@@ -539,6 +539,8 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
     let given: Record<string, string> = {};
     /** Whether all but what is typed is taken away. */
     let isStripped = false;
+    /** Takes away what the last press was answered with. */
+    let unsay: (() => void) | undefined;
     const here = `${location.pathname} ${id}`;
     const isTyped = ([key, field]: [string, Drawn]) => !field.secret && field.value() !== given[key];
 
@@ -588,12 +590,17 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
             if (answer.errors) {
                 const rest = say(fields, answer.errors);
                 if (rest !== '') top.append(notice({ kind: 'error', message: rest }));
+                unsay = () => {
+                    top.replaceChildren();
+                    say(fields, {});
+                };
                 return;
             }
             if (answer.typed !== undefined) document.dispatchEvent(new CustomEvent(TYPED, { detail: { typed: answer.typed, sent: begun } }));
             // Somebody signed out meanwhile, and nothing is left of the page.
             if (isGone()) return away();
-            draw(answer.card ?? null, answer.notice);
+            const said = draw(answer.card ?? null, answer.notice);
+            unsay = () => said.replaceChildren();
             heading.focus();
         };
         /** The person's password, wanted before `button` does anything. */
@@ -676,6 +683,8 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
             if (first) void pressed(first);
         });
         body.replaceChildren(top, asks, form);
+
+        return top;
     };
     draw(first, told(here));
 
@@ -698,6 +707,11 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         restore() {
             if (isStripped) draw(first, told(here));
         },
+        /** The page was saved or opened anew: what a button said before is no word on how it stands now. */
+        goesOn() {
+            unsay?.();
+            unsay = undefined;
+        },
         /** Says what became of a press that was made before it was drawn. */
         tells() {
             const said = !isStripped && root.isConnected && told(here);
@@ -705,6 +719,16 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
         },
     };
 }
+
+/** What Inertia says of an answer: a page with nothing wrong on it, a form that is refused, and an answer without a page. */
+const ANSWERS = ['inertia:success', 'inertia:error', 'inertia:httpException'];
+type Answered = CustomEvent<{ errors?: object; response?: { status: number } }>;
+
+/**
+ * Whether the page shows anew what a card stands beside, or that is there no more. What a button said before was said of something
+ * else then. It stays wherever nothing was changed, and wherever nobody knows.
+ */
+const isAnother = ({ type, detail }: Answered) => type === ANSWERS[0] || '_stale' in (detail.errors ?? {}) || detail.response?.status === 404;
 
 /** What packages show of a person, each under its heading. */
 export function sections(host: HTMLElement, options: Sections, icons = shapes): Mounted<Sections> {
@@ -716,7 +740,7 @@ export function sections(host: HTMLElement, options: Sections, icons = shapes): 
     host.replaceChildren(...back, ...drawn.map(({ root }) => root));
     goOn();
     const isBare = () => document.documentElement.hasAttribute(DRAWS_AGAIN);
-    const each = (does: 'keep' | 'strip' | 'restore' | 'tells') => {
+    const each = (does: 'keep' | 'strip' | 'restore' | 'tells' | 'goesOn') => {
         for (const one of drawn) one[does]();
     };
     const bare = () => {
@@ -729,8 +753,13 @@ export function sections(host: HTMLElement, options: Sections, icons = shapes): 
         goOn();
     };
     const tells = () => each('tells');
+    const goesOn = () => each('goesOn');
+    const answered = (event: Event) => {
+        if (isAnother(event as Answered)) goesOn();
+    };
     document.addEventListener(BARE, bare);
     document.addEventListener(TOLD, tells);
+    for (const answer of ANSWERS) document.addEventListener(answer, answered);
     // Its file came late, and what it is told may be over already.
     if (isBare()) bare();
 
@@ -738,6 +767,7 @@ export function sections(host: HTMLElement, options: Sections, icons = shapes): 
         destroy() {
             document.removeEventListener(BARE, bare);
             document.removeEventListener(TOLD, tells);
+            for (const answer of ANSWERS) document.removeEventListener(answer, answered);
             if (isBare()) each('keep');
             host.replaceChildren();
         },

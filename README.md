@@ -1923,7 +1923,7 @@ Four places are open to any package, beside a menu item, a page and a list of re
 password, a section on Profile and Edit User, a box on the Dashboard, and a settings screen. For each the package gives
 data and answers, and the admin draws the page, asks for the password, checks who is asking, and holds the locks. No
 script, stylesheet or HTML of a package's is on any of the four, so the content security policy stays as it is. The file
-that draws them, `panels.js` (20 kB; 8 kB gzipped), is fetched by the pages that show one and by no other, and an
+that draws them, `panels.js` (21 kB; 8 kB gzipped), is fetched by the pages that show one and by no other, and an
 application whose packages add none has no route, no query and no byte of page data more.
 
 The example site has a user of each that is nobody's idea of what they are for: a watchword
@@ -2239,7 +2239,9 @@ held to the library.
 `act` answers with `Answer::done("…")`, after which the section is drawn as it is then; with `Answer::show(card)`, for
 the next thing to fill in or for something shown once, which is in that one answer and kept nowhere; or with
 `Answer::refused(Invalid::field("line", "…"))`, which leaves what was typed. An `Invalid` that is returned as an error
-is a refusal too.
+is a refusal too. What a button said stands until the next one is pressed, or until the page shows the record anew or
+says that it is gone: "The test email wasn't sent" says nothing of the connection as it is after "Connection updated.". A
+form that is refused for a field leaves it, since nothing was changed.
 
 - **The password** is asked for before an action when it wasn't typed in the last fifteen minutes, as the Users and
   Roles screens ask. `Section::asks` says otherwise for an action: `Asks::EachTime`, however lately it was typed, or
