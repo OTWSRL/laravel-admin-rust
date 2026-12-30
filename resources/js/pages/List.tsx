@@ -4,7 +4,7 @@ import { useState, type FormEvent } from 'react';
 import { AdminNotice } from '../layout';
 import { sure } from '../sure';
 import { useBare } from '../typed';
-import type { ListResource, ListRow, ListShown, NewRecord, SharedProps } from '../types';
+import { type Action, type ListResource, type ListRow, type ListShown, type NewRecord, pageOf, type SharedProps } from '../types';
 import { EditForm } from './Edit';
 
 interface Props {
@@ -21,7 +21,7 @@ interface Props {
 
 /** An action of a list that waits for the person's password. */
 interface Waiting {
-    action: ListResource['bulk_actions'][number];
+    action: Action;
     ids: string[];
 }
 
@@ -151,6 +151,8 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
         const action = String(data.get('action') ?? '');
         const ids = data.getAll('ids').map(String);
         const known = resource.bulk_actions.find((candidate) => candidate.key === action);
+        const page = known && ids.length > 0 && pageOf(known, ids);
+        if (page) return router.get(page);
         if (known?.confirm && ids.length > 0 && !(await sure(known.confirm))) return;
         if (resource.password && known && ids.length > 0) return setWaiting({ action: known, ids });
 
@@ -173,7 +175,9 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
         );
 
     /** Runs one of the actions offered for a row alone on that row. */
-    const runOn = async (row: ListRow, action: ListResource['bulk_actions'][number]) => {
+    const runOn = async (row: ListRow, action: Action) => {
+        const page = pageOf(action, [row.id]);
+        if (page) return router.get(page);
         if (action.confirm && !(await sure(action.confirm))) return;
         if (resource.password) setWaiting({ action, ids: [row.id] });
         else send(action.key, [row.id]);

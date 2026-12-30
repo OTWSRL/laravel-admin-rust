@@ -24,6 +24,20 @@ export interface AdminShared {
     notice: { kind: 'success' | 'error'; message: string; record?: string } | null;
 }
 
+/** What is done to the ticked records of a list, or to the one a form shows. */
+export interface Action {
+    key: string;
+    label: string;
+    confirm: string | null;
+    row: boolean;
+    plain?: boolean;
+    /** The address of the page that asks for more, where there is one. It does it then, and nothing is asked before. */
+    page?: string;
+}
+
+/** The page that `action` leads to, for the records `ids`. */
+export const pageOf = ({ page }: Action, ids: string[]) => page && `${page}?ids=${ids.map(encodeURIComponent).join(',')}`;
+
 /** A resource's list, as its screen receives it. */
 export interface ListResource {
     slug: string;
@@ -32,7 +46,7 @@ export interface ListResource {
     noun: [string, string];
     columns: { key: string; label: string; sortable: boolean; numeric: boolean }[];
     searchable: boolean;
-    bulk_actions: { key: string; label: string; confirm: string | null; row: boolean; plain?: boolean }[];
+    bulk_actions: Action[];
     /** Whether the list has an "Add" button and each row an edit screen. */
     creatable: boolean;
     editable: boolean;

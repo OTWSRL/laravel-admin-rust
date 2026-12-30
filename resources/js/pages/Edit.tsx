@@ -8,7 +8,7 @@ import { keepsWords } from '../leaving';
 import { merge, type Merged } from '../meanwhile';
 import { usePreview } from '../preview';
 import { sure } from '../sure';
-import type { FormField, Kept, Library, ListResource, NewRecord, OnSite, SharedProps } from '../types';
+import { type Action, type FormField, type Kept, type Library, type NewRecord, type OnSite, pageOf, type SharedProps } from '../types';
 import { holds } from '../when';
 
 interface Props extends NewRecord {
@@ -30,7 +30,7 @@ interface Props extends NewRecord {
     /** What packages show of a person under the form, drawn by the file `src`. */
     sections?: { src: string };
     /** What this person may do to the record itself, beside saving it: delete it, say. */
-    actions?: ListResource['bulk_actions'];
+    actions?: Action[];
     /** Whether each change here takes the person's own password. */
     password?: boolean;
     /** What the resource shows under the form of this record, drawn by the file `src`. */
@@ -774,6 +774,8 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                       type="button"
                       className={offered.plain ? 'button' : 'button-link button-link-delete submitdelete'}
                       onClick={async () => {
+                          const page = pageOf(offered, [id]);
+                          if (page) return router.get(page);
                           if (offered.confirm && !(await sure(offered.confirm))) return;
                           router.post(
                               `${base}/bulk`,

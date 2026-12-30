@@ -131,13 +131,13 @@ test.beforeAll(async ({ browser, baseURL }) => {
 
 test.afterAll(async ({ browser, baseURL }) => {
     const page = await (await browser.newContext({ baseURL })).newPage();
-    page.on('dialog', (dialog) => void dialog.accept());
     await signIn(page);
     await page.goto(`/admin/users?s=${MIA}`);
     await page.getByLabel(`Select Mia ${run}`).check();
     await page.getByLabel('Select bulk action').selectOption('delete');
     await page.getByRole('button', { name: 'Apply' }).click();
-    await expect(page.locator('.wp-list-table').getByText(MIA)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Confirm Deletion' }).click();
+    await expect(page.getByRole('status')).toHaveText('1 user deleted.');
     await page.context().close();
 });
 

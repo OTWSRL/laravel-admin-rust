@@ -142,30 +142,100 @@ test('text from the database is shown as text, wherever it is listed', async ({ 
     expect(await page.evaluate(() => 'pwned' in window)).toBe(false);
 });
 
-test('a user is deleted after a question, and never the one deleting', async ({ page }) => {
-    await openUsers(page);
-    await page.getByRole('searchbox', { name: 'Search Users' }).fill('example.test');
+/** Finds who is called `name` and leads to the page that asks once more before they are deleted. */
+async function chooseToDelete(page: Page, search: string, name: string) {
+    await page.getByRole('searchbox', { name: 'Search Users' }).fill(search);
     await page.getByRole('button', { name: 'Search Users' }).click();
     // The list the search brings is a new page, and a tick or a choice made before it lands is lost with the old one.
-    await expect(page).toHaveURL('/admin/users?s=example.test');
-
-    await page.getByRole('checkbox', { name: 'Select Ada Admin' }).check();
+    await expect(page).toHaveURL(`/admin/users?s=${search}`);
+    await page.getByRole('checkbox', { name: `Select ${name}` }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
-    page.once('dialog', (dialog) => {
-        expect(dialog.message()).toBe("Delete the selected users? This can't be undone.");
-        void dialog.accept();
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('heading', { name: 'Delete Users', level: 1 })).toBeVisible();
+}
+
+test('a user is deleted on a page that asks once more, and never the one deleting', async ({ page }) => {
+    await openUsers(page);
+    // No browser's own question comes before it.
+    const asked: string[] = [];
+    page.on('dialog', (dialog) => {
+        asked.push(dialog.message());
+        void dialog.dismiss();
     });
-    await page.getByRole('button', { name: 'Apply' }).click();
-    await expect(page.getByRole('alert')).toHaveText("You can't delete your own account.");
+    // One's own row has no box and no action, and the page itself says no to whoever knows its address.
+    await page.goto('/admin/users?s=example.test');
+    const own = page.locator('.wp-list-table tbody tr', { hasText: 'Ada Admin' });
+    await expect(own).toHaveCount(1);
+    await expect(own.getByRole('checkbox')).toHaveCount(0);
+    await expect(own.getByRole('button', { name: 'Delete', includeHidden: true })).toHaveCount(0);
+    const edit = await own.getByRole('link', { name: 'Edit Ada Admin' }).getAttribute('href');
+    await page.goto(`/admin/users/delete?ids=${/users\/(\d+)\/edit/.exec(edit!)![1]}`);
+    await expect(page.locator('#wpbody-content')).toContainText("You can't delete your own account.");
+    await expect(page.getByRole('button', { name: 'Confirm Deletion' })).toHaveCount(0);
 
-    await page.getByRole('searchbox', { name: 'Search Users' }).fill('zed');
-    await page.getByRole('button', { name: 'Search Users' }).click();
-    await expect(page).toHaveURL('/admin/users?s=zed');
-    await expect(page.locator('.wp-list-table tbody tr')).toHaveCount(1);
-    await page.getByRole('checkbox', { name: 'Select Zed Zulu II' }).check();
-    await page.getByLabel('Select bulk action').selectOption('Delete');
-    page.once('dialog', (dialog) => void dialog.accept());
-    await page.getByRole('button', { name: 'Apply' }).click();
+    await page.locator('#adminmenu').getByRole('link', { name: 'Users' }).click();
+    await chooseToDelete(page, 'zed', 'Zed Zulu II');
+    await expect(page).toHaveURL(/\/admin\/users\/delete\?ids=\d+$/);
+    await expect(page.locator('#wpbody-content')).toContainText('You have chosen this user for deletion:');
+    await expect(page.locator('#wpbody-content')).toContainText('zed@example.test');
+    await page.getByRole('button', { name: 'Confirm Deletion' }).click();
+    await expect(page).toHaveURL('/admin/users');
     await expect(page.getByRole('status')).toHaveText('1 user deleted.');
+    await page.goto('/admin/users?s=zed');
     await expect(page.locator('.wp-list-table tbody')).toHaveText('No users found.');
+    expect(asked).toEqual([]);
+});
+
+test('what somebody has is given to somebody else when they are deleted', async ({ page, browser }) => {
+    // A name no other test, and no other engine's run of the same test, gave.
+    const name = `Pat ${Date.now()}`;
+    const email = `pat-${Date.now()}@example.test`;
+    await openUsers(page);
+    await page.goto('/admin/users/new');
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Email').fill(email);
+    await page.locator('#field-role').selectOption('administrator');
+    await page.locator('#field-password').fill(THEIRS);
+    await page.getByRole('button', { name: 'Add User' }).click();
+    await expect(page.getByRole('status')).toHaveText('User added.');
+
+    // They print two pages.
+    const theirs = await browser.newContext();
+    const pat = await theirs.newPage();
+    await signIn(pat, email, THEIRS);
+    await expect(pat).toHaveURL('/admin');
+    await pat.goto('/admin/printers/new');
+    await pat.getByLabel('Name').fill(`Printer of ${name}`);
+    await pat.getByLabel('Your password').fill(THEIRS);
+    await pat.getByRole('button', { name: 'Add Printer' }).click();
+    await expect(pat).toHaveURL('/admin/printers');
+    await pat.goto('/admin/printers?paged=99');
+    await pat.getByRole('link', { name: `Edit Printer of ${name}` }).click();
+    for (let printed = 0; printed < 2; printed += 1) {
+        const answer = pat.waitForResponse((response) => response.request().method() === 'POST');
+        await pat.getByRole('button', { name: 'Print', exact: true }).click();
+        expect((await answer).ok()).toBe(true);
+    }
+    await theirs.close();
+
+    const content = page.locator('#wpbody-content');
+    const under = async (search: string, whose: string) => {
+        await page.goto(`/admin/users?s=${search}`);
+        const row = page.locator('.wp-list-table tbody tr', { hasText: whose });
+        await row.hover();
+        await row.getByRole('button', { name: 'Delete' }).click();
+        await expect(content).toContainText(whose);
+    };
+    await under('pat-', name);
+    await expect(content).toContainText('Content owned by this user');
+    await expect(content).toContainText('2 print jobs');
+    const to = page.getByLabel('Give it to');
+    await expect(to).toHaveValue('');
+    await to.selectOption({ label: 'Bob Reader (reader@example.test)' });
+    await page.getByRole('button', { name: 'Confirm Deletion' }).click();
+    await expect(page).toHaveURL('/admin/users');
+    await expect(page.getByRole('status')).toHaveText('1 user deleted. 2 items were given to Bob Reader.');
+    // They are his now.
+    await under('reader', 'Bob Reader');
+    await expect(content).toContainText('2 print jobs');
 });

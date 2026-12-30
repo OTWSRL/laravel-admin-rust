@@ -148,10 +148,10 @@ async function removed(page: Page, name: string, email: string) {
     await signIn(page, 'admin@example.test');
     await expect(page).toHaveURL('/admin');
     await page.goto(`/admin/users?s=${email}`);
-    page.on('dialog', (asks) => void asks.accept());
     await page.getByRole('checkbox', { name: `Select ${name}` }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
     await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Confirm Deletion' }).click();
     await expect(page.getByRole('status')).toHaveText('1 user deleted.');
 }
 

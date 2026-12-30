@@ -266,8 +266,8 @@ test('someone who is no longer let in can go back to nothing', async ({ page, br
     await expect(page.locator('.wp-list-table tbody tr')).toHaveCount(1);
     await page.getByRole('checkbox', { name: 'Select Rex Rowe' }).check();
     await page.getByLabel('Select bulk action').selectOption('Delete');
-    page.once('dialog', (dialog) => void dialog.accept());
     await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Confirm Deletion' }).click();
     await expect(page.getByRole('status')).toHaveText('1 user deleted.');
 });
 
