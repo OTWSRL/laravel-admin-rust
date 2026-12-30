@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import { PASSWORD } from '../playwright.config';
 
 /**
@@ -8,7 +9,7 @@ import { PASSWORD } from '../playwright.config';
  * browser sends such a form a moment after the headers in front of it. Where the application is through before that and
  * closes the connection, Chromium has the answer all the same, and Safari has none and stays where it is. It is a race,
  * so each of these is done several times (see playwright.config.ts for running Firefox and WebKit). And forms that get no
- * answer at all, further down.
+ * answer at all, further down, and those whose answer is that they took too long.
  */
 
 const TIMES = 6;
@@ -53,9 +54,9 @@ test('a form that is sent once the session is over leads to the sign-in page, ea
  * Of a form that `fails` names, the application's answer is dropped with the connection, after `after` milliseconds: it was
  * read and done, and the browser is never told. What `unread` names never comes to the application. The page that `slow`
  * names comes after three seconds, and what `empty` names is no page: the browser stays where it is, as it does for a file
- * that it keeps.
+ * that it keeps. What `told` names never comes to the application either, and is answered with `status` and `body`.
  */
-const working = { fails: '', unread: '', after: 0, slow: '', empty: '' };
+const working = { fails: '', unread: '', after: 0, slow: '', empty: '', told: '', status: 0, body: '' };
 const line = { ...working };
 let site: Server;
 let at: string;
@@ -65,6 +66,14 @@ test.beforeAll(async ({ baseURL }) => {
         const { method, url = '', headers } = asked;
         if (url === line.empty) return void answers.writeHead(204).end();
         if (`${method} ${url}` === line.unread) return void asked.socket.destroy();
+        if (`${method} ${url}` === line.told) {
+            // Read to its end first, as a server does that took its time over it.
+            asked.resume().on('end', () => {
+                const type = line.body.startsWith('{') ? 'application/json' : 'text/html';
+                answers.writeHead(line.status, { 'Content-Type': type }).end(line.body);
+            });
+            return;
+        }
         const passed = request(new URL(url, baseURL), { method, headers }, (answer) => {
             const isLost = `${method} ${url}` === line.fails;
             const waits = isLost ? line.after : url === line.slow ? 3_000 : 0;
@@ -261,4 +270,231 @@ test('whoever stays after all is told, a little later', async ({ page, browserNa
     expect(await written(page)).toBeNull();
     // Playwright looks at nothing on a page that it takes for one that is being left.
     await expect.poll(() => written(page)).toContain(LOST);
+});
+
+const NOTHING = 'This took too long and was given up. Nothing was changed: send it again.';
+const LOOK = "This took too long to be answered. It can't be told whether it was done: look before you send it again.";
+
+/** What the application says of a change that ran into a limit (src/stays.rs, and tests/stays.rs for what it says when). */
+const late = (message: string, nothing_changed = true) => JSON.stringify({ message, nothing_changed });
+
+/** All that is said to be wrong on the page. */
+const words = (page: Page) => page.getByRole('alert').locator('p');
+
+test('a form that took too long says so, keeps what was typed and can be sent again', async ({ page }) => {
+    const errors = thrown(page);
+    await signIn(page, at);
+    await page.goto(`${at}/admin/printers/new`);
+    const name = `Late ${Date.now().toString(36)}`;
+    await page.getByLabel('Name').fill(name);
+    await page.getByLabel('Your password').fill('not the password');
+    const add = page.getByRole('button', { name: 'Add Printer' });
+    await add.click();
+    // What was wrong with it before is no word on what is sent now.
+    const wrong = page.getByText("That isn't your password.");
+    await expect(wrong).toBeVisible();
+    await page.getByLabel('Your password').fill(PASSWORD);
+    Object.assign(line, { told: 'POST /admin/printers', status: 504, body: late(NOTHING) });
+    await add.click();
+    const says = words(page);
+    await expect(says).toHaveText([NOTHING]);
+    await expect(says).toBeInViewport();
+    await expect(wrong).toHaveCount(0);
+    await expect(page).toHaveURL(`${at}/admin/printers/new`);
+    await expect(page.getByLabel('Name')).toHaveValue(name);
+    await expect(page.getByLabel('Your password')).toHaveValue('');
+    await expect(add).toBeEnabled();
+
+    // One line says the last of it.
+    Object.assign(line, working, { unread: 'POST /admin/printers' });
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await add.click();
+    await expect(says).toHaveText([LOST]);
+    Object.assign(line, working, { told: 'POST /admin/printers', status: 503, body: late(LOOK, false) });
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await add.click();
+    await expect(says).toHaveText([LOOK]);
+
+    line.told = '';
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await add.click();
+    await expect(page.getByRole('row').filter({ hasText: name })).toHaveCount(1);
+    await expect(says).toHaveCount(0);
+    expect(errors).toEqual([]);
+});
+
+test('a profile that the database keeps from being saved says so, and is saved once it is sent again', async ({ page, browserName }) => {
+    const isSqlite = (process.env.E2E_DATABASE ?? 'sqlite') === 'sqlite';
+    test.skip(!isSqlite || browserName !== 'chromium', "SQLite's one writer is held here, and what an engine does with the answer is shown above");
+    await signIn(page);
+    await page.goto('/admin/profile');
+    const name = page.getByLabel('Name');
+    const was = await name.inputValue();
+    await name.fill(`${was} the Late`);
+    const update = page.getByRole('button', { name: 'Update Profile' });
+    // The change waits for as long as a connection does, five seconds, and the session is written after that.
+    const other = new DatabaseSync('e2e/.run/storage/app/e2e.sqlite');
+    other.exec('BEGIN IMMEDIATE');
+    const answered = () => page.waitForResponse((response) => response.request().method() === 'PUT');
+    const lets_go = setTimeout(() => other.exec('ROLLBACK'), 7_000);
+    try {
+        const answer = answered();
+        await update.click();
+        expect((await answer).status()).toBe(500);
+        await expect(words(page)).toHaveText([NOTHING]);
+        await expect(name).toHaveValue(`${was} the Late`);
+    } finally {
+        clearTimeout(lets_go);
+        other.close();
+    }
+
+    await update.click();
+    await expect(page.getByRole('status')).toHaveText('Profile updated.');
+    await expect(name).toHaveValue(`${was} the Late`);
+    const back = answered();
+    await name.fill(was);
+    await update.click();
+    await (await back).request().redirectedTo()?.response();
+    await page.reload();
+    await expect(name).toHaveValue(was);
+});
+
+test('what is ticked, a settings screen, a profile and a box say that they took too long as well', async ({ page }) => {
+    const errors = thrown(page);
+    await signIn(page, at);
+    const says = words(page);
+    await page.goto(`${at}/admin/shelves`);
+    const name = shelf('Late');
+    await page.getByLabel('Name (required)').fill(name);
+    await page.getByRole('button', { name: 'Add Shelf' }).click();
+    const tick = page.getByRole('checkbox', { name: `Select ${name}` });
+    await tick.check();
+    await page.getByLabel('Select bulk action').selectOption('Delete');
+    Object.assign(line, { told: 'POST /admin/shelves/bulk', status: 504, body: late(NOTHING) });
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(says).toHaveText([NOTHING]);
+    await expect(tick).toBeChecked();
+
+    await page.goto(`${at}/admin/settings/reminders`);
+    const box = page.locator('.form-table').getByRole('checkbox').first();
+    const was = await box.isChecked();
+    await box.setChecked(!was);
+    line.told = 'PUT /admin/settings/reminders';
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(says).toHaveText([NOTHING]);
+    await expect(box).toBeChecked({ checked: !was });
+    await expect(page.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+
+    await page.goto(`${at}/admin/profile`);
+    const mine = page.getByLabel('Name');
+    await mine.fill('Ada the Late');
+    line.told = 'PUT /admin/profile';
+    await page.getByRole('button', { name: 'Update Profile' }).click();
+    await expect(says).toHaveText([NOTHING]);
+    await expect(mine).toHaveValue('Ada the Late');
+
+    // A button says it in its box.
+    await page.goto(`${at}/admin`);
+    const weather = page.locator('.postbox', { has: page.getByRole('heading', { level: 2, name: 'Weather', exact: true }) });
+    line.told = 'POST /admin/dashboard.boxes/weather';
+    for (const [words, nothing] of [[NOTHING, true], [LOOK, false]] as const) {
+        line.body = late(words, nothing);
+        await weather.getByRole('button', { name: 'Late next time' }).click();
+        await expect(weather.getByRole('alert')).toHaveText(words);
+        await expect(says).toHaveCount(1);
+    }
+    expect(errors).toEqual([]);
+});
+
+test('a site that is not there for a while is no lost connection, and its other errors have their page', async ({ page }) => {
+    const errors = thrown(page);
+    await signIn(page, at);
+    await page.goto(`${at}/admin/shelves`);
+    const name = page.getByLabel('Name (required)');
+    await name.fill('Kept in the form');
+    const says = words(page);
+    const add = page.getByRole('button', { name: 'Add Shelf' });
+    // Of a proxy, of a network in front of it, and of the application's own while it is taken down.
+    for (const status of [502, 503, 504, 520, 526]) {
+        Object.assign(line, { told: 'POST /admin/shelves', status, body: `<h1>${status}</h1>` });
+        await add.click();
+        await expect(says).toHaveText(["The site can't answer just now. It can't be told whether that was done: look before you send it again."]);
+        await expect(name).toHaveValue('Kept in the form');
+        await expect(add).toBeEnabled();
+    }
+    line.told = 'GET /admin/packages';
+    await page.getByRole('navigation', { name: 'Main menu' }).getByRole('link', { name: 'Packages', exact: true }).first().click();
+    await expect(says).toHaveText(["The site can't answer just now. Try again."]);
+    await expect(name).toHaveValue('Kept in the form');
+
+    // Any other is shown as it was, over the page.
+    Object.assign(line, { told: 'POST /admin/shelves', status: 500, body: '<h1>It broke</h1>' });
+    await add.click();
+    await expect(page.locator('dialog iframe').contentFrame().getByRole('heading')).toHaveText('It broke');
+    await expect(says).toHaveCount(0);
+    expect(errors).toEqual([]);
+});
+
+test('on a small screen the line leaves the button that is pressed again free', async ({ page }) => {
+    await signIn(page, at);
+    for (const width of [320, 390, 782, 1024]) {
+        await page.setViewportSize({ width, height: 700 });
+        for (const [path, sent, button] of [
+            ['/admin/printers/new', 'POST /admin/printers', 'Add Printer'],
+            ['/admin/settings/reminders', 'PUT /admin/settings/reminders', 'Save Changes'],
+            ['/admin/profile', 'PUT /admin/profile', 'Update Profile'],
+            ['/admin/shelves', 'POST /admin/shelves', 'Add Shelf'],
+        ] as const) {
+            // Off the menu: where it stood on the button of the last page a menu of this one may open under it.
+            await page.mouse.move(0, 0);
+            await page.goto(at + path);
+            Object.assign(line, { told: sent, status: 504, body: late(LOOK, false) });
+            const presses = page.getByRole('button', { name: button });
+            await presses.click();
+            await expect(words(page)).toHaveText([LOOK]);
+            await expect(words(page)).toBeInViewport();
+            const over = await presses.evaluate((pressed) => {
+                const [one, other] = [pressed, document.querySelector('.lost .notice')!].map((it) => it.getBoundingClientRect());
+                return Math.min(one!.right, other!.right) > Math.max(one!.left, other!.left) && Math.min(one!.bottom, other!.bottom) > Math.max(one!.top, other!.top);
+            });
+            expect.soft(over, `${path} at ${width}`).toBe(false);
+            line.told = '';
+        }
+    }
+});
+
+test('the line is in sight wherever the page stands, on one shorter than its window and beside the editor', async ({ page }) => {
+    await signIn(page, at);
+    const says = words(page);
+    const isTold = async (sent: string, button: string) => {
+        Object.assign(line, { told: sent, status: 504, body: late(LOOK, false) });
+        await page.getByRole('button', { name: button, exact: true }).click();
+        await expect(says).toHaveText([LOOK]);
+        await expect(says).toBeInViewport({ ratio: 1 });
+    };
+    const height = () => page.evaluate(() => document.documentElement.scrollHeight - innerHeight);
+
+    await page.setViewportSize({ width: 1280, height: 2_400 });
+    await page.goto(`${at}/admin/shelves`);
+    await page.getByLabel('Name (required)').fill('Alone');
+    const wrap = (await page.locator('.wrap').first().boundingBox())!;
+    expect(wrap.y + wrap.height, 'this page ends far above the end of its window').toBeLessThan(2_000);
+    await isTold('POST /admin/shelves', 'Add Shelf');
+
+    // A long text scrolls inside the editor, and the page beside it.
+    await page.setViewportSize({ width: 1280, height: 500 });
+    await page.goto(`${at}/admin/notes/new`);
+    const text = page.frameLocator('.tox-edit-area iframe').locator('body');
+    await expect(text).toBeVisible();
+    await page.getByLabel('Title').fill('A long one');
+    await text.click();
+    await page.keyboard.type('Word\n'.repeat(60));
+    await expect.poll(() => text.evaluate((body) => body.scrollHeight > body.ownerDocument.defaultView!.innerHeight)).toBe(true);
+    await isTold('POST /admin/notes', 'Save Draft');
+    for (const top of [0, 200, await height()]) {
+        await page.evaluate((top) => scrollTo(0, top), top);
+        await expect(says).toBeInViewport({ ratio: 1 });
+        await text.evaluate((body) => body.ownerDocument.defaultView!.scrollTo(0, 100_000));
+        await expect(says).toBeInViewport({ ratio: 1 });
+    }
 });

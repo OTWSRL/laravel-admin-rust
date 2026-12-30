@@ -46,6 +46,7 @@ mod roles;
 mod section;
 mod settings;
 mod sign_in;
+mod stays;
 mod tables;
 #[cfg(feature = "testing")]
 pub mod testing;

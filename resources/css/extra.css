@@ -25,14 +25,16 @@ body {
     margin: 0 0 16px;
 }
 
-/* That the connection was lost: in sight wherever the page is scrolled to, over nothing that was typed at its top. */
+/* What became of a form that has no page for its answer: in sight wherever the page is scrolled to, over nothing that was
+   typed at its top. It has its own place at the end of the page, so that everything can be scrolled out from under it. */
 .lost {
-    position: fixed;
+    position: sticky;
     z-index: 99998;
-    inset: auto 16px 24px;
+    bottom: 24px;
+    width: calc(100% - 32px);
     max-width: 600px;
     min-height: 0;
-    margin: auto;
+    margin: 0 auto 24px;
     background: none;
 }
 

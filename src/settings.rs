@@ -52,7 +52,6 @@ use std::sync::Arc;
 use laravel::auth::Auth;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel::time::ToSpan;
 use serde::Serialize;
 
 use crate::access::{Access, Room, actor_now, authorize, manager_now, to_the_end};
@@ -543,7 +542,7 @@ pub async fn update<U: AdminUser>(
     let saved = async {
         let checked = judge(&*screen, &groups, values.clone(), &seen).await?;
         let by = Person::of(&me).await?;
-        laravel::task::timeout(CHECK_TAKES.seconds(), screen.check(&checked, &by)).await???;
+        at_most(CHECK_TAKES, screen.check(&checked, &by)).await??;
 
         to_the_end(Room::Settings(access.clone()), |allowed| async move {
             let saved = one_after_another(&allowed, async || {

@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::access::{Allowed, lock};
 use crate::section::standing;
+use crate::stays::Became;
 use crate::unmade::{Unmade, waited_for_the_writer};
 
 /// How long a change to users or roles has for all of it, in seconds: the wait for the lock that they all take, and what
@@ -78,7 +79,7 @@ pub(crate) struct TookTooLong(i64);
 
 /// The same of a look.
 #[derive(Debug)]
-struct LookedTooLong(u16);
+pub(crate) struct LookedTooLong(u16);
 
 impl std::fmt::Display for LookedTooLong {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -546,7 +547,15 @@ async fn one_try<T>(
     time: Time,
     change: impl AsyncFnOnce(&Server, &mut Transaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<Made<T>> {
-    let (mut under_way, came_to) = within_limits(allowed, time, Stage::Begun, change).await?;
+    let became = Became::here().await;
+    let (mut under_way, came_to) = match within_limits(allowed, time, Stage::Begun, change).await {
+        Ok(begun) => begun,
+        Err(error) => {
+            became.is(false);
+
+            return Err(error);
+        }
+    };
     let made = match came_to {
         Ok(value) => is_kept(&mut under_way).await.map(|known| Made { value, known }),
         Err(error) => Err(error),
@@ -557,6 +566,7 @@ async fn one_try<T>(
     {
         let _ = undone.await;
     }
+    became.is(made.is_ok());
 
     made
 }

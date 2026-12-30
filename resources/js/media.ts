@@ -332,7 +332,7 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                 if (over) return;
                 over = true;
                 clearTimeout(unended);
-                let answer: { row?: Row; error?: string } = {};
+                let answer: { row?: Row; error?: string; message?: string; nothing_changed?: boolean } = {};
                 try {
                     const read: unknown = JSON.parse(text);
                     if (read && typeof read === 'object') answer = read as typeof answer;
@@ -351,8 +351,13 @@ function send(url: string, file: File, sending: Sending): { done: Promise<Row>; 
                     reject(new Error('The connection was lost, or the site had no place for this upload. Try again.'));
                 } else if (status === 502 || !status) {
                     reject(new Error('The connection was lost. Look whether this file is there before you send it again.'));
+                } else if (answer.message && typeof answer.nothing_changed === 'boolean') {
+                    // It ran into a limit: see stays.rs.
+                    reject(new Error(answer.message));
                 } else if (typeof answer.error === 'string' && answer.error) {
                     reject(new Error(answer.error));
+                } else if (status > 502) {
+                    reject(new Error("The site can't answer just now. Look whether this file is there before you send it again."));
                 } else if (status === 413) {
                     reject(new Error(`${file.name} exceeds the maximum upload size for this site.`));
                 } else if (status === 401 || status === 403 || status === 419) {

@@ -1,13 +1,30 @@
 import { router } from '@inertiajs/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Notice } from './kit';
 
 /** For how long nothing is said once the page may be on its way out, in milliseconds. */
 const LEAVES = 10_000;
 
-/** Every form and link of the pages goes through Inertia, which says nothing when no answer comes. This line does. */
+/** What the server says of a change that ran into a limit, with no page beside it: see stays.rs. */
+interface Said {
+    message: string;
+    nothing_changed: boolean;
+}
+
+/**
+ * Every form and link of the pages goes through Inertia, which says nothing when no answer comes. This line does. It also
+ * says what became of a change that took too long: the page stays as it is, with what was typed.
+ */
 export function Lost() {
     const [says, setSays] = useState('');
+    const line = useRef<HTMLDivElement>(null);
+    const pressed = useRef<HTMLElement | null>(null);
+
+    // The button that is pressed again would lie under it.
+    useLayoutEffect(() => {
+        const [over, button] = [line, pressed].map(({ current }) => current?.getBoundingClientRect());
+        if (over && button && button.bottom > over.top && button.top < over.bottom) window.scrollBy(0, button.bottom - over.top + 8);
+    }, [says]);
 
     useEffect(() => {
         let left = -LEAVES;
@@ -22,6 +39,7 @@ export function Lost() {
             what = detail.visit.method === 'get' ? '. Try again.' : ". It can't be told whether that was done: look before you send it again.";
         });
         window.addEventListener('popstate', clear);
+        window.addEventListener('submit', ({ submitter }) => void (pressed.current = submitter), true);
         // Whoever leaves ends what is on its way, and Safari calls that an error while the page still stands. It may also go
         // on standing: what was asked for was a file, say. Then it is said a little later.
         window.addEventListener('beforeunload', () => void (left = performance.now()));
@@ -31,13 +49,23 @@ export function Lost() {
             return false;
         };
         router.on('networkError', lost);
-        // Firefox sends a PUT again by itself, and calls it answered with nothing when that is lost as well.
-        router.on('httpException', ({ detail }) => detail.response.status > 0 || lost());
+        router.on('httpException', ({ detail: { response } }) => {
+            const { data, headers, status } = response;
+            const said = data as Partial<Said> | null;
+            if (typeof said?.nothing_changed === 'boolean') setSays(said.message!);
+            // Firefox sends a PUT again by itself, and calls it answered with nothing when that is lost as well.
+            else if (!status) lost();
+            // What stands in front of the application says so where it isn't there, and where it is taken down for a while.
+            else if (status > 501 && !headers['x-inertia']) setSays(`The site can't answer just now${what}`);
+            else return true;
+
+            return false;
+        });
     }, []);
 
     return (
         says && (
-            <div className="cms-login lost">
+            <div className="cms-login lost" ref={line}>
                 <Notice type="error" role="alert" dismissible>
                     {says}
                 </Notice>

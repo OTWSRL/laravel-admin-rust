@@ -480,6 +480,8 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
         return () => keepsWords(false);
     }, [form.isDirty]);
     const [password, setPassword] = useState('');
+    // What was wrong with the form as it was last sent is said until it is sent again.
+    const [before, setBefore] = useState<typeof said>();
     const errors = form.errors as Record<string, string | undefined>;
     const base = `${root}/${resource.slug}`;
     const singular = resource.noun[0].charAt(0).toUpperCase() + resource.noun[0].slice(1);
@@ -560,6 +562,8 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
     const send = (pressed: Record<string, string>) => {
         const mark = autosave.mark();
         let saved = false;
+        form.clearErrors();
+        setBefore(said);
         // Passwords leave the form once it is sent, whether or not it was accepted.
         const forget = () => {
             setPassword('');
@@ -668,7 +672,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
               ));
 
     const proof = asks && (
-        <PasswordBox id="own-password" value={password} problem={own(said, PASSWORD)} onChange={setPassword} />
+        <PasswordBox id="own-password" value={password} problem={said === before ? undefined : own(said, PASSWORD)} onChange={setPassword} />
     );
     const wrong = own(errors, FORM) && (
         <Notice type="error" role="alert">

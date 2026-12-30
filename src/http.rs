@@ -35,6 +35,7 @@ use crate::on_site::{self, Drawn};
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::sign_in::Steps;
+use crate::stays::Stays;
 use crate::user::AdminUser;
 
 /// How long a page of the admin's that changes something has for its answer.
@@ -134,7 +135,7 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: S
     }
 
     // Read once, here, so the pages' shared values and every check below see one answer.
-    pages::<U>(stack.with(LoadAccess::<U>::new(steps)).with(Refusals))
+    pages::<U>(stack.with(LoadAccess::<U>::new(steps)).with(Refusals).with(Stays))
 }
 
 /// What the route that signs out runs behind: nothing of the application's, and nothing that reads who

@@ -355,6 +355,8 @@ interface Told {
     leave?: string;
     /** For how many seconds the password counts that the card shows more for. */
     typed?: number;
+    /** Whether it can't be told what became of it. */
+    unknown?: boolean;
 }
 
 const SIGNED_OUT = 'You are signed out. Reload the page and sign in again.';
@@ -380,12 +382,15 @@ async function press(url: string, sent: { action?: string } & Record<'values' | 
         });
         if (response.status === 401 || response.headers.has('X-CSRF-Error')) return { errors: { [FORM]: SIGNED_OUT } };
         if (response.status === 403 || response.status === 404) return { errors: { [FORM]: NOT_ALLOWED } };
-        if (response.status === 200 || response.status === 422) return (await response.json()) as Told;
+        const said = (await response.json()) as Told & { message?: string; nothing_changed?: boolean };
+        if (response.status === 200 || response.status === 422) return said;
+        // It ran into a limit: see stays.rs.
+        if (said.nothing_changed !== undefined) return { errors: { [FORM]: said.message! }, unknown: !said.nothing_changed };
     } catch {
         // No answer, or one that can't be read, says neither that it was done nor that it wasn't.
     }
 
-    return { errors: { [FORM]: UNKNOWN } };
+    return { errors: { [FORM]: UNKNOWN }, unknown: true };
 }
 
 /** A shape as the admin's icons are drawn. */
@@ -572,7 +577,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
             // The card was drawn again, or its page was left, while the answer was on its way.
             const away = () => {
                 const isLeft = here !== `${location.pathname} ${id}`;
-                if (!isLeft) tell(here, answer.errors?.[FORM] === UNKNOWN ? 'unknown' : answer.errors || answer.password !== undefined ? 'not' : 'done');
+                if (!isLeft) tell(here, answer.unknown ? 'unknown' : answer.errors || answer.password !== undefined ? 'not' : 'done');
             };
             if (isGone()) return away();
             if (answer.leave !== undefined) return location.assign(answer.leave);
@@ -892,6 +897,9 @@ export function settings(host: HTMLElement, first: Settings): Mounted<Settings> 
             event.preventDefault();
             if (save.disabled) return;
             save.disabled = true;
+            // What was wrong with it as it was last sent is said until it is sent again.
+            options = { ...options, errors: {} };
+            problems();
             const values = Object.fromEntries([...fields].filter(([, field]) => field !== own_password).map(([key, field]) => [key, field.value()]));
             options.send('put', options.action, { seen: options.seen, values, ...(own_password && { password: own_password.value() }) }, () => {
                 save.disabled = false;

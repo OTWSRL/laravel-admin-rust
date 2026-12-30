@@ -459,6 +459,9 @@ and takes a user name as well. Its link works for a day too.
 - **For packages: a change that another one was in the way of can be made again by itself.** `tried_within`,
   `access.tried_within` and `access.tried_held_within` do it for whoever made that loop on their own, and `Unmade::of(&error)`
   says why a change came to nothing. See "A change that another one was in the way of can be made again by itself". `made_within` and its kin are as they were.
+- **A change that ran into a limit leaves the page as it stands**, with all that was typed, ticked and chosen, and a line at the
+  bottom of the window says what became of it. Until now the page of an error took its place. Nothing is to be done for it. The
+  status is the same, and a program that asks for JSON is told more in the answer's body. See the table under that name.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -1162,7 +1165,7 @@ go on in a task of their own, so that they end when their client leaves, and the
 that says that a transaction is open in another task. Leave the admin's routes out of such a middleware.
 
 **When the connection breaks just as a change is to be kept, nobody knows whether it was.** Then the answer is a
-`504`, the change's line is in the log with `kept` in it, and the error page says to look before sending it again.
+`504`, the change's line is in the log with `kept` in it, and the page says to look before sending it again.
 What the application does after the change is kept, in `db::after_commit` or a listener that waits for the commit,
 can't take it back: when that fails, the change is made, whoever made it is told so and the error is reported, and
 when it takes more than five seconds it goes on by itself, and the log says so. Nothing can end it, and nobody can tell from
@@ -1354,6 +1357,31 @@ What is done with an error, and the word `Unmade::of` has for it:
 | Anything else, and what fails after a change is kept | | no | none |
 
 After the last try the last error is the answer. Without `tried_within` such a change is a `500`, with nothing of it made.
+
+**A change that ran into a limit leaves the page as it stands**, with all that was typed, ticked and chosen, and a line at the bottom
+of the window says what became of it. A button of a card says it in the card, and an upload in its row. A form, a bulk action, a
+settings screen and a deletion of a package's have that by themselves:
+
+| What became of it | What the page says |
+| --- | --- |
+| It took too long, and nothing that the request changed is kept | This took too long and was given up. Nothing was changed: send it again. |
+| The database ended it for another one, and it isn't made again | Another change was in the way of this one. Nothing was changed: send it again. |
+| Something the request changed before it is kept, as in a bulk action | This took too long and was given up after a part of it was done. Look how it stands now before you send it again. |
+| The connection broke as it was to be kept | The database did not say whether this was done. Look how it stands now before you send it again. |
+| The request ran out of its time outside such a change, or a `504` of a package's own | This took too long to be answered. It can't be told whether it was done: look before you send it again. |
+| Something in front of the application answered with `502` or more, or a `503` that isn't the admin's | The site can't answer just now. It can't be told whether that was done: look before you send it again. |
+
+- "Nothing was changed" is said of the changes that go through the functions here: `made_within`, `tried_within`, `change_within`,
+  `transaction_within` and `access`'s own. A row that was written with none of them, a mail, a file and another connection
+  aren't known to the page. Give a sentence of your own where such a thing comes before the change.
+- For words of your own return `Err(why.said("Others were at that printer. Nothing was changed: send it again."))` with the `why` that
+  `Unmade::of(&error)` gave. For a field, or a sentence at the top of a form, `Invalid` is there as ever. Whether nothing was
+  changed is yours to know there: a bulk action that kept its first change says that a part was done.
+- The status and the line in the log are what they were. A program that asks for JSON gets
+  `{"message": "..", "nothing_changed": true}` with it, and may send its change again by itself where that is `true`. It is that
+  only where none of the request's changes was kept, whoever wrote the message. Where something came before that isn't known here, a mail
+  or a row of another connection, say `Unmade::NotKnown.said(..)`: that is always told as `false`.
+- Every other error has its page, as before: a `500` of the code's own is nothing that sending it again helps with.
 
 **Changes for a request go in turns with `access.made_within`**, in each copy of the application. There is a turn for each of
 its connections but three: one is for the pages, one for a change to users and roles, and one for a look or for what people
@@ -2677,8 +2705,8 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
   a file that was stored can be lost on the way, `502` is also what a proxy says for a copy that took a file and
   was gone before its answer, a proxy answers `504` for a copy that is still at work, and `503` is also the
   admin's own answer when an upload's handler runs out of its five minutes, somewhere in its work. The line then
-  says "The connection was lost. Look whether this file is there before you send it again.", or that the file
-  could not be uploaded. For a lost connection the page asks no more than that: what it last heard of how far the
+  says "The connection was lost. Look whether this file is there before you send it again.", or for a `503` and a
+  `504` "The site can't answer just now." with the same request. For a lost connection the page asks no more than that: what it last heard of how far the
   file had gone can be old by then, and in Firefox a file that was taken and whose connection was lost within
   50 ms looked like one still being sent. Run through a front that let the application take the file and then
   answered `502` in its place, or lost the connection 0, 30 and 500 ms later, with files of 1 kB, 60 kB and 3 MB:
@@ -4351,7 +4379,8 @@ them. Ask for them inside the change: they are then written to by the addresses 
   and the button can be pressed again. A form of a record that was saved after all is then refused, as one that was changed
   meanwhile. A button of a card, on the Dashboard or in a section, says it in the card. Whoever leaves the page meanwhile is
   told nothing. Where the link they followed gave a file and no page, it is said ten seconds later; Firefox ends a form
-  there without a word to the page, and nothing is said.
+  there without a word to the page, and nothing is said. A link or a form that something in front of the application answers, since the
+  application isn't there or was taken down for a while, says there that the site can't answer just now.
 - The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for

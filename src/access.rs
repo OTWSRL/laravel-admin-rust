@@ -963,7 +963,7 @@ impl Access {
                 actor = self.user_id(),
                 "Admin: a change was not begun, since the changes before it took all of the request's time"
             );
-            laravel::abort!(504);
+            return Err(laravel::Error::new(504, NoTimeLeft));
         };
 
         turn
@@ -1086,11 +1086,23 @@ fn seconds_left(answer_by: Option<Instant>, seconds: u16) -> laravel::Result<u16
         tracing::error!(
             "Admin: a change was not begun, since what its request did before it took all of the request's time"
         );
-        laravel::abort!(504);
+        return Err(laravel::Error::new(504, NoTimeLeft));
     }
 
     Ok(seconds.min(left))
 }
+
+/// What a change is refused with, as a `504`, when what came before it in its request took all of that one's time.
+#[derive(Debug)]
+pub(crate) struct NoTimeLeft;
+
+impl fmt::Display for NoTimeLeft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("nothing was changed: what came before this change took all of the request's time")
+    }
+}
+
+impl std::error::Error for NoTimeLeft {}
 
 /// Until when whoever is answered at `answer_by` waits for something that takes `at_most`: a second in any case.
 fn waits_until(answer_by: Option<Instant>, at_most: Duration) -> Instant {

@@ -242,9 +242,17 @@ async fn renames(Params((id, name)): Params<(i64, String)>, request: Request) ->
         account.update(db::values! { name: &name }).await
     });
 
-    renamed
+    let renamed = renamed
         .await?
-        .said(|_, kept| tracing::info!(id, kept, "Renames: one was made"))?;
+        .said(|_, kept| tracing::info!(id, kept, "Renames: one was made"));
+    if name == "Again" {
+        // Whatever became of that one: the next never comes to its end.
+        access
+            .made_within(1, async |_| std::future::pending::<laravel::Result<()>>().await)
+            .await
+            .map(drop)?;
+    }
+    renamed?;
 
     Ok("Renamed")
 }
@@ -318,6 +326,8 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
             line.at("COMMIT", does_it);
             let saved = app
                 .put(format!("/admin/users/{}/edit", ben.id))
+                .header("x-inertia", "true")
+                .header("x-inertia-version", admin_version(app).await)
                 .with_cookies_from(&session)
                 .form([
                     ("values[name]", name),
@@ -327,6 +337,16 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
                 ])
                 .await;
             assert_eq!(saved.status().as_u16(), 504, "{name}");
+            // The page says so, and keeps what was typed.
+            assert_eq!(
+                saved.json(),
+                serde_json::json!({
+                    "message": "The database did not say whether this was done. Look how it stands now before you send it \
+                                again.",
+                    "nothing_changed": false,
+                }),
+                "{name}"
+            );
             let lines = logged("a user was changed");
             assert_eq!(lines.len(), 1, "{name}: {lines:?}");
             assert!(
@@ -338,6 +358,22 @@ async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() 
             named(ben.id).await?,
             "Ben Four",
             "the first was made, and the second was not"
+        );
+
+        // One that may have been made counts as made for what comes after it.
+        line.at("COMMIT", LOSES);
+        let both = app
+            .post(format!("/admin/renames/{}/Again", ben.id))
+            .header("accept", "application/json")
+            .with_cookies_from(&session)
+            .await;
+        assert_eq!(
+            both.json(),
+            serde_json::json!({
+                "message": "This took too long and was given up after a part of it was done. Look how it stands now before you \
+                            send it again.",
+                "nothing_changed": false,
+            })
         );
 
         Ok(())

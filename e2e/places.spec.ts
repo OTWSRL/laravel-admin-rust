@@ -621,7 +621,9 @@ test('a proxy\'s 502 that comes while the file is still being sent is tried agai
             await expect(page.getByText('Drop files to upload')).toBeVisible();
             await drop(page, `after-${status}-${run}.bin`, 3_000_000);
             const line = page.locator('.admin-uploads li');
-            await expect(line).toContainText('The file could not be uploaded. Try again.', { timeout: 30_000 });
+            await expect(line).toContainText("The site can't answer just now. Look whether this file is there before you send it again.", {
+                timeout: 30_000,
+            });
             await page.waitForTimeout(3000);
             expect(other.uploads()).toBe(1);
             expect(other.handedOn()).toBe(0);

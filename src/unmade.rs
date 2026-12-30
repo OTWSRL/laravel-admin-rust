@@ -1,5 +1,6 @@
 //! Why a change came to nothing, and whether it may be made again from its start.
 
+use std::borrow::Cow;
 use std::error::Error;
 
 use laravel::db::{AfterCommitError, DatabaseError, ErrorKind};
@@ -58,6 +59,9 @@ impl Unmade {
     /// The database's own error is found inside another one too, such as that of a library which sent the statement.
     #[must_use]
     pub fn of(error: &laravel::Error) -> Option<Self> {
+        if let Some(said) = error.downcast_ref::<Said>() {
+            return Some(said.why);
+        }
         if error
             .chain()
             .any(|cause| is_or_says::<NotKnown>(cause, &NotKnown.to_string()))
@@ -93,7 +97,55 @@ impl Unmade {
             }
         })
     }
+
+    /// An error that the admin's page says `words` of. The page stays as it stands, with all that was typed or ticked in it,
+    /// so that the change can be sent again: return it from a form's save, a bulk action or a button in the place of
+    /// the one this came [from](Self::of).
+    ///
+    /// ```ignore
+    /// Err(error) => match Unmade::of(&error) {
+    ///     Some(why @ Unmade::NotKnown) => Err(why.said("Look whether the printer was added before you send it again.")),
+    ///     Some(why) => Err(why.said("Nothing was changed: others were at the same printer. Send it again.")),
+    ///     None => Err(error),
+    /// }
+    /// ```
+    ///
+    /// These words are true of a request's only change. In a bulk action the one before it may be kept: say then that a part
+    /// was done.
+    ///
+    /// Without words of its own a package has nothing to do: the page says it of each change that ran into a time limit of the
+    /// admin's.
+    ///
+    /// A program that sent the change is told the words as the answer's `message`, where it asks for JSON. `nothing_changed`
+    /// beside it is `true` only where none of the request's changes was kept, as far as the admin knows: where something else
+    /// came before, say it of [`NotKnown`](Self::NotKnown). The status is a `409` where others were in the way, which is no
+    /// error of the site's, and else a `504`, which is reported: `.context(..)` on the error has that line in the log say
+    /// whose change it was and what ended it.
+    pub fn said(self, words: impl Into<Cow<'static, str>>) -> laravel::Error {
+        let status = match self {
+            Self::InTheWay | Self::WaitedInVain => 409,
+            Self::OutOfTime | Self::NotKnown => 504,
+        };
+        let words = words.into();
+
+        laravel::Error::new(status, Said { why: self, words })
+    }
 }
+
+/// What a page is to say of a change, in a package's words.
+#[derive(Debug)]
+pub(crate) struct Said {
+    pub(crate) why: Unmade,
+    pub(crate) words: Cow<'static, str>,
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.words)
+    }
+}
+
+impl Error for Said {}
 
 /// What the framework says of an [`AfterCommitError`].
 const COMMITTED: &str = "database transaction committed, but an after-commit callback failed";
