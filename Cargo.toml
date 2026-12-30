@@ -92,6 +92,11 @@ tracing = "0.1.40"
 # Reads the address of a site that pictures come from, and one that somebody typed, as a browser reads it.
 url = "2.5.9"
 
+# Keeps the terminal from showing a password that is pasted at it. The framework's console builds this crate, with this part of
+# it, already: nothing is added to an application's build.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "termios"] }
+
 [dev-dependencies]
 # The tools for a package's tests, for the tests of them: this crate, with that feature.
 otwdesign-laravel-admin = { path = ".", features = ["testing"] }

@@ -212,8 +212,8 @@ after adding a package that brings capabilities.
 
 `admin:first-admin` makes the one user a new site needs before anyone can sign in, and gives them the
 Administrator role. On a terminal it asks for their name, their email address and a password, which is typed
-twice; the terminal draws a mark for each character typed and never the character, and the two rows of marks stay
-on the screen, so the password's length can be read off it afterwards. Where there is no terminal, a
+twice; the terminal draws a mark for each character, typed or pasted, and never the character. The two rows of
+marks stay on the screen, so the password's length can be read off it afterwards. Where there is no terminal, a
 container's one-off run say, it reads `ADMIN_FIRST_NAME`, `ADMIN_FIRST_EMAIL` and `ADMIN_FIRST_PASSWORD` from the
 environment, and with one of them missing it makes nobody and says which. The password is the person's own: the
 command makes none up, takes none on its command line, and prints and logs none; the line it leaves in the log

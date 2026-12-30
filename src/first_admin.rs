@@ -19,6 +19,7 @@ use crate::capability::ADMINISTRATOR;
 use crate::form::clean;
 use crate::install::marked;
 use crate::new_hash::{self, NewHash};
+use crate::quiet::Quiet;
 use crate::registry::Admin;
 use crate::resource::Invalid;
 use crate::user::{AdminUser, NewUser};
@@ -384,6 +385,8 @@ async fn asked(console: &mut Console) -> laravel::Result<Option<NewUser>> {
     }
     let [name_given, email_given, password_given] = <[Option<String>; 3]>::try_from(read).unwrap_or_default();
     let typed_password = password_given.is_none();
+    // From the first question on: whoever pastes all the answers at once pastes the password with them.
+    let quiet = typed_password.then(|| Quiet::begins(console)).transpose()?;
     let mut answers = Vec::new();
     let mut missing = Vec::new();
     for (given, setting, question) in [
@@ -423,7 +426,10 @@ async fn asked(console: &mut Console) -> laravel::Result<Option<NewUser>> {
         ));
         return Ok(None);
     };
-    if typed_password && &console.password("The same password again").required(true).await? != password_given {
+    let differs =
+        typed_password && &console.password("The same password again").required(true).await? != password_given;
+    drop(quiet);
+    if differs {
         console.error("The two passwords differ. Nothing was created.");
         return Ok(None);
     }

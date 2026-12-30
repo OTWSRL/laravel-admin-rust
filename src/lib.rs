@@ -42,6 +42,7 @@ pub mod outside;
 mod packages;
 mod page;
 pub mod profile;
+mod quiet;
 mod registry;
 mod reset_link;
 mod resource;

@@ -19,6 +19,7 @@ use crate::first_admin::{Address, given};
 use crate::form::{clean, only_plain};
 use crate::http::enters;
 use crate::new_hash::{self, NewHash};
+use crate::quiet::Quiet;
 use crate::registry::Admin;
 use crate::unmade::Unmade;
 use crate::user::{AdminUser, IntegerKey, UserChanges};
@@ -323,9 +324,12 @@ async fn whose<U: AdminUser>(told: &Told) -> laravel::Result<Whose<U::Key>> {
 /// The new password, held to the rule of the Users screen. `None` when there is none to set, which has
 /// been said. The `question` is for a terminal alone, which is why it may say who somebody is.
 async fn asked(console: &mut Console, question: String) -> laravel::Result<Option<Password>> {
+    let quiet = Quiet::begins(console)?;
     let typed = match console.password(question).required(true).await {
         Ok(typed) => {
-            if console.password("The same password again").required(true).await? != typed {
+            let again = console.password("The same password again").required(true).await?;
+            drop(quiet);
+            if again != typed {
                 console.error("The two passwords differ. Nothing was changed.");
                 return Ok(None);
             }

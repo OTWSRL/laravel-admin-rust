@@ -48,6 +48,7 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "laravel-rust-core",
             "laravel-rust-http",
             "percent-encoding",
+            "rustix",
             "serde",
             "serde_json",
             "sha2",
@@ -55,11 +56,12 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
             "tempfile",
             "tokio",
             "tower",
-            "tracing",
-            "url"
+            "tracing"
         ],
         "the framework, the Laravel packages, then the other crates"
     );
+    let rest = inertia(&app, &session, "/admin/packages?paged=2").await;
+    assert_eq!(cells(&rest, "name"), ["url"], "a page holds 20");
     assert_eq!(
         cells(&all, "kind")[..4],
         ["Framework", "Laravel package", "Laravel package", "Rust crate"]

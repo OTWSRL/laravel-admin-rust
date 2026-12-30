@@ -26,3 +26,8 @@ spatie-laravel-permission = "0.1.7"
 
 [dev-dependencies]
 tempfile = "3"
+
+# A terminal for the tests of what is asked for at one.
+[target.'cfg(unix)'.dev-dependencies]
+pty-process = "0.5.4"
+rustix = { version = "1.1", features = ["process"] }
