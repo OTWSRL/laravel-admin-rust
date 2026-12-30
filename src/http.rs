@@ -184,7 +184,7 @@ impl Middleware for SentFromHere {
 fn pages<U: AdminUser>(stack: MiddlewareGroup) -> MiddlewareGroup {
     stack
         .with(inertia::middleware(AdminInertia::<U>(PhantomData)))
-        .with(History)
+        .with(EveryPage)
 }
 
 fn in_a_session(front: MiddlewareGroup) -> MiddlewareGroup {
@@ -1204,7 +1204,7 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     }
 
     /// Every page is encrypted in the browser's history, so that signing out, which throws the
-    /// key away, leaves nothing to read by pressing Back. [`History`] turns it off where the
+    /// key away, leaves nothing to read by pressing Back. [`EveryPage`] turns it off where the
     /// browser can't do it.
     fn configure(&self, config: inertia::Config) -> inertia::Config {
         config.encrypt_history(true)
@@ -1251,12 +1251,18 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     }
 }
 
-/// Turns the encryption of pages in the browser's history off for a request whose page the
-/// browser won't call secure. Only a secure page is given the means to encrypt, and the admin's
-/// page stops working when it is asked to encrypt without them.
-pub(crate) struct History;
+/// What every page of the admin's passes, right inside what draws it. It sees to two things:
+///
+/// - It turns the encryption of pages in the browser's history off for a request whose page the
+///   browser won't call secure. Only a secure page is given the means to encrypt, and the admin's
+///   page stops working when it is asked to encrypt without them.
+/// - It leaves the words of a `403` out of the page that tells of it. The framework hands them to
+///   that page, which shows none of them, and they may be an error's from below, meant for the log.
+///   Of any other status the page gets the status's name alone. A program that asks for JSON is
+///   told what the framework tells it everywhere.
+pub(crate) struct EveryPage;
 
-impl Middleware for History {
+impl Middleware for EveryPage {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         if !browser_can_encrypt(request.is_secure(), &request.host()) {
             static SAID: Once = Once::new();
@@ -1270,8 +1276,19 @@ impl Middleware for History {
             });
             inertia::encrypt_history(false)?;
         }
+        let response = next.run(request).await;
+        // All it costs any other answer is this look at its status.
+        if response.status() != StatusCode::FORBIDDEN || response.error().is_none() {
+            return Ok(response);
+        }
+        // A page has no type yet: it is drawn once the answer has left here. What has one is written already, for a program
+        // or by the site's own hand.
+        if response.headers().contains_key(header::CONTENT_TYPE) {
+            return Ok(response);
+        }
+        let error = serde_json::json!({ "status": 403, "message": laravel::abort(403).to_string() });
 
-        Ok(next.run(request).await)
+        Ok(response.with_body(inertia::render("Error", props! { error => error })))
     }
 }
 

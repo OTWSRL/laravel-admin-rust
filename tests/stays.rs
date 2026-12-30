@@ -27,6 +27,7 @@ const OURS: &str = "Nothing was changed: others were at “Rake”. Send it agai
 const NOT_THEIRS: &str = "Sorry, you are not allowed to do this with all of the items you ticked.";
 const NOT_ALL_THEIRS: &str = "Sorry, you are not allowed to do this with all of the items you ticked. A part of it was done \
                               before that: look how it stands now.";
+const WHY: &str = "box 12 of the shed is held by process 7";
 const LOOK: &str = "Look whether “Rake” is there before you send it again.";
 
 /// Tools, kept in memory: a save, an add and a bulk action do what the name says.
@@ -103,6 +104,10 @@ async fn does(request: &Request, what: &str) -> laravel::Result<()> {
         }
         "keeps one" => kept().await,
         "is not theirs" => laravel::abort!(403),
+        "is lent" => laravel::abort!(403, "{WHY}"),
+        "is lent out" => Err(LentOut.into()),
+        "is lost" => laravel::abort!(404, "{WHY}"),
+        "is shut" => laravel::abort!(503, "{WHY}"),
         "says it itself" => Err(Unmade::WaitedInVain.said(OURS)),
         "keeps one and says it itself" => {
             kept().await?;
@@ -138,6 +143,18 @@ async fn does(request: &Request, what: &str) -> laravel::Result<()> {
         _ => Ok(()),
     }
 }
+
+/// A refusal that a site draws a page of its own for.
+#[derive(Debug)]
+struct LentOut;
+
+impl std::fmt::Display for LentOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(WHY)
+    }
+}
+
+impl std::error::Error for LentOut {}
 
 fn in_our_words(error: laravel::Error) -> laravel::Error {
     Unmade::of(&error).expect("another was in its way").said(OURS)
@@ -406,6 +423,73 @@ async fn every_other_error_has_its_page() -> laravel::Result<()> {
         assert_eq!(looks.status().as_u16(), 504);
         assert!(is_told_nothing(&looks));
         assert_eq!(looks.json()["component"], "Error");
+
+        Ok(())
+    })
+    .await
+}
+
+/// The page of an error shows what its status is for, and has no more than that in its data either.
+#[laravel::test]
+async fn the_page_of_an_error_is_told_nothing_that_it_does_not_show() -> laravel::Result<()> {
+    let app = builder(&Tools::default())
+        .with_env("APP_DEBUG", "false")
+        .with_errors(|errors, _| {
+            errors.status::<LentOut>(403).render(|_: &LentOut, _, status| {
+                Some((status, laravel::view::Html::raw(format!("<p>Ours: {WHY}</p>"))))
+            });
+        })
+        .create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let version = admin_version(&app).await;
+        let looks = async |what: &str, headers: &[[&str; 2]]| {
+            let asked = app
+                .get(format!("/admin/tools?s={}", what.replace(' ', "+")))
+                .with_cookies_from(&session);
+
+            headers
+                .iter()
+                .fold(asked, |asked, [name, value]| asked.header(name, *value))
+                .await
+        };
+        for (what, status, name) in [
+            ("is lost", 404, "Not Found"),
+            ("is shut", 503, "Service Unavailable"),
+            ("is not theirs", 403, "Forbidden"),
+            ("is lent", 403, "Forbidden"),
+        ] {
+            let error = serde_json::json!({ "status": status, "message": name });
+            let visit = looks(what, &[["x-inertia", "true"], ["x-inertia-version", &version]]).await;
+            assert_eq!(visit.status().as_u16(), status, "{what}");
+            let page = visit.json();
+            assert_eq!(page["component"], "Error", "{what}");
+            assert_eq!(page["props"]["error"], error, "{what}");
+            // With the frame around it.
+            assert_eq!(page["props"]["admin"]["user"]["name"], "Ada", "{what}");
+            let document = looks(what, &[]).await;
+            assert_eq!(document.status().as_u16(), status, "{what}");
+            assert!(
+                document.text().contains(&error.to_string()),
+                "{what}: {}",
+                document.text()
+            );
+            assert!(!document.text().contains("box 12"), "{what}");
+
+            // A program is told what the framework tells it everywhere.
+            let told = looks(what, &[["accept", "application/json"]]).await;
+            assert_eq!(told.status().as_u16(), status, "{what}");
+            let says = if what == "is not theirs" { name } else { WHY };
+            assert_eq!(told.json(), serde_json::json!({ "message": says }), "{what}");
+        }
+
+        // What a site draws itself is left as it drew it.
+        let ours = looks("is lent out", &[]).await;
+        assert_eq!(
+            (ours.status().as_u16(), ours.text()),
+            (403, format!("<p>Ours: {WHY}</p>"))
+        );
 
         Ok(())
     })

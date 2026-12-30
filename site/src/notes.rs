@@ -46,7 +46,7 @@ const KEPT: &str = "Someone else's";
 /// Refuses the note that isn't anyone's to open.
 fn refuse_kept(note: &Values) -> laravel::Result<()> {
     if note.get("title").is_some_and(|title| title == KEPT) {
-        laravel::abort!(403);
+        laravel::abort!(403, "the note is locked by its owner");
     }
 
     Ok(())

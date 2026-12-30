@@ -266,7 +266,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                     .prefix(&root)
                     .middleware(stack.clone())
                     .without_middleware::<http::AdminInertia<U>>()
-                    .without_middleware::<http::History>()
+                    .without_middleware::<http::EveryPage>()
                     .middleware(form)
                     .middleware(http::RequireAdmin)
                     .group(|route| {

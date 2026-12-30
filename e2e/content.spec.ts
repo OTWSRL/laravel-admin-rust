@@ -439,6 +439,9 @@ test('a row that is not theirs has no way in, and the record says no', async ({ 
     expect(answer?.status()).toBe(403);
     await expect(page.locator('#field-title')).toHaveCount(0);
     await expect(page.getByText("Someone else's")).toHaveCount(0);
+    // The page says what it says for any refusal, and what this one says of itself isn't in its data either.
+    await expect(page.locator('.cms-die > *')).toHaveText(['Sorry, you are not allowed to access this page.', 'Go to the Dashboard']);
+    expect(await answer?.text()).not.toContain('locked by its owner');
 });
 
 test('the editor arriving late goes on under the writer\'s hands', async ({ page }) => {
