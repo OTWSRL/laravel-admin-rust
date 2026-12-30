@@ -465,6 +465,9 @@ and takes a user name as well. Its link works for a day too.
 - **A `match` on `FieldKind` needs a `_ =>`.** There is a kind more, `Number`, and later versions may have others. So the enum
   is `#[non_exhaustive]` now: the compiler asks for that arm once, and a later kind stops no package that has it. Only code
   that goes through the kinds of a field with a `match` of its own has something to write.
+- **A page of the site can show the library's files**, whichever library there is: `Library::for_visitors(&ids)`, "A file of the
+  library, on a page for visitors". A package that is the library says which of its files are for everybody, in
+  `Resource::for_visitors`. One that says nothing goes on as it did, and visitors get none of its files this way.
 - **There are tools for the tests of a package**, behind the feature `testing`: "Testing a package". Nothing changes for one
   that has its own.
 
@@ -2796,8 +2799,8 @@ when the form had no such field, and then what is stored stays as it is.
 - **`Library::of(&access)`** is the library when the application has one and this person may see its list, which is
   what lets them choose from it. It runs no query of its own.
 - **`library.attachment(request, id)`** is the file behind an id, an `Attachment`, or `None` when there is none. It
-  costs what the library's answer costs, so ask only on a form, and only for an id the record holds. A list or a
-  page of the site that shows many files reads them in one go with what the library's own package offers.
+  costs what the library's answer costs, so ask only on a form, and only for an id the record holds. A page of the site
+  asks for all of its files in one go: see below.
 - **The admin holds a new value to the library.** Before `create` and `update` it asks for the file behind the
   value, as the person who saves: an id that names no file, one from someone who may not see the library, and in a
   field of `pictures()` any file that is no picture are refused beside the field ("Choose a picture for Cover from
@@ -2818,7 +2821,36 @@ when the form had no such field, and then what is stored stays as it is.
   why. Pass the error on with `?`. Taken for `None` it would show the field empty, and the next save would take the
   file off the record.
 
-**Being the library.** A resource whose records are files can be one, with three things more than the list it has:
+**A file of the library, on a page for visitors.** **Take the ids from your own published records, and never from the
+request.** Nobody is signed in there, so nobody's rights are asked: a page that passed on an id from its address would hand
+out every file that the library shows to visitors, one number after the other. Look the record up first:
+
+```rust
+use otwdesign_admin::Library;
+
+// `/albums/{name}`
+async fn album(Params(name): Params<String>) -> laravel::Result<View> {
+    let published = Album::query().filter(Album::name.eq(&name)).filter(Album::is_public.eq(true));
+    let Some(album) = published.first().await? else {
+        laravel::abort!(404);
+    };
+    let covers = Library::for_visitors(album.cover_id.as_slice()).await?;   // `cover_id` is an `Option<i64>`
+    let cover = album.cover_id.and_then(|id| covers.get(&id));
+
+    Ok(view("album", data! { album, cover }))
+}
+```
+
+- **A list asks once**, with the ids of everything it shows: up to 200, each counted once, and more are an error. The answer
+  is a map from the id to its `Attachment`. The library is asked in one go, and the admin asks the database nothing.
+- **An id without a file isn't in the answer.** The file was deleted, it can't be reached at the moment, or the library keeps
+  it to itself. Without a library there are none. Show the record without a picture then.
+- **It is the library that says which files are for everybody**, and one that says nothing shows visitors none ("Being the
+  library", below).
+- **Escape all of it.** The title is what the library calls the file, often the name it had on somebody's computer.
+- **An error of the library's** goes to your page.
+
+**Being the library.** A resource whose records are files can be one, with a few things more than the list it has:
 
 ```rust
 fn grid(&self) -> bool { true }                      // its rows carry an `Attachment`: what is chosen from
@@ -2833,6 +2865,13 @@ async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Atta
 
 // Which of its own filters lists pictures alone, and that choice's value: for a field of `pictures()`.
 fn pictures(&self) -> Option<(&str, &str)> { Some(("kind", "image")) }
+
+// The files behind several ids that anybody may see, each with its id: for the pages of the site.
+async fn for_visitors(&self, ids: &[String]) -> laravel::Result<Vec<(String, Attachment)>> {
+    let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+    let files = File::query().filter(File::id.is_in(ids)).filter(File::is_public.eq(true)).get().await?;
+    Ok(files.iter().map(|file| (file.id.to_string(), file.attachment())).collect())
+}
 ```
 
 - **`attachment`** is asked only for people who may see the list. Answer each of them the same: `None` says that the
@@ -2846,6 +2885,10 @@ fn pictures(&self) -> Option<(&str, &str)> { Some(("kind", "image")) }
   a number your own code makes from what is there at the moment does not.
 - **`pictures`** may be left out: the chooser then asks for every file and shows the pictures among them, so a page
   of it can be short.
+- **`for_visitors`** answers without knowing who asks, as there may be nobody. Leave out a file that isn't for everybody, and
+  give an address that a visitor's browser can open. Whatever stands in the `Attachment` may be printed on the page. Read all
+  of them in one statement, since a page of the site waits for it. Left out, visitors get no file, and the log says so the first
+  time that a page asks: a library may hold what only some people are to see, so it has to say yes itself.
 - **Then name it** where the menu is filled, `app.admin().library("files")`. The application has one library, and
   the forms of every package choose from it. It doesn't start when no resource has that slug, or when the one that
   has it says no to `grid`: the error names the list and what to add.

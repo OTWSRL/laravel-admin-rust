@@ -1,5 +1,6 @@
 //! The admin's library of files, as a form of any package asks it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use laravel::prelude::Request;
@@ -8,6 +9,7 @@ use crate::access::Access;
 use crate::form::bounded;
 use crate::registry::Admin;
 use crate::resource::{Action, AnyResource, Attachment};
+use crate::user::IntegerKey;
 
 /// The admin's library of files, for someone who may choose from it: the resource named with
 /// [`Admin::library`](crate::Admin::library), whichever package it came with.
@@ -29,6 +31,8 @@ use crate::resource::{Action, AnyResource, Attachment};
 ///     fields.push(cover);
 /// }
 /// ```
+///
+/// A page of the site shows such a file with [`for_visitors`](Self::for_visitors).
 #[derive(Clone, Debug)]
 pub struct Library(Arc<dyn AnyResource>);
 
@@ -43,13 +47,7 @@ impl Library {
     ///
     /// Fails when what the person may do can't be read.
     pub async fn of(access: &Access) -> laravel::Result<Option<Self>> {
-        let admin = laravel::resolve::<Admin>().await?;
-        let library = admin
-            .library_slug()
-            .and_then(|slug| admin.find(slug))
-            .filter(|library| library.grid());
-
-        Ok(match library {
+        Ok(match named().await? {
             Some(library) if access.can(library.capability(Action::List)).await? => Some(Self(library)),
             _ => None,
         })
@@ -70,4 +68,80 @@ impl Library {
 
         self.0.attachment(request, id).await
     }
+
+    /// **The ids come from your own published records, and never from the request.** It answers with the files that the
+    /// records `ids` of the library stand for, each by its id, for a page of the site that anybody may open. Nobody's rights
+    /// are asked. A page that passed on an id from its address would hand out every file that the library shows to visitors,
+    /// one number after the other: the picture of a draft, next week's price list.
+    ///
+    /// So the page looks its record up first, among those that are published:
+    ///
+    /// ```ignore
+    /// // `/albums/{name}`
+    /// async fn album(Params(name): Params<String>) -> laravel::Result<View> {
+    ///     let published = Album::query().filter(Album::name.eq(&name)).filter(Album::is_public.eq(true));
+    ///     let Some(album) = published.first().await? else {
+    ///         laravel::abort!(404);
+    ///     };
+    ///     let covers = Library::for_visitors(album.cover_id.as_slice()).await?;
+    ///     let cover = album.cover_id.and_then(|id| covers.get(&id));
+    ///
+    ///     Ok(view("album", data! { album, cover }))
+    /// }
+    /// ```
+    ///
+    /// A list of twenty albums asks once, with the ids of all of them. The library is asked in one go, and the admin asks
+    /// the database nothing. More than 200 different ids are an error: ask for a page of them.
+    ///
+    /// An id without a file for visitors isn't in the answer: the file was deleted, it can't be reached at the moment, or the
+    /// library keeps it to itself. A library whose resource says nothing of
+    /// [`for_visitors`](crate::Resource::for_visitors) keeps all of them, and without a library there are none. The page shows
+    /// its record without a picture then.
+    ///
+    /// Everything in an [`Attachment`] is text to escape where it is printed. Its title is what the library calls the file,
+    /// which is often the name it had on somebody's computer.
+    ///
+    /// # Errors
+    ///
+    /// The library's own error, when it can't say.
+    pub async fn for_visitors(ids: &[i64]) -> laravel::Result<BTreeMap<i64, Attachment>> {
+        let asked: BTreeSet<i64> = ids.iter().copied().collect();
+        if asked.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if asked.len() > AT_ONCE {
+            return Err(laravel::Error::msg(format!(
+                "the library is asked for {} files at once, and {AT_ONCE} is the most: ask for a page of them",
+                asked.len()
+            )));
+        }
+        let Some(library) = named().await? else {
+            return Ok(BTreeMap::new());
+        };
+        let ids: Vec<String> = asked.iter().map(ToString::to_string).collect();
+        let mut files = BTreeMap::new();
+        for (id, file) in library.for_visitors(&ids).await? {
+            // Its answer is held to the question: what a page prints is what the page asked for.
+            if let Some(id) = i64::spelled(&id).filter(|id| asked.contains(id))
+                && !file.url.is_empty()
+            {
+                files.insert(id, file);
+            }
+        }
+
+        Ok(files)
+    }
+}
+
+/// The most files that a page asks for at once. Their ids are named in one statement.
+const AT_ONCE: usize = 200;
+
+/// The resource that the application named as its library.
+async fn named() -> laravel::Result<Option<Arc<dyn AnyResource>>> {
+    let admin = laravel::resolve::<Admin>().await?;
+
+    Ok(admin
+        .library_slug()
+        .and_then(|slug| admin.find(slug))
+        .filter(|library| library.grid()))
 }

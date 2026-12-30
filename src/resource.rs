@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, Once, PoisonError};
 
 use laravel::db::{self, AssertSqlSafe, Driver, Transaction};
 use laravel::http::UploadedFile;
@@ -1842,6 +1842,32 @@ pub trait Resource: Send + Sync + 'static {
         async move { Err(laravel::Error::msg(message)) }
     }
 
+    /// The files behind the records `ids`, for a page of the site that anybody may open: how the resource named with
+    /// [`Admin::library`](crate::Admin::library) says which of its files are for everybody. A page asks through
+    /// [`Library::for_visitors`](crate::Library::for_visitors), and nobody's rights are asked: there may be nobody.
+    ///
+    /// Each file comes with the id that it was asked for by. Leave out an id that names no file, and **a file that isn't for
+    /// everybody**. Read all of them in one statement: a page of the site waits for it. The ids are those of a package's own
+    /// records, up to 200 of them and each once, and nothing is known about them but that they are whole numbers.
+    ///
+    /// Everything in an [`Attachment`] may be printed on the page. So its address is one that a visitor's browser can open,
+    /// and its name, its title and its text tell nothing that isn't for them.
+    ///
+    /// Left out, no file is for everybody, and the log says so the first time that a page asks. A library may hold what only
+    /// some people are to see, so it has to say yes itself.
+    fn for_visitors(&self, ids: &[String]) -> impl Future<Output = laravel::Result<Vec<(String, Attachment)>>> + Send {
+        static SAID: Once = Once::new();
+        let _ = ids;
+        SAID.call_once(|| {
+            tracing::warn!(
+                resource = self.slug(),
+                "A page of the site asked for files of the admin's library, and the library doesn't say which of them \
+                 visitors may see. So they get none. Its resource says it in `Resource::for_visitors`."
+            );
+        });
+        async { Ok(Vec::new()) }
+    }
+
     /// Which of this library's own [filters](Self::filters) lists its pictures alone, by its key
     /// and that choice's value: `Some(("kind", "image"))`. The library that opens for a field of
     /// [pictures](Field::pictures) is then asked for its [`list`](Self::list) with that filter
@@ -2214,6 +2240,7 @@ pub(crate) trait AnyResource: Send + Sync {
     fn picture_sources<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<String>>;
     fn grid(&self) -> bool;
     fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>>;
+    fn for_visitors<'a>(&'a self, ids: &'a [String]) -> Pending<'a, Vec<(String, Attachment)>>;
     fn pictures(&self) -> Option<(&str, &str)>;
     fn uploads(&self) -> Option<Uploads>;
     fn upload<'a>(&'a self, request: &'a Request, file: &'a UploadedFile) -> Pending<'a, Result<Row, Invalid>>;
@@ -2320,6 +2347,10 @@ impl<R: Resource> AnyResource for R {
 
     fn attachment<'a>(&'a self, request: &'a Request, id: &'a str) -> Pending<'a, Option<Attachment>> {
         Box::pin(Resource::attachment(self, request, id))
+    }
+
+    fn for_visitors<'a>(&'a self, ids: &'a [String]) -> Pending<'a, Vec<(String, Attachment)>> {
+        Box::pin(Resource::for_visitors(self, ids))
     }
 
     fn pictures(&self) -> Option<(&str, &str)> {

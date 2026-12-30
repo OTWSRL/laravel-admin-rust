@@ -681,6 +681,35 @@ async fn a_library_that_never_says_which_file_is_told_so() -> laravel::Result<()
         .await
 }
 
+/// Such as a library of papers for the people who work there. Its site's page asks for a file, and somebody signed in is no
+/// exception: the page is the same for everybody.
+#[laravel::test]
+async fn a_library_that_says_nothing_of_visitors_keeps_its_files_and_the_log_says_why() -> laravel::Result<()> {
+    keep_the_log();
+    let app = bare()
+        .with_services(|app| {
+            app.admin().capability("see_files", "See the files");
+            app.admin().resource(Silent);
+            app.admin().library("silent");
+        })
+        .create();
+    app.scope(async || {
+        warned("");
+        for _ in 0..3 {
+            assert!(Library::for_visitors(&[1, 2]).await?.is_empty());
+        }
+        let said = warned("which of them visitors may see");
+        assert_eq!(said.len(), 1, "it is said once: {said:?}");
+        assert!(
+            said[0].contains("silent") && said[0].contains("Resource::for_visitors"),
+            "{said:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn the_chooser_of_a_field_of_pictures_lists_pictures() -> laravel::Result<()> {
     let site = a_site();
