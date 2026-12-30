@@ -334,7 +334,8 @@ test('a yes is for one way out, and is asked for again where that led nowhere', 
         await route.fulfill(visit ? { status: 409, headers: { 'X-Inertia-Location': '/admin/notes' } } : { status: 204 });
     });
     heard.leaves = true;
-    await menu(page, 'Notes').click();
+    // Playwright's click would wait for that load to end, and on a busy machine misses that it has.
+    await menu(page, 'Notes').click({ noWaitAfter: true });
     await expect.poll(() => loads).toBe(1);
     expect(heard.asked).toEqual([LOST]);
     heard.leaves = false;
