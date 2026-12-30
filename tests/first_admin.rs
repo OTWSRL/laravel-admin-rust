@@ -845,11 +845,6 @@ fn columns_that_hold_it_another_way() -> Vec<(&'static str, &'static str, &'stat
     match database().0.as_str() {
         "postgres" => vec![
             ("a column that pads with spaces", "char(255)", "INFO@Example.test"),
-            (
-                "a column that ignores accents",
-                "varchar(255) collate \"und-u-ks-level1-x-icu-nd\"",
-                "\u{ed}nfo@example.test",
-            ),
             ("a column of plain text", "text", "Info@Example.Test"),
         ],
         "mysql" | "mariadb" => vec![
@@ -905,16 +900,13 @@ fn columns_that_hold_it_another_way() -> Vec<(&'static str, &'static str, &'stat
 async fn an_address_the_database_reads_as_someones_is_taken(app: Application) -> laravel::Result<()> {
     otwdesign_admin::install().await?;
     let connection = db::default_connection()?;
-    if database().0 == "postgres" {
-        connection
-            .query(
-                "create collation if not exists \"und-u-ks-level1-x-icu-nd\" \
-                 (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
-            )
-            .statement()
-            .await?;
+    let mut columns = columns_that_hold_it_another_way();
+    if database().0 == "postgres"
+        && let Some(column) = ignores_accents_on_postgres().await?
+    {
+        columns.push(("a column that ignores accents", column, "\u{ed}nfo@example.test"));
     }
-    for (said_of, column, stored) in columns_that_hold_it_another_way() {
+    for (said_of, column, stored) in columns {
         with_address_column(column).await?;
         db::table("accounts")
             .insert(db::values! { name: "Someone", email: stored, password: "x" })

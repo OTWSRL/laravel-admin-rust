@@ -300,6 +300,28 @@ pub fn on_a_server() -> bool {
     database().0 != "sqlite"
 }
 
+/// The type of a text column on PostgreSQL that reads two texts as the same when only an accent tells them apart. `None`
+/// before version 12, which has no such column.
+pub async fn ignores_accents_on_postgres() -> laravel::Result<Option<&'static str>> {
+    let connection = laravel::db::default_connection()?;
+    let can: Option<(bool,)> = connection
+        .query("select current_setting('server_version_num')::int >= 120000")
+        .select_one_as()
+        .await?;
+    if !can.is_some_and(|(can,)| can) {
+        return Ok(None);
+    }
+    connection
+        .query(
+            "create collation if not exists \"und-u-ks-level1-x-icu-nd\" \
+             (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+        )
+        .statement()
+        .await?;
+
+    Ok(Some("varchar(255) collate \"und-u-ks-level1-x-icu-nd\""))
+}
+
 /// A host with a database and nothing else. The caller names its users and adds the admin.
 pub fn base() -> ApplicationBuilder {
     let (connection, url) = database();
