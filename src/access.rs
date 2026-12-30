@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use laravel::config::session::Driver;
 use laravel::container::Inject;
+use laravel::cookie::Cookie;
 use laravel::db::{self, Transaction, col};
 use laravel::http::{Middleware, Next};
 use laravel::model::Model;
@@ -24,9 +25,11 @@ use crate::capability::{
     UNFILTERED_HTML,
 };
 use crate::code::{LetInForNow, Stand, Waiting, stand};
+use crate::http::Refusals;
 use crate::registry::{MayHold, MaySave};
 use crate::roles::{self, Known};
 use crate::sign_in::{Pending, Person, Steps};
+use crate::stays::Stays;
 use crate::user::AdminUser;
 use crate::whose::Whose;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -1893,6 +1896,8 @@ pub async fn authorize(request: &Request, capability: &str) -> laravel::Result<A
 /// everything behind this goes by that: a page, an upload, an answer to a script, a package's
 /// own route. So an address that asks nothing about the step is closed, not open. What such a
 /// request carries instead is [`Waiting`], which says where to send it.
+///
+/// On its way back every answer passes [`Stays`] and then [`Refusals`] here, which are no layers of their own.
 pub(crate) struct LoadAccess<U> {
     steps: Steps,
     user: PhantomData<fn() -> U>,
@@ -1907,24 +1912,25 @@ impl<U> LoadAccess<U> {
     }
 }
 
-impl<U: AdminUser> Middleware for LoadAccess<U> {
-    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+impl<U: AdminUser> LoadAccess<U> {
+    /// Hands `request` on with what is known of whoever asks. Answers with a cookie for them, where the step has one to give.
+    async fn learn(&self, request: &mut Request) -> laravel::Result<Option<Cookie>> {
         let user: Option<U> = request.user().await?;
         let Some(user) = user else {
-            return Ok(next.run(request).await);
+            return Ok(None);
         };
         let access = Access::for_user(&user).await?;
         let step = self.steps.first();
         // Someone who may not enter is told so, and is asked for no code first.
         let (stand, cookie) = match &step {
-            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&**step, &request, &user).await?,
+            Some(step) if access.can(ACCESS_ADMIN).await? => stand(&**step, request, &user).await?,
             _ => (Stand::Passed(None), None),
         };
         match stand {
             Stand::Passed(_) | Stand::AskedNothing => {
-                let let_in_by = let_in_by(&request, &user);
+                let let_in_by = let_in_by(request, &user);
                 let for_now = match step {
-                    Some(step) => LetInForNow::here(step, &stand, &request, &user)?.map(Arc::new),
+                    Some(step) => LetInForNow::here(step, &stand, request, &user)?.map(Arc::new),
                     None => None,
                 };
                 request.extensions_mut().insert(access.of_a_request(let_in_by, for_now));
@@ -1936,7 +1942,19 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
                 request.extensions_mut().insert(Waiting::ForAnAnswer);
             }
         }
-        let response = next.run(request).await;
+
+        Ok(cookie)
+    }
+}
+
+impl<U: AdminUser> Middleware for LoadAccess<U> {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        let cookie = self.learn(&mut request).await?;
+        let (stays, refusals) = (Stays::of(&request), Refusals::of(&request));
+        let response = stays.on(next.run(request).await).await;
+        if let Some(refusals) = refusals.filter(|_| response.status().as_u16() == 403) {
+            refusals.write_down().await;
+        }
 
         Ok(match cookie {
             Some(cookie) => response.with_cookie(cookie),

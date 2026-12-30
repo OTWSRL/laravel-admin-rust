@@ -703,6 +703,22 @@ roles, with grants of their own, with another guard's grants and with none. With
 names alone don't decide, so each capability a page asks about goes to Spatie's `can`: about six queries for each,
 asked once in a request.
 
+### How much of a thread's stack is yours
+
+A thread of the server's has 2 MB of stack for a request, and a program that runs out of it ends with every request that is on
+its way. The admin leaves your handler about half of it in a build without optimisation (`cargo run`), and five sixths in an
+optimised one. Without optimisation a function keeps whatever it awaits on its stack, and so does each function that hands it
+on. So a change that does a lot belongs in a box of its own, made by a function that is over before anybody waits
+(`BoxFuture` is `futures_util::future::BoxFuture`):
+
+```rust
+fn moved(files: Vec<i64>, to: i64) -> BoxFuture<'static, laravel::Result<()>> {
+    Box::pin(async move {
+        // ..
+    })
+}
+```
+
 ### A package's own capabilities
 
 Register each capability, and name the roles that get it when `admin:install` first creates it (Administrator

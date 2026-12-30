@@ -294,6 +294,18 @@ async fn it_answers_nothing_to_a_request_that_runs_under_another() -> laravel::R
             );
         }
         assert_eq!(Member::find_or_fail(ada.id).await?.name, "Ada");
+        // An address has its one spelling there too, and this is asked before anything is read of what was sent.
+        let other = app.get("/admin/users/").header(SWITCHES[0], "customer").await;
+        other.assert_redirect_to("/admin/users");
+        let sent = app.post("/admin/users/").with_cookies_from(&entered);
+        assert_eq!(sent.header(SWITCHES[0], "customer").await.status().as_u16(), 404);
+        let file = app
+            .post("/admin/users")
+            .with_cookies_from(&entered)
+            .header(SWITCHES[0], "customer")
+            .header("content-type", "multipart/form-data; boundary=never")
+            .body(b"never read".to_vec());
+        assert_eq!(file.await.status().as_u16(), 503);
         let guest = app.get("/admin/login").header(SWITCHES[0], "customer").await;
         assert_eq!(guest.status().as_u16(), 503);
         assert!(

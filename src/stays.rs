@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use laravel::http::Method;
 use laravel::http::middleware::TimedOut;
-use laravel::http::{Method, Middleware, Next};
 use laravel::prelude::*;
 
 use crate::access::{ManyWait, NoRoom, NoTimeLeft};
@@ -101,22 +101,31 @@ impl OnThePage {
 /// Answers a change that ran into a limit with what its page says of it, in place of the page of an error. The status stays,
 /// so whatever watches the site sees what it saw. Only a page of the admin's, or a program that asks for JSON, can read it:
 /// anybody else gets the page of the error.
-pub(crate) struct Stays;
+///
+/// Every answer passes it on its way out of [`LoadAccess`](crate::access::LoadAccess).
+pub(crate) struct Stays {
+    is_read: bool,
+}
 
-impl Middleware for Stays {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+impl Stays {
+    pub(crate) fn of(request: &Request) -> Self {
         let reads = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-        let is_read = !reads && (request.header("x-inertia").is_some() || request.expects_json());
-        let response = next.run(request).await;
+
+        Self {
+            is_read: !reads && (request.header("x-inertia").is_some() || request.expects_json()),
+        }
+    }
+
+    pub(crate) async fn on(&self, response: Response) -> Response {
         // All it costs an answer that is no error is this look at its status.
-        if !is_read || !(response.status().is_client_error() || response.status().is_server_error()) {
-            return Ok(response);
+        if !self.is_read || !(response.status().is_client_error() || response.status().is_server_error()) {
+            return response;
         }
         let Some(error) = response.error() else {
-            return Ok(response);
+            return response;
         };
         let Some(OnThePage { words, is_unmade }) = OnThePage::of(error, &*Became::here().await) else {
-            return Ok(response);
+            return response;
         };
 
         // By `nothing_changed` a page knows these words from those of any other error.
@@ -125,7 +134,7 @@ impl Middleware for Stays {
         ));
         said.headers_mut().remove("x-inertia");
 
-        Ok(said)
+        said
     }
 }
 

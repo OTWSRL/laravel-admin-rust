@@ -2010,14 +2010,20 @@ pub(crate) struct FormsWithFilesProveOrigin;
 
 impl Middleware for FormsWithFilesProveOrigin {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        // Whatever the method: the framework reads the body of any request whose handler takes
-        // the request, one that only reads included, and no visit of a browser's carries a form.
-        if says_multipart(request.headers()) && !proves_origin(&request)? {
-            return Ok(refused(403, UNPROVEN));
-        }
-
-        Ok(next.run(request).await)
+        Ok(match unproven(&request)? {
+            Some(refusal) => refusal,
+            None => next.run(request).await,
+        })
     }
+}
+
+/// What a form with files is answered that doesn't prove where it comes from, and nothing for any other request.
+pub(crate) fn unproven(request: &Request) -> laravel::Result<Option<Response>> {
+    // Whatever the method: the framework reads the body of any request whose handler takes
+    // the request, one that only reads included, and no visit of a browser's carries a form.
+    let is_unproven = says_multipart(request.headers()) && !proves_origin(request)?;
+
+    Ok(is_unproven.then(|| refused(403, UNPROVEN)))
 }
 
 /// `POST {admin}/{resource}/upload`: takes one file, and answers as JSON with the row of the

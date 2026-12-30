@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::auth::events::{AttemptingLogin, CredentialsValidated, LoginFailed, LoginThrottled};
 use laravel::auth::{Auth, TwoFactorRequired};
+use laravel::container::Inject;
 use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
@@ -35,7 +36,6 @@ use crate::on_site::{self, Drawn};
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::sign_in::Steps;
-use crate::stays::Stays;
 use crate::user::AdminUser;
 
 /// How long a page of the admin's that changes something has for its answer.
@@ -117,17 +117,21 @@ pub(crate) fn look(settings: &AdminConfig) -> String {
 /// `door` stands in front of everything but the headers: see [`Door`]. `steps` is asked whether a
 /// session has passed the step after the password.
 ///
-/// [`WithTheUsers`] stands beside the door, where nothing is stored yet for whoever asks, and once more behind `extra`, which
-/// may give the request another connection as well.
+/// [`WithTheUsers`] stands right behind the door, where nothing is stored yet for whoever asks, and once more behind `extra`,
+/// which may give the request another connection as well.
+///
+/// What the admin asks at one place is one layer, however much it is: [`Front`], [`Bodies`], [`LoadAccess`]. For each layer of
+/// a route the framework copies the request's head, and in a build without optimisation it takes thirty to fifty KB of a thread's
+/// stack, which is two megabytes for all that a request does. `tests/depth.rs` holds what is left of it, and `tests/order.rs`
+/// the order in which they are asked.
 pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: Steps) -> MiddlewareGroup {
     let with_the_users = WithTheUsers::where_they_are_named::<U>();
-    let mut front = MiddlewareGroup::new().with(Headers).with(door.clone());
+    let mut front = MiddlewareGroup::new().with(Front(door.clone()));
     if let Some(with_the_users) = &with_the_users {
         front = front.with(with_the_users.clone());
     }
     let mut stack = in_a_session(front)
-        // In front of the forgery check, which reads a request's body to look for a token in it.
-        .with(LongBodies::<U>(steps.clone(), PhantomData))
+        .with(Bodies::<U>(steps.clone(), PhantomData))
         .with(PreventRequestForgery::default());
     stack.append(extra.clone());
     if let Some(with_the_users) = with_the_users {
@@ -135,7 +139,7 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: S
     }
 
     // Read once, here, so the pages' shared values and every check below see one answer.
-    pages::<U>(stack.with(LoadAccess::<U>::new(steps)).with(Refusals).with(Stays))
+    pages::<U>(stack.with(LoadAccess::<U>::new(steps)))
 }
 
 /// What the route that signs out runs behind: nothing of the application's, and nothing that reads who
@@ -148,9 +152,17 @@ pub(crate) fn stack<U: AdminUser>(extra: &MiddlewareGroup, door: &Door, steps: S
 ///
 /// [`Leaves`] stands in front of all of it, with the means to draw a page of its own.
 pub(crate) fn leaving<U: AdminUser>(off: bool) -> MiddlewareGroup {
-    let front = pages::<U>(MiddlewareGroup::new().with(Headers)).with(Leaves::<U> { off, user: PhantomData });
+    let front = pages::<U>(MiddlewareGroup::new().with(Headers))
+        .with(Leaves::<U> { off, user: PhantomData })
+        .with(OneSpelling)
+        .with(GivesNoSession::ToRefusedFiles);
 
-    pages::<U>(in_a_session(front).with(SMALL_FORM).with(SentFromHere))
+    pages::<U>(
+        in_a_session(front)
+            .with(crate::form::FormsWithFilesProveOrigin)
+            .with(SMALL_FORM)
+            .with(SentFromHere),
+    )
 }
 
 /// The framework's forgery check, for a form that needs no more than a browser's word that it is this site's: whoever signs
@@ -175,18 +187,34 @@ fn pages<U: AdminUser>(stack: MiddlewareGroup) -> MiddlewareGroup {
 
 fn in_a_session(front: MiddlewareGroup) -> MiddlewareGroup {
     front
-        .with(OneSpelling)
         // In front of the session: a form with files sent where none is taken is refused from
         // its headers, and nothing is stored for whoever sent it. A route that takes files
-        // takes this one off itself.
+        // takes this one off itself, so it is a layer of its own.
         .with(crate::form::NoFormsWithFiles)
-        .with(GivesNoSession::ToRefusedFiles)
         .with(EncryptCookies::default())
         .with(StartSession)
-        // In front of the two below. The forgery check would read a whole form with files in it
-        // to look for its token. It is asked at the routes that take files; nothing else gets
-        // this far with such a form.
-        .with(crate::form::FormsWithFilesProveOrigin)
+}
+
+/// What every request to the admin meets first: its answer gets the admin's headers ([`Headers`]), the [`Door`] is asked, its
+/// address is served under one spelling ([`OneSpelling`]), and a form with files that is refused leaves the browser the session
+/// it has ([`GivesNoSession::ToRefusedFiles`]).
+struct Front(Door);
+
+impl Middleware for Front {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let headers = Headers::of(&request).await?;
+        let turned_away = match self.0.turns_away().await {
+            Some(answer) => Some(answer),
+            None => other_spelling(&request),
+        };
+        let mut response = match turned_away {
+            Some(answer) => answer,
+            None => GivesNoSession::ToRefusedFiles.goes_on(request, next).await,
+        };
+        headers.on(&mut response);
+
+        Ok(response)
+    }
 }
 
 /// Leaves the browser the session it has: takes the session's cookie, the token that goes with it and "Remember Me" off an
@@ -208,6 +236,12 @@ pub(crate) enum GivesNoSession {
 
 impl Middleware for GivesNoSession {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        Ok(self.goes_on(request, next).await)
+    }
+}
+
+impl GivesNoSession {
+    async fn goes_on(self, request: Request, next: Next) -> Response {
         let has_files = matches!(self, Self::ToRefusedFiles) && crate::form::says_multipart(request.headers());
         let mut response = next.run(request).await;
         let gives_none = match self {
@@ -226,7 +260,7 @@ impl Middleware for GivesNoSession {
             }
         }
 
-        Ok(response)
+        response
     }
 }
 
@@ -243,7 +277,7 @@ impl Middleware for GivesNoSession {
 /// cache store does with what it is given the settings can't say: they name a kind of store, and
 /// the framework lets an application put a driver of its own under any name, the built-in ones
 /// included. So the store itself is asked, by the first request, and of what it answered one
-/// thing is kept: that it keeps. See [`Door::handle`](Middleware::handle).
+/// thing is kept: that it keeps. See [`Door::turns_away`].
 ///
 /// It is also where a process that serves says, once, what an operator should know about the
 /// setup the admin runs on. The framework boots every provider for every console command and
@@ -655,8 +689,8 @@ impl Behind {
     }
 }
 
-impl Middleware for Door {
-    /// Lets a request through when the admin can be served.
+impl Door {
+    /// What is answered in place of the admin where it can't be served, and nothing where it can.
     ///
     /// The first request asks the cache store whether it keeps what it is given. A store that
     /// does is remembered as one for the life of the process, and nothing is asked again:
@@ -673,10 +707,10 @@ impl Middleware for Door {
     /// seconds is given up, and the next request begins another: an operation that never
     /// answers, as on a connection that was lost without being closed, takes the admin away
     /// for those thirty seconds and no longer.
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+    async fn turns_away(&self) -> Option<Response> {
         let door = &self.0;
         if door.off {
-            return Ok(switched_off());
+            return Some(switched_off());
         }
         door.said.call_once(|| {
             let step = door.steps.first();
@@ -695,7 +729,7 @@ impl Middleware for Door {
         });
         if !door.kept.load(Ordering::SeqCst) {
             if !self.kept().await {
-                return Ok(unavailable(NOT_NOW));
+                return Some(unavailable(NOT_NOW));
             }
         } else if door.some_wait.load(Ordering::SeqCst) && door.is_time() {
             // Beside this request, which waits for nothing: until such a store answers,
@@ -703,7 +737,7 @@ impl Middleware for Door {
             drop(self.asking(Ask::TheWaiting));
         }
 
-        Ok(next.run(request).await)
+        None
     }
 }
 
@@ -768,27 +802,35 @@ pub(crate) struct OneSpelling;
 
 impl Middleware for OneSpelling {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let path = request.path();
-        let one = path.trim_end_matches('/');
-        if one == path {
-            return Ok(next.run(request).await);
-        }
-        let asked_for = matches!(
-            *request.method(),
-            laravel::http::Method::GET | laravel::http::Method::HEAD
-        );
-        // The one spelling is what was asked for less its ending, so it is a path under the
-        // admin as this one was, and names no host.
-        if asked_for && inside(one, &settings()) {
-            let onward = match request.uri().query() {
-                Some(query) => format!("{one}?{query}"),
-                None => one.to_owned(),
-            };
-            return Ok(Redirect::to(onward).into_response());
-        }
-
-        Ok("Not Found".into_response().with_status(StatusCode::NOT_FOUND))
+        Ok(match other_spelling(&request) {
+            Some(answer) => answer,
+            None => next.run(request).await,
+        })
     }
+}
+
+/// What a request under another spelling than the address's own is answered, and nothing for one under its own.
+fn other_spelling(request: &Request) -> Option<Response> {
+    let path = request.path();
+    let one = path.trim_end_matches('/');
+    if one == path {
+        return None;
+    }
+    let asked_for = matches!(
+        *request.method(),
+        laravel::http::Method::GET | laravel::http::Method::HEAD
+    );
+    // The one spelling is what was asked for less its ending, so it is a path under the
+    // admin as this one was, and names no host.
+    if asked_for && inside(one, &settings()) {
+        let onward = match request.uri().query() {
+            Some(query) => format!("{one}?{query}"),
+            None => one.to_owned(),
+        };
+        return Some(Redirect::to(onward).into_response());
+    }
+
+    Some("Not Found".into_response().with_status(StatusCode::NOT_FOUND))
 }
 
 /// Whether `path` is the admin's root or lies under it.
@@ -807,14 +849,36 @@ pub(crate) const KEPT_BY_NOBODY: &str = "no-store, private";
 
 impl Middleware for Headers {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let origin = request.origin();
-        let admin = laravel::resolve::<Admin>().await?;
+        let headers = Self::of(&request).await?;
         let mut response = next.run(request).await;
+        headers.on(&mut response);
+
+        Ok(response)
+    }
+}
+
+/// What [`Headers`] has to know of a request for the headers of its answer.
+struct HeadersOf {
+    origin: String,
+    admin: Inject<Admin>,
+}
+
+impl Headers {
+    async fn of(request: &Request) -> laravel::Result<HeadersOf> {
+        Ok(HeadersOf {
+            origin: request.origin(),
+            admin: laravel::resolve::<Admin>().await?,
+        })
+    }
+}
+
+impl HeadersOf {
+    fn on(self, response: &mut Response) {
         // What a browser may load and do on an admin page: see `registry::policy`. It is the
         // application's own, since a package may have named a site its pictures come from,
         // and this answer's own where its page named more for it: see `Admin::policy_of`.
         // Whatever a layer inside has written under the header's name is replaced below.
-        let policy = admin.policy_of(&mut response);
+        let policy = self.admin.policy_of(response);
         let sites_own = response.extensions_mut().remove::<Drawn>().is_some();
         let headers = response.headers_mut();
         for (name, value) in [
@@ -845,14 +909,12 @@ impl Middleware for Headers {
         let onward = headers
             .get(header::LOCATION)
             .and_then(|location| location.to_str().ok())
-            .and_then(|location| location.strip_prefix(&origin))
+            .and_then(|location| location.strip_prefix(&self.origin))
             .filter(|path| plain_path(path))
             .and_then(|path| HeaderValue::from_str(if path.is_empty() { "/" } else { path }).ok());
         if let Some(onward) = onward {
             headers.insert(header::LOCATION, onward);
         }
-
-        Ok(response)
     }
 }
 
@@ -939,7 +1001,7 @@ const SMALL_FORM_BYTES: usize = 64 * 1024;
 ///
 /// The framework writes the files of such a form to the temporary folder while the form is
 /// read, which the forgery check does to look for its token, and takes 16 MB unless a route
-/// says otherwise. That is before the admin knows who is asking, so [`LongBodies`] alone would
+/// says otherwise. That is before the admin knows who is asking, so [`Bodies`] alone would
 /// leave it to anyone who is signed in to the application. No form of the admin's has a file in
 /// it. A longer one is answered `413`: at once when the length it states is also over the
 /// limit on a body, and else once this much of it has been read. What was written of it goes
@@ -953,7 +1015,10 @@ pub(crate) const FORM_WITH_FILES: LimitUploads = LimitUploads::bytes(SMALL_FORM_
 pub(crate) const BULK_FORM: LimitBody =
     LimitBody::bytes(crate::resource::MAX_PER_PAGE as usize * (crate::resource::MAX_ID * 3 + 16) + 8 * 1024);
 
-/// Refuses a change with a long body from anyone who isn't signed in, before any of it is read.
+/// Judges the body of a request from its headers alone, in front of the forgery check, which reads it whole to look for a token in
+/// it. A form with files has to prove where it comes from
+/// ([`FormsWithFilesProveOrigin`](crate::form::FormsWithFilesProveOrigin)), and a change with a long body is refused from anyone
+/// who isn't signed in.
 ///
 /// The forgery check reads the whole body of a change to look for a token in it, up to the
 /// route's limit, and it runs before the admin knows who is asking: it has to, since it guards
@@ -970,10 +1035,13 @@ pub(crate) const BULK_FORM: LimitBody =
 ///
 /// Where the admin asks for a code after the password, someone whose session has not passed
 /// that is a guest here: a password alone opens nothing.
-pub(crate) struct LongBodies<U>(Steps, PhantomData<fn() -> U>);
+struct Bodies<U>(Steps, PhantomData<fn() -> U>);
 
-impl<U: AdminUser> Middleware for LongBodies<U> {
+impl<U: AdminUser> Middleware for Bodies<U> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if let Some(refusal) = crate::form::unproven(&request)? {
+            return Ok(refusal);
+        }
         let reads = matches!(
             *request.method(),
             laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
@@ -985,9 +1053,9 @@ impl<U: AdminUser> Middleware for LongBodies<U> {
                 .and_then(|length| length.parse::<usize>().ok())
                 .is_some_and(|length| length <= SMALL_FORM_BYTES);
         // A form with files gets here only at an address made for them and once a header proved
-        // where it comes from ([`FormsWithFilesProveOrigin`](crate::form::FormsWithFilesProveOrigin)):
-        // the forgery check reads nothing of it, and the address itself says from the headers who
-        // may send it, with words of its own. A guest's is refused there unread, as `401`.
+        // where it comes from: the forgery check reads nothing of it, and the address itself says
+        // from the headers who may send it, with words of its own. A guest's is refused there
+        // unread, as `401`.
         if !reads && !short && !crate::form::says_multipart(request.headers()) {
             let user: Option<U> = request.user().await?;
             let let_in = match (&user, self.0.first()) {
@@ -1020,55 +1088,57 @@ const MAX_SAID_PATH: usize = 200;
 /// page leaves no line, refused or not. Nor does a request the application's own middleware or
 /// the forgery check turned away: both come before the admin has read who is signed in.
 ///
-/// It stands where every such answer passes on its way out, so no handler has to remember it.
+/// It stands where every such answer passes on its way out, in [`LoadAccess`], so no handler has to remember it.
 /// It costs nothing for a change that is let through: the count of lines, which keeps one
 /// person to ten a minute, is asked only once a change was refused. What is refused after the
 /// tenth leaves one line more, which says that more were refused than are written.
-pub(crate) struct Refusals;
+pub(crate) struct Refusals {
+    user: String,
+    method: String,
+    /// What was typed into the address, cut to a length and written as quoted text.
+    path: String,
+}
 
-impl Middleware for Refusals {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+impl Refusals {
+    /// Of a change that somebody signed in asks for.
+    pub(crate) fn of(request: &Request) -> Option<Self> {
         let reads = matches!(
             *request.method(),
             laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
         );
-        let Some(user) = Access::of(&request)
-            .filter(|_| !reads)
-            .map(|access| access.user_id().to_owned())
-        else {
-            return Ok(next.run(request).await);
-        };
-        let method = request.method().to_string();
-        // What was typed into the address, cut to a length and written as quoted text.
-        let path: String = request.path().chars().take(MAX_SAID_PATH).collect();
-        let response = next.run(request).await;
-        if response.status().as_u16() == 403 {
-            let said =
-                rate_limit::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
-            match said {
-                Ok(Ok(_)) => {
-                    tracing::warn!(user = %user, method = %method, path = ?path, "Admin: a change was refused");
-                }
-                // Over ten this minute: this person's refusals are on record, and one line says
-                // that there were more than are written, so that the doors tried after the tenth
-                // are not passed over without a word.
-                Ok(Err(_)) => {
-                    let more = rate_limit::attempt(&format!("admin-refused:{user}:more"), Limit::per_minute(1)).await;
-                    if matches!(more, Ok(Ok(_))) {
-                        tracing::warn!(
-                            user = %user,
-                            "Admin: more of this person's changes were refused than are written down this minute"
-                        );
-                    }
-                }
-                // The count can't be kept. The line is what matters, so it is written.
-                Err(error) => {
-                    tracing::warn!(user = %user, method = %method, path = ?path, %error, "Admin: a change was refused, and the count of such lines can't be kept");
+
+        Access::of(request).filter(|_| !reads).map(|access| Self {
+            user: access.user_id().to_owned(),
+            method: request.method().to_string(),
+            path: request.path().chars().take(MAX_SAID_PATH).collect(),
+        })
+    }
+
+    /// Once the change was answered with a `403`.
+    pub(crate) async fn write_down(&self) {
+        let Self { user, method, path } = self;
+        let said = rate_limit::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
+        match said {
+            Ok(Ok(_)) => {
+                tracing::warn!(user = %user, method = %method, path = ?path, "Admin: a change was refused");
+            }
+            // Over ten this minute: this person's refusals are on record, and one line says
+            // that there were more than are written, so that the doors tried after the tenth
+            // are not passed over without a word.
+            Ok(Err(_)) => {
+                let more = rate_limit::attempt(&format!("admin-refused:{user}:more"), Limit::per_minute(1)).await;
+                if matches!(more, Ok(Ok(_))) {
+                    tracing::warn!(
+                        user = %user,
+                        "Admin: more of this person's changes were refused than are written down this minute"
+                    );
                 }
             }
+            // The count can't be kept. The line is what matters, so it is written.
+            Err(error) => {
+                tracing::warn!(user = %user, method = %method, path = ?path, %error, "Admin: a change was refused, and the count of such lines can't be kept");
+            }
         }
-
-        Ok(response)
     }
 }
 
