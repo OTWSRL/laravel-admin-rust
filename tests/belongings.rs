@@ -14,10 +14,10 @@ use laravel::model::{create, model, update};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::capability::{DELETE_USERS, EDITOR, LIST_USERS};
+use otwdesign_admin::capability::{ADMINISTRATOR, DELETE_USERS, EDITOR, LIST_USERS};
 use otwdesign_admin::{Belongings, Given, Invalid, Person, Piece, RegistersAdmin};
 use serde_json::{Value, json};
-use spatie_permission::HasRoles;
+use spatie_permission::{HasRoles, PermissionRegistrar};
 
 /// A note somebody keeps.
 #[model]
@@ -490,6 +490,20 @@ async fn it_is_for_whoever_deletes_users() -> laravel::Result<()> {
             answer.text()
         );
         assert_eq!(Account::query().count().await?, 4);
+
+        // Whoever manages users holds what the Administrator role holds, and an application may take this right from it.
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let role = registrar.find_role(ADMINISTRATOR, "web", None).await?;
+        registrar.role(&role).await?.revoke_permission_to(DELETE_USERS).await?;
+        let session = enter(&app, "Ada").await;
+        app.get("/admin/users/new")
+            .with_cookies_from(&session)
+            .await
+            .assert_ok();
+        app.get(&page).with_cookies_from(&session).await.assert_forbidden();
+        press(&app, &session, &page, "find", json!({ "to": "" }))
+            .await
+            .assert_forbidden();
 
         Ok(())
     })
