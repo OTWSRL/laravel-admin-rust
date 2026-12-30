@@ -68,6 +68,11 @@ pub struct AdminConfig {
     ///   has none.
     #[env("ADMIN_LOST_PASSWORD")]
     pub lost_password: Option<String>,
+    /// Networks that are the site's own though their addresses are in public space, with commas between them:
+    /// `203.0.113.0/24, 2001:db8:1::/48`. No address that somebody typed is asked where its name leads there: see
+    /// [`outside`](crate::outside).
+    #[env("ADMIN_NETWORKS_INSIDE", default = "")]
+    pub networks_inside: String,
 }
 
 /// What the admin does for someone who lost their password: [`AdminConfig::lost_password`], read.
@@ -392,6 +397,7 @@ mod tests {
             unfiltered_html: true,
             uploads_at_once: "4".to_owned(),
             lost_password: None,
+            networks_inside: String::new(),
         }
     }
 

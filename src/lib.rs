@@ -36,6 +36,7 @@ pub mod mail;
 mod new_hash;
 mod new_password;
 mod on_site;
+pub mod outside;
 mod packages;
 mod page;
 pub mod profile;
@@ -486,6 +487,7 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                 settings.uploads_at_once
             )));
         }
+        outside::networks_in(&settings.networks_inside).map_err(laravel::Error::msg)?;
         if !settings.has_login_outside() {
             return Err(laravel::Error::msg(format!(
                 "ADMIN_LOGIN is `{}`, a path inside the admin. With ADMIN_LOGIN set the admin has no sign-in page \

@@ -274,3 +274,17 @@ async fn a_path_that_is_not_plain_stops_the_application_from_starting() {
     let app = bare().with_env("ADMIN_PATH", "").create();
     app.get("/admin/login").await.assert_ok();
 }
+
+#[laravel::test]
+async fn a_network_of_the_sites_own_that_cannot_be_read_stops_the_application_from_starting() {
+    let start = async |networks: &str| bare().with_env("ADMIN_NETWORKS_INSIDE", networks).create().boot().await;
+    for networks in ["203.0.113.0/33", "203.0.113.0/24, office"] {
+        let Err(error) = start(networks).await else {
+            panic!("`{networks}` was accepted");
+        };
+        assert!(error.to_string().contains("ADMIN_NETWORKS_INSIDE names `"), "{error}");
+    }
+    for networks in ["", "203.0.113.0/24, 2001:db8:1::/48"] {
+        assert!(start(networks).await.is_ok(), "`{networks}` was refused");
+    }
+}

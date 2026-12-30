@@ -493,6 +493,9 @@ and takes a user name as well. Its link works for a day too.
   status is the same, and a program that asks for JSON is told more in the answer's body. See the table under that name.
 - **A form with unsaved words in it asks before it is left**, as WordPress's does: at a link, at a step back, and at a reload or a
   closed tab. Nothing is to be done for it. See "Leaving a form with something typed in it".
+- **For packages: an address that somebody typed can be asked by the admin's own rules.** `otwdesign_admin::outside` reads a
+  webhook's or a feed's address, and gives a client that connects to nothing inside the site's network. See "Asking an address
+  that somebody typed".
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -822,6 +825,7 @@ dependencies, not providers.
 | `ADMIN_FOOTER` | the brand's | The line at the foot of every screen, in place of "Thank you for creating with …". |
 | `ADMIN_LOGIN` | none | The application's own sign-in page, such as `/login`. The admin then has none of its own. |
 | `ADMIN_LOST_PASSWORD` | the admin's page | Where "Lost your password?" leads: an own page, such as `/forgot-password` or `https://id.example.com/lost`; `false` for no link and no page; `true` for the admin's page beside an `ADMIN_LOGIN` (see "A lost password"). |
+| `ADMIN_NETWORKS_INSIDE` | none | Networks that are the site's own though their addresses are in public space, such as `203.0.113.0/24, 2001:db8:1::/48`: no address that somebody typed is asked there (see "Asking an address that somebody typed"). An entry that can't be read stops the application from starting. |
 | `ADMIN_COOKIE_SESSIONS` | `false` | Lets the admin run on cookie sessions, which signing out can't end. Without it the admin answers `503` on them. |
 | `ADMIN_CONFIRM_PASSWORD` | `true` | Users and Roles ask for your password again after fifteen minutes. |
 | `ADMIN_UNFILTERED_HTML` | `true` | Whoever holds `unfiltered_html` saves formatted text as they wrote it. `false` filters everyone's. |
@@ -4355,6 +4359,68 @@ async fn whoever_may_write_a_notice_adds_one(app: Application) -> laravel::Resul
 - **No site's program has any of it**, since Cargo gives nobody what stands among a package's `[dev-dependencies]`. One
   command does, in a project whose own tests use these tools: `cargo build --release --all-targets`. Build the program by
   itself there, with `cargo build --release`.
+
+## Asking an address that somebody typed
+
+A webhook, a feed, the server of a service: whoever may type its address can aim the site at whatever the site can reach. That
+is its own machine, the network behind it, and the address at which a cloud hands a machine its credentials. A package takes and
+asks such an address through `otwdesign_admin::outside`:
+
+```rust
+use otwdesign_admin::outside::Outside;
+
+// As the form is checked, and once more right before it is asked: what is stored may be older than the rule.
+let hook = match Outside::https().read(&values["hook"]) {
+    Ok(hook) => hook,
+    Err(why) => return Ok(Err(Invalid::field("hook", why.said()))),
+};
+
+let answer = hook.client().post(hook.url()).json(&told).redact_url().stream().await?;
+// What answers may be anybody's: read no more of it than you need.
+let (mut read, mut chunks) = (Vec::new(), answer.chunks());
+while let Some(chunk) = chunks.next().await {
+    read.extend_from_slice(&chunk?);
+    if read.len() > 64 * 1024 {
+        break;
+    }
+}
+```
+
+| | What it takes |
+| --- | --- |
+| `Outside::https()` | `https://`, a name of the internet such as `www.example.com`, and no port. Such a request can reach the site itself, at its public address: it is asked there what anybody can ask it. |
+| `Outside::any()` | `http://` too, and any port. The site's own machine isn't asked then, not at its public address either. |
+| `.or(own)` | The same, and the servers that whoever runs the site named, wherever they are and at the port they were named with. |
+| `.from_strangers()` | The same for an address out of a mail, a comment or another server's answer. It reaches none of those servers, and of such names sixteen are looked up at once in one copy, so that nobody keeps a person's address waiting. |
+
+- **A name is judged where its connection is made**, by every address it stands for at that moment, and the connection goes to one of
+  those. A name that led to the internet as the form was saved and leads inside a minute later is not connected to. No proxy of the
+  environment is asked, since that one would look the name up itself.
+- **A client is for the address it was made for.** It asks nothing that its rule wouldn't take, whatever address it is given: read each
+  address for itself, and ask it with its own client.
+- **No redirect is followed.** The answer has the address it leads to: read that one with `Outside` again, and ask it.
+- **Which addresses are the internet's** is said by what is known to be public. A number in place of a name, a name of one word, an IPv4
+  address inside an IPv6 one, private and shared networks and the addresses a cloud keeps for itself are none of them. Of a name with
+  an address of each kind neither is asked. A name with more than 32 addresses isn't either.
+- **What a person is told** is the rule, by `why.said()`. A name that leads inside and one that leads nowhere are told alike, and the log
+  has which of the two it was: nobody learns from a form which names lead where inside. `address.addresses().await` asks it as the
+  form is saved, for a word at once.
+- **Time:** a name is waited for for three seconds, a connection for four and an answer for thirty (`.timeout(..)` on the request is for a
+  shorter one). A name is looked up once at a time, however many ask for it, so a name server that doesn't answer keeps one thread.
+- **What isn't HTTP**, such as a mail server, is connected to by the addresses that `outside::addresses(host, port, &own)` gives. Look
+  the name up no second time. A library that takes a name and looks it up itself isn't held by any of this.
+
+**Servers of the site's own** are named by whoever runs it, in a setting of your package's, and by nobody in the admin:
+
+```rust
+let own = Own::hosts("HOOKS_INSIDE", &settings.hosts_inside)?;    // files.corp:8080, 127.0.0.1:1025
+let own = Own::origins("HOOKS_INSIDE", &settings.hosts_inside)?;  // http://files.corp:8080, for what is asked over HTTP
+let hook = Outside::https().or(own).read(&values["hook"])?;
+```
+
+The sentence a person is told names that setting. Read the list as the application starts as well, and stop there with the error's words. On
+a development machine nothing is different: `127.0.0.1:1025` is named like any other. `ADMIN_NETWORKS_INSIDE` names networks for all packages
+together, which are not to be asked though their addresses look public.
 
 ## The application's mail
 

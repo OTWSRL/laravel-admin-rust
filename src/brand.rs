@@ -104,6 +104,7 @@ mod tests {
             unfiltered_html: true,
             uploads_at_once: "4".to_owned(),
             lost_password: None,
+            networks_inside: String::new(),
         }
     }
 

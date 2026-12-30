@@ -51,6 +51,8 @@ http-body-util = "0.1"
 # Signs the links that set a new password. The framework signs with the same crate, which nothing
 # of its own hands on, so nothing is added to an application's build.
 hmac = "0.13"
+# Reads the networks that whoever runs the site names as their own.
+ipnet = "2.12"
 # Every feature of the framework the admin's own code needs, asked for here: `minijinja` draws
 # the document its pages are loaded in. An application that switches the framework's default
 # features off would otherwise start, and answer every admin page with an error.
@@ -84,10 +86,10 @@ spatie-laravel-permission = "=0.1.7"
 subtle = "2"
 # The framework's own runtime, named here for its counters, channels and clock: how many changes are on
 # their way, so that only a few can be waiting at once, when one has ended, until when one may go on, and
-# ending one that a stop has waited for as long as it may.
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
+# ending one that a stop has waited for as long as it may. And for looking up where an address leads that somebody typed.
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
 tracing = "0.1.40"
-# Reads the address of a site that pictures come from, as a browser reads it.
+# Reads the address of a site that pictures come from, and one that somebody typed, as a browser reads it.
 url = "2.5.9"
 
 [dev-dependencies]
@@ -106,7 +108,7 @@ laravel = { package = "laravel-rust", version = "0.7", default-features = false,
 futures-util = "0.3.7"
 serde_json = "1.0.157"
 tempfile = "3"
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time", "test-util"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "rt-multi-thread", "sync", "time", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints.rust]
