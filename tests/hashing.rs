@@ -24,6 +24,8 @@ use spatie_permission::HasRoles;
 
 const ROUNDS: &str = "12";
 const NEXT: &str = "the next password";
+/// Sets [`NEXT`] for Ada.
+const FOR_ADA: &str = "admin:new-password --no-interaction ada@example.test";
 
 /// They look at a clock, and each keeps a processor busy.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -143,6 +145,7 @@ fn host(post: &Post) -> Application {
             ("ADMIN_FIRST_NAME", "Ada"),
             ("ADMIN_FIRST_EMAIL", "ada@example.test"),
             ("ADMIN_FIRST_PASSWORD", PASSWORD),
+            ("ADMIN_NEW_PASSWORD", NEXT),
         ])
         .create()
 }
@@ -198,8 +201,14 @@ async fn a_new_password_is_hashed_before_its_change_begins() -> laravel::Result<
 
         app.command("admin:first-admin").await.assert_successful();
         assert_eq!(statements.hashes(one), outside(1), "admin:first-admin");
-        let ada = named("Ada").await?;
+        let mut ada = named("Ada").await?;
         assert!(has("Ada", PASSWORD).await?);
+
+        statements.hashes(one);
+        app.command(FOR_ADA).await.assert_successful();
+        assert_eq!(statements.hashes(one), outside(1), "admin:new-password");
+        assert!(has("Ada", NEXT).await?);
+        update!(ada { password: PASSWORD }).await?;
 
         statements.hashes(one);
         let added = app
@@ -386,6 +395,39 @@ async fn what_changes_while_a_password_is_hashed_counts() -> laravel::Result<()>
             );
             named("Ada").await?.assign_role(ADMINISTRATOR).await?;
             assert_eq!(statements.hashes(one).in_a_change, 0, "{role}");
+        }
+
+        // From the console, by the address that somebody has: once they have another, whoever ran it meant somebody
+        // else.
+        statements.hashes(one);
+        app.command("admin:new-password --no-interaction nobody@example.test")
+            .await
+            .assert_exit_code(1);
+        // The look for one that is there is a statement longer, and the hash comes right after it.
+        let (looks, _) = (statements.before_a_change() + 1, statements.hashes(one));
+        for moves in ["ada@example.org", "ada@example.test"] {
+            let leaves = async {
+                statements.until(looks, "none").await;
+                let mut ada = named("Ada").await?;
+                update!(ada { email: moves }).await
+            };
+            let (ran, left) = join(app.command(FOR_ADA).into_future(), leaves).await;
+            left?;
+            let is_theirs = moves == "ada@example.test";
+            ran.assert_exit_code(u8::from(!is_theirs));
+            assert_eq!(has("Ada", NEXT).await?, is_theirs, "{}", ran.error_output());
+            // It had found her before, and that is what this is about.
+            let meanwhile = ran.error_output().contains("since you began");
+            assert_eq!(meanwhile, !is_theirs, "{}", ran.error_output());
+            assert_eq!(statements.hashes(one).in_a_change, 0, "admin:new-password");
+            if !is_theirs {
+                let mut ada = named("Ada").await?;
+                update!(ada {
+                    email: "ada@example.test"
+                })
+                .await?;
+                statements.hashes(one);
+            }
         }
 
         Ok(())

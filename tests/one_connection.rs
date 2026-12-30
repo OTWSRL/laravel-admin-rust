@@ -136,7 +136,11 @@ async fn it_answers_nothing_where_they_are_on_another() -> laravel::Result<()> {
             // who may enter, or let them, says why it doesn't.
             app.command("migrate --force").await.assert_successful();
             assert!(!db::table("admin_password_links").exists().await?);
-            for command in ["admin:install", "admin:first-admin"] {
+            for command in [
+                "admin:install",
+                "admin:first-admin",
+                "admin:new-password ada@example.test",
+            ] {
                 let ran = app.command(command).await;
                 ran.assert_exit_code(1);
                 for part in ["Member", "`people`", "Nothing was changed"] {

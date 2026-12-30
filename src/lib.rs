@@ -44,6 +44,7 @@ mod reset_link;
 mod resource;
 mod roles;
 mod section;
+mod set_password;
 mod settings;
 mod sign_in;
 mod stays;
@@ -200,8 +201,10 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
             .listen_at_dispatch(by_mail::goes_with::<U>)
             .listen(by_mail::goes_after::<U>)
             .listen(by_mail::was_reset::<U>);
-        // The one command that has to know the application's user type.
-        app.commands().add::<first_admin::FirstAdmin<U>>();
+        // The commands that have to know the application's user type.
+        app.commands()
+            .add::<first_admin::FirstAdmin<U>>()
+            .add::<set_password::NewPassword<U>>();
         app.views().namespace("admin", laravel::embed!("resources/views"));
         app.routing().assets("admin", laravel::embed!("dist"));
         // A path that isn't plain would be read as a route pattern. `boot` reports it, so no

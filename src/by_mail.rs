@@ -9,7 +9,8 @@
 //! It is so from the moment the password is set until one of these:
 //!
 //! - the person signed in all the way with it, the step included;
-//! - somebody who manages users set a new password for them on the Users screen;
+//! - somebody who manages users set a new password for them on the Users screen, or whoever runs the
+//!   application's commands did with `admin:new-password`;
 //! - a package said so with [`forget`]: a manager took their second step away, say.
 //!
 //! That the password is another one by now does **not** end it. Whoever has the mailbox and the

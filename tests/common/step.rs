@@ -77,6 +77,8 @@ pub struct State {
     pub marked_at_the_code: Option<String>,
     /// Whose mark is another by now, as the step knows by itself with no query to find it by.
     pub marked_by_itself: BTreeSet<String>,
+    /// The command it says takes away what somebody set up.
+    pub reset_command: Option<&'static str>,
 }
 
 /// A step kept in memory: an app and a mail.
@@ -282,6 +284,10 @@ impl SignInStep for Step {
         }
 
         Some(mark_of(user_id).filter(db::col("email").eq(mark)))
+    }
+
+    fn reset_command(&self) -> Option<&str> {
+        self.state().reset_command
     }
 }
 

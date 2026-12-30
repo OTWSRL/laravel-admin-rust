@@ -109,6 +109,11 @@ pub(crate) fn plain_line(text: &str) -> bool {
     text.chars().all(plain)
 }
 
+/// `text` without what a line of plain text may not hold ([`plain_line`]), for where it is shown as it is.
+pub(crate) fn only_plain(text: &str) -> String {
+    text.chars().filter(|c| plain(*c)).collect()
+}
+
 /// Whether a line of plain text may hold `c`.
 fn plain(c: char) -> bool {
     !(c.is_control() || breaks_line(c) || reorders(c) || c == char::REPLACEMENT_CHARACTER)

@@ -446,6 +446,36 @@ async fn a_new_password_by_a_link_is_followed_by_the_code() -> laravel::Result<(
     .await
 }
 
+/// Nor is one that is set from the console, which says that the code stays, to nobody but whom it is so for.
+#[laravel::test]
+async fn a_new_password_from_the_console_is_followed_by_the_code() -> laravel::Result<()> {
+    let new = "another-horse-battery";
+    let app = host().with_env("ADMIN_NEW_PASSWORD", new).create();
+    app.scope(async || {
+        let codes = TwoFactorCredentials::generate()?;
+        let ada = keeper("Ada", true, Some(&codes)).await?;
+        let ben = keeper("Ben", true, None).await?;
+        for (keeper, leads_to) in [(&ada, CHALLENGE), (&ben, "/admin")] {
+            let ran = app
+                .command(&format!("admin:new-password --no-interaction {}", keeper.email))
+                .await;
+            ran.assert_successful();
+            let said = format!("{} {}", ran.output(), ran.error_output());
+            let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+            let stays = said.contains("two-factor sign-in, and are still asked for its code");
+            assert_eq!(stays, keeper.two_factor.is_some(), "{said}");
+            app.post("/admin/login")
+                .form([("email", keeper.email.as_str()), ("password", new)])
+                .await
+                .assert_redirect_to(leads_to);
+        }
+        assert!(Keeper::find_or_fail(ada.id).await?.two_factor.is_some());
+
+        Ok(())
+    })
+    .await
+}
+
 /// A browser that `keeper` is signed in to and remembered by, with `code` where they are asked for one.
 async fn remembered<'a>(app: &'a Application, keeper: &Keeper, code: Option<&str>) -> Browser<'a> {
     let mut browser = Browser::new(app);

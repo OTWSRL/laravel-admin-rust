@@ -251,8 +251,8 @@ an Administrator role that holds nothing) the user is taken back and nothing is 
 of a user the application already has, Spatie's own command gives the role:
 `cargo run -- permission:assign-role administrator <the user's id>`. When the only administrator's password is
 lost, "Lost your password?" on the sign-in page gives a new one, where the site's mail reaches people. Where it
-doesn't, or where the application no longer lets the holder in, nothing here gives a way back: set a new hash on
-their row in the database by hand, or give another user the role with Spatie's command.
+doesn't, `admin:new-password` sets one from the server ("Without a mail, from the server", below). Where the
+application no longer lets the holder in, give another user the role with Spatie's command.
 
 **Where people sign in.** Unless `ADMIN_LOGIN` is set, the admin has a sign-in page of its own, at
 `{admin}/login`, and it is a sign-in to the whole site: it takes an email address and a password, asks for nothing
@@ -400,6 +400,35 @@ beside the button that saves a user. It asks for what setting the person's passw
 users, again right before the mail goes. The mail and the link are the same. The manager never sees the link. Somebody
 who can't sign in gets none, and one's own password is set on one's Profile.
 
+**Without a mail, from the server.** On a site that sends no email, with one administrator, nobody is left to do either.
+Whoever may run the application's commands sets a new password there:
+
+```sh
+cargo run -- admin:new-password ada@example.com
+```
+
+On a terminal it says whose password it will be, with their id, asks for it twice and draws a mark for each character.
+Where there is no terminal, a container's one-off run say, it reads `ADMIN_NEW_PASSWORD` from the environment, character
+for character, as `admin:first-admin` reads its own; a `.env` file has rules of its own there too. On a terminal that
+setting isn't read, so one that was left behind becomes nobody's password. Take it out once the run is done. The command
+makes no password up, takes none on its command line, and prints and logs none. It is held to the rule of the Users screen.
+
+- **It does what a new password on the Users screen does.** Every session of theirs ends, every browser that remembered the
+  sign-in or skipped the step after the password is asked again, and a link that was mailed to them no longer works. They
+  aren't mailed. The log has a line with their id.
+- **A step after the password stays,** and so does Laravel's own two-factor sign-in: they still have to type their code. The
+  command says so, and names the command that takes the step away from them, where the package has one.
+- **Whom it means.** What they sign in with is found as it is stored, in whatever capitals of the plain letters. An id
+  from the users table does as well. Where nobody has it, or more than one user, nothing is changed; the ids are named
+  then, and `--id 7` says who is meant. The same goes for an address that the database only reads as the same, with an
+  accent or a space more, and for digits that are one user's id and what another signs in with, a telephone number say.
+  Whom `admin_users()` leaves out of the Users screen gets one too, since they sign in as well.
+- **Whoever has no role that lets them in** has the new password and still can't open the admin. The command says that, and
+  how to give them one.
+
+It ends with 0 when the password is set, and with 1 when nothing was changed. "The database didn't say whether the new
+password was kept" is a 1 as well: run it again, it does no harm to set it twice.
+
 **Another page, or none.** `ADMIN_LOST_PASSWORD=false` takes the link, the pages and the managers' action away: none of
 the addresses answers. A path of the application's own (`/forgot-password`) or an `https://` address puts that page
 behind the link instead. Where `ADMIN_LOGIN` names a sign-in page of the application's own, the admin's pages are off
@@ -467,6 +496,8 @@ and takes a user name as well. Its link works for a day too.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
+- **A new password can be set from the server**: `admin:new-password ada@example.com`, for a site that sends no email. See "A
+  lost password". A package's step after the password can name the command that takes it away: `reset_command`.
 - **An application whose library is a list without a grid no longer starts.** `app.admin().library("files")`, where the
   resource `files` doesn't say `fn grid(&self) -> bool { true }`, was taken for no library, with no word of it: no "Add Media",
   no field for a file. The error names the list. Say yes to `grid` there, and give its rows an `Attachment`, or take the line out.
@@ -2044,6 +2075,21 @@ presses Save first is sent to the code page and back to the form as it was kept 
 A step that doesn't have the method is asked as before, and `None` from it says "still so" without a statement, for a step
 that knows by itself or is switched off. A session from before the step had it is asked once more, since nobody knows what
 its code was typed under. The example site's watchword does all of this from memory.
+
+#### Taking a step away from the server
+
+Somebody who lost what they pass the step with, on a site where nobody else can help them, needs whoever has the server. A
+package gives them a command for that, with the person's id as its one argument, and the step names it:
+
+```rust
+fn reset_command(&self) -> Option<&str> {
+    Some("watchword:reset")
+}
+```
+
+The admin never runs it. `admin:new-password` leaves the step as it is, and with this it says what ends it for this person:
+"`watchword:reset 7` takes away what they set up". A step without the method has nothing to write: the command says then
+only that the step stays.
 
 #### What is the step's own
 

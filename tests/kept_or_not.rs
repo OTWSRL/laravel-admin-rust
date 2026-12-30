@@ -287,6 +287,60 @@ async fn is_called(id: i64, name: &'static str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// A new password set from the console: whoever ran it hears that nobody knows, and what to do. The log has a line that
+/// names them.
+#[laravel::test]
+async fn a_password_from_the_console_whose_answer_is_lost_is_set_once_more() -> laravel::Result<()> {
+    keep_the_log();
+    on_a_line("admin_kept_password", 10, async |line, app, _| {
+        app.command("migrate --force").await.assert_exit_code(0);
+        let ada = account("Ada", true).await?;
+        let first = format!("Choose a new password for ada@example.test (user {})", ada.id);
+        let sets = async || {
+            let again = "The same password again";
+            let ran = app
+                .command("admin:new-password ada@example.test")
+                .expects_password(&first, "set from the console")
+                .expects_password(again, "set from the console")
+                .await;
+            let said = format!("{} {}", ran.output(), ran.error_output());
+
+            (ran.exit_code(), said.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        logged("");
+        line.at("COMMIT", LOSES);
+        let (ended, said) = sets().await;
+        assert_eq!(ended, 1, "{said}");
+        assert!(
+            said.contains("didn't say whether the new password was kept. Run this again"),
+            "{said}"
+        );
+        let lines = logged("password");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&ada.id.to_string()) && line.contains("isn't known")),
+            "{lines:?}"
+        );
+        line.at("nothing", PASSES);
+        assert!(is_set(app).await, "it was kept, and only the answer was lost");
+
+        let (ended, said) = sets().await;
+        assert_eq!(ended, 0, "what it says to do works: {said}");
+        assert!(is_set(app).await);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whether Ada signs in with the password that came from the console.
+async fn is_set(app: &Application) -> bool {
+    let form = [("email", "ada@example.test"), ("password", "set from the console")];
+
+    app.post("/admin/login").form(form).await.header("location") == Some("/admin")
+}
+
 #[laravel::test]
 async fn a_change_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() -> laravel::Result<()> {
     keep_the_log();

@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use laravel::config::Section;
 use laravel::console::{Command, Console, PromptError, clap};
-use laravel::db::{self, AssertSqlSafe, Driver};
+use laravel::db::{self, AssertSqlSafe, Condition, Driver};
 use laravel::model::Model;
 use spatie_permission::{Role, RoleModel};
 
@@ -53,14 +53,12 @@ pub(crate) struct Given {
 ///
 /// # Errors
 ///
-/// The message to show, when the value isn't text.
-fn given(setting: &str, settings: Option<String>) -> Result<Option<String>, String> {
+/// What is wrong, when the value isn't text.
+pub(crate) fn given(setting: &str, settings: Option<String>) -> Result<Option<String>, String> {
     match std::env::var(setting) {
         Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
         Err(std::env::VarError::NotPresent) => Ok(settings),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
-            "{setting} is set to something that isn't text. Nothing was created."
-        )),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{setting} is set to something that isn't text.")),
     }
 }
 
@@ -70,7 +68,7 @@ const NAMES: [&str; 3] = ["ADMIN_FIRST_NAME", "ADMIN_FIRST_EMAIL", "ADMIN_FIRST_
 const ALREADY: &str = "There is already an administrator. Nothing was changed: add users in the admin. If nobody who \
                        holds the Administrator role can sign in any more, this command is no way back in: give \
                        the role to another user with `permission:assign-role administrator <the user's id>`, or \
-                       set a new password hash on the holder's row by hand.";
+                       set a new password for the holder with `admin:new-password <their email address>`.";
 
 const NOT_INSTALLED: &str = "The admin isn't installed here yet: its Administrator role, or the installer's mark, \
                              isn't there. Run `migrate`, then `admin:install`, then this again.";
@@ -294,66 +292,76 @@ async fn administrators<U: AdminUser>() -> laravel::Result<Option<u64>> {
     Ok(Some(holders))
 }
 
-/// Whether `address` is someone's already. The address asked about is plain ASCII in
-/// lowercase, as the Users screen stores one; an application may have stored the same address
-/// as someone typed it, in a column of its own choosing.
+/// Whether `address` is someone's already. The database is asked, and its answer decides: a row
+/// found is an address taken, and the program compares nothing again. A value a column hands back
+/// is the column's, padded where the column pads (`char`, `binary`), so a second comparison here
+/// would tell apart what the database had found. Either of the two ways in [`Address`] is enough.
 ///
-/// The database is asked, and its answer decides: a row found is an address taken, and the
-/// program compares nothing again. A value a column hands back is the column's, padded where
-/// the column pads (`char`, `binary`), so a second comparison here would tell apart what the
-/// database had found. The statement asks two things at once, and either is enough:
-///
-/// - **Whether a stored address is the one asked about once its plain capitals are made
-///   small.** The making small is spelled out for each database, because a database's own way
-///   with capitals is its locale's, its column's and its server's: under a Turkish rule the
-///   small letter of `I` is the dotless one, so a match that ignores capitals there doesn't
-///   find `INFO@…` for `info@…`, and a column with a binary collation on MySQL or MariaDB
-///   tells every capital apart. So the rule is named in the statement, and nothing is left to
-///   a default. PostgreSQL is told the "C" collation, whose small letters are the plain ones
-///   alone, on the column read as text, which is the column without its padding. MySQL and
-///   MariaDB are handed the column as utf8mb4 text, whatever it is stored as, with the NUL
-///   bytes a `binary` column pads with taken off its end, under `utf8mb4_bin`: naming the
-///   character set alone leaves the collation to the server's default for it, which an
-///   operator can set to a Turkish one for a whole MariaDB server
-///   (`character_set_collations`). The value asked about is compared under that collation
-///   too, being the side that names none: no column's collation can clash with it. Both
-///   servers have known that collation for as long as they have known utf8mb4. SQLite's own
-///   `lower` knows the plain letters only.
-/// - **Whether the column's own comparison reads a stored address as the one asked about.**
-///   That comparison is the application's sign-in's: an address stored with a space after it
-///   in a column that takes no notice of one, or with an accent in a column that ignores
-///   accents, is the same account to whoever signs in, and a second one under it would be a
-///   second person at one address.
-///
-/// Nothing is read as a pattern. A database that makes more letters small than the plain
-/// ones, or whose column reads more addresses as one, finds a row too many, never one too
-/// few: the command then stops and changes nothing, which is the safe side of a command that
-/// makes an administrator.
+/// A database that makes more letters small than the plain ones, or whose column reads more
+/// addresses as one, finds a row too many, never one too few: the command then stops and changes
+/// nothing, which is the safe side of a command that makes an administrator.
 async fn address_is_taken<U: AdminUser>(address: &str) -> laravel::Result<bool> {
-    // The name of a column of the application's own model, which nobody typed. It is written
-    // into the statement in the database's own quotes, and only a name made of plain letters,
-    // digits and `_` is written at all.
-    let column = U::LOGIN_FIELD;
-    if column.is_empty() || !column.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
-        return Err(laravel::Error::msg(format!(
-            "the users' sign-in column is named `{column}`, which the command can't look an address up by. \
-             Nothing was created."
-        )));
-    }
-    let small = match db::default_connection()?.driver() {
-        Driver::Postgres => format!("lower(\"{column}\"::text collate \"C\")"),
-        Driver::MySql | Driver::MariaDb => {
-            format!("lower(trim(trailing _utf8mb4 0x00 from convert(`{column}` using utf8mb4)) collate utf8mb4_bin)")
-        }
-        Driver::Sqlite => format!("lower(\"{column}\")"),
-    };
-    let plain = db::Expr::from(db::raw!(AssertSqlSafe(small))).eq(address.to_ascii_lowercase());
-    let found = db::table(U::META.table)
-        .filter(plain | db::col(U::LOGIN_FIELD).eq(address.to_owned()))
-        .count()
-        .await?;
+    let Address { written, read } = Address::of::<U>(address)?;
+    let found = db::table(U::META.table).filter(written | read).count().await?;
 
     Ok(found > 0)
+}
+
+/// The two ways in which a stored address is the one asked about. That one is plain ASCII in
+/// lowercase, as the Users screen stores one; an application may have stored the same address
+/// as someone typed it, in a column of its own choosing. Nothing is read as a pattern.
+pub(crate) struct Address {
+    /// **A stored address is the one asked about once its plain capitals are made small.** The
+    /// making small is spelled out for each database, because a database's own way with capitals
+    /// is its locale's, its column's and its server's: under a Turkish rule the small letter of
+    /// `I` is the dotless one, so a match that ignores capitals there doesn't find `INFO@…` for
+    /// `info@…`, and a column with a binary collation on MySQL or MariaDB tells every capital
+    /// apart. So the rule is named in the statement, and nothing is left to a default. PostgreSQL
+    /// is told the "C" collation, whose small letters are the plain ones alone, on the column read
+    /// as text, which is the column without its padding. MySQL and MariaDB are handed the column
+    /// as utf8mb4 text, whatever it is stored as, with the NUL bytes a `binary` column pads with
+    /// taken off its end, under `utf8mb4_bin`: naming the character set alone leaves the collation
+    /// to the server's default for it, which an operator can set to a Turkish one for a whole
+    /// MariaDB server (`character_set_collations`). The value asked about is compared under that
+    /// collation too, being the side that names none: no column's collation can clash with it.
+    /// Both servers have known that collation for as long as they have known utf8mb4. SQLite's own
+    /// `lower` knows the plain letters only.
+    pub(crate) written: Condition,
+    /// **The column's own comparison reads a stored address as the one asked about.** That
+    /// comparison is the application's sign-in's: an address stored with a space after it in a
+    /// column that takes no notice of one, or with an accent in a column that ignores accents, is
+    /// the same account to whoever signs in, and a second one under it would be a second person at
+    /// one address.
+    pub(crate) read: Condition,
+}
+
+impl Address {
+    pub(crate) fn of<U: AdminUser>(address: &str) -> laravel::Result<Self> {
+        // The name of a column of the application's own model, which nobody typed. It is written
+        // into the statement in the database's own quotes, and only a name made of plain letters,
+        // digits and `_` is written at all.
+        let column = U::LOGIN_FIELD;
+        if column.is_empty() || !column.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+            return Err(laravel::Error::msg(format!(
+                "the users' sign-in column is named `{column}`, which a command can't look an address up by. \
+                 Nothing was changed."
+            )));
+        }
+        let small = match db::default_connection()?.driver() {
+            Driver::Postgres => format!("lower(\"{column}\"::text collate \"C\")"),
+            Driver::MySql | Driver::MariaDb => {
+                format!(
+                    "lower(trim(trailing _utf8mb4 0x00 from convert(`{column}` using utf8mb4)) collate utf8mb4_bin)"
+                )
+            }
+            Driver::Sqlite => format!("lower(\"{column}\")"),
+        };
+
+        Ok(Self {
+            written: db::Expr::from(db::raw!(AssertSqlSafe(small))).eq(address.to_ascii_lowercase()),
+            read: db::col(column).eq(address.to_owned()),
+        })
+    }
 }
 
 /// The user to make, from the settings and the terminal, held to the rules the Users screen
@@ -369,7 +377,7 @@ async fn asked(console: &mut Console) -> laravel::Result<Option<NewUser>> {
         match given(setting, settings) {
             Ok(value) => read.push(value),
             Err(message) => {
-                console.error(message);
+                console.error(format!("{message} Nothing was created."));
                 return Ok(None);
             }
         }

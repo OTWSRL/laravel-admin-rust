@@ -192,6 +192,16 @@ pub trait SignInStep: Send + Sync + 'static {
 
         None
     }
+
+    /// The name of the console command, such as `watchword:reset`, that takes away what one person set up for this step.
+    /// It takes that person's id for its one argument.
+    ///
+    /// The admin runs it nowhere. It names it to whoever helps somebody from the server: `admin:new-password` says that
+    /// the step still asks, and with this also what to run when the person can't pass it any more. Without one it says
+    /// only that the step still asks.
+    fn reset_command(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// What a step says of a code that was typed. `true` and `false` turn into the first two.
@@ -729,6 +739,7 @@ pub(crate) trait AnyStep: Send + Sync {
     fn remember<'a>(&'a self, person: &'a Person, browser: &'a str, days: u16) -> Pending<'a, ()>;
     fn mark<'a>(&'a self, person: &'a Person) -> Pending<'a, String>;
     fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder>;
+    fn reset_command(&self) -> Option<&str>;
 }
 
 impl<S: SignInStep> AnyStep for S {
@@ -762,6 +773,10 @@ impl<S: SignInStep> AnyStep for S {
 
     fn mark_stands(&self, user_id: &str, mark: &str) -> Option<db::Builder> {
         SignInStep::mark_stands(self, user_id, mark)
+    }
+
+    fn reset_command(&self) -> Option<&str> {
+        SignInStep::reset_command(self)
     }
 }
 
