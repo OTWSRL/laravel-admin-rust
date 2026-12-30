@@ -812,6 +812,10 @@ impl Boxes {
     /// access.made_within(5, async |_| {
     ///     // Held first: two saves of one printer stand in a row from here on.
     ///     let Some(printer) = held(id).await? else { return Ok(None) };
+    ///     // Then who is asking, as they are now: the role may be gone since the request came in.
+    ///     if !access.now::<User>().await?.can("manage_printers").await? {
+    ///         laravel::abort!(403);
+    ///     }
     ///     write(&printer, &values).await?;
     ///     boxes.save(id).await?;
     ///

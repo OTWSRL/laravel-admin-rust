@@ -3917,6 +3917,8 @@ impl Resource for Printers {
             // First of all the record is held, also where nothing of it changes.
             let held = Printer::query().filter(Printer::id.eq(id)).lock_for_update().first();
             let Some(printer) = held.await? else { return Ok(None) };
+            // Then who is asking, as they are now: the role may be gone since the request came in.
+            if !access.now::<User>().await?.can("manage_printers").await? { laravel::abort!(403) }
             write(printer, values).await?;
             boxes.save(id).await?;
 
