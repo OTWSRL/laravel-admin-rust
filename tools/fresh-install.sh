@@ -1,8 +1,8 @@
 #!/bin/sh
 # The README's "Installing", as someone meets it today: ./tools/fresh-install.sh
 #
-# It makes an application's manifest beside this crate, as the README says to write it, and asks
-# Cargo what the application would be built from. Nothing is compiled. Two applications are
+# It makes an application beside this crate, as the README says to write it, and asks
+# Cargo what the application would be built from. Two applications are
 # looked at. A new one, whose lock file Cargo writes afresh: it holds one framework, and where a
 # later framework is out by now, the README's step brings Spatie's crates back from it. And one
 # that comes from the framework before, whose lock file keeps Spatie's crates there until the
@@ -11,8 +11,13 @@
 # it needs without the application asking for it, and when the README's lines for a development
 # build are gone or name a crate that a new application hasn't got.
 #
+# The new one is then built, as `cargo run` builds it, and the README's commands are run in it on a new SQLite file:
+# the application's key, the tables, the roles, the first administrator. The tests hash a password in the fewest rounds
+# there are, to be quick. This application is told nothing of rounds, so it hashes in the framework's twelve, as a
+# site does, in the build a developer has. That takes some minutes the first time, and is nothing for the quick check.
+#
 # The registry is asked without the network first, from what Cargo has already downloaded, and
-# over the network when that isn't enough.
+# over the network when that isn't enough. What was built is kept in target/fresh-install-build.
 set -eu
 unset CDPATH
 cd "$(dirname "$0")/.."
@@ -21,8 +26,92 @@ app="$here/target/fresh-install"
 admin=$(sed -n 's/^name = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
 case "$app" in */target/fresh-install) rm -rf "$app" ;; esac
-mkdir -p "$app/src"
-echo 'fn main() {}' >"$app/src/main.rs"
+mkdir -p "$app/src" "$app/database/migrations" "$app/storage/app"
+
+# The README's block of code that has the line $1 in it, in its own words.
+printed() {
+    block=$(awk -v line="$1" '
+        /^```/ { if (inside && found) { printf "%s", block; exit } inside = !inside; block = ""; found = 0; next }
+        inside { block = block $0 "\n"; if (index($0, line)) found = 1 }' "$here/README.md")
+    if [ -z "$block" ]; then
+        echo "The README no longer prints: $1" >&2
+        exit 1
+    fi
+    printf '%s\n' "$block"
+}
+
+# The application as the framework makes one, with what the README adds to it.
+cat >"$app/src/main.rs" <<'SOURCE'
+fn main() -> std::process::ExitCode {
+    app::configure().run()
+}
+SOURCE
+model=$(printed 'admin_user!(User);')
+cat >"$app/src/models.rs" <<SOURCE
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::hash::PasswordHash;
+use laravel::model::model;
+use laravel::time::Timestamp;
+
+#[model]
+#[derive(Authenticatable)]
+pub struct User {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+$model
+SOURCE
+provider=$(printed 'providers.add(otwdesign_admin::service_provider::<User>());')
+cat >"$app/src/lib.rs" <<SOURCE
+mod models;
+
+use laravel::foundation::ApplicationBuilder;
+use laravel::{Application, model};
+use models::User;
+
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+pub fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .with_migrations(migrations())
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<User>>();
+        })
+$provider
+}
+SOURCE
+cat >"$app/database/migrations/0001_01_01_000000_create_users_table.rs" <<'SOURCE'
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("users", |table| {
+            table.id();
+            table.string("name");
+            table.string("email").unique();
+            table.string("password");
+            table.remember_token();
+            table.timestamps();
+        })
+        .await
+}
+SOURCE
+echo 'laravel::session::table!();' >"$app/database/migrations/0001_01_01_000001_create_sessions_table.rs"
+printed 'spatie_permission::migrate(tx).await' >"$app/database/migrations/2026_12_20_000001_create_permission_tables.rs"
+# No word of rounds here: that is what a new application has.
+cat >"$app/.env" <<'SETTINGS'
+APP_ENV=local
+APP_KEY=
+DB_CONNECTION=sqlite
+DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc
+SESSION_DRIVER=database
+SETTINGS
 
 # What the README has the application's manifest say of a development build, in its own words.
 profile=$(sed -n '/^\[profile\.dev\.package\./,/^```$/p' README.md | grep -v '^```$' || true)
@@ -41,6 +130,9 @@ name = "fresh-install"
 version = "0.0.0"
 edition = "2024"
 publish = false
+
+[lib]
+name = "app"
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "$1", default-features = false, features = ["database-sqlite"] }
@@ -132,6 +224,35 @@ has = {p["name"] for p in json.load(sys.stdin)["packages"]}
 named = set(tomllib.load(open("Cargo.toml", "rb"))["profile"]["dev"]["package"])
 if named - has:
     sys.exit("The README optimises crates that a new application has not got: " + ", ".join(sorted(named - has)))'
+
+# The new application is built, and the README's commands are run in it.
+commands=$(printed 'cargo run -- admin:first-admin' | sed 's/ *#.*//')
+for command in 'cargo run -- migrate' 'cargo run -- admin:install' 'cargo run -- admin:first-admin'; do
+    if ! printf '%s\n' "$commands" | grep -qxF -- "$command"; then
+        echo "The README no longer has a new application run: $command" >&2
+        exit 1
+    fi
+done
+built="$here/target/fresh-install-build"
+# shellcheck disable=SC2086
+cargo build $offline --target-dir "$built"
+# What `cargo run` runs. A shell's own settings, the address of a database say, are not the new application's.
+printf 'cargo run -- key:generate\n%s\n' "$commands" | while IFS= read -r command; do
+    printf '$ %s\n' "$command"
+    env -i ADMIN_FIRST_NAME='Fresh Install' ADMIN_FIRST_EMAIL=fresh@example.com ADMIN_FIRST_PASSWORD='only for this run' \
+        "$built/debug/fresh-install" "${command#cargo run -- }" </dev/null
+done
+python3 -I - <<'LOOK'
+import sqlite3, sys
+people = sqlite3.connect("storage/app/database.sqlite").execute(
+    "select users.email, users.password, roles.name from users "
+    "join model_has_roles on model_id = users.id join roles on roles.id = role_id").fetchall()
+if [(email, role) for email, _, role in people] != [("fresh@example.com", "administrator")]:
+    sys.exit("The new application has other administrators than the one that was made: "
+             + str([(email, role) for email, _, role in people]))
+if not people[0][1].startswith("$2y$12$"):
+    sys.exit("The new application hashes a password in other rounds than the framework's twelve: " + people[0][1][:7])
+LOOK
 
 # An application on the framework before, all of it, as the admin of that framework left it.
 manifest "${earlier%.*}"

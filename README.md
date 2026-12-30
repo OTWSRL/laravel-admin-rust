@@ -4090,7 +4090,10 @@ page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a fo
 it, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes, and `e2e/boxes.spec.ts` with a
 box that a file of its own draws. The whole script runs those thirteen in Firefox and WebKit as well (by hand, with each
 file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the
-crate under another brand, and packs the crate as it would be published and builds it from the packed files alone.
+crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and makes
+a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
+(`tools/fresh-install.sh`). The tests hash a password in the fewest rounds there are; that application hashes in the
+framework's twelve, as a site does.
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
 database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,

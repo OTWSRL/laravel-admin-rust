@@ -226,7 +226,7 @@ other_brand() {
 }
 
 # The README's install steps, run as a new application meets them today. It asks the registry
-# what the newest versions are, so it is part of the whole script and not of the quick one.
+# what the newest versions are and builds that application, so it is part of the whole script and not of the quick one.
 fresh_install() {
     step "A new application, installed as the README says"
     here || return 0
