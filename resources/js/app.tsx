@@ -4,6 +4,7 @@ import { createInertiaApp } from '@inertiajs/react';
 import type { ComponentType, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AdminLayout } from './layout';
+import { Lost } from './lost';
 import { forgetWhatNeedsAPassword } from './typed';
 
 type Page = ComponentType & { layout?: (page: ReactNode) => ReactNode };
@@ -46,7 +47,12 @@ void createInertiaApp({
         // What the document came with has been read. It would stay in it under every page that is drawn after, the one
         // that says what a sign-out couldn't end among them.
         document.querySelector('script[data-page]')?.remove();
-        createRoot(el).render(<App {...props} />);
+        createRoot(el).render(
+            <>
+                <App {...props} />
+                <Lost />
+            </>,
+        );
     },
     progress: { color: '#3858e9' },
 });

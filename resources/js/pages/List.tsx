@@ -151,14 +151,22 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
         if (known?.confirm && ids.length > 0 && !(await sure(known.confirm))) return;
         if (resource.password && known && ids.length > 0) return setWaiting({ action: known, ids });
 
-        send(action, ids, () => form.reset());
+        // Without an answer the ticks stay, to be sent again.
+        send(action, ids, { onSuccess: () => form.reset() });
     };
 
-    const send = (action: string, ids: string[], onFinish?: () => void, password?: string) =>
+    const send = (action: string, ids: string[], ends?: { onSuccess?(): void; onFinish?(): void }, password?: string) =>
         router.post(
             `${base}/bulk${queryOf(here)}`,
             { action, ids, ...(password !== undefined && { password: asTyped(password) }) },
-            { preserveScroll: true, onSuccess: () => setWaiting(null), onFinish },
+            {
+                preserveScroll: true,
+                ...ends,
+                onSuccess: () => {
+                    setWaiting(null);
+                    ends?.onSuccess?.();
+                },
+            },
         );
 
     /** Runs one of the actions offered for a row alone on that row. */
@@ -174,7 +182,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
             noValidate
             onSubmit={(event) => {
                 event.preventDefault();
-                send(waiting.action.key, waiting.ids, () => setPassword(''), password);
+                send(waiting.action.key, waiting.ids, { onFinish: () => setPassword('') }, password);
             }}
         >
             <Notice type="warning" inline>

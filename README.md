@@ -315,8 +315,8 @@ stylesheet are built into the crate.
 
 ### Compress responses
 
-The admin's script is 412 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
-them as they are, so compress responses in the application or in front of it. Gzipped they are 127 kB and 11 kB.
+The admin's script is 413 kB and its stylesheet 57 kB; nearly all of the script is React and Inertia. Laravel sends
+them as they are, so compress responses in the application or in front of it. Gzipped they are 128 kB and 11 kB.
 A browser fetches each once: the address carries the file's hash and the response may be kept for a year.
 
 A proxy in front of the application (Caddy, nginx, Cloudflare) can do it; name that proxy in the framework's
@@ -4053,6 +4053,12 @@ them. Ask for them inside the change: they are then written to by the addresses 
   with a reload, because it judges visits by its own asset version.
 - A signed-in user's grants are read from Spatie once for each admin request, before anything asks about them.
   A guest, or a user who may not enter, receives the admin's name and nothing else.
+- A form whose answer never comes, the smallest and "Log Out" included, says so at the bottom of the window: that the
+  connection was lost, and that it can't be told whether that was done. What was typed and ticked stays, passwords apart,
+  and the button can be pressed again. A form of a record that was saved after all is then refused, as one that was changed
+  meanwhile. A button of a card, on the Dashboard or in a section, says it in the card. Whoever leaves the page meanwhile is
+  told nothing. Where the link they followed gave a file and no page, it is said ten seconds later; Firefox ends a form
+  there without a word to the page, and nothing is said.
 - The frontend is React and Inertia. Its building blocks (`resources/js/kit/`) and its stylesheet are its own,
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
@@ -4087,11 +4093,12 @@ opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package 
 and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept while somebody types in it,
 `e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, `e2e/own-page.spec.ts` with a
 page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
-it, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes, and `e2e/boxes.spec.ts` with a
-box that a file of its own draws. The whole script runs those thirteen in Firefox and WebKit as well (by hand, with each
-file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the
-crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and makes
-a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
+it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes, and
+`e2e/boxes.spec.ts` with a box that a file of its own draws. The whole script runs those thirteen in Firefox and WebKit
+as well (by hand, with each file's path:
+`E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the crate under
+another brand, packs the crate as it would be published and builds it from the packed files alone, and makes a new
+application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
 (`tools/fresh-install.sh`). The tests hash a password in the fewest rounds there are; that application hashes in the
 framework's twelve, as a site does.
 

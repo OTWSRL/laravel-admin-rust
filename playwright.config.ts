@@ -13,9 +13,9 @@ export const PASSWORD = 'e2e-only-password-1';
  * elsewhere in a frame, and a form whose fields come and go (e2e/printing.spec.ts), and with a form that is kept while
  * somebody types in it, and becomes another page's under their hands (e2e/history.spec.ts), with a preview in a tab
  * that a click opens before its page is known (e2e/on-site.spec.ts), with a page of a package's own HTML, styles and
- * script (e2e/own-page.spec.ts), with a form that is answered before anybody read it (e2e/leaving.spec.ts), with an
- * answer that is read a line at a time while it comes (e2e/dashboard.spec.ts), and with a box that a file of its own
- * draws and that a draft made of the form leaves as it is (e2e/boxes.spec.ts).
+ * script (e2e/own-page.spec.ts), with a form that is answered before anybody read it, or not at all
+ * (e2e/leaving.spec.ts), with an answer that is read a line at a time while it comes (e2e/dashboard.spec.ts), and with a
+ * box that a file of its own draws and that a draft made of the form leaves as it is (e2e/boxes.spec.ts).
  * With E2E_ENGINES=all those thirteen also run in Firefox and in WebKit, and fail where one of those is not installed.
  * ./test-all.sh runs them that way, and says first how to install an engine that is missing. E2E_FIREFOX names a
  * Firefox to start when the installed build isn't the one this version of Playwright looks for.
