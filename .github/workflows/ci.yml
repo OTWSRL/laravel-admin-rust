@@ -75,11 +75,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'rust' }}
       - name: Browsers
         if: startsWith(matrix.part, 'browsers-')
-        # It takes a minute. One that hangs would last as long as the job may.
+        # It takes a minute. One that hangs would last as long as the job may. The parts of the servers run in Chromium
+        # alone, and what the other two need is most of the download.
         timeout-minutes: 10
         run: |
           npm ci --no-audit --no-fund
-          npx playwright install --with-deps chromium firefox webkit
+          npx playwright install --with-deps ${{ matrix.part == 'browsers-sqlite' && 'chromium firefox webkit' || 'chromium' }}
       # The script asks for the servers running and healthy, and starts none itself.
       - name: Servers
         if: matrix.servers != ''

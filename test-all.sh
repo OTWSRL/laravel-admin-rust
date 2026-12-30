@@ -83,7 +83,8 @@ parts_of() {
             "The crate as it is packed" | \
             "The crate under another brand" | \
             "A new application, installed as the README says") echo rust ;;
-        "Browsers: Chromium, Firefox and WebKit") echo browsers-sqlite browsers-postgres browsers-mysql browsers-mariadb ;;
+        # The parts of the servers run in Chromium alone, and without it their first test says so.
+        "Browsers: Chromium, Firefox and WebKit") echo browsers-sqlite ;;
         "Browser tests on postgres"* | "Two administrators at once on postgres") echo browsers-postgres ;;
         "Browser tests on mysql"* | "Two administrators at once on mysql") echo browsers-mysql ;;
         "Browser tests on mariadb"* | "Two administrators at once on mariadb") echo browsers-mariadb ;;
