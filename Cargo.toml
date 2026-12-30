@@ -32,7 +32,12 @@ include = [
 # The crate asks Laravel for its backend-neutral `database` feature, which builds only once
 # some crate picks a driver. An application does; a build of the crate alone has to.
 [package.metadata.docs.rs]
-features = ["laravel/database-sqlite"]
+features = ["laravel/database-sqlite", "testing"]
+
+[features]
+# For the tests of a package, among its `[dev-dependencies]`: `src/testing.rs`. It asks for nothing else, and nobody gets it
+# without asking.
+testing = []
 
 [lib]
 name = "otwdesign_admin"
@@ -86,6 +91,8 @@ tracing = "0.1.40"
 url = "2.5.9"
 
 [dev-dependencies]
+# The tools for a package's tests, for the tests of them: this crate, with that feature.
+otwdesign-laravel-admin = { path = ".", features = ["testing"] }
 # Every driver, so that the same tests run on each database: `ADMIN_TEST_DATABASE_URL` picks one.
 laravel = { package = "laravel-rust", version = "0.7", default-features = false, features = [
     "inertia",

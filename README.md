@@ -465,6 +465,8 @@ and takes a user name as well. Its link works for a day too.
 - **A `match` on `FieldKind` needs a `_ =>`.** There is a kind more, `Number`, and later versions may have others. So the enum
   is `#[non_exhaustive]` now: the compiler asks for that arm once, and a later kind stops no package that has it. Only code
   that goes through the kinds of a field with a `match` of its own has something to write.
+- **There are tools for the tests of a package**, behind the feature `testing`: "Testing a package". Nothing changes for one
+  that has its own.
 
 ## Upgrading from 0.1
 
@@ -3997,6 +3999,85 @@ Boxes::gone("printers", &ids).await?;
 - **When the line is missing**, the record is saved and the page says that what stands in the box wasn't. The log
   names the resource.
 
+## Testing a package
+
+The admin has tools for the tests of whoever adds to it: a site with the admin in it, people who may do what a test says,
+and a browser that signs in, saves forms and presses buttons as they would. They are behind the feature `testing`, which a
+package asks for among its `[dev-dependencies]`, beside a database driver of the framework's:
+
+```toml
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "0.7", features = ["database-sqlite"] }
+otwdesign-laravel-admin = { version = "0.2", features = ["testing"] }
+```
+
+This is a whole test file, `tests/notices.rs`:
+
+```rust
+use laravel::testing::prelude::*;
+use otwdesign_admin::testing::{Browser, site, user};
+
+fn create() -> Application {
+    site(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(site_notices::service_provider());
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = create)]
+async fn whoever_may_write_a_notice_adds_one(app: Application) -> laravel::Result<()> {
+    // A role with these two and nothing else.
+    let cal = user("Cal", &["access_admin", "edit_site_notices"]).await?;
+    let mut browser = Browser::of(&app, &cal).await;
+
+    let said = browser.saves("site-notices/new", &[("title", "Closed today")]).await;
+    assert_eq!(said.notice(), "Site notice added.");
+    assert_eq!(browser.list("site-notices").await.column("title"), ["Closed today"]);
+
+    let refused = browser.saves("site-notices/new", &[("title", "")]).await;
+    assert_eq!(refused.problem("title"), "Title is required.");
+
+    // Somebody who may enter, and has nothing to do with notices.
+    let bob = user("Bob", &["access_admin"]).await?;
+    Browser::of(&app, &bob).await.get("site-notices").await.assert_forbidden();
+
+    Ok(())
+}
+```
+
+| To | Write |
+| --- | --- |
+| open a list | `browser.list("site-notices?view=waiting")`, then `column("title")`, `ids()`, `total()` |
+| save a form | `browser.saves("site-notices/7/edit", &[("title", "Open")])`; a settings screen is `settings/house` |
+| fill in a field of a box that a package adds to another's form | `&[("box-warranty-until", "2040")]`: `box-`, the extension's `id`, `-` and the field's key. It is the same name in `form.value(..)` and in `problem(..)`; `problem("box-warranty")` is for the whole box |
+| do something while it is open | `let form = browser.form(..)`, then `browser.sends(&form, ..)`; `form.by_hand()` is without the mark of what the page showed |
+| run a bulk action | `browser.bulk("site-notices", "delete", &[7, 8])` |
+| press a button | `let card = browser.card("site-notices")`, then `browser.presses(&card, "send", &[("to", "ada@example.test")])` |
+| find a section, or a box on the Dashboard | `browser.card_of("profile", "its id")`, `browser.card_of("", "its id")` |
+| upload a file | `browser.uploads("files", Attachment::from_path("tests/files/plan.png"))`, with the framework's `http::client::Attachment` |
+| ask twice at the same moment | `let mut tab = browser.clone()`: another tab, in which the same person is signed in |
+| send the person's own password along | `Browser::of(&app, &cal).await.with_password(PASSWORD)` |
+| read an answer | `notice()`, `problem("title")`, `problem("")` for the whole form, `asks_password()`, `card()`, and all the framework's: `assert_forbidden()` |
+| count statements | `let queries = Queries::listen()`, then `queries.take().len()` |
+
+- **A path is one inside the admin**, wherever a site puts its admin. With a slash in front it is an address of the site
+  itself: `browser.get("/news")`. The framework's own requests go through it too: `browser.send(app.post("/news/7/like"))`.
+- **Nothing is checked before it is sent.** A field that the form doesn't show goes along, and a card that Ada opened is
+  pressed by Bob's browser. That is how a test asks what becomes of a request that somebody made by hand, and a package
+  needs that test for each of its changes.
+- **Everybody signs in at the sign-in page**, with a password. Nothing here makes somebody signed in without it. The
+  framework's `acting_as` is for that, and goes past every check the admin makes at a sign-in.
+- **On a server**: `ADMIN_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5432/my_tests cargo test` runs the same tests on
+  PostgreSQL, and one that begins with `mysql://` or `mariadb://` on those, once the driver is among the
+  `[dev-dependencies]`. Make a database for it: the framework gives each test a copy of its own.
+- **A package with a user model of its own** builds its application by itself, as the framework's guide says, and uses
+  `Browser::of(&app, &account)` all the same, for an account with `PASSWORD`.
+- **No site's program has any of it**, since Cargo gives nobody what stands among a package's `[dev-dependencies]`. One
+  command does, in a project whose own tests use these tools: `cargo build --release --all-targets`. Build the program by
+  itself there, with `cargo build --release`.
+
 ## The application's mail
 
 The admin sends two mails of its own, both about a lost password. Whoever sends a sign-in code or a link that opens an
@@ -4167,6 +4248,9 @@ another brand, packs the crate as it would be published and builds it from the p
 application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
 (`tools/fresh-install.sh`). The tests hash a password in the fewest rounds there are; that application hashes in the
 framework's twelve, as a site does.
+The tools for a package's tests ("Testing a package") are compiled for the tests here, in the folder that the example site is
+built in as well. So the script holds the site's program against the one from before the tests, and asks Cargo what the
+admin in it was compiled with (`tests/program.sh`).
 
 What the whole script needs: Node and the packages of `package-lock.json` (it runs `npm ci`), Docker with the
 database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,

@@ -47,6 +47,8 @@ mod section;
 mod settings;
 mod sign_in;
 mod tables;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod user;
 mod users;
 mod whose;

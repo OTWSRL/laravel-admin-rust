@@ -103,7 +103,7 @@ case "$*" in "rev-parse --short HEAD") echo abc1234 ;; esac
 STANDIN
 chmod +x "$work/bin/"* "$work/e2e/serve.sh"
 for tool in curl node npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
-for file in tools/one-framework.sh tools/brand-check.sh tools/fresh-install.sh tests/one-framework.sh tests/links.sh tests/listener.sh tests/parts.sh; do
+for file in tools/one-framework.sh tools/brand-check.sh tools/fresh-install.sh tests/one-framework.sh tests/links.sh tests/listener.sh tests/parts.sh tests/program.sh; do
     ln -s ../bin/stand-in "$work/$file"
 done
 

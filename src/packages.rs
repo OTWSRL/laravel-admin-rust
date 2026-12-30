@@ -431,7 +431,13 @@ name = "not-a-package"
     #[test]
     fn this_crates_own_lock_file_is_read() {
         let packages = crate::packages!();
-        let names: Vec<&str> = packages.0.iter().map(|package| package.name.as_str()).collect();
+        // This crate is among them too: its own tests ask for it with the tools for tests.
+        let names: Vec<&str> = packages
+            .0
+            .iter()
+            .map(|package| package.name.as_str())
+            .filter(|name| *name != super::shown(env!("CARGO_PKG_NAME")))
+            .collect();
 
         assert_eq!(names[..2], ["laravel-rust", "spatie-laravel-permission"]);
         assert!(names.contains(&"serde"));

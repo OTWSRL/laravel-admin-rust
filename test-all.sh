@@ -191,7 +191,7 @@ if here; then
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
     # As docs.rs makes the pages. A link in them that leads nowhere is an error here.
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features laravel/database-sqlite
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features laravel/database-sqlite,testing
 fi
 
 # The crate as it would be published.
@@ -221,6 +221,18 @@ LIST
     cargo package --allow-dirty --features laravel/database-sqlite
 }
 
+tests_on_sqlite() {
+    step "Rust tests on SQLite"
+    here || return 0
+    before=$(./tests/program.sh)
+    cargo test --workspace
+    # The tests have the admin with the tools for them in it, and are built in the same folder. No site's program may have them.
+    if [ "$(./tests/program.sh)" != "$before" ]; then
+        echo "The example site's program is another one since the tests were built." >&2
+        exit 1
+    fi
+}
+
 other_brand() {
     step "The crate under another brand"
     here || return 0
@@ -236,8 +248,7 @@ fresh_install() {
 }
 
 if [ -n "$quick" ]; then
-    step "Rust tests on SQLite"
-    cargo test --workspace
+    tests_on_sqlite
     step "Links to a new password at the same moment, on SQLite"
     ./tests/links.sh sqlite
     other_brand
@@ -351,8 +362,7 @@ rust_tests() {
     esac
 }
 
-step "Rust tests on SQLite"
-if here; then cargo test --workspace; fi
+tests_on_sqlite
 step "Links to a new password at the same moment, on SQLite"
 if here; then ./tests/links.sh sqlite; fi
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.

@@ -8,7 +8,8 @@ use otwdesign_admin::capability::SUBSCRIBER;
 use otwdesign_admin::{Packages, RegistersAdmin};
 use serde_json::{Value, json};
 
-/// A host that hands the admin its lock file. In these tests the application is this crate.
+/// A host that hands the admin its lock file. In these tests the application is this crate, and this crate is among what it
+/// is built from as well: its tests ask for it with the tools for tests.
 fn with_packages() -> Application {
     bare()
         .with_services(|app| {
@@ -37,6 +38,7 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
         cells(&all, "name"),
         [
             "laravel-rust",
+            "laravel-admin",
             "spatie-laravel-permission",
             "form_urlencoded",
             "futures-util",
@@ -57,16 +59,22 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
         ],
         "the framework, the Laravel packages, then the other crates"
     );
-    assert_eq!(cells(&all, "kind")[..3], ["Framework", "Laravel package", "Rust crate"]);
-    assert_eq!(cells(&all, "version")[1], "0.1.7");
-    assert_eq!(cells(&all, "source")[1], "crates.io");
+    assert_eq!(
+        cells(&all, "kind")[..4],
+        ["Framework", "Laravel package", "Laravel package", "Rust crate"]
+    );
+    assert_eq!(cells(&all, "version")[2], "0.1.7");
+    assert_eq!(cells(&all, "source")[1..3], ["local", "crates.io"]);
     assert_eq!(
         all["props"]["resource"]["views"],
-        json!([{ "key": "laravel", "label": "Laravel packages", "count": 2 }])
+        json!([{ "key": "laravel", "label": "Laravel packages", "count": 3 }])
     );
 
     let laravel = inertia(&app, &session, "/admin/packages?view=laravel").await;
-    assert_eq!(cells(&laravel, "name"), ["laravel-rust", "spatie-laravel-permission"]);
+    assert_eq!(
+        cells(&laravel, "name"),
+        ["laravel-rust", "laravel-admin", "spatie-laravel-permission"]
+    );
     let found = inertia(&app, &session, "/admin/packages?s=SERDE&orderby=name&order=desc").await;
     assert_eq!(cells(&found, "name"), ["serde_json", "serde"]);
 

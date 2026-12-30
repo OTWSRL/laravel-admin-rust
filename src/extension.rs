@@ -283,7 +283,7 @@ pub(crate) struct Extends {
 }
 
 /// What begins the name of a box among a form's values: no field of a resource's has a `-` in its name.
-const BOX: &str = "box-";
+pub(crate) const BOX: &str = "box-";
 
 /// What a cell shows whose extension didn't say.
 const UNSAID: &str = "—";

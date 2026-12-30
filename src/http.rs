@@ -1097,6 +1097,12 @@ struct SharedUser {
 /// The admin's own Inertia setup: its root view, its bundle's version, and what every page gets.
 pub(crate) struct AdminInertia<U>(PhantomData<fn() -> U>);
 
+/// The version of the admin's script. The bundle's address carries a hash of its content, so a new bundle is a new version.
+/// Only the path and hash are used: the host is whatever the request claimed.
+pub(crate) fn version() -> String {
+    local(&laravel::url::vendor_asset("admin", "app.js")).to_owned()
+}
+
 impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
     fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
         page.view("admin::app")
@@ -1104,10 +1110,8 @@ impl<U: AdminUser> inertia::Middleware for AdminInertia<U> {
             .render()
     }
 
-    /// The bundle's address carries a hash of its content, so a new bundle is a new version.
-    /// Only the path and hash are used: the host is whatever the request claimed.
     fn version(&self) -> Option<String> {
-        Some(local(&laravel::url::vendor_asset("admin", "app.js")).to_owned())
+        Some(version())
     }
 
     /// Every page is encrypted in the browser's history, so that signing out, which throws the

@@ -2765,6 +2765,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "laravel-rust-http",
+ "otwdesign-laravel-admin",
  "percent-encoding",
  "serde",
  "serde_json",
