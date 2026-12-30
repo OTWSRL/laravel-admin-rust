@@ -86,6 +86,25 @@ test('a person has the boxes of what they may see', async ({ page }) => {
     await expect(box(page, 'Printing')).toHaveCount(0);
 });
 
+test('what was done on the page before is said on the Dashboard, once', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    await page.goto('/admin/floor-plan');
+    await page.getByLabel('Name', { exact: true }).fill('Cleo');
+    await page.getByLabel('Desk', { exact: true }).fill('6');
+    // The package's route sends its reader back to the floor plan. They go to the Dashboard instead.
+    await page.locator('#wpbody-content form').evaluate(async (form: HTMLFormElement) => {
+        await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form) as never), redirect: 'manual' });
+    });
+    await page.goto('/admin');
+    await expect(page.getByRole('status').filter({ hasText: 'Cleo has desk 6.' })).toBeVisible();
+    // The boxes are asked for beside it, and take it from nobody.
+    await expect(box(page, 'Weather').getByText('Sunny, 21 °C.')).toBeVisible();
+    await expect(page.getByText('Cleo has desk 6.')).toBeVisible();
+    await page.reload();
+    await expect(box(page, 'Weather').getByText('Sunny, 21 °C.')).toBeVisible();
+    await expect(page.getByText('Cleo has desk 6.')).toHaveCount(0);
+});
+
 test('the boxes stand beside each other where there is room, and under each other on a phone', async ({ page }) => {
     await signIn(page, 'admin@example.test');
     const places = async () => {

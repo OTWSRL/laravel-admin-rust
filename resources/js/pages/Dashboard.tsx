@@ -1,5 +1,6 @@
 import { Head, usePage } from '@inertiajs/react';
 import { Block } from '../kit';
+import { AdminNotice } from '../layout';
 import type { SharedProps } from '../types';
 
 interface Props {
@@ -14,6 +15,7 @@ export default function Dashboard({ boxes }: Props) {
         <div className="wrap">
             <Head title={`Dashboard · ${name}`} />
             <h1>Dashboard</h1>
+            <AdminNotice />
             <div className="postbox">
                 <h2 className="hndle">Welcome{user ? `, ${user.name}` : ''}</h2>
                 <div className="inside">
