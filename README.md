@@ -462,6 +462,8 @@ and takes a user name as well. Its link works for a day too.
 - **A change that ran into a limit leaves the page as it stands**, with all that was typed, ticked and chosen, and a line at the
   bottom of the window says what became of it. Until now the page of an error took its place. Nothing is to be done for it. The
   status is the same, and a program that asks for JSON is told more in the answer's body. See the table under that name.
+- **A form with unsaved words in it asks before it is left**, as WordPress's does: at a link, at a step back, and at a reload or a
+  closed tab. Nothing is to be done for it. See "Leaving a form with something typed in it".
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -3744,6 +3746,30 @@ one record applies it to the record it loaded, by that record's own key, and nev
 Cells are plain text; the page shows them as text, never as HTML. The address uses WordPress's names: `s`,
 `orderby`, `order`, `paged`, and `view` for a view.
 
+#### Leaving a form with something typed in it
+
+As in WordPress, an add or edit form with unsaved words in it asks before it is left. A resource has nothing to do for it, and
+neither has a package whose box is on the form: what is typed or chosen there counts too.
+
+- **At a link of the admin's, at Log Out and at a step back** the question is WordPress's: "The changes you made will be lost if
+  you navigate away from this page." Whoever stays has the form as it was. After a step back the next one leads where the first
+  would have. After a step forward the page that lay in front of the form lies behind it.
+- **At a reload, a closed tab and an address of another site or page** only the browser can ask, in words of its own. It does so for
+  whoever has touched the page. A step back from a form that the browser loaded as a page of its own, as one with an editor or a
+  picture is, is asked about this way too.
+- **It asks for words that would be lost, and for nothing else.** Not for a form as it was opened, for something typed and taken
+  back, for one's own password in "Your password", for a chosen file that was deleted since, or for HTML that the editor writes
+  in its own way. And not after a save. A form that was refused, whose connection was lost or that ran into a limit has its
+  words still, and so does one that is on its way to be saved: a link and a step back ask about it. A reload and a closed tab
+  don't for as long as it is, since the answer may be a page that the browser loads by itself.
+- **It asks also after an autosave.** That is a copy: the record is as it was.
+- **The form beside a list** asks where the list is sorted, searched or paged, which would empty it. An action of the list leaves the
+  form as it is and asks nothing of the kind, and neither does what is done to the record itself, such as "Move to Trash".
+- **Settings screens and cards with buttons don't ask**, and neither does a page of a package's own.
+
+Chromium, Firefox and WebKit are tested on a desktop. Safari on an iPhone and an iPad is not checked: Apple's browser there may
+close a tab without a question.
+
 ### A card with buttons, and a record that is looked at
 
 What a page has beside its list or its form, such as "Send a test" under the settings of what sends, or "Delete all"
@@ -4410,7 +4436,7 @@ tests, the browser tests against the small application in `site/`, a check of wh
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
 server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
-Fourteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Fifteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -4419,8 +4445,9 @@ and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept wh
 `e2e/on-site.spec.ts` with a preview in a tab that a click opens before its page is known, `e2e/own-page.spec.ts` with a
 page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
 it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes,
-`e2e/boxes.spec.ts` with a box that a file of its own draws, and `e2e/box-files.spec.ts` with a file of the library in
-one, which another file draws there. The whole script runs those fourteen in Firefox and WebKit as well (by hand, with each file's path:
+`e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
+one, which another file draws there, and `e2e/unsaved.spec.ts` with a form that is left with words in it. The whole script
+runs those fifteen in Firefox and WebKit as well (by hand, with each file's path:
 `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also builds the crate under
 another brand, packs the crate as it would be published and builds it from the packed files alone, and makes a new
 application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it

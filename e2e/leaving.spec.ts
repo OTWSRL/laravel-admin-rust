@@ -425,6 +425,8 @@ test('a site that is not there for a while is no lost connection, and its other 
         await expect(add).toBeEnabled();
     }
     line.told = 'GET /admin/packages';
+    // The form is asked about, and it still stands where nothing comes.
+    page.on('dialog', (dialog) => void dialog.accept());
     await page.getByRole('navigation', { name: 'Main menu' }).getByRole('link', { name: 'Packages', exact: true }).first().click();
     await expect(says).toHaveText(["The site can't answer just now. Try again."]);
     await expect(name).toHaveValue('Kept in the form');

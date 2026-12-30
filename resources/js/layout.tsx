@@ -1,6 +1,7 @@
 import { Link, router, usePage } from '@inertiajs/react';
 import { AdminIcon, cx, Notice, type AdminIconSource } from './kit';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { leaves } from './leaving';
 import { signedOut } from './typed';
 import type { MenuItem, SharedProps } from './types';
 
@@ -118,7 +119,11 @@ function AccountMenu({ name, root }: { name: string; root: string }) {
                         </Link>
                     </li>
                     <li id="wp-admin-bar-logout">
-                        <button type="button" className="ab-item" onClick={() => router.post(`${root}/logout`, {}, { onFinish: signedOut })}>
+                        <button
+                            type="button"
+                            className="ab-item"
+                            onClick={() => leaves(() => router.post(`${root}/logout`, {}, { onFinish: signedOut }))}
+                        >
                             Log Out
                         </button>
                     </li>

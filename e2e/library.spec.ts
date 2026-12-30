@@ -353,6 +353,14 @@ test('a picture that was deleted leaves its field empty, and a save keeps what w
     await expect(picture.select).toBeVisible();
     await expect(picture.remove).toHaveCount(0);
     await expect(picture.picture).toHaveCount(0);
+    // Nobody took it off here, so whoever leaves has nothing to lose.
+    const asked: string[] = [];
+    page.on('dialog', (dialog) => void (asked.push(dialog.type()), dialog.accept()));
+    await page.getByRole('link', { name: 'All Covers' }).click();
+    await expect(page.getByRole('heading', { name: 'Covers', level: 1 })).toBeVisible();
+    expect(asked).toEqual([]);
+    await open(page, `${name}, renamed`);
+    await expect(picture.select).toBeVisible();
     expect((await save(page, 'Update Cover', 'Cover updated.')).picture).toBe('');
 });
 

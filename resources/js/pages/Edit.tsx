@@ -4,9 +4,9 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { useAutosave, type Said } from '../autosave';
 import { digits } from '../digits';
 import { AdminNotice } from '../layout';
+import { keepsWords } from '../leaving';
 import { usePreview } from '../preview';
 import { sure } from '../sure';
-import { keepsWords } from '../typed';
 import type { FormField, Kept, Library, ListResource, NewRecord, OnSite, SharedProps } from '../types';
 import { holds } from '../when';
 
@@ -414,6 +414,18 @@ function own(record: Record<string, string | undefined>, key: string): string | 
 }
 
 /**
+ * What the form opens with. The file behind a field may be gone: then the field is empty where another can be chosen, and so is
+ * what is saved, though nobody took it off.
+ */
+function opening({ fields, values, library }: Pick<Props, 'fields' | 'values' | 'library'>): Record<string, string> {
+    const gone = library?.pick
+        ? fields.filter((field) => field.type === 'attachment' && !field.disabled && !field.attachment && own(values, field.key))
+        : [];
+
+    return gone.length === 0 ? values : { ...values, ...Object.fromEntries(gone.map((field) => [field.key, ''])) };
+}
+
+/**
  * A resource's add or edit screen. The form starts afresh whenever the record it shows has changed: after a save,
  * and when a save was refused because someone else changed the record first. What was typed into a form of the
  * record as it was would otherwise be sent again, as a change to the record as it is now. A form that comes back with what
@@ -476,7 +488,8 @@ async function screenOf(address: string, component: string, version: string | nu
 
 /** WordPress's form table, one row for each field, or the narrow form of its Categories screen, beside a list. */
 export function EditForm(props: Props & { becomes?(seen: string): void }) {
-    const { resource, values, id, seen, action, editor, unfiltered, library, boxes, beside: list, actions, password: asks } = props;
+    const { resource, id, seen, action, editor, unfiltered, library, boxes, beside: list, actions, password: asks } = props;
+    const values = opening(props);
     const page = usePage<SharedProps>();
     const { admin, errors: said } = page.props;
     const { name, root } = admin;
@@ -571,11 +584,13 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
         form.clearErrors();
         setBefore(said);
         // Passwords leave the form once it is sent, whether or not it was accepted.
+        const emptied = (from: Record<string, string>) => {
+            const passwords = props.fields.filter((field) => field.type === 'password');
+            return { values: { ...from, ...Object.fromEntries(passwords.map((field) => [field.key, ''])) } };
+        };
         const forget = () => {
             setPassword('');
-            for (const field of props.fields) {
-                if (field.type === 'password') form.setData((data) => ({ values: { ...data.values, [field.key]: '' } }));
-            }
+            form.setData((data) => emptied(data.values));
         };
         // A password goes as a JSON string, quotes included. The server trims every other string it reads, and
         // would trim a password's own spaces too.
@@ -598,6 +613,8 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             const ends = {
                 onSuccess: () => {
                     saved = true;
+                    // What was sent is stored, so there is nothing in it to lose.
+                    form.setDefaults(emptied(form.data.values));
                 },
                 onFinish: () => {
                     forget();

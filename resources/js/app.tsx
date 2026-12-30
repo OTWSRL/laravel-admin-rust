@@ -4,12 +4,15 @@ import { createInertiaApp } from '@inertiajs/react';
 import type { ComponentType, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AdminLayout } from './layout';
+import { asksBeforeLeaving } from './leaving';
 import { Lost } from './lost';
 import { forgetWhatNeedsAPassword } from './typed';
 
 type Page = ComponentType & { layout?: (page: ReactNode) => ReactNode };
 
 const pages = import.meta.glob<{ default: Page }>('./pages/*.tsx', { eager: true });
+
+asksBeforeLeaving();
 
 // A step back in the browser must not draw a page without asking the server whether it may still be shown.
 // The browser can do so in three ways: by putting a kept document back as it was, by handing a new document

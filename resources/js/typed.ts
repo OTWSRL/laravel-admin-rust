@@ -1,5 +1,6 @@
 import { router } from '@inertiajs/react';
 import { useSyncExternalStore } from 'react';
+import { hasWords, letsGo } from './leaving';
 import { BARE, DRAWS_AGAIN, PRESSED, PRESSES, SHOWS_MORE, TOLD, TYPED } from './sure';
 
 /**
@@ -63,10 +64,8 @@ let asked = Date.now() - performance.now();
 /** Whether a press drew what the page shows more. The page's own answers say nothing of that, and take it from nobody. */
 let isByPress = false;
 
-/** Whether somebody typed something into a form of the page that isn't saved: one of its own, or one that a file drew. */
-let hasWords = false;
+/** Whether somebody typed something into a form that a file drew. */
 let hasOthers = false;
-export const keepsWords = (has: boolean) => void (hasWords = has);
 
 /** Whether what the page shows more is taken away while its form stands. */
 const isBare = () => document.documentElement.hasAttribute(DRAWS_AGAIN);
@@ -89,6 +88,7 @@ export const useBare = () =>
  * way is waited for, half a minute at most: it may be done, and a page that is gone hears of nothing.
  */
 function wipe() {
+    letsGo();
     document.body.replaceChildren();
     if (document.documentElement.hasAttribute(PRESSES)) document.addEventListener(PRESSED, () => window.location.reload(), { once: true });
     else window.location.reload();
@@ -166,7 +166,7 @@ function end() {
     attempt(() => sessionStorage.removeItem(UNTIL));
     router.clearHistory();
     if (!document.documentElement.hasAttribute(SHOWS_MORE)) return;
-    if (page && (hasWords || hasOthers)) void drawAgain(page);
+    if (page && (hasWords() || hasOthers)) void drawAgain(page);
     else wipe();
 }
 
