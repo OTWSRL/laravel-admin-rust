@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { editorStands } from './still';
 
 /** What the autosave and the compare screen do in a browser, on the door signs: a record that is no post. */
 
@@ -41,12 +42,12 @@ async function sign(page: Page, name: string, words = 'Knock first.') {
     await page.goto('/admin/signs/new');
     await page.getByRole('textbox', { name: 'Room' }).fill(room(name));
     await page.getByLabel('Words').fill(words);
+    await editorStands(page);
     await save(page, 'Add Sign');
     await page.goto('/admin/signs');
     await page.getByRole('link', { name: `Edit ${room(name)}`, exact: true }).click();
     await expect(page.getByRole('textbox', { name: 'Room' })).toHaveValue(room(name));
-    // The page is shorter for a moment while the notes' editor starts, and what is pressed then moves away.
-    await expect(page.getByRole('button', { name: /^\d+ words?$/ })).toBeVisible();
+    await editorStands(page);
 
     return new URL(page.url()).pathname;
 }
@@ -169,6 +170,7 @@ test('a save lets go of what was kept, and leaves the version before it', async 
     }
     await page.goto(address);
     await expect(page.locator('.notice-warning')).toHaveCount(0);
+    await editorStands(page);
     await page.getByRole('link', { name: 'Browse revisions' }).click();
 
     // It opens at the sign as it is, beside the version before.
@@ -204,6 +206,7 @@ test('a new record becomes a draft with the first autosave, and the form goes on
     await page.clock.install();
     await signIn(page);
     await page.goto('/admin/signs/new');
+    await editorStands(page);
     const words = page.getByLabel('Words');
     await words.fill('   \n ');
     await minute(page);
@@ -242,6 +245,7 @@ test('a save that is pressed while a new form is being kept saves that draft and
     await page.goto('/admin/signs');
     const before = await page.locator('tbody tr').count();
     await page.goto('/admin/signs/new');
+    await editorStands(page);
     await page.getByRole('textbox', { name: 'Room' }).fill('Loft');
     await page.getByLabel('Words').fill('Ladder.');
     let let_go = () => {};
@@ -335,6 +339,7 @@ test('two windows of one person: an autosave makes neither window’s save fail,
     const other = await context.newPage();
     await other.clock.install();
     await other.goto(address);
+    await editorStands(other);
     await other.getByLabel('Words').fill('Ring the bell.');
     await minute(other);
     await expect(message(other)).toHaveText(SAVED);

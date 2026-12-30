@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { editorStands } from './still';
 
 /**
  * A box and a column that one package adds to the screens of two others: who has the key to a room with a door sign,
@@ -61,6 +62,7 @@ test('a box stands on the form, is saved with it, and its column on the list say
 
     // What is wrong stands at its field, and what was typed stays: in the box, and in the form.
     await box(page).getByLabel('Who has it').fill('Ada');
+    await editorStands(page);
     await page.getByRole('button', { name: 'Add Sign' }).click();
     const number = box(page).getByLabel('Number of the card');
     await expect(box(page).getByRole('alert').filter({ visible: true })).toHaveText('Number of the card is required.');
@@ -79,12 +81,14 @@ test('a box stands on the form, is saved with it, and its column on the list say
 
     // The box alone is changed, and the form shows it as it was stored.
     await box(page).getByLabel('Who has it').fill(' Grace ');
+    await editorStands(page);
     await page.getByRole('button', { name: 'Update Sign' }).click();
     await expect(page.locator('.notice-success')).toContainText('Sign updated.');
     await expect(box(page).getByLabel('Who has it')).toHaveValue('Grace');
 
     // The package's own no, from inside the change.
     await page.goto('/admin/signs/0/edit');
+    await editorStands(page);
     await opens.selectOption('A card');
     await number.fill(card(1));
     await page.getByRole('button', { name: 'Update Sign' }).click();
@@ -123,6 +127,7 @@ test('what is typed into a box stays while an autosave makes the form that of a 
 
     for (const words of ['Mind the step.', 'Mind the steps.']) {
         await page.getByLabel('Words').fill(words);
+        await editorStands(page);
         await page.getByRole('button', { name: 'Update Sign' }).click();
         await expect(page.locator('.notice-success')).toContainText('Sign updated.');
         await page.reload();
@@ -190,6 +195,7 @@ test('on a screen laid out like a post, a box stands below the text or at the si
     expect(field.x + field.width).toBeLessThanOrEqual(column.x + column.width);
     await reminder.getByLabel('Remind me on').fill('2027-03-01T09:30');
     await sources.getByLabel('Links').fill('https://example.test/a\nhttps://example.test/b');
+    await editorStands(page);
     await sources.getByLabel('Grace').check();
     await page.getByRole('button', { name: 'Save Draft' }).click();
     await expect(page.locator('.notice-success')).toContainText('Note added.');
@@ -215,6 +221,7 @@ test('without its file, a box is missing and the form is not', async ({ page }) 
     const room = `Loft ${run}`;
     await page.getByRole('textbox', { name: 'Room' }).fill(room);
     await page.getByLabel('Words').fill('Mind your head.');
+    await editorStands(page);
     await expect(box(page)).toHaveCount(0);
     await page.getByRole('button', { name: 'Add Sign' }).click();
     await expect(page.locator('.notice-success')).toContainText('Sign added.');

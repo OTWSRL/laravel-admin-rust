@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { editorStands } from './still';
 
 /**
  * What the example site's own packages add to the admin: a step after the password (a watchword), sections on Profile
@@ -195,11 +196,13 @@ test('another word ends what the last one let in: an open form says so, and goes
     await form.getByRole('textbox', { name: 'Room' }).fill(name);
     const words = form.getByLabel('Words');
     await words.fill('Knock.');
+    await editorStands(form);
     await form.getByRole('button', { name: 'Add Sign' }).click();
     await expect(form.locator('.notice-success')).toBeVisible();
     await form.goto('/admin/signs');
     await form.getByRole('link', { name: `Edit ${name}`, exact: true }).click();
     await expect(words).toHaveValue('Knock.');
+    await editorStands(form);
     const address = new URL(form.url()).pathname;
 
     // The autosave is refused, and nothing of what was typed is gone.

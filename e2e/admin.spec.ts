@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { withBoxes } from './still';
 
 async function signIn(page: Page, email: string, password = PASSWORD) {
     await page.goto('/admin');
@@ -160,7 +161,7 @@ test('a session that never typed the password is asked for it before users and r
     await page.getByLabel('Email Address').fill('admin@example.test');
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByLabel('Remember Me').check();
-    await page.getByRole('button', { name: 'Log In' }).click();
+    await withBoxes(page, () => page.getByRole('button', { name: 'Log In' }).click());
     await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
 
     // The browser comes back another day: the session is gone, and the remember cookie opens a new one.

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { editorStands } from './still';
 
 /** Where a record is seen on the site, and its preview in a tab of its own, on the door signs: a record that is no post. */
 
@@ -22,6 +23,7 @@ async function sign(page: Page, name: string, hangs: boolean) {
     await page.goto('/admin/signs/new');
     await page.getByRole('textbox', { name: 'Room' }).fill(room(name));
     await page.getByLabel('Words').fill('Knock first.');
+    await editorStands(page);
     await page.getByRole('checkbox', { name: 'Hangs' }).setChecked(hangs);
     await page.getByRole('button', { name: 'Add Sign' }).click();
     await expect(page.getByRole('status')).toContainText('Sign added.');
@@ -30,8 +32,7 @@ async function sign(page: Page, name: string, hangs: boolean) {
 async function edit(page: Page, name: string) {
     await page.getByRole('link', { name: `Edit ${room(name)}`, exact: true }).click();
     await expect(page.getByRole('textbox', { name: 'Room' })).toHaveValue(room(name));
-    // The page is shorter for a moment while the notes' editor starts, and what is pressed then moves away.
-    await expect(page.getByRole('button', { name: /^\d+ words?$/ })).toBeVisible();
+    await editorStands(page);
 }
 
 const button = (page: Page) => page.getByRole('button', { name: /^Preview/ });
@@ -145,6 +146,7 @@ test('a preview has what is typed, in one tab of its own, and changes nothing', 
 test('a new form becomes a draft to be previewed, and an empty one is previewed nowhere', async ({ page, context }) => {
     await signIn(page);
     await page.goto('/admin/signs/new');
+    await editorStands(page);
     await button(page).click();
     await expect(told(page)).toHaveText('There is nothing to preview yet. Write something first.');
     expect(context.pages()).toHaveLength(1);
@@ -213,6 +215,7 @@ test('a form that is opened again is previewed as it stands, and not with the wo
     await minute(page);
     await expect(page.locator('.autosave-message')).toHaveText(/^Draft saved at/);
     await page.goto(page.url());
+    await editorStands(page);
     await expect(page.getByText('There is an autosave')).toBeVisible();
     await expect(page.getByLabel('Words')).toHaveValue('Knock first.');
 
@@ -240,6 +243,7 @@ test('two windows of one form each show their own words, and both can be saved',
     await edit(page, 'Studio');
     const other = await context.newPage();
     await other.goto(page.url());
+    await editorStands(other);
     await page.getByLabel('Words').fill('From one.');
     await expect((await preview(page)).getByText('From one.')).toBeVisible();
     await other.getByLabel('Words').fill('From the other.');
