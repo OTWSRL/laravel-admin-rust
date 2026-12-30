@@ -3,7 +3,6 @@ import { type AddressInfo } from 'node:net';
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 import { linkIn, mailsTo, open, shut } from './outbox';
-import { withBoxes } from './still';
 
 /**
  * "Lost your password?", from the link under the sign-in form to signing in with the new password: what a person sees,
@@ -126,7 +125,7 @@ test('a person who lost their password has a link mailed, sets a new one, and si
 
     await signIn(page, email);
     await expect(page.locator('#login-error, [role=alert]').first()).toBeVisible();
-    await withBoxes(page, () => signIn(page, email, ANOTHER));
+    await signIn(page, email, ANOTHER);
     await expect(page).toHaveURL('/admin');
     const [, notice] = await mailsTo(email, 2);
     expect(notice!.subject).toContain('Your password was changed');

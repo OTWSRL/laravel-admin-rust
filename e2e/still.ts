@@ -9,13 +9,3 @@ import { expect, type Page } from '@playwright/test';
 export async function editorStands(page: Page) {
     await expect(page.getByRole('button', { name: /^\d+ words?$/ })).toBeVisible();
 }
-
-/**
- * Does what leads to the Dashboard, and waits for its boxes, which are asked for behind it. Their answer sets the
- * session's cookie once more, also for a browser whose cookies a test has cleared meanwhile.
- */
-export async function withBoxes(page: Page, goes: () => Promise<void>) {
-    const answered = page.waitForResponse((answer) => new URL(answer.url()).pathname.endsWith('/dashboard.boxes'));
-    await goes();
-    await (await answered).finished();
-}

@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 
@@ -120,4 +122,64 @@ test('the boxes stand beside each other where there is room, and under each othe
     expect(narrow.weather.x).toBe(narrow.printing.x);
     expect(narrow.weather.y).toBeGreaterThan(narrow.printing.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+/** The site behind a proxy that hands on what the boxes answer only once `until` has come. */
+async function late(baseURL: string, until: Promise<void>) {
+    const { hostname, port } = new URL(baseURL);
+    let asked = 0;
+    const proxy = http.createServer((request, response) => {
+        const { method, headers, url: path } = request;
+        const on = http.request({ hostname, port, method, path, headers }, async (answer) => {
+            if (path === '/admin/dashboard.boxes') {
+                asked += 1;
+                await until;
+            }
+            response.writeHead(answer.statusCode!, answer.rawHeaders);
+            answer.pipe(response);
+        });
+        on.on('error', () => response.destroy());
+        request.pipe(on);
+    });
+    await new Promise<void>((listens) => proxy.listen(0, '127.0.0.1', listens));
+
+    return {
+        origin: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        asked: () => asked,
+        close: () => {
+            proxy.closeAllConnections();
+
+            return new Promise((closed) => proxy.close(closed));
+        },
+    };
+}
+
+test('boxes that answer late give the browser no session back', async ({ page, context, baseURL }) => {
+    let comes = () => undefined as void;
+    const until = new Promise<void>((resolve) => (comes = resolve));
+    const proxy = await late(baseURL!, until);
+    try {
+        await page.goto(`${proxy.origin}/admin/login`);
+        await page.getByLabel('Email Address').fill('admin@example.test');
+        await page.getByLabel('Password').fill(PASSWORD);
+        await page.getByLabel('Remember Me').check();
+        await page.getByRole('button', { name: 'Log In' }).click();
+        await expect.poll(proxy.asked).toBe(1);
+
+        // The browser comes back another day, and what the boxes answered is still on its way to it.
+        const remembered = (await context.cookies()).filter((cookie) => cookie.name.startsWith('remember_'));
+        expect(remembered).toHaveLength(1);
+        await context.clearCookies();
+        await context.addCookies(remembered);
+        comes();
+        await expect(box(page, 'Printing').getByRole('listitem')).toHaveCount(2);
+        expect((await context.cookies()).map((cookie) => cookie.name)).toEqual(remembered.map((cookie) => cookie.name));
+
+        // So it is a session that never typed the password.
+        await page.goto(`${proxy.origin}/admin/users/new`);
+        await expect(page).toHaveURL(`${proxy.origin}/admin/confirm`);
+    } finally {
+        comes();
+        await proxy.close();
+    }
 });

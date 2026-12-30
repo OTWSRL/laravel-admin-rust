@@ -845,8 +845,11 @@ served: the framework's console commands, `key:generate` and `migrate` among the
 application before anyone has chosen a driver. `ADMIN_COOKIE_SESSIONS=true` runs the admin on cookie sessions all
 the same. A copy of the cookie made before signing out then stays signed in, and for what is left of the fifteen
 minutes it also counts as having typed the password that the Users and Roles screens ask for: until those run
-out, whoever holds the copy can change users and roles without knowing the password. Signing out ends the
-session it is done from;
+out, whoever holds the copy can change users and roles without knowing the password. This browser itself can be
+signed in again by what is still on its way when somebody signs out: a list that takes two seconds, a draft that is
+being kept, a file. Each answer gives the browser the session it was asked with, and there the cookie is the
+session. With the sessions in the database or in Redis it is only the name of one that is over, and brings nothing
+back. Signing out ends the session it is done from;
 a user's other sessions end when their password changes, and when their stored hash is made again
 (see "Sign-in"). It also takes from every browser what it remembers of a sign-in of theirs, with a new token on the
 account. A browser in which they are signed in goes on until its own session ends; a new password ends those too.
@@ -2158,6 +2161,8 @@ app.admin().dashboard(Letters);
   and the next one would be asked beside it. After thirty seconds it is given up. So a box has two of the application's
   connections to the database, and one whose statements take longer than thirty seconds there leaves two more every
   thirty seconds. Ask for what an index answers, and keep the answer for a while where none does.
+- **What the boxes answer gives the browser no session.** The page has just given it one, and when a slow box answers, its
+  person may have signed out or in again since. What a box's `show` puts in the session is lost with it on cookie sessions.
 - **Who sees what** is asked twice: the admin asks for the box's capability, and what is inside it is the box's own to
   judge. Count no more than the person may open: a number tells of what it counts.
 - `show` may answer `None`, and the box is left out. Its title is on the page until then, so a box that mostly has nothing
@@ -2513,6 +2518,14 @@ The capability asked is the one for `Action::Create`. Files are sent one at a ti
 - **What another tab puts in the session while an upload is on its way is written over when it ends.** The framework
   reads the session as a request begins and writes all of it back at the end. So a notice in the other tab may not be
   seen, and a password that was typed again there is asked for once more.
+- **An upload that is refused leaves the browser the session it has.** While it was on its way, its sender may have set a
+  new password, typed a code or signed out and in again in another tab, and then goes on there. A `401` or a `403` to a
+  form with files, at a resource's upload address and at a page made with `takes_files`, gives no cookie of a session
+  and takes no "Remember Me" away. Every other cookie of the answer goes on. Three things still end with the sign-in
+  page, and signing in once more is all it takes: signing out and in again while an upload is half sent, where the
+  sessions are in Redis or in memory, since the upload is taken there; a new password, or signing out and in again, in
+  the moment in which a file that was taken is being stored; and a page made with `takes_files` whose form arrives
+  whole after its session ended, as from a proxy that collects it first, and is sent to the sign-in page.
 - **Where your own code asks again.** `Access::of(request)` is the person as the request arrived, and the
   admin's second look was for the moment it was made. Your own `upload`, like an `update` or a `bulk` that waits
   for a lock or does something slow, asks once more with the same call. The look holds nothing, by design: a

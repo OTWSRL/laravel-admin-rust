@@ -30,6 +30,7 @@ use crate::account;
 use crate::capability::ACCESS_ADMIN;
 use crate::code::{self, Begun, Waiting};
 use crate::config::{AdminConfig, LostPassword};
+use crate::form::XSRF_COOKIE;
 use crate::on_site::{self, Drawn};
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
@@ -178,12 +179,54 @@ fn in_a_session(front: MiddlewareGroup) -> MiddlewareGroup {
         // its headers, and nothing is stored for whoever sent it. A route that takes files
         // takes this one off itself.
         .with(crate::form::NoFormsWithFiles)
+        .with(GivesNoSession::ToRefusedFiles)
         .with(EncryptCookies::default())
         .with(StartSession)
         // In front of the two below. The forgery check would read a whole form with files in it
         // to look for its token. It is asked at the routes that take files; nothing else gets
         // this far with such a form.
         .with(crate::form::FormsWithFilesProveOrigin)
+}
+
+/// Leaves the browser the session it has: takes the session's cookie, the token that goes with it and "Remember Me" off an
+/// answer, and no other cookie.
+///
+/// With every answer the framework gives the browser the session that the request was sent with, or a guest's where that
+/// one is over. The browser may have another one by then, from a new password, a code or a sign-in in another tab, or none
+/// any more, and the answer would put its own in that one's place. So the answers that come late, or that nobody waits
+/// for, give none. It stands in front of [`StartSession`].
+#[derive(Clone, Copy)]
+pub(crate) enum GivesNoSession {
+    /// A form with files that is refused, which was on its way for minutes. One that is taken gives the session like any
+    /// other answer: a queue of files may take longer than a session lasts.
+    ToRefusedFiles,
+    /// Whatever is answered at an address that a page asks by itself, right after it gave the browser its session. A
+    /// session that is over by then, or that "Remember Me" opens there, is what the next page meets as well.
+    BehindAPage,
+}
+
+impl Middleware for GivesNoSession {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let has_files = matches!(self, Self::ToRefusedFiles) && crate::form::says_multipart(request.headers());
+        let mut response = next.run(request).await;
+        let gives_none = match self {
+            Self::ToRefusedFiles => has_files && matches!(response.status().as_u16(), 401 | 403),
+            Self::BehindAPage => true,
+        };
+        if gives_none {
+            let of_the_sign_in = [&*laravel::config().session.cookie, XSRF_COOKIE, code::REMEMBER_ME];
+            let given: Vec<_> = response.headers().get_all(header::SET_COOKIE).iter().cloned().collect();
+            response.headers_mut().remove(header::SET_COOKIE);
+            for cookie in given {
+                let name = cookie.as_bytes().split(|byte| *byte == b'=').next().unwrap_or_default();
+                if of_the_sign_in.iter().all(|one| one.as_bytes() != name) {
+                    response.headers_mut().append(header::SET_COOKIE, cookie);
+                }
+            }
+        }
+
+        Ok(response)
+    }
 }
 
 /// The first thing a request to the admin meets after the headers. No cookie is read, no session

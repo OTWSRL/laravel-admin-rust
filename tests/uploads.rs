@@ -9,8 +9,11 @@
 //! was read before it.
 
 mod common;
+#[path = "common/step.rs"]
+mod step;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -22,10 +25,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use common::*;
 use futures_util::StreamExt;
 use laravel::http::middleware::LimitUploads;
-use laravel::http::{HeaderMap, UploadedFile};
-use laravel::prelude::Request;
-use laravel::testing::TestResponse;
+use laravel::http::{HeaderMap, Middleware, Next, UploadedFile};
+use laravel::prelude::{Request, Response};
 use laravel::testing::prelude::*;
+use laravel::testing::{TestRequest, TestResponse};
 use laravel_http::axum::body::{Body, Bytes};
 use laravel_http::axum::extract::ConnectInfo;
 use laravel_http::axum::http;
@@ -33,6 +36,7 @@ use otwdesign_admin::{
     Action, Column, Invalid, ListQuery, Listing, RegistersAdmin, Resource, Row, UploadPlace, Uploads,
 };
 use spatie_permission::{HasRoles, PermissionRegistrar};
+use step::{CODE, RIGHT, Step, marked};
 use tower::ServiceExt;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -348,12 +352,19 @@ async fn own_page() -> &'static str {
 }
 
 fn host(handed: Handed) -> laravel::foundation::ApplicationBuilder {
+    host_of(handed, otwdesign_admin::service_provider::<Account>())
+}
+
+fn host_of(
+    handed: Handed,
+    the_admin: otwdesign_admin::AdminServiceProvider<Account>,
+) -> laravel::foundation::ApplicationBuilder {
     base()
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<Account>>();
         })
         .with_providers(|providers| {
-            providers.add(otwdesign_admin::service_provider::<Account>());
+            providers.add(the_admin);
         })
         .with_services(move |app| {
             let admin = app.admin();
@@ -1929,6 +1940,247 @@ async fn an_upload_is_handed_on_only_for_who_its_sender_still_is_when_it_has_arr
     assert_eq!(on_disk(), (0, 0));
 
     Ok(())
+}
+
+/// What a browser holds for all its tabs: of each name the cookie it was given last.
+struct Tabs<'a> {
+    app: &'a Application,
+    holds: BTreeMap<String, String>,
+}
+
+impl<'a> Tabs<'a> {
+    async fn signed_in(app: &'a Application, name: &str) -> laravel::Result<Self> {
+        account_as(name, "director").await?;
+        let mut tabs = Self {
+            app,
+            holds: BTreeMap::new(),
+        };
+        tabs.sign_in(name, PASSWORD).await;
+
+        Ok(tabs)
+    }
+
+    /// Takes the cookies of an answer, as a browser does, and says which ones it was given.
+    fn take(&mut self, headers: &HeaderMap) -> Vec<String> {
+        let mut given = Vec::new();
+        for line in headers.get_all("set-cookie") {
+            let mut parts = line.to_str().expect("a cookie is text").split(';');
+            let (name, value) = parts
+                .next()
+                .and_then(|pair| pair.split_once('='))
+                .expect("a cookie has a name");
+            if parts.any(|part| part.trim().eq_ignore_ascii_case("max-age=0")) {
+                self.holds.remove(name);
+            } else {
+                self.holds.insert(name.to_owned(), value.to_owned());
+            }
+            given.push(name.to_owned());
+        }
+        given.sort();
+
+        given
+    }
+
+    fn cookies(&self) -> String {
+        let pairs: Vec<String> = self
+            .holds
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+
+        pairs.join("; ")
+    }
+
+    async fn send(&mut self, request: TestRequest) -> TestResponse {
+        let response = request.header("cookie", self.cookies()).await;
+        self.take(response.headers());
+
+        response
+    }
+
+    async fn sign_in(&mut self, name: &str, password: &str) {
+        let email = format!("{}@example.test", name.to_lowercase());
+        let form = [("email", email.as_str()), ("password", password), ("remember", "1")];
+        self.send(self.app.post("/admin/login").form(form))
+            .await
+            .assert_redirect_to("/admin");
+    }
+
+    /// An upload as the admin's page sends it, with the cookies of this moment.
+    fn upload(&self, file: &str) -> Wire {
+        Wire::post("/admin/films/upload", form_with(&[], file, 300_000))
+            .header("cookie", self.cookies())
+            .header("sec-fetch-site", "same-origin")
+            .header("accept", "application/json")
+    }
+}
+
+/// What somebody does in another tab while an upload of theirs is on its way. Each gives their browser another session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InAnotherTab {
+    NewPassword,
+    Code,
+    SignedOutAndIn,
+}
+
+impl InAnotherTab {
+    async fn is_done(self, tabs: &mut Tabs<'_>, name: &str, step: &Step) -> laravel::Result<()> {
+        let app = tabs.app;
+        let save = |now: &str, next: &str| {
+            app.put("/admin/profile").form([
+                ("values[name]", name.to_owned()),
+                ("values[email]", format!("{}@example.test", name.to_lowercase())),
+                ("values[current_password]", now.to_owned()),
+                ("values[password]", next.to_owned()),
+            ])
+        };
+        match self {
+            Self::NewPassword => {
+                let (now, next) = (format!("\"{PASSWORD}\""), "\"a password of her own\"");
+                tabs.send(save(&now, next)).await.assert_redirect_to("/admin/profile");
+            }
+            // They set the step up in another browser, so the next save here asks for a code.
+            Self::Code => {
+                let their = named(name).await?;
+                marked(their.id, "new").await?;
+                step.clone().asks(&their).state().marks = true;
+                tabs.send(save("", "")).await.assert_redirect_to(CODE);
+                tabs.send(app.post(CODE).form([("way", "app"), ("code", RIGHT)]))
+                    .await
+                    .assert_redirect();
+            }
+            Self::SignedOutAndIn => {
+                tabs.send(app.post("/admin/logout"))
+                    .await
+                    .assert_redirect_to("/admin/login");
+                tabs.sign_in(name, PASSWORD).await;
+            }
+        }
+        tabs.send(app.get("/admin")).await.assert_ok();
+
+        Ok(())
+    }
+}
+
+/// An upload is on its way for minutes, and its sender goes on in another tab: a new password, a code and a sign-in each
+/// give their browser another session there. The answer that refuses the upload leaves the browser that session, whether
+/// the upload began before or arrives whole afterwards, as from a proxy that collects it first.
+#[laravel::test]
+async fn a_refused_upload_leaves_the_browser_the_session_it_has_by_now() -> laravel::Result<()> {
+    let _one = alone().await;
+    temporary();
+    for sessions in ["database", "memory"] {
+        let (handed, step) = (Handed::default(), Step::default());
+        let asks = step.clone();
+        let app = host(handed.clone())
+            .with_services(move |app| {
+                app.admin().sign_in_step(asks.clone());
+            })
+            .with_env("SESSION_DRIVER", sessions)
+            .create();
+        app.scope(async || {
+            people().await?;
+            for (number, what) in [
+                InAnotherTab::NewPassword,
+                InAnotherTab::Code,
+                InAnotherTab::SignedOutAndIn,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for arrives_late in [false, true] {
+                    // Nobody can ask such a store whether a session is over, so an upload that began before is taken.
+                    if sessions != "database" && what == InAnotherTab::SignedOutAndIn && !arrives_late {
+                        continue;
+                    }
+                    let said = format!("sessions in {sessions}, {what:?}, arrives late: {arrives_late}");
+                    let name = format!("Uma{number}{arrives_late}");
+                    let mut tabs = Tabs::signed_in(&app, &name).await?;
+                    let upload = tabs.upload("late.bin");
+                    let answered = if arrives_late {
+                        what.is_done(&mut tabs, &name, &step).await?;
+                        send(&app, upload).await
+                    } else {
+                        send_while(&app, upload, async || what.is_done(&mut tabs, &name, &step).await).await
+                    };
+                    assert!(
+                        matches!(answered.status, 401 | 403),
+                        "{said}: {} {}",
+                        answered.status,
+                        answered.body
+                    );
+                    let given = tabs.take(&answered.headers);
+                    assert_eq!(given, Vec::<String>::new(), "{said}: the cookies it gives");
+                    let next = tabs.send(app.get("/admin")).await;
+                    assert_eq!(next.status().as_u16(), 200, "{said}: the next page");
+                }
+            }
+            assert_eq!(handed.names(), Vec::<String>::new());
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// An application's own rule in front of the admin, which gives the browser a cookie of its own.
+struct Greets;
+
+impl Middleware for Greets {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        Ok(next
+            .run(request)
+            .await
+            .with_header("set-cookie", "greeting=hello; Path=/"))
+    }
+}
+
+/// Only the cookies of a sign-in stay behind, and only where an upload is refused: one that is taken goes on renewing its
+/// sender's session, since a queue of files may take longer than a session lasts.
+#[laravel::test]
+async fn an_answer_to_an_upload_gives_every_other_cookie() -> laravel::Result<()> {
+    let _one = alone().await;
+    temporary();
+    let provider = otwdesign_admin::service_provider::<Account>().middleware(Greets);
+    let app = host_of(Handed::default(), provider)
+        .with_env("SESSION_DRIVER", "database")
+        .create();
+    app.scope(async || {
+        people().await?;
+        let mut tabs = Tabs::signed_in(&app, "Uma").await?;
+        let taken = send(&app, tabs.upload("taken.bin")).await;
+        assert_eq!(taken.status, 201, "{}", taken.body);
+        assert_eq!(tabs.take(&taken.headers), ["XSRF-TOKEN", "greeting", "laravel_session"]);
+
+        // Refused for want of the capability, from the headers.
+        named("Uma").await?.remove_role("director").await?;
+        named("Uma").await?.assign_role("collector").await?;
+        let refused = send(&app, tabs.upload("refused.bin")).await;
+        assert_eq!(refused.status, 403, "{}", refused.body);
+        assert_eq!(tabs.take(&refused.headers), ["greeting"]);
+        // What carries no file is answered at once, and gives them all as ever.
+        let refused = tabs.send(app.get("/admin/films/new")).await;
+        assert_eq!(refused.status().as_u16(), 403);
+        assert_eq!(
+            tabs.take(refused.headers()),
+            ["XSRF-TOKEN", "greeting", "laravel_session"]
+        );
+
+        // And for want of a session. What the browser remembers of a sign-in may be from the one since, and stays too.
+        let late = tabs.upload("late.bin");
+        InAnotherTab::NewPassword
+            .is_done(&mut tabs, "Uma", &Step::default())
+            .await?;
+        let refused = send(&app, late).await;
+        assert_eq!(refused.status, 401, "{}", refused.body);
+        assert_eq!(tabs.take(&refused.headers), ["greeting"]);
+        tabs.send(app.get("/admin")).await.assert_ok();
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
 }
 
 /// A resource that does the slow part of its work first and then asks who is sending, right

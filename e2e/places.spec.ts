@@ -18,10 +18,10 @@ import { PASSWORD } from '../playwright.config';
  * or a 504. What is counted is how often the file reached the application, never what the page says of it.
  */
 
-async function signIn(page: Page, email = 'admin@example.test', origin = '') {
+async function signIn(page: Page, email = 'admin@example.test', origin = '', password = PASSWORD) {
     await page.goto(`${origin}/admin`);
     await page.getByLabel('Email Address').fill(email);
-    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByLabel('Password').fill(password);
     await page.getByRole('button', { name: 'Log In' }).click();
     await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
 }
@@ -349,9 +349,10 @@ test('someone who was signed out meanwhile drops a file of three megabytes, and 
 /**
  * What the test's own proxy does with an upload: hands it on, cuts its connection, answers it itself, or lets
  * the application take the file and then says in its place what a proxy says for a copy that went away, or
- * loses the connection so many milliseconds after the answer began.
+ * loses the connection so many milliseconds after the answer began. Or it hands on only the upload's beginning until
+ * something was done, as a slow line does, or nothing of it till then, as a proxy does that collects a request first.
  */
-type Turn = 'on' | 'cut while sending' | { takenThenLost: number } | '502 while sending' | '429 cut short' | 'taken, then 502' | 503 | 504;
+type Turn = 'on' | 'cut while sending' | { takenThenLost: number } | { until: Promise<void>; handsOn: 'its beginning' | 'nothing' } | '502 while sending' | '429 cut short' | 'taken, then 502' | 503 | 504;
 
 interface Front {
     /** Where the proxy listens. */
@@ -446,9 +447,17 @@ async function front(baseURL: string, turns: Turn[]): Promise<Front> {
             const kept = lines.filter((line) => !/^connection:/i.test(line));
             const copy = net.connect(Number(application.port), application.hostname);
             copy.on('error', () => client.destroy());
+            const waits = typeof turn === 'object' && 'until' in turn ? turn : undefined;
+            if (waits?.handsOn === 'nothing') copy.cork();
             copy.write(`${kept.join('\r\n')}\r\nConnection: close\r\n\r\n`);
             copy.write(head.subarray(end + 4));
-            client.pipe(copy);
+            if (waits) {
+                client.pause();
+                void waits.until.then(() => {
+                    copy.uncork();
+                    client.pipe(copy);
+                });
+            } else client.pipe(copy);
             if (upload) {
                 copy.once('data', (answered: Buffer) => {
                     if (answered.subarray(0, 12).toString('latin1') === 'HTTP/1.1 201') taken += 1;
@@ -459,7 +468,7 @@ async function front(baseURL: string, turns: Turn[]): Promise<Front> {
                 // answer's place: what a proxy says for a copy that took a file and was gone before it answered.
                 copy.resume();
                 copy.on('end', () => answer(502));
-            } else if (typeof turn === 'object') {
+            } else if (typeof turn === 'object' && 'takenThenLost' in turn) {
                 // The application has the whole upload and has answered it. Nothing of the answer goes on, and
                 // the connection is reset: what a browser sees of a copy that took a file and was gone.
                 copy.once('data', () => setTimeout(() => client.resetAndDestroy(), turn.takenThenLost));
@@ -643,6 +652,48 @@ test('a file the application took is not sent again when a proxy then answers 50
             await expect(page.locator('.admin-uploads li').nth(1)).toContainText(LOOK, { timeout: 30_000 });
             expect([proxy.uploads(), proxy.handedOn(), proxy.taken()]).toEqual([2, 2, 2]);
         } finally {
+            await proxy.close();
+        }
+    }
+});
+
+/** The password this test gives Dev for a while. It exists only in the throwaway database. */
+const THEIRS = 'dev-only-password-2';
+
+test('someone who sets a new password in another tab while a file is being sent stays signed in', async ({ browser, baseURL }) => {
+    // Once each way, so that Dev has the usual password again at the end.
+    for (const [handsOn, now, next] of [['its beginning', PASSWORD, THEIRS], ['nothing', THEIRS, PASSWORD]] as const) {
+        let isDone = () => undefined as void;
+        const until = new Promise<void>((resolve) => (isDone = resolve));
+        const proxy = await front(baseURL!, [{ until, handsOn }]);
+        const context = await browser.newContext();
+        try {
+            const sends = await context.newPage();
+            await signIn(sends, 'dev@example.test', proxy.origin, now);
+            await sends.goto(`${proxy.origin}/admin/scans/new`);
+            await expect(sends.getByText('Drop files to upload')).toBeVisible();
+            await drop(sends, `new-password-${run}-${test.info().project.name}.bin`, 3_000_000);
+            await expect.poll(() => proxy.uploads()).toBe(1);
+
+            const other = await context.newPage();
+            await other.goto(`${proxy.origin}/admin/profile`);
+            await other.locator('#field-current_password').fill(now);
+            await other.locator('#field-password').fill(next);
+            await other.getByRole('button', { name: 'Update Profile' }).click();
+            await expect(other.getByRole('status')).toHaveText('Profile updated.');
+            isDone();
+
+            // The file was sent by a session that is over, so it is refused, and the line ends with that.
+            await expect(sends.locator('.admin-uploads li progress')).toHaveCount(0, { timeout: 60_000 });
+            expect([proxy.handedOn(), proxy.taken()]).toEqual([1, 0]);
+            // The browser has the session of the new password all the same, in both tabs.
+            for (const tab of [other, sends]) {
+                await tab.goto(`${proxy.origin}/admin/profile`);
+                await expect(tab.getByRole('heading', { name: 'Edit Profile', level: 1 })).toBeVisible();
+            }
+        } finally {
+            isDone();
+            await context.close();
             await proxy.close();
         }
     }

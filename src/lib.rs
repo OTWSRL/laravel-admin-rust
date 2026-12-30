@@ -260,6 +260,18 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                         }
                     });
             }
+            // What the Dashboard's boxes show, which the page asks for by itself.
+            if !boxes.is_empty() {
+                route
+                    .prefix(&root)
+                    .middleware(http::GivesNoSession::BehindAPage)
+                    .middleware(stack.clone())
+                    .middleware(form)
+                    .middleware(http::RequireAdmin)
+                    .group(|route| {
+                        route.get(&format!("/{}", dashboard::AT), dashboard::boxes);
+                    });
+            }
             route
                 .prefix(&root)
                 .middleware(stack.clone())
@@ -328,7 +340,6 @@ impl<U: AdminUser> ServiceProvider for AdminServiceProvider<U> {
                             route.get("/", http::dashboard);
                         } else {
                             route.get("/", dashboard::show);
-                            route.get(&format!("/{}", dashboard::AT), dashboard::boxes);
                             route
                                 .post(&format!("/{}/{{box}}", dashboard::AT), dashboard::press::<U>)
                                 .middleware(page())

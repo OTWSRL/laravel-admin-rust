@@ -304,6 +304,70 @@ async fn the_answer_is_kept_by_nobody() -> laravel::Result<()> {
     .await
 }
 
+/// The names of the cookies an answer gives the browser, in the alphabet's order.
+fn gives(answer: &TestResponse) -> Vec<&str> {
+    let given = answer.headers().get_all("set-cookie").iter();
+    let mut names: Vec<_> = given
+        .map(|cookie| cookie.to_str().unwrap().split('=').next().unwrap())
+        .collect();
+    names.sort_unstable();
+
+    names
+}
+
+/// The page has just given the browser its session, and by the time the boxes answer it may have another one, or none. So
+/// their answer gives none: not to whoever is signed in, not where the session is over, and not where "Remember Me" opens
+/// a new one. The next page gives it, and so does a button.
+#[laravel::test]
+async fn what_the_boxes_answer_gives_the_browser_no_session() -> laravel::Result<()> {
+    const NONE: [&str; 0] = [];
+    const BOTH: [&str; 2] = ["XSRF-TOKEN", "laravel_session"];
+    for driver in ["database", "memory", "cookie"] {
+        let app = with(&[Staff::new("staff")])
+            .with_envs([("SESSION_DRIVER", driver), ("ADMIN_COOKIE_SESSIONS", "true")])
+            .create();
+        app.scope(async || {
+            account("Ada", true).await?;
+            let form = [("email", "ada@example.test"), ("password", PASSWORD), ("remember", "1")];
+            let entered = app.post("/admin/login").form(form).await;
+            let answer = app
+                .get(BOXES)
+                .header("accept", "application/json")
+                .with_cookies_from(&entered)
+                .await;
+            answer.assert_ok();
+            assert_eq!(gives(&answer), NONE, "{driver}: signed in");
+            let pressed = press(&app, &entered, "staff/peek", json!({})).await;
+            pressed.assert_ok();
+            assert_eq!(gives(&pressed), BOTH, "{driver}: a button");
+
+            let remembered = entered.cookie("remember_web").expect("it was asked for");
+            let answer = app
+                .get(BOXES)
+                .header("accept", "application/json")
+                .cookie("remember_web", &remembered)
+                .await;
+            answer.assert_ok();
+            assert_eq!(gives(&answer), NONE, "{driver}: let in by \"Remember Me\"");
+            let page = app.get("/admin").cookie("remember_web", &remembered).await;
+            page.assert_ok();
+            assert_eq!(gives(&page), BOTH, "{driver}: the next page");
+
+            let answer = app.get(BOXES).header("accept", "application/json").await;
+            answer.assert_unauthorized();
+            assert_eq!(gives(&answer), NONE, "{driver}: the session is over");
+            let page = app.get("/admin").await;
+            page.assert_redirect_to("/admin/login");
+            assert_eq!(gives(&page), BOTH, "{driver}: the next page of a guest");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// What the log names the box in trouble with. Other tests write to the same log.
 const ILL: &str = "dashboard_box=\"ill\"";
 /// Whoever reads the log empties it, so one test at a time does.

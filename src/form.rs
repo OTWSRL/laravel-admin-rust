@@ -1880,7 +1880,7 @@ fn is_token(sent: &str, sessions: &str) -> bool {
 }
 
 /// The cookie the framework keeps the session's token in for a page's script to send back.
-const XSRF_COOKIE: &str = "XSRF-TOKEN";
+pub(crate) const XSRF_COOKIE: &str = "XSRF-TOKEN";
 
 /// Lets a form with a file in it through only when a header of the request proves that it
 /// comes from one of this site's own pages, at every address under the admin's path and
