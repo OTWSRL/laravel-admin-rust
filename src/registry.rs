@@ -1231,10 +1231,11 @@ impl Admin {
 
     /// Names the resource that is the admin's library of files: the one the editor's "Add
     /// Media" button and a form's attachment fields choose from, by its slug. It is a resource
-    /// whose rows carry an [`Attachment`](crate::Attachment), and which takes uploads when
-    /// files can be added from where they are chosen. The button and the chooser are shown to
-    /// whoever may see that resource's list, and the application doesn't start when no
-    /// resource has the slug.
+    /// with a [`grid`](crate::Resource::grid), whose rows carry an
+    /// [`Attachment`](crate::Attachment), and which takes uploads when files can be added from
+    /// where they are chosen. The button and the chooser are shown to whoever may see that
+    /// resource's list. The application doesn't start when no resource has the slug, or when the
+    /// one that has it says no to `grid`.
     pub fn library(&mut self, slug: impl Into<String>) -> &mut Self {
         self.library = Some(slug.into());
         self
@@ -1635,12 +1636,17 @@ impl Admin {
             |slug| self.find(slug),
             |capability| self.knows(capability),
         ));
-        if let Some(library) = &self.library
-            && self.find(library).is_none()
-        {
-            problems.push(format!(
-                "the admin's library is named `{library}`, and no resource has that slug"
-            ));
+        if let Some(library) = &self.library {
+            match self.find(library) {
+                None => problems.push(format!(
+                    "the admin's library is named `{library}`, and no resource has that slug"
+                )),
+                Some(list) if !list.grid() => problems.push(format!(
+                    "the admin's library is named `{library}`, and that list has no grid to choose a file from: write \
+                     `fn grid(&self) -> bool {{ true }}` in its resource, and give each of its rows an `Attachment`"
+                )),
+                Some(_) => {}
+            }
         }
         for one in &boxes {
             if !self.knows(one.capability()) {

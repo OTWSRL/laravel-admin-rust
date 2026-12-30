@@ -571,28 +571,43 @@ async fn a_field_given_to_someone_who_may_not_see_the_library_takes_nothing() ->
 
 #[laravel::test]
 async fn without_a_library_there_is_no_field_and_no_file() -> laravel::Result<()> {
-    // None is named, or a list that has no grid to choose from.
-    for named in [Named::Nothing, Named::Table] {
-        let site = site(named, None, false);
-        site.app
-            .scope(async || {
-                people(&site.app).await?;
-                role_with("owner", &["access_admin", "make_posters", "list_accounts"]).await?;
-                account_as("Oli", "owner").await?;
-                let olis = enter(&site.app, "Oli").await;
-                site.posters.put("picture", "1");
-                let props = form(&site.app, &olis).await;
-                assert_eq!(props["fields"].as_array().map(Vec::len), Some(1));
-                assert_eq!(props["library"], Value::Null);
-                assert_eq!(save(&site.app, &olis, &[("picture", "3")]).await, Value::Null);
-                assert_eq!(site.posters.holds("picture").as_deref(), Some("1"));
+    let site = site(Named::Nothing, None, false);
+    site.app
+        .scope(async || {
+            let (megs, _) = people(&site.app).await?;
+            site.posters.put("picture", "1");
+            let props = form(&site.app, &megs).await;
+            assert_eq!(props["fields"].as_array().map(Vec::len), Some(1));
+            assert_eq!(props["library"], Value::Null);
+            assert_eq!(save(&site.app, &megs, &[("picture", "3")]).await, Value::Null);
+            assert_eq!(site.posters.holds("picture").as_deref(), Some("1"));
 
-                Ok::<_, laravel::Error>(())
-            })
-            .await?;
+            Ok(())
+        })
+        .await
+}
+
+#[laravel::test]
+async fn a_list_without_a_grid_is_no_library_and_the_application_does_not_start() {
+    // The list of accounts has nothing wrong with it: beside a library, or without one, it starts.
+    for named in [Named::Files, Named::Nothing] {
+        site(named, None, false)
+            .app
+            .boot()
+            .await
+            .expect("the application starts");
     }
-
-    Ok(())
+    let refused = match site(Named::Table, None, false).app.boot().await {
+        Ok(()) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused.ends_with(
+            "failed: the admin's library is named `accounts`, and that list has no grid to choose a file from: write `fn \
+             grid(&self) -> bool { true }` in its resource, and give each of its rows an `Attachment`"
+        ),
+        "{refused:?}"
+    );
 }
 
 #[laravel::test]

@@ -459,6 +459,9 @@ and takes a user name as well. Its link works for a day too.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
+- **An application whose library is a list without a grid no longer starts.** `app.admin().library("files")`, where the
+  resource `files` doesn't say `fn grid(&self) -> bool { true }`, was taken for no library, with no word of it: no "Add Media",
+  no field for a file. The error names the list. Say yes to `grid` there, and give its rows an `Attachment`, or take the line out.
 
 ## Upgrading from 0.1
 
@@ -2837,7 +2840,8 @@ fn pictures(&self) -> Option<(&str, &str)> { Some(("kind", "image")) }
 - **`pictures`** may be left out: the chooser then asks for every file and shows the pictures among them, so a page
   of it can be short.
 - **Then name it** where the menu is filled, `app.admin().library("files")`. The application has one library, and
-  the forms of every package choose from it.
+  the forms of every package choose from it. It doesn't start when no resource has that slug, or when the one that
+  has it says no to `grid`: the error names the list and what to add.
 
 `site/src/files.rs` is both in one small file: `Files` is a library kept in memory, and `Covers` a form that keeps
 a file and a picture of whichever library there is.
