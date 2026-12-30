@@ -1703,7 +1703,10 @@ fn gone(request: &Request, noun: &str) -> laravel::Error {
 fn out_of_reach(request: &Request, error: laravel::Error, noun: &str) -> laravel::Error {
     match error.status() {
         StatusCode::NOT_FOUND => gone(request, noun),
-        StatusCode::FORBIDDEN => no_longer(request, StatusCode::FORBIDDEN, noun, "isn't yours to change"),
+        // What it says itself is for the log.
+        StatusCode::FORBIDDEN => {
+            no_longer(request, StatusCode::FORBIDDEN, noun, "isn't yours to change").context(format!("{error:#}"))
+        }
         _ => error,
     }
 }

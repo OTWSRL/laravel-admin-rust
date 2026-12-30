@@ -1953,7 +1953,7 @@ impl<U: AdminUser> Middleware for LoadAccess<U> {
         let (stays, refusals) = (Stays::of(&request), Refusals::of(&request));
         let response = stays.on(next.run(request).await).await;
         if let Some(refusals) = refusals.filter(|_| response.status().as_u16() == 403) {
-            refusals.write_down().await;
+            refusals.write_down(response.error()).await;
         }
 
         Ok(match cookie {

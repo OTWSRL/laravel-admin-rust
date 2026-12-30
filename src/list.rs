@@ -25,6 +25,7 @@ use crate::resource::{
     is_key,
 };
 use crate::section::Asks;
+use crate::stays::Became;
 use crate::user::AdminUser;
 
 /// The longest search the admin passes on, in characters.
@@ -636,6 +637,37 @@ pub(crate) async fn as_it_was(
     Ok(address(slug, &shown, resource.grid() && !shown.grid))
 }
 
+/// Leaves the words for the list the `ticked` rows stand on, where `error` refuses what was asked: the list says so where it
+/// stands, with all that is ticked, in place of the page of an error (see `stays.rs`). The error is what it was.
+async fn not_theirs(error: laravel::Error, (noun, nouns): (&str, &str), ticked: usize) -> laravel::Error {
+    if error.status().as_u16() == 403 {
+        let words = words_of(&error).unwrap_or_else(|| match ticked {
+            0 => "Sorry, you are not allowed to do this.".to_owned(),
+            1 => format!("Sorry, you are not allowed to do this with this {noun}."),
+            _ => format!("Sorry, you are not allowed to do this with all of the {nouns} you ticked."),
+        });
+        Became::here().await.is_refused(words);
+    }
+
+    error
+}
+
+/// What was written for the person with `abort!(403, "..")`. `None` where nothing was, and for an error of any other kind: what
+/// it says of itself is for the log, and so is what `context` put before the words.
+fn words_of(error: &laravel::Error) -> Option<String> {
+    let bare = laravel::abort(error.status());
+    // The framework doesn't tell which errors `abort!` made. They are all of one type that is its own, and have no cause.
+    if error.type_name() != bare.type_name() {
+        return None;
+    }
+
+    error
+        .chain()
+        .last()
+        .map(ToString::to_string)
+        .filter(|words| *words != bare.to_string())
+}
+
 /// `POST {admin}/{resource}/bulk`: runs a bulk action on the ticked rows, then shows the list
 /// the person was on with what happened.
 pub async fn bulk<U: AdminUser>(
@@ -654,26 +686,29 @@ pub async fn bulk<U: AdminUser>(
     // from, the site's home page when it said nothing.
     let sent = request.parse::<Bulk>().ok();
     let action = sent.as_ref().and_then(|sent| sent.action.clone()).unwrap_or_default();
+    let ticked = sent.as_ref().and_then(|sent| sent.ids.as_ref()).map_or(0, Vec::len);
     // Who may run the action comes before anything is said about the request. An action the
     // resource doesn't have is answered like one this person may not run, whatever rows are
     // ticked and however many: so the answer doesn't say which actions there are. No action at
     // all is a slip of the hand.
     if !action.is_empty() {
         if !resource.bulk_actions().iter().any(|known| known.key == action) {
-            laravel::abort!(403);
+            return Err(not_theirs(laravel::abort(403), resource.noun(), ticked).await);
         }
         // The action is one of the resource's own, so its capability is a registered one.
-        authorize(&request, resource.capability(Action::Bulk(&action))).await?;
+        if let Err(error) = authorize(&request, resource.capability(Action::Bulk(&action))).await {
+            return Err(not_theirs(error, resource.noun(), ticked).await);
+        }
     }
     // Where the person goes afterwards is worked out before anything is done: a resource whose
     // views or filters fail must fail the request, not an action that has already run.
     let back = as_it_was(&*resource, &request, &slug, &params).await?;
     let ids = sent.as_ref().map(|sent| sent.ids.clone().unwrap_or_default());
-    let refused = match &ids {
+    let unusable = match &ids {
         Some(ids) => refusal(&action, ids),
         None => Some(UNUSABLE),
     };
-    let notice = match (refused, ids) {
+    let notice = match (unusable, ids) {
         (None, Some(ids)) => {
             if let Some(confirm) = crate::confirm::needed(&*resource, &request, &settings().url(&slug)).await? {
                 return Ok(confirm);
@@ -689,10 +724,11 @@ pub async fn bulk<U: AdminUser>(
             match resource.bulk(&request, &action, &ids).await {
                 // A package that extends the resource kept it from being done.
                 Err(error) if error.is::<Unkept>() => Notice::error(error.to_string()),
-                done => done?,
+                Err(error) => return Err(not_theirs(error, resource.noun(), ticked).await),
+                Ok(done) => done,
             }
         }
-        (refused, _) => Notice::error(refused.unwrap_or(UNUSABLE)),
+        (unusable, _) => Notice::error(unusable.unwrap_or(UNUSABLE)),
     };
     request.session()?.flash(NOTICE, notice);
 

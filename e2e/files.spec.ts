@@ -234,6 +234,29 @@ test('only what this person may change can be ticked, in the grid and in the tab
     expect(sent.status()).toBe(403);
 });
 
+test('a selection that is refused leaves the list as it stands, and says so', async ({ page }) => {
+    await signIn(page);
+    const [mine, stays] = [`mine-refused-${run}`, `stays-refused-${run}`];
+    await upload(page, [mine, stays].map((name) => ({ name: `${name}.png`, buffer: png(60, 60) })));
+    await page.goto(`/admin/files?mode=list&s=refused-${run}`);
+    const row = (name: string) => page.getByRole('row').filter({ hasText: `${name}.png` });
+    const id = /files\/(\d+)\/edit/.exec((await row(stays).getByRole('link', { name: 'Edit' }).first().getAttribute('href')) ?? '')?.[1];
+    // The page is an old one: what it sends isn't this person's to delete any more.
+    await page.route('**/admin/files/bulk*', (route) => {
+        const sent = route.request().postDataJSON() as { ids: string[] };
+        return route.continue({ postData: JSON.stringify({ ...sent, ids: [...sent.ids, id] }) });
+    });
+    await row(mine).getByRole('checkbox').check();
+    await page.getByLabel('Select bulk action').selectOption('delete');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('alert')).toContainText('Sorry, you are not allowed to do this with all of the files you ticked.');
+    await expect(page).toHaveURL(/mode=list/);
+    await expect(row(mine).getByRole('checkbox')).toBeChecked();
+    await expect(page.getByLabel('Select bulk action')).toHaveValue('delete');
+    await expect(row(stays)).toHaveCount(1);
+});
+
 test('a file\'s own screen shows the file and offers what may be done to it', async ({ page }) => {
     await signIn(page);
     await upload(page, [{ name: `own-${run}.png`, buffer: png(200, 150) }]);

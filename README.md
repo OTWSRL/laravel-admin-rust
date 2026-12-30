@@ -490,7 +490,8 @@ and takes a user name as well. Its link works for a day too.
   says why a change came to nothing. See "A change that another one was in the way of can be made again by itself". `made_within` and its kin are as they were.
 - **A change that ran into a limit leaves the page as it stands**, with all that was typed, ticked and chosen, and a line at the
   bottom of the window says what became of it. Until now the page of an error took its place. Nothing is to be done for it. The
-  status is the same, and a program that asks for JSON is told more in the answer's body. See the table under that name.
+  status is the same, and a program that asks for JSON is told more in the answer's body. See the table under that name. So it is
+  with a bulk action that answers `403`: the list stays, and says that this person isn't allowed to do it.
 - **A form with unsaved words in it asks before it is left**, as WordPress's does: at a link, at a step back, and at a reload or a
   closed tab. Nothing is to be done for it. See "Leaving a form with something typed in it".
 - **For packages: an address that somebody typed can be asked by the admin's own rules.** `otwdesign_admin::outside` reads a
@@ -1424,9 +1425,9 @@ What is done with an error, and the word `Unmade::of` has for it:
 
 After the last try the last error is the answer. Without `tried_within` such a change is a `500`, with nothing of it made.
 
-**A change that ran into a limit leaves the page as it stands**, with all that was typed, ticked and chosen, and a line at the bottom
-of the window says what became of it. A button of a card says it in the card, and an upload in its row. A form, a bulk action, a
-settings screen and a deletion of a package's have that by themselves:
+**A change that ran into a limit leaves the page as it stands**, and so does a bulk action that is refused, with all that was
+typed, ticked and chosen, and a line at the bottom of the window says what became of it. A button of a card says it in the card,
+and an upload in its row. A form, a bulk action, a settings screen and a deletion of a package's have that by themselves:
 
 | What became of it | What the page says |
 | --- | --- |
@@ -1435,6 +1436,8 @@ settings screen and a deletion of a package's have that by themselves:
 | Something the request changed before it is kept, as in a bulk action | This took too long and was given up after a part of it was done. Look how it stands now before you send it again. |
 | The connection broke as it was to be kept | The database did not say whether this was done. Look how it stands now before you send it again. |
 | The request ran out of its time outside such a change, or a `504` of a package's own | This took too long to be answered. It can't be told whether it was done: look before you send it again. |
+| A bulk action with a record in it that isn't this person's to change, or one they may not run: a `403` | Sorry, you are not allowed to do this with all of the posts you ticked. |
+| The same, and something the request changed before it is kept | Sorry, you are not allowed to do this with all of the posts you ticked. A part of it was done before that: look how it stands now. |
 | Something in front of the application answered with `502` or more, or a `503` that isn't the admin's | The site can't answer just now. It can't be told whether that was done: look before you send it again. |
 
 - "Nothing was changed" is said of the changes that go through the functions here: `made_within`, `tried_within`, `change_within`,
@@ -2584,6 +2587,11 @@ refusal. The admin undoes nothing a resource did before it refused, so a bulk ac
 before it changes the first. A `403` for a record that is there and a `404` for one that isn't tell the two
 apart: where a person shouldn't learn that a record exists, answer as for one that doesn't (`None` from `find`
 and `update`).
+
+When `bulk` answers `403`, the list stays as it stands, with what is ticked, and says "Sorry, you are not allowed to do this
+with all of the posts you ticked.". `laravel::abort!(403, "..")` says it in words of your own. The list says no others: what an
+error of another kind says of itself, and what `.context(..)` puts before your words, stands in the log, on the line that says a
+change was refused.
 
 The list says beforehand what this person may do with each row, so nobody is offered what is refused:
 

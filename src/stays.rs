@@ -2,8 +2,8 @@
 //! was typed, what was ticked and where somebody was. The page of an error in its place would lose all of that.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use laravel::http::Method;
 use laravel::http::middleware::TimedOut;
@@ -19,6 +19,8 @@ const NOTHING: &str = "This took too long and was given up. Nothing was changed:
 const IN_THE_WAY: &str = "Another change was in the way of this one. Nothing was changed: send it again.";
 const A_PART: &str = "This took too long and was given up after a part of it was done. Look how it stands now before you send \
                       it again.";
+/// Behind the words of a refusal.
+const DONE_BEFORE: &str = " A part of it was done before that: look how it stands now.";
 const NOT_SAID: &str =
     "The database did not say whether this was done. Look how it stands now before you send it again.";
 const NOT_TOLD: &str =
@@ -30,6 +32,8 @@ pub(crate) struct Became {
     /// Of one that may be kept, too.
     kept: AtomicBool,
     undone: AtomicBool,
+    /// What the list says of a bulk action that was refused.
+    refused: OnceLock<String>,
 }
 
 impl Became {
@@ -46,6 +50,11 @@ impl Became {
     /// Whether one of them is kept, or may be.
     pub(crate) fn is_kept(&self) -> bool {
         self.kept.load(Ordering::Acquire)
+    }
+
+    /// The request is answered with a `403` next, and there is one answer.
+    pub(crate) fn is_refused(&self, words: String) {
+        self.refused.get_or_init(|| words);
     }
 }
 
@@ -75,6 +84,14 @@ impl OnThePage {
             return Some(Self {
                 words: words.clone(),
                 is_unmade: *why != Unmade::NotKnown && !is_kept,
+            });
+        }
+        if let Some(refusal) = became.refused.get() {
+            let part = if is_kept { DONE_BEFORE } else { "" };
+
+            return Some(Self {
+                words: format!("{refusal}{part}").into(),
+                is_unmade: !is_kept,
             });
         }
         let is_late = error.status().as_u16() == 504;

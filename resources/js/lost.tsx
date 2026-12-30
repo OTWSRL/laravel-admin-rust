@@ -7,7 +7,7 @@ import { nobodyIsLetIn } from './typed';
 /** For how long nothing is said once the page may be on its way out, in milliseconds. */
 const LEAVES = 10_000;
 
-/** What the server says of a change that ran into a limit, with no page beside it: see stays.rs. */
+/** What the server says of a change that ran into a limit or was refused, with no page beside it: see stays.rs. */
 interface Said {
     message: string;
     nothing_changed: boolean;
@@ -15,8 +15,8 @@ interface Said {
 
 /**
  * Every form and link of the pages goes through Inertia, which says nothing when no answer comes. This line does. It also
- * says what became of a change that took too long, or that came when its sender was let in no more: the page stays as it is,
- * with what was typed. `root` is the admin's own address, which leads to whatever has to be done first.
+ * says what became of a change that took too long, that was refused, or that came when its sender was let in no more: the page
+ * stays as it is, with what was typed. `root` is the admin's own address, which leads to whatever has to be done first.
  */
 export function Lost({ root }: { root: string }) {
     const [{ says, first }, say] = useState<{ says: string; first?: First }>({ says: '' });

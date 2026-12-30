@@ -37,6 +37,7 @@ use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::sign_in::Steps;
 use crate::stays::Became;
+use crate::unmade;
 use crate::user::AdminUser;
 
 /// How long a page of the admin's that changes something has for its answer.
@@ -1121,13 +1122,23 @@ impl Refusals {
         })
     }
 
-    /// Once the change was answered with a `403`.
-    pub(crate) async fn write_down(&self) {
+    /// Once the change was answered with a `403`. What its `error` says beyond that stands in the line, as the person may not
+    /// have been told it.
+    pub(crate) async fn write_down(&self, error: Option<&laravel::Error>) {
         let Self { user, method, path } = self;
+        // Where the person is told words in the error's place, those stand behind it.
+        let because = error
+            .and_then(|error| match error.is::<unmade::Said>() {
+                true => error.chain().next().map(ToString::to_string),
+                false => Some(format!("{error:#}")),
+            })
+            .filter(|because| because != "Forbidden");
+        let because: Option<String> = because.map(|because| because.chars().take(MAX_SAID_PATH).collect());
+        let because = because.as_ref().map(tracing::field::debug);
         let said = rate_limit::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
         match said {
             Ok(Ok(_)) => {
-                tracing::warn!(user = %user, method = %method, path = ?path, "Admin: a change was refused");
+                tracing::warn!(user = %user, method = %method, path = ?path, because, "Admin: a change was refused");
             }
             // Over ten this minute: this person's refusals are on record, and one line says
             // that there were more than are written, so that the doors tried after the tenth

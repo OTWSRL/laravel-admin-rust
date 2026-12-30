@@ -48,6 +48,18 @@ impl Notes {
 
     /// The note `id`, when it is there and this person's own. Someone else's is refused.
     fn theirs(&self, request: &Request, id: &str) -> laravel::Result<Option<usize>> {
+        let why = || laravel::abort_with(403, "This note is the archive's. Ask Ada.");
+        match id {
+            "archive" => return Err(why()),
+            "noted" => return Err(why().context("note 7 of box 12 can't be deleted")),
+            "from-below" => {
+                let below = std::io::Error::other("box 12 of the store is locked by process 7");
+
+                return Err(laravel::Error::new(403, below));
+            }
+            "from-below-noted" => return Err(laravel::abort(403).context("box 12 answered with a refusal")),
+            _ => {}
+        }
         let Some(owner) = self.owner_of(id) else {
             return Ok(None);
         };
@@ -203,6 +215,11 @@ impl Resource for Notes {
     }
 
     async fn bulk(&self, request: &Request, _: &str, ids: &[String]) -> laravel::Result<Notice> {
+        if ids == ["in-a-change"] {
+            let access = Access::of(request).expect("somebody is signed in");
+            let made = access.made_within(5, async |_| self.theirs(request, "archive")).await?;
+            made.said(|_, _| ())?;
+        }
         for id in ids {
             self.theirs(request, id)?;
         }
@@ -594,6 +611,84 @@ async fn a_record_that_is_not_theirs_is_shown_locked_and_refused() -> laravel::R
             .await
             .assert_forbidden();
         assert_eq!(notes.notes.lock().unwrap()[0].1["title"], "Ada's");
+
+        // The list he sent it from stays with what he ticked, and says so. An action that isn't there is answered in the
+        // same words: they don't tell which there are.
+        let own = "This note is the archive's. Ask Ada.";
+        let version = admin_version(&app).await;
+        for (action, ids, words) in [
+            (
+                "delete",
+                vec!["0"],
+                "Sorry, you are not allowed to do this with this note.",
+            ),
+            (
+                "delete",
+                vec!["1", "0"],
+                "Sorry, you are not allowed to do this with all of the notes you ticked.",
+            ),
+            (
+                "nope",
+                vec!["1"],
+                "Sorry, you are not allowed to do this with this note.",
+            ),
+            (
+                "nope",
+                vec!["1", "0"],
+                "Sorry, you are not allowed to do this with all of the notes you ticked.",
+            ),
+            ("nope", vec![], "Sorry, you are not allowed to do this."),
+            ("delete", vec!["archive"], own),
+            // From within a change, too.
+            ("delete", vec!["in-a-change"], own),
+            // What stands before the words is for the log, and an error that nobody wrote for the person is all of it.
+            ("delete", vec!["noted"], own),
+            (
+                "delete",
+                vec!["from-below"],
+                "Sorry, you are not allowed to do this with this note.",
+            ),
+            (
+                "delete",
+                vec!["from-below-noted"],
+                "Sorry, you are not allowed to do this with this note.",
+            ),
+        ] {
+            let sent = json!({ "action": action, "ids": ids });
+            for by_a_page in [true, false] {
+                // As JSON either way, and only a program asks for some.
+                let ask = app.post("/admin/notes/bulk").with_cookies_from(&bobs).json(&sent);
+                let ask = if by_a_page {
+                    ask.header("x-inertia", "true")
+                        .header("x-inertia-version", &version)
+                        .header("accept", "text/html, application/xhtml+xml")
+                } else {
+                    ask
+                };
+                let refused = ask.await;
+                refused.assert_forbidden();
+                assert_eq!(
+                    refused.json(),
+                    json!({ "message": words, "nothing_changed": true }),
+                    "{action} of {ids:?}, by a page: {by_a_page}"
+                );
+            }
+        }
+        // So is one that the resource has and this person may not run. Whoever may not see the list has no page that could stay.
+        role_with("reader", &["access_admin", "list_users"]).await?;
+        account_as("Rea", "reader").await?;
+        let sent = json!({ "action": "delete", "ids": ["1"] });
+        let not_this =
+            json!({ "message": "Sorry, you are not allowed to do this with this user.", "nothing_changed": true });
+        for (session, told) in [
+            (enter(&app, "Rea").await, not_this),
+            (enter(&app, "Bob").await, json!({ "message": "Forbidden" })),
+        ] {
+            let ask = app.post("/admin/users/bulk").with_cookies_from(&session);
+            let refused = ask.header("accept", "application/json").json(&sent).await;
+            refused.assert_forbidden();
+            assert_eq!(refused.json(), told);
+        }
         // His own is.
         app.put("/admin/notes/1/edit")
             .with_cookies_from(&bobs)

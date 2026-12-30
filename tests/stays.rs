@@ -24,6 +24,9 @@ const A_PART: &str = "This took too long and was given up after a part of it was
 const NOT_TOLD: &str =
     "This took too long to be answered. It can't be told whether it was done: look before you send it again.";
 const OURS: &str = "Nothing was changed: others were at “Rake”. Send it again.";
+const NOT_THEIRS: &str = "Sorry, you are not allowed to do this with all of the items you ticked.";
+const NOT_ALL_THEIRS: &str = "Sorry, you are not allowed to do this with all of the items you ticked. A part of it was done \
+                              before that: look how it stands now.";
 const LOOK: &str = "Look whether “Rake” is there before you send it again.";
 
 /// Tools, kept in memory: a save, an add and a bulk action do what the name says.
@@ -99,6 +102,7 @@ async fn does(request: &Request, what: &str) -> laravel::Result<()> {
             made?.said(|(), _| ())
         }
         "keeps one" => kept().await,
+        "is not theirs" => laravel::abort!(403),
         "says it itself" => Err(Unmade::WaitedInVain.said(OURS)),
         "keeps one and says it itself" => {
             kept().await?;
@@ -410,7 +414,7 @@ async fn every_other_error_has_its_page() -> laravel::Result<()> {
 
 /// Of several that are done one after another the first may be done by then.
 #[laravel::test]
-async fn a_bulk_action_that_took_too_long_says_whether_a_part_is_done() -> laravel::Result<()> {
+async fn a_bulk_action_that_took_too_long_or_is_refused_says_whether_a_part_is_done() -> laravel::Result<()> {
     let app = app(&Tools::default());
     app.scope(async || {
         account("Ada", true).await?;
@@ -420,6 +424,8 @@ async fn a_bulk_action_that_took_too_long_says_whether_a_part_is_done() -> larav
             (["is-fine", "keeps-one-and-hangs"], 504, A_PART, false),
             (["is-fine", "says-it-itself"], 409, OURS, true),
             (["keeps-one", "says-it-itself"], 409, OURS, false),
+            (["is-fine", "is-not-theirs"], 403, NOT_THEIRS, true),
+            (["keeps-one", "is-not-theirs"], 403, NOT_ALL_THEIRS, false),
         ] {
             let form = [("action", "lend"), ("ids[]", ticked[0]), ("ids[]", ticked[1])];
             let answer = sends(&app, &session, By::Page, BULK, &form).await;
