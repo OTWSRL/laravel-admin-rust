@@ -212,7 +212,7 @@ test('a session that ended is said, and what the box says to do then works', asy
         expect(response.headers()['x-csrf-error']).toBe('token-mismatch');
         await route.fulfill({ response });
     });
-    const said = 'You are signed out. Sign in again in another tab, then add it here.';
+    const said = 'You are signed out, so nothing was added. Sign in again in another tab, then add it here.';
     await genres.add.click();
     await expect(genres.wrong).toHaveText(said);
     await expect(genres.name).toHaveValue(`Later ${run}`);

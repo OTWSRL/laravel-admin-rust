@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { firstOf, sayFirst } from './away';
 import { token } from './token';
 import type { Kept } from './types';
 
@@ -15,8 +16,6 @@ export interface Said {
     wrong: boolean;
 }
 
-const WHILE_AWAY =
-    'You are signed out, so what you type is not being kept. Sign in again in another tab, and go on here.';
 const NOT_ALLOWED = 'You may not change this any more, so what you type is not being kept. Copy it before you leave this page.';
 const GONE = 'This is not there any more, so what you type is not being kept. Copy it before you leave this page.';
 const TOO_LONG = 'What you typed could not be kept: it is too long, or you are signed out. Copy it before you leave this page.';
@@ -43,9 +42,8 @@ function name(): string {
 
 /** What is wrong, by what the server answered. */
 async function wrong(answer: Response): Promise<string> {
-    // Where a browser doesn't say that a request comes from the site's own page, the session's token says it, and a
-    // session that ended is found out by that: a 403 of its own, which the header tells from the other.
-    if (answer.status === 401 || answer.headers.has('X-CSRF-Error')) return WHILE_AWAY;
+    const first = firstOf(answer.status, (name) => answer.headers.get(name));
+    if (first) return sayFirst(first, 'what you type is not being kept', 'and go on here');
     if (answer.status === 404) return GONE;
     if (answer.status === 413) return TOO_LONG;
     if (answer.status !== 403 && answer.status !== 422) return FAILED;

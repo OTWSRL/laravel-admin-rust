@@ -8,6 +8,7 @@
 // Nothing here is what keeps a site safe. Who may see what, whether a password or a code is right, and what a value
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
 
+import { firstOf, sayFirst } from './away';
 import { BARE, DRAWS_AGAIN, PRESSED, PRESSES, TOLD, TYPED, sure } from './sure';
 import { token } from './token';
 import type { FormField, When } from './types';
@@ -359,7 +360,6 @@ interface Told {
     unknown?: boolean;
 }
 
-const SIGNED_OUT = 'You are signed out. Reload the page and sign in again.';
 const NOT_ALLOWED = 'Sorry, you are not allowed to do this. Reload the page to see how it stands now.';
 const UNKNOWN = "It can't be told whether that was done. Reload the page to see how it stands now.";
 /** How long a button waits for its answer, in milliseconds. */
@@ -380,7 +380,8 @@ async function press(url: string, sent: { action?: string } & Record<'values' | 
             // A password goes as a JSON string, quotes included: the server trims every other string it reads.
             body: JSON.stringify({ ...sent, ...(password !== undefined && { password: JSON.stringify(password) }) }),
         });
-        if (response.status === 401 || response.headers.has('X-CSRF-Error')) return { errors: { [FORM]: SIGNED_OUT } };
+        const first = firstOf(response.status, (name) => response.headers.get(name));
+        if (first) return { errors: { [FORM]: sayFirst(first, 'nothing was changed', 'then press the button here once more') } };
         if (response.status === 403 || response.status === 404) return { errors: { [FORM]: NOT_ALLOWED } };
         const said = (await response.json()) as Told & { message?: string; nothing_changed?: boolean };
         if (response.status === 200 || response.status === 422) return said;

@@ -12,7 +12,7 @@ use laravel::container::Inject;
 use laravel::cookie::EncryptCookies;
 use laravel::db::{self, Builder};
 use laravel::hash::Password;
-use laravel::http::header::{self, HeaderValue};
+use laravel::http::header::{self, HeaderName, HeaderValue};
 use laravel::http::middleware::{LimitBody, LimitUploads, PreventRequestForgery};
 use laravel::http::{Middleware, MiddlewareGroup, Next, StatusCode};
 use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
@@ -36,6 +36,7 @@ use crate::on_site::{self, Drawn};
 use crate::registry::{Admin, MenuItem, menu_seen};
 use crate::resource::Notice;
 use crate::sign_in::Steps;
+use crate::stays::Became;
 use crate::user::AdminUser;
 
 /// How long a page of the admin's that changes something has for its answer.
@@ -1063,9 +1064,15 @@ impl<U: AdminUser> Middleware for Bodies<U> {
                 (user, _) => user.is_some(),
             };
             if !let_in {
-                // A page that keeps what is typed into it goes on sending after a session has ended, and
-                // has to say so to whoever types there: its script is told what it is told of a short body.
-                laravel::abort!(if request.expects_json() { 401 } else { 413 });
+                let first = if user.is_some() {
+                    First::TypeACode
+                } else {
+                    First::SignIn
+                };
+                // Whoever typed there has to hear of it: a script and a page are told what they are told of a short body.
+                return first
+                    .told(Sender::of(&request))
+                    .unwrap_or_else(|| Err(laravel::abort(413)));
             }
         }
 
@@ -1271,9 +1278,10 @@ fn browser_can_encrypt(https: bool, host: &str) -> bool {
 /// Lets through only a signed-in user who holds the capability to enter the admin. A guest
 /// goes to the admin's sign-in page, and a signed-in user without it gets a `403`. Someone
 /// whose session has not passed the step after the password goes to the page that asks for a
-/// code, and is a guest to everything else.
+/// code, and is a guest to everything else. A change that an open page of the admin's sends is told
+/// the same in an answer that leaves the page as it stands ([`First::told`]).
 ///
-/// Either refusal throws the browser's history key away. The browser may hold pages from before
+/// Each of them throws the browser's history key away. The browser may hold pages from before
 /// the session ended or the capability was taken, and this is where it learns of it.
 pub(crate) struct RequireAdmin;
 
@@ -1282,13 +1290,8 @@ impl Middleware for RequireAdmin {
         let Some(access) = Access::of(&request) else {
             return match request.extension::<Waiting>() {
                 Some(Waiting::ForAnAnswer) => Ok(unavailable(code::NOT_NOW)),
-                Some(Waiting::ForACode) => {
-                    if let Some(form) = Form::behind(&request) {
-                        form.comes_next();
-                    }
-                    guest(&request, &settings().url(code::PAGE))
-                }
-                None => guest(&request, &settings().sign_in()),
+                Some(Waiting::ForACode) => guest(&request, First::TypeACode),
+                None => guest(&request, First::SignIn),
             };
         };
         // Not there on the way to the site's own page, which the admin's script draws nothing of: no
@@ -1308,25 +1311,125 @@ impl Middleware for RequireAdmin {
             laravel::abort!(403);
         }
 
-        let script = request.expects_json();
-        let form = access.is_for_now().then(|| Form::behind(&request)).flatten();
-        let response = next.run(request).await;
-        // A change was refused for want of a code, which this person needs by now. A page is sent to
-        // where it is typed, and a script has its `401`.
-        if access.wants_a_code() && !script {
-            if let Some(form) = form {
-                form.comes_next();
+        let behind = access
+            .is_for_now()
+            .then(|| (Sender::of(&request), Form::behind(&request)));
+        let mut response = next.run(request).await;
+        let Some((sender, form)) = behind.filter(|_| access.wants_a_code()) else {
+            return Ok(response);
+        };
+        // A change was refused for want of a code, which this person needs by now.
+        let is_refused = response.status() == StatusCode::UNAUTHORIZED;
+        if sender == Sender::Script {
+            if is_refused {
+                First::TypeACode.mark(&mut response);
             }
-            forget_pages(pages.as_ref());
-            return leave_from(pages.as_ref(), &settings().url(code::PAGE));
+            return Ok(response);
         }
-
-        Ok(response)
+        // Of several that are done one after another the first may be done by then, and a page that stays would say of all of
+        // them that they aren't.
+        if is_refused
+            && !Became::here().await.is_kept()
+            && let Some(told) = First::TypeACode.told(sender)
+        {
+            return told;
+        }
+        if let Some(form) = form {
+            form.comes_next();
+        }
+        forget_pages(pages.as_ref());
+        leave_from(pages.as_ref(), &First::TypeACode.address())
     }
 }
 
-/// The page of the admin's that a change was sent from. Whoever has to type a code before it counts goes back there:
-/// what they typed was kept there last.
+/// What sent a request, by what it can make of the answer that nobody is let in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    /// A program, or a script, that asks for JSON.
+    Script,
+    /// A page of the admin's that sends a change, and runs the script that is served now.
+    Page,
+    /// Whatever goes where it is sent: a page that is asked for, a plain form, and a page that was opened before an update. Its
+    /// script would show in a box what a newer one reads.
+    Browser,
+}
+
+impl Sender {
+    fn of(request: &Request) -> Self {
+        if request.expects_json() {
+            Self::Script
+        } else if is_of_a_page_that_stays(request) {
+            Self::Page
+        } else {
+            Self::Browser
+        }
+    }
+}
+
+/// Whether a request is a change that a page of the admin's sent which runs the script that is served now. That one can say what
+/// became of it and leave the page as it stands, with what was typed.
+pub(crate) fn is_of_a_page_that_stays(request: &Request) -> bool {
+    let reads = matches!(
+        *request.method(),
+        laravel::http::Method::GET | laravel::http::Method::HEAD | laravel::http::Method::OPTIONS
+    );
+
+    !reads && request.header("x-inertia").is_some() && request.header("x-inertia-version") == Some(version().as_str())
+}
+
+/// The header by which a `401` says what comes first: `x-admin-asks: sign-in`, or `code` where a code is all that is missing. A
+/// script is told of a code alone: without the header it is signed out.
+const ASKS: HeaderName = HeaderName::from_static("x-admin-asks");
+
+/// What somebody who isn't let in has to do before anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum First {
+    SignIn,
+    TypeACode,
+}
+
+impl First {
+    /// Where it is done.
+    fn address(self) -> String {
+        let settings = settings();
+        match self {
+            Self::SignIn => settings.sign_in(),
+            Self::TypeACode => settings.url(code::PAGE),
+        }
+    }
+
+    /// What a `sender` is told that says it to whoever is there, and nothing for one that has to be sent to the address.
+    ///
+    /// A page knows by the header that it is the admin who says so and not what stands in front of it. The words alone may not
+    /// come: a browser that is still sending a long text can lose them. It throws the key to its history away itself, since an
+    /// answer that is no page of Inertia's can't have it do that.
+    fn told(self, sender: Sender) -> Option<laravel::Result<Response>> {
+        let mut told = match sender {
+            Sender::Browser => return None,
+            Sender::Script => laravel::abort(401).into_response(),
+            // As it stands, and not drawn as the page of an error.
+            Sender::Page => Json(serde_json::json!({ "message": "Unauthenticated.", "nothing_changed": true }))
+                .into_response()
+                .with_status(StatusCode::UNAUTHORIZED),
+        };
+        if sender == Sender::Page || self == Self::TypeACode {
+            self.mark(&mut told);
+        }
+
+        Some(Ok(told))
+    }
+
+    fn mark(self, told: &mut Response) {
+        let asks = match self {
+            Self::SignIn => "sign-in",
+            Self::TypeACode => "code",
+        };
+        told.headers_mut().insert(ASKS, HeaderValue::from_static(asks));
+    }
+}
+
+/// The page of the admin's that a change was sent from. Whoever has to type a code before it counts goes back there, where the
+/// page can't stay as it is: what they typed was kept there last.
 struct Form {
     path: String,
     session: Session,
@@ -1351,11 +1454,16 @@ impl Form {
     }
 }
 
-/// Sends someone who isn't let in to `page`, where they can be, and keeps the page they asked
-/// for. A script is told by a `401`.
-fn guest(request: &Request, page: &str) -> laravel::Result<Response> {
-    if request.expects_json() {
-        laravel::abort!(401);
+/// Sends someone who isn't let in to where they do what comes `first`, and keeps the page they asked
+/// for. A script is told by a `401`, and so is a page at a change, which stays as it is with what was typed.
+fn guest(request: &Request, first: First) -> laravel::Result<Response> {
+    if let Some(told) = first.told(Sender::of(request)) {
+        return told;
+    }
+    if first == First::TypeACode
+        && let Some(form) = Form::behind(request)
+    {
+        form.comes_next();
     }
     let pages = request.inertia();
     forget_pages(pages.as_ref());
@@ -1367,7 +1475,7 @@ fn guest(request: &Request, page: &str) -> laravel::Result<Response> {
         session.put(INTENDED, request.path());
     }
 
-    leave_from(pages.as_ref(), page)
+    leave_from(pages.as_ref(), &first.address())
 }
 
 /// Has the browser throw away the key to the admin's pages in its history. `pages` is the admin's own

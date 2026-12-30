@@ -9,6 +9,7 @@
 // are told to whom are the server's to judge, at the address this file asks and when the form is saved. What it
 // draws, it draws as text and as elements it makes itself: no name is ever read as HTML.
 
+import { firstOf, sayFirst } from './away';
 import { token } from './token';
 
 export interface Mounted {
@@ -102,7 +103,6 @@ interface Adds {
 /** How long the box waits to hear that a choice was added, in milliseconds. */
 const UNHEARD = 30_000;
 
-const SIGNED_OUT = 'You are signed out. Sign in again in another tab, then add it here.';
 const NOT_ALLOWED = 'Sorry, you are not allowed to add this.';
 
 const UNKNOWN =
@@ -123,9 +123,8 @@ async function add(address: string, values: Record<string, string>): Promise<{ i
             },
             body: JSON.stringify({ values }),
         });
-        // Where a browser doesn't say that a request comes from the site's own page, the session's token says it, and
-        // a session that ended is found out by that: a 403 of its own, which the header tells from the other.
-        if (response.status === 401 || response.headers.has('X-CSRF-Error')) return { errors: { '': SIGNED_OUT } };
+        const first = firstOf(response.status, (name) => response.headers.get(name));
+        if (first) return { errors: { '': sayFirst(first, 'nothing was added', 'then add it here') } };
         if (response.status === 403) return { errors: { '': NOT_ALLOWED } };
         const answer = (await response.json()) as { id?: unknown; errors?: Record<string, string[]> };
         if (response.status === 201 && typeof answer.id === 'string') return { id: answer.id };

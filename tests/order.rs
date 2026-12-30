@@ -94,7 +94,9 @@ impl Middleware for Layer {
                 response
                     .headers()
                     .get("content-type")
-                    .is_some_and(|kind| kind == "application/json"),
+                    .is_some_and(|kind| kind == "application/json")
+                    // That is a page of itself.
+                    && !response.headers().contains_key("x-inertia"),
             ),
         ];
         notes.note(format!(
@@ -270,7 +272,8 @@ async fn the_layers_of_others_stand_where_they_were_put() -> laravel::Result<()>
         let held_up = app
             .post("/admin/files/held-up")
             .with_cookies_from(&adas)
-            .header("x-inertia", "true");
+            .header("x-inertia", "true")
+            .header("x-inertia-version", admin_version(&app).await);
         let passed = seen(held_up).await;
         assert_eq!(passed.len(), 6, "{passed:?}");
         assert!(
@@ -387,6 +390,7 @@ async fn an_answer_has_what_the_admins_have_whoever_gives_it() -> laravel::Resul
             .request(Method::POST, "/admin/files/held-up")
             .with_cookies_from(&adas)
             .header("x-inertia", "true")
+            .header("x-inertia-version", &version)
             .await;
         is_the_admins(&held_up, 409, "a change that wasn't made");
         assert_eq!(held_up.json()["message"], json!("Others were at it."));

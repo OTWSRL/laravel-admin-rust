@@ -499,6 +499,10 @@ and takes a user name as well. Its link works for a day too.
 - **Whoever saves second at the same record keeps what they typed.** The save is refused as before, but the form isn't emptied of
   it any more. Nothing is to be done for it. A test that goes by the old sentence ("was changed after this form was opened") finds
   "Somebody else saved this user after you opened it, so yours isn't saved yet." in its place. See "Two people at one record".
+- **Whoever is signed out while a form is open keeps what they typed.** The page used to be replaced by the sign-in page when they
+  pressed "Update". It stays now and says what comes first, and so it is where a code is needed. Nothing is to be done for it. A
+  test of an application's own that sends a change as the admin's page does, with `X-Inertia` and the script's own
+  `X-Inertia-Version`, gets a `401` in the place of the way to the sign-in page. See "Signed out while a form is open".
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -545,7 +549,7 @@ done the rest.
 - **A page of the application's own under the admin that takes a file is made with `takes_files`.** `otwdesign_admin::takes_files(route.post("/reports/import", import), 5, "import_reports")` names the largest form in megabytes and the capability that is asked before the form is read (see "Adding to the menu"). Everywhere else under the admin's path a form with a file in it is answered `415` from its headers. A route that names only a limit (`LimitUploads`), as it did for 0.1.1, takes none now.
 - **On `SESSION_DRIVER=file` the admin answers `503` too.** The rest of the site goes on as it was, and the log names the setting at every start. The framework can write a session's file again at the end of a page that was on its way, so the admin can't promise there that signing out ends a session. Before the update, set `SESSION_DRIVER` to `redis`, or to `database`. For `database`, add a migration of one line if the application has no table `sessions` yet (`laravel::session::table!();`, in a file such as `database/migrations/2027_01_01_000000_create_sessions_table.rs`), and run `cargo run -- migrate` before the start with the new setting: without the table every page of the site fails. Everybody signs in once more, and nothing else is touched. There is no switch that accepts files.
 - **A change with a body over 64 kB from someone who is not signed in is refused before its body is read.** A form is
-  answered `413`, and a request that asks for JSON `401`, as it is with a short body. 0.1.1 answered `413` to both, and
+  answered `413`. An open page of the admin's and a request that asks for JSON are answered `401`, as with a short body. 0.1.1 answered `413` to both, and
   0.1.0 read the body and sent them to sign in. It matters to someone whose session ended while they wrote a long text,
   whose save is refused by its length, and to a script that goes by the status.
 - **A formatted-text field takes 16,000 characters unless it says more.** `Field::rich_text` took 200,000 in 0.1.0. A field that needs more says `.max(..)`, for a column that holds that many characters at four bytes each (a `MEDIUMTEXT` on MySQL and MariaDB, not a `TEXT`): on those servers outside strict mode a formatted text cut by its column can end in someone's script on the page. A text already stored that is longer than its field now takes still opens, and is saved as it is while it is sent back unchanged; changed, it may be as long as the stored one and no longer, in characters and in bytes, so it can be shortened a part at a time, and a text that grows is told the limit.
@@ -1039,7 +1043,8 @@ doesn't say how long it is, is taken only from someone who is signed in: from an
 `413` before any of it is read, at every address the admin serves. (Before the admin reads any of it: a plain form
 the framework has read by then, unless the application limits it, as below.) Someone signed in to the application,
 whatever they may do in the admin, can still have a body read up to the limit the application set before the
-admin refuses it. Someone whose session ended while they wrote a long text meets that `413` when they save, where 0.1.0 sent them to sign in: the refusal is made in front of everything that could draw the sign-in page for them, the check that reads a body among it, and the text is not read either way.
+admin refuses it. Someone whose session ended while they wrote a long text is told so on the page they wrote it on, with a `401` in the place of the
+`413` ("Signed out while a form is open"). The text is not read either way.
 
 "Signed in" there means signed in by the session. An application that signs admin requests in by a guard of its
 own, in the middleware it gives the admin (a key or a token in a header, say), has done so behind that refusal,
@@ -1985,9 +1990,9 @@ The rest is the admin's:
   of a session.
 - **Before a change** to a user, a role, a setting, or anything on the person's own Profile, the step is asked about such a
   session again, behind the change's own locks: a session from before somebody set a way up changes nothing without a
-  code. A page is sent to the code page, a script gets a `401`, and a step that can't answer is a `503`. That is the step's
-  own statements, for a session it asked nothing of, on a change. A session that typed a code is asked there only once that
-  code counts no more.
+  code. An open page stays as it is and says so ("Signed out while a form is open"), any other form is sent to the code page, a
+  script gets a `401`, and a step that can't answer is a `503`. That is the step's own statements, for a session it asked
+  nothing of, on a change. A session that typed a code is asked there only once that code counts no more.
 - **Before a package's change** (`Access::now`, so posts, pages and files too) such a session is asked about as well.
   Each step gives a query for it in `may_ask`, which finds a row wherever somebody may have to type a code. The query
   goes along in the statement that reads the person again, so it costs nobody a statement, but where the users aren't
@@ -1996,8 +2001,7 @@ The rest is the admin's:
   another service's keeps whom that service has something of in a table of the site's. Where the query itself fails,
   as with its table missing, reading the person fails with it: a `500` with the database's error in the log, and the
   change isn't made. What the query doesn't see, such as a role that needs a code from now on, waits for the quarter
-  of an hour at a package's change. Whoever is sent to the code page by their Save loses what they typed since the
-  last autosave, as at the Save of a session that has ended.
+  of an hour at a package's change.
 - **Remember Me** at the admin's sign-in page remembers the pass with the sign-in: beside the framework's cookie
   stands one of the admin's own (`admin_passed`), made of that cookie, the account's password, its remember token and
   the step's `mark` for the person when the code was typed. It counts only beside that very cookie, and ends with it, with a new password, with signing out and
@@ -2067,7 +2071,7 @@ From then on every other session of that person's which typed a code is asked ag
   theirs, or refused as a whole;
 - **at a page, within a quarter of an hour**: one statement, once the last answer is that old. Until then it reads.
 
-`ways` has the last word. It asks for a code and the person goes to the code page, a script gets a `401`; or it has
+`ways` has the last word. It asks for a code: a page that is opened leads to the code page, and a change is told so; or it has
 nothing to ask for any more, and the session goes on as one that was asked nothing. Where the query fails, a page is a
 `503` and a change isn't made. Two tabs of one browser are one session, so a code typed in either is one for both.
 
@@ -2077,8 +2081,8 @@ nothing to ask for any more, and the session goes on as one that was asked nothi
 that has none. Name the mark that was written, and don't read it again: it may be somebody else's by then.
 
 **A form that is open** in another browser keeps what is typed. Its autosave is refused, the form says that it isn't being
-kept and to sign in again in another tab, and once the code is typed there the next autosave takes all of it. Whoever
-presses Save first is sent to the code page and back to the form as it was kept last.
+kept and to type the code in another tab, and once it is typed there the next autosave takes all of it. Whoever presses Save
+first is told the same, and presses it once more afterwards.
 
 A step that doesn't have the method is asked as before, and `None` from it says "still so" without a statement, for a step
 that knows by itself or is switched off. A session from before the step had it is asked once more, since nobody knows what
@@ -3854,6 +3858,35 @@ neither has a package whose box is on the form: what is typed or chosen there co
 Chromium, Firefox and WebKit are tested on a desktop. Safari on an iPhone and an iPad is not checked: Apple's browser there may
 close a tab without a question.
 
+#### Signed out while a form is open
+
+A session ends, or a code is asked for by now, while somebody still types. Nothing is saved then, and nothing is lost: the page
+stays as it is and says what comes first.
+
+| What is missing | What the page says |
+|---|---|
+| They are signed out | You are signed out, so nothing was saved. Sign in again in another tab, then press the button here once more. |
+| [A code](#a-step-after-the-password) is needed first | A code is needed first, so nothing was saved. Type it in another tab, then press the button here once more. |
+
+Behind it stands a link that opens the page for it in a new tab. The autosave, the box that adds a category in place and a
+button of a package's section say the same in their own places.
+
+- **It is for a change from an open page.** A link, a step back and a page that is opened lead to the sign-in page, and so does Log
+  Out. A page that was opened before an update of the admin is sent there with its change as well: its script knows nothing of
+  this answer. So is a form on a page of a package's own HTML.
+- **What lies behind the page isn't shown to whoever comes next.** The browser throws away the key to the pages in its history with
+  this answer, as it does at the sign-in page, and a step back asks the server. A card that shows more after a password is taken
+  away at once; the form stays, and the card is there again after the save.
+- **Of a change that was done in part,** as where a bulk action had begun when the code came to be needed, a page doesn't say that
+  nothing was saved. It leads to the code page as before.
+- **A long text** is answered before it is read. A browser that is still sending it may find the connection closed, where no proxy
+  takes the whole request first. The line says then that the connection was lost, and what was typed is there all the same. Forty
+  tries of each length, with the browser and the site on one computer: up to 700 kB each browser said what comes first, every time.
+  From a megabyte on Firefox and Safari's engine said in some of the tries that the connection was lost, and Chromium in none.
+
+The answer is a `401` with the header `x-admin-asks`: `sign-in`, or `code` where only a code is missing. A script's `401` has it for a
+code alone.
+
 #### Two people at one record
 
 Whoever saves second loses nothing. Their save is refused, since it would put back what the other one changed, and the form goes on
@@ -4609,7 +4642,7 @@ tests, the browser tests against the small application in `site/`, a check of wh
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
 server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
-Sixteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Seventeen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -4619,8 +4652,9 @@ and texts that hold a browser, `e2e/history.spec.ts` with a form that is kept wh
 page of a package's own HTML, styles and script, `e2e/leaving.spec.ts` with a form that is answered before anybody read
 it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at a time while it comes,
 `e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
-one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it, and
-`e2e/meanwhile.spec.ts` with two people at one record. The whole script runs those sixteen in Firefox and WebKit as well (by
+one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it,
+`e2e/meanwhile.spec.ts` with two people at one record, and `e2e/away.spec.ts` with a form that is answered while it is still
+on its way, since nobody is signed in any more. The whole script runs those seventeen in Firefox and WebKit as well (by
 hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and
 makes a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it

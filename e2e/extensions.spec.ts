@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { save } from './saves';
 import { editorStands } from './still';
 
 /**
@@ -215,7 +216,7 @@ test('another word ends what the last one let in: an open form says so, and goes
     await words.fill('Knock twice.');
     await minute();
     await expect(said).toHaveText(
-        'You are signed out, so what you type is not being kept. Sign in again in another tab, and go on here.',
+        'A code is needed first, so what you type is not being kept. Type it in another tab, and go on here.',
     );
     await expect(words).toHaveValue('Knock twice.');
 
@@ -235,18 +236,49 @@ test('another word ends what the last one let in: an open form says so, and goes
     await form.getByRole('button', { name: 'Update Sign' }).click();
     await expect(form.locator('.notice-success')).toHaveText('Sign updated.');
 
-    // A save leads to the code page, and the code leads back to the form with what was kept of it.
+    // A save says it too, and the page stays with what was typed since. The link leads to where the code is typed.
     await words.fill('Knock three times.');
     await minute();
     await expect(said).toHaveText(/^Draft saved at /);
+    await words.fill('Knock four times.');
     await anotherWord(page, 'quincejelly');
-    await form.getByRole('button', { name: 'Update Sign' }).click();
-    await expect(form).toHaveURL('/admin/login/code');
-    await form.getByLabel('Code').fill('quincejelly');
-    await form.getByRole('button', { name: 'Verify' }).click();
-    await expect(form).toHaveURL(address);
-    await expect(words).toHaveValue('Knock twice.');
-    await expect(form.locator('.notice-warning')).toContainText('There is an autosave of this sign');
+    const first = form.locator('.lost').getByRole('alert');
+    for (const _ of [1, 2]) {
+        await form.getByRole('button', { name: 'Update Sign' }).click();
+        await expect(first).toContainText(
+            'A code is needed first, so nothing was saved. Type it in another tab, then press the button here once more.',
+        );
+        await expect(form).toHaveURL(address);
+        await expect(words).toHaveValue('Knock four times.');
+    }
+    const [asks] = await Promise.all([form.waitForEvent('popup', { timeout: 20_000 }), first.getByRole('link', { name: 'Type the code' }).click()]);
+    await expect(asks).toHaveURL('/admin/login/code');
+    await asks.getByLabel('Code').fill('quincejelly');
+    await asks.getByRole('button', { name: 'Verify' }).click();
+    await expect(asks.locator('#adminmenu')).toBeVisible();
+    await asks.close();
+    await save(form, 'Update Sign');
+    await expect(form.locator('.notice-success')).toHaveText('Sign updated.');
+    await expect(first).toHaveCount(0);
+    await form.goto(address);
+    await expect(words).toHaveValue('Knock four times.');
+
+    // A button of a package's section says which of the two it is as well: they are signed in, and a code is needed.
+    await form.goto('/admin/profile');
+    await anotherWord(page, 'plumbutter');
+    const section = form.getByRole('region', { name: 'Watchword' });
+    form.on('dialog', (dialog) => void dialog.accept());
+    await section.getByRole('button', { name: 'Remove' }).click();
+    await section.getByLabel('Your password').fill(PASSWORD);
+    await section.getByRole('button', { name: 'Confirm' }).click();
+    await expect(section.getByRole('alert')).toHaveText(
+        'A code is needed first, so nothing was changed. Type it in another tab, then press the button here once more.',
+    );
+    await elsewhere.clearCookies();
+    await section.getByRole('button', { name: 'Remove' }).click();
+    await expect(section.getByRole('alert')).toHaveText(
+        'You are signed out, so nothing was changed. Sign in again in another tab, then press the button here once more.',
+    );
     expect(heard).toEqual([]);
     await elsewhere.close();
 

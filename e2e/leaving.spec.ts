@@ -6,7 +6,8 @@ import { PASSWORD } from '../playwright.config';
 import { savedMeanwhile } from './meanwhile';
 
 /**
- * Forms that the application answers without reading them: "Log Out", and whatever is sent once the session is over. A
+ * Forms that the application answers without reading them: "Log Out", and whatever is sent once the session is over
+ * (away.spec.ts has what the page does then). A
  * browser sends such a form a moment after the headers in front of it. Where the application is through before that and
  * closes the connection, Chromium has the answer all the same, and Safari has none and stays where it is. It is a race,
  * so each of these is done several times (see playwright.config.ts for running Firefox and WebKit). And forms that get no
@@ -34,7 +35,8 @@ test('whoever logs out is led to the sign-in page, each time', async ({ page }) 
     }
 });
 
-test('a form that is sent once the session is over leads to the sign-in page, each time', async ({ page, baseURL }) => {
+test('a form that is sent once the session is over is told so and stays, each time', async ({ page, baseURL }) => {
+    page.on('dialog', (dialog) => void dialog.accept());
     for (let time = 0; time < TIMES; time++) {
         await signIn(page);
         await page.goto('/admin/printers/new');
@@ -47,6 +49,11 @@ test('a form that is sent once the session is over leads to the sign-in page, ea
         });
         expect(out.status()).toBeLessThan(400);
         await page.getByRole('button', { name: 'Add Printer' }).click();
+        await expect(page.getByRole('alert')).toContainText('You are signed out, so nothing was saved.');
+        await expect(page).toHaveURL('/admin/printers/new');
+        await expect(page.getByLabel('Name')).toHaveValue('Nobody adds this');
+        // Whatever only opens a page leads there as ever.
+        await page.getByRole('link', { name: 'All Printers' }).first().click();
         await expect(page).toHaveURL('/admin/login');
     }
 });

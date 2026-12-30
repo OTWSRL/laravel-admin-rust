@@ -7,6 +7,7 @@ import { AdminLayout } from './layout';
 import { asksBeforeLeaving } from './leaving';
 import { Lost } from './lost';
 import { forgetWhatNeedsAPassword } from './typed';
+import type { AdminShared } from './types';
 
 type Page = ComponentType & { layout?: (page: ReactNode) => ReactNode };
 
@@ -53,7 +54,7 @@ void createInertiaApp({
         createRoot(el).render(
             <>
                 <App {...props} />
-                <Lost />
+                <Lost root={(props.initialPage.props.admin as AdminShared).root} />
             </>,
         );
     },

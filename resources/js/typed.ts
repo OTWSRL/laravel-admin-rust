@@ -161,14 +161,25 @@ async function drawAgain(before: Shown): Promise<void> {
 function end() {
     clearInterval(ticking);
     ticking = 0;
-    if (ends === Infinity) return;
+    if (ends !== Infinity) isOver((page) => void drawAgain(page));
+}
+
+/** Takes away what the page shows more, and `goesOn` where somebody's words would be gone with it. */
+function isOver(goesOn: (page: Shown) => void) {
     ends = Infinity;
     attempt(() => sessionStorage.removeItem(UNTIL));
     router.clearHistory();
     if (!document.documentElement.hasAttribute(SHOWS_MORE)) return;
-    if (page && (hasWords() || hasOthers)) void drawAgain(page);
+    if (page && (hasWords() || hasOthers)) goesOn(page);
     else wipe();
 }
+
+/**
+ * To be called when a change was told that nobody is let in. What lies behind Back was drawn for somebody who was, and is asked
+ * for anew. The form stays with its words and nothing beside it, so there is nothing left to take away when another tab says
+ * that it shows the sign-in page.
+ */
+export const nobodyIsLetIn = () => isOver(() => bare(true));
 
 function look() {
     if (Date.now() >= Number(kept() ?? Infinity) || performance.now() >= ends) end();

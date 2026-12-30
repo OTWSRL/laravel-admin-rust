@@ -11,6 +11,7 @@ use laravel::prelude::*;
 
 use crate::access::{ManyWait, NoRoom, NoTimeLeft};
 use crate::behind::{LookedTooLong, TookTooLong};
+use crate::http::is_of_a_page_that_stays;
 use crate::sign_in::Held;
 use crate::unmade::{Said, Unmade};
 
@@ -41,6 +42,11 @@ impl Became {
         let mark = if kept { &self.kept } else { &self.undone };
         mark.store(true, Ordering::Release);
     }
+
+    /// Whether one of them is kept, or may be.
+    pub(crate) fn is_kept(&self) -> bool {
+        self.kept.load(Ordering::Acquire)
+    }
 }
 
 /// What the page that sent a change says of it, or the program.
@@ -63,7 +69,7 @@ impl OnThePage {
                 is_unmade: false,
             })
         };
-        let is_kept = became.kept.load(Ordering::Acquire);
+        let is_kept = became.is_kept();
         // Not of one that something else came to, such as what follows a change that is made.
         if let Some(Said { why, words }) = error.downcast_ref() {
             return Some(Self {
@@ -99,8 +105,8 @@ impl OnThePage {
 }
 
 /// Answers a change that ran into a limit with what its page says of it, in place of the page of an error. The status stays,
-/// so whatever watches the site sees what it saw. Only a page of the admin's, or a program that asks for JSON, can read it:
-/// anybody else gets the page of the error.
+/// so whatever watches the site sees what it saw. Only a page of the admin's that runs the script which is served now, or a
+/// program that asks for JSON, can read it: anybody else gets the page of the error.
 ///
 /// Every answer passes it on its way out of [`LoadAccess`](crate::access::LoadAccess).
 pub(crate) struct Stays {
@@ -112,7 +118,7 @@ impl Stays {
         let reads = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
         Self {
-            is_read: !reads && (request.header("x-inertia").is_some() || request.expects_json()),
+            is_read: is_of_a_page_that_stays(request) || (!reads && request.expects_json()),
         }
     }
 
