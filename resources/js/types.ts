@@ -171,6 +171,10 @@ export interface ListRow {
     closed?: boolean;
     /** The keys of the actions that are not offered under this row. */
     without?: string[];
+    /** How many steps below the top it stands: under the last row before it that is one step higher. */
+    level?: number;
+    /** A row of an earlier page, shown once more above what is under it: it says where one is, and nothing is done to it. */
+    again?: boolean;
     /** The file the row stands for. */
     file?: Attachment;
     /** What stands for `{slug}` in the address a visitor finds the record at, when they find it. */

@@ -67,6 +67,22 @@ function own(record: Record<string, string>, key: string): string | undefined {
     return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
+/** The row that each row below the top stands under, by the row's id: the last one before it that is a step higher. */
+function parentsOf(rows: ListRow[]): Map<string, ListRow> {
+    const parents = new Map<string, ListRow>();
+    const line: (ListRow | undefined)[] = [];
+    for (const row of rows) {
+        const level = row.level ?? 0;
+        // What was deeper is over. A step that no row stands on stays empty, and names nothing.
+        line.length = level;
+        const parent = line[level - 1];
+        if (parent) parents.set(row.id, parent);
+        line.push(row);
+    }
+
+    return parents;
+}
+
 /** A resource's list: WordPress's list table, with its search box, sorting, paging and bulk actions. */
 export default function List({ resource, rows, shown, blocks, adding, card }: Props) {
     const { admin, errors } = usePage<SharedProps>().props;
@@ -91,7 +107,8 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     /** Whether the row leads anywhere, and the word for it. */
     const opens = (row: ListRow) => !row.locked && !row.closed && (resource.editable || resource.viewable);
     /** Whether the row is offered an action, and a box where it is offered any. */
-    const takes = (row: ListRow, action: ListResource['bulk_actions'][number]) => !row.locked && !row.without?.includes(action.key);
+    const takes = (row: ListRow, action: ListResource['bulk_actions'][number]) =>
+        !row.locked && !row.again && !row.without?.includes(action.key);
     const ticks = (row: ListRow) => resource.bulk_actions.some((action) => takes(row, action));
     const open = resource.editable ? 'Edit' : 'View';
     /** Where a visitor finds the row's record, when they do. */
@@ -99,6 +116,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
         row?.at === undefined ? undefined : resource.site?.replace('{slug}', () => row.at!);
     const titled = (row: ListRow) => (primary && cell(row, primary.key)) || row.id;
     const singular = headed(resource.noun[0]);
+    const parents = parentsOf(rows);
 
     const columns: Column<ListRow>[] = resource.columns.map((column) => {
         const current = shown.orderby === column.key ? (shown.order ?? 'asc') : undefined;
@@ -118,6 +136,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                 if (column !== primary) return text;
                 // A row that stands for a picture shows it small beside its title, as WordPress's list does.
                 const small = row.file?.picture ? (row.file.sizes[0]?.url ?? row.file.url) : null;
+                const parent = parents.get(row.id);
                 return (
                     <strong className={small ? 'has-media-icon' : undefined}>
                         {small && /^(https?:)?\//.test(small) && (
@@ -125,6 +144,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                                 <img src={small} alt="" width={60} height={60} loading="lazy" />
                             </span>
                         )}
+                        {!!row.level && <span aria-hidden="true">{'— '.repeat(row.level)}</span>}
                         {opens(row) ? (
                             <a className="row-title" href={editUrl(row)} aria-label={`${open} ${text}`}>
                                 {text}
@@ -132,6 +152,8 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                         ) : (
                             text
                         )}
+                        {parent && <span className="screen-reader-text">, child of {titled(parent)}</span>}
+                        {row.again && <span className="shown-again"> (from an earlier page)</span>}
                     </strong>
                 );
             },
@@ -303,7 +325,7 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
                 columns={columns}
                 rows={rows}
                 rowKey={(row) => row.id}
-                rowActions={(row) => [
+                rowActions={(row) => row.again ? [] : [
                     ...(opens(row)
                         ? [
                               <a key="edit" href={editUrl(row)}>

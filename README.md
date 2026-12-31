@@ -2638,6 +2638,32 @@ The list says beforehand what this person may do with each row, so nobody is off
 "Select all" ticks the rows that have a box. All of it is what the list shows and no more: the refusal is what keeps the
 record as it is.
 
+**Records that stand under others**, such as pages and categories, are listed each after the one it is under, with a dash
+for every step below the top, as WordPress lists them. Read every record's key and the key of the one it is under, with
+siblings as they are to stand, and `TreePage` makes the page that was asked for. The rest is read for that page alone:
+
+```rust
+use otwdesign_admin::TreePage;
+
+let keys: Vec<(i64, Option<i64>)> = /* every record's own key and its parent's */;
+let page = TreePage::of(keys, query);
+let read: HashMap<i64, Chapter> = /* the records whose key is in `page.ids()` */;
+
+Ok(page.listing(|id| read.get(&id).map(|chapter| Row::new(id).cell("title", &chapter.title))))
+```
+
+- **A page that begins inside a branch** shows those above it once more, on top. Such a row says "from an earlier page". It
+  leads to its own screen, and has no box and no action: "Select all" passes it over, and what is done to a page's rows is
+  done to those it holds. In WordPress it has both, on every page it is shown on.
+- **Whoever has the list read to them** hears no dashes, and after a title "child of" and the parent's.
+- **A record whose parent isn't among the keys is at the top**, and nothing names the parent. So leave out the keys of what
+  this person may not see, and the list tells them nothing of it.
+- Answer a search, and an order by a column, with a plain `Listing`: what is found stands under nothing there.
+
+It reads as many keys as there are records. Where there can be very many, list them in a line above some number: Posts and
+Pages does so above 2,000 pages. A resource that knows its own levels says `Row::level(2)`, and `Row::shown_again()` for a row of an
+earlier page. The genres in `site/src/genres.rs` are such a list.
+
 Register it where the menu is filled:
 
 ```rust

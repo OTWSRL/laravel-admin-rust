@@ -1,10 +1,13 @@
 //! Genres: a tree of records whose form stands beside their list, kept in memory. The bookmarks'
 //! box of genres is made of them, and adds one.
 
+use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::prelude::Request;
-use otwdesign_admin::{Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values};
+use otwdesign_admin::{
+    Action, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, TreePage, Values,
+};
 
 /// A genre: its id, its name, and how deep it stands under the ones before it.
 type Genre = (usize, String, usize);
@@ -84,19 +87,25 @@ impl Resource for Genres {
         ])
     }
 
-    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
-        let rows: Vec<Row> = genres()
+    async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let genres = genres();
+        // The line of genres down to the one before, for what each is under.
+        let mut line: Vec<usize> = Vec::new();
+        let keys: Vec<(usize, Option<usize>)> = genres
             .iter()
-            .map(|(id, name, _)| {
-                let row = Row::new(id).cell("name", name);
-                if *id == UNSORTED { row.without("delete") } else { row }
+            .map(|(id, _, depth)| {
+                line.truncate(*depth);
+                let above = line.last().copied();
+                line.push(*id);
+                (*id, above)
             })
             .collect();
+        let names: BTreeMap<usize, &str> = genres.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
 
-        Ok(Listing {
-            total: rows.len() as u64,
-            rows,
-        })
+        Ok(TreePage::of(keys, query).listing(|id| {
+            let row = Row::new(id).cell("name", names.get(&id)?);
+            Some(if id == UNSORTED { row.without("delete") } else { row })
+        }))
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {

@@ -323,6 +323,12 @@ body {
     background: #f0f0f1;
 }
 
+/* A row of an earlier page, above what stands under it. */
+.cms-admin .wp-list-table .shown-again {
+    color: #646970;
+    font-weight: 400;
+}
+
 /* What may be done to the record itself, beside the button that saves. */
 .cms-admin #delete-action {
     float: left;

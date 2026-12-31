@@ -21,7 +21,8 @@ use crate::library::Library;
 use crate::on_site::{self, SiteAddress};
 use crate::registry::Admin;
 use crate::resource::{
-    Action, AnyResource, Attachment, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Offered, Row, Sort, View, is_key,
+    Action, AnyResource, Attachment, Column, Filter, ListQuery, MAX_PER_PAGE, Notice, Offered, Row, Sort, View,
+    at_most_a_page, is_key,
 };
 use crate::section::Asks;
 use crate::stays::Became;
@@ -290,10 +291,7 @@ pub async fn index(
     let mut columns = resource.columns();
     let site = resource.on_site().map(|site| site.address());
     let previews = editable && on_site::previews(&*resource);
-    let mut rows: Vec<Row> = listing
-        .rows
-        .into_iter()
-        .take(MAX_PER_PAGE as usize)
+    let mut rows: Vec<Row> = at_most_a_page(listing.rows)
         .map(|row| row.showing(&columns).seen_at(site, previews))
         .collect();
     if !query.grid {

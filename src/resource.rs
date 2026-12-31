@@ -22,6 +22,7 @@ use crate::history::AnyHistory;
 use crate::on_site::{AnyOnSite, SiteAddress};
 use crate::section::{Answer, Asks, Card};
 use crate::settings::When;
+use crate::tree::MOST_ABOVE;
 
 /// The most rows one page of a list may hold, whatever a resource asks for.
 pub const MAX_PER_PAGE: u64 = 200;
@@ -434,6 +435,10 @@ pub struct Row {
     sizes_to_come: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     without: Vec<String>,
+    #[serde(skip_serializing_if = "is_top")]
+    level: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    again: bool,
     /// The slug a visitor finds the record by now.
     #[serde(skip_serializing_if = "Option::is_none")]
     at: Option<String>,
@@ -452,6 +457,8 @@ impl Row {
             file: None,
             sizes_to_come: Vec::new(),
             without: Vec::new(),
+            level: 0,
+            again: false,
             at: None,
             preview: false,
         }
@@ -527,6 +534,26 @@ impl Row {
         self
     }
 
+    /// Shows the record `level` steps below the top: with a dash for each before its first cell, as WordPress shows a page
+    /// under another. Whoever has the list read to them hears "child of" and the name of the last row before it that stands
+    /// one step higher. So give it that one's level and one, and only where that one is on the page.
+    ///
+    /// [`TreePage`](crate::TreePage) does it for one page of a list whose records know what they are under.
+    #[must_use]
+    pub const fn level(mut self, level: usize) -> Self {
+        self.level = level;
+        self
+    }
+
+    /// Shows a row of an earlier page once more, above what stands under it. It is there to say where one is: it has its
+    /// way into its own screen, and neither a box nor an action, so nothing is done to it from a page that doesn't hold it.
+    /// It says "from an earlier page", and is no row of the page's number.
+    #[must_use]
+    pub const fn shown_again(mut self) -> Self {
+        self.again = true;
+        self
+    }
+
     /// Sets the text shown in the column named `key`. The admin shows it as plain text.
     #[must_use]
     pub fn cell(mut self, key: impl Into<String>, value: impl ToString) -> Self {
@@ -575,6 +602,25 @@ impl Row {
             .retain(|key, _| columns.iter().any(|column| column.key == *key));
         self
     }
+}
+
+/// Whether a row stands at the top, which goes without saying.
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde hands a reference")]
+const fn is_top(level: &usize) -> bool {
+    *level == 0
+}
+
+/// The rows of a page and no more than a page holds, with those that are [shown again](Row::shown_again) counted apart: a
+/// full page keeps its last rows.
+pub(crate) fn at_most_a_page(rows: Vec<Row>) -> impl Iterator<Item = Row> {
+    let (mut own, mut again) = (MAX_PER_PAGE as usize, MOST_ABOVE);
+
+    rows.into_iter().filter(move |row| {
+        let left = if row.again { &mut again } else { &mut own };
+        let fits = *left > 0;
+        *left = left.saturating_sub(1);
+        fits
+    })
 }
 
 /// One page of a list, and how many rows the whole list has.
@@ -2687,7 +2733,7 @@ impl fmt::Debug for dyn AnyResource {
 mod tests {
     use laravel::prelude::Request;
 
-    use super::{Field, Row, Words, checksum, is_key, plain_name, say_saved};
+    use super::{Field, MAX_PER_PAGE, MOST_ABOVE, Row, Words, at_most_a_page, checksum, is_key, plain_name, say_saved};
 
     /// What the list reads of a row: one that says nothing weighs nothing more, and each word is its own.
     #[test]
@@ -2699,6 +2745,8 @@ mod tests {
             (Row::new(7).locked(), "locked", serde_json::json!(true)),
             (Row::new(7).without_edit(), "closed", serde_json::json!(true)),
             (Row::new(7).without("delete"), "without", serde_json::json!(["delete"])),
+            (Row::new(7).level(2), "level", serde_json::json!(2)),
+            (Row::new(7).shown_again(), "again", serde_json::json!(true)),
         ] {
             let mut expected = plain.clone();
             expected[key] = value;
@@ -2709,6 +2757,18 @@ mod tests {
             assert_eq!(told(row.previews().seen_at(None, true)).get("preview"), None);
         }
         assert_eq!(told(Row::new(7).previews().seen_at(None, true))["preview"], true);
+    }
+
+    #[test]
+    fn a_full_page_keeps_its_last_rows_beside_those_shown_again() {
+        let own = (0..MAX_PER_PAGE + 5).map(Row::new);
+        let again = |count: usize| (0..count).map(|id| Row::new(format!("above-{id}")).shown_again());
+        let kept: Vec<Row> = at_most_a_page(again(3).chain(own.clone()).collect()).collect();
+        assert_eq!(kept.len() as u64, 3 + MAX_PER_PAGE);
+        assert_eq!(kept.last().unwrap().id, (MAX_PER_PAGE - 1).to_string());
+        // However many a resource says are only shown again.
+        let kept = at_most_a_page(again(5_000).chain(own).collect()).count();
+        assert_eq!(kept, MOST_ABOVE + MAX_PER_PAGE as usize);
     }
 
     /// As with one that a command or a job makes for itself.
