@@ -66,7 +66,11 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
         cells(&all, "kind")[..4],
         ["Framework", "Laravel package", "Laravel package", "Rust crate"]
     );
-    assert_eq!(cells(&all, "version")[2], "0.1.7");
+    let locked = include_str!("../Cargo.lock")
+        .split_once("name = \"spatie-laravel-permission\"\nversion = \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(version, _)| version);
+    assert_eq!(Some(cells(&all, "version")[2]), locked);
     assert_eq!(cells(&all, "source")[1..3], ["local", "crates.io"]);
     assert_eq!(
         all["props"]["resource"]["views"],
