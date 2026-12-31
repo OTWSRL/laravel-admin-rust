@@ -27,7 +27,7 @@ Add the crate, and Spatie's permission crate beside it:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = "0.2"
+otwdesign-laravel-admin = "0.3"
 spatie-laravel-permission = "0.1.9"
 ```
 
@@ -4549,7 +4549,7 @@ package asks for among its `[dev-dependencies]`, beside a database driver of the
 ```toml
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "0.7", features = ["database-sqlite"] }
-otwdesign-laravel-admin = { version = "0.2", features = ["testing"] }
+otwdesign-laravel-admin = { version = "0.3", features = ["testing"] }
 ```
 
 This is a whole test file, `tests/notices.rs`:

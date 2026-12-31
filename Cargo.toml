@@ -1,11 +1,12 @@
 [package]
 name = "otwdesign-laravel-admin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "A WordPress-style admin panel for Laravel Rust applications"
 readme = "README.md"
 license = "GPL-2.0-or-later"
+repository = "https://github.com/OTWSRL/laravel-admin-rust"
 keywords = ["laravel", "admin", "cms"]
 categories = ["web-programming"]
 # What the crate is built from, and the sources of the script it serves from dist/, with what
