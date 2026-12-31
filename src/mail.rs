@@ -433,7 +433,9 @@ pub async fn leaves_site() -> Leaving {
     mailer_leaves_site(&mailer).await
 }
 
-/// The same for the mailer named `mailer`, for a package that sends through one of its own choosing.
+/// Whether a page may promise a mail now that goes through the mailer named `mailer`, as [`leaves_site`] says it of the
+/// one the application sends with. It is for a package that sends through one of its own choosing, and no more a reason
+/// to let somebody in than that.
 pub async fn mailer_leaves_site(mailer: &str) -> Leaving {
     match reach_of(mailer.to_owned()).await {
         Err(SwitchedOff) => Leaving::SwitchedOff,
@@ -494,7 +496,8 @@ pub async fn reaches_people() -> Reach {
     mailer_reaches_people(&mailer).await
 }
 
-/// The same for the mailer named `mailer`, for a package that sends through one of its own
+/// Whether what is sent through the mailer named `mailer` reaches the people it is addressed to, found out as
+/// [`reaches_people`] does for the one the application sends with. It is for a package that sends through one of its own
 /// choosing.
 pub async fn mailer_reaches_people(mailer: &str) -> Reach {
     // One that is switched off is no "nobody": people had their codes by it.

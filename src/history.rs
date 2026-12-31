@@ -179,7 +179,7 @@ impl KeptBeside {
         }
     }
 
-    /// And an autosave of this person's that is newer than the record, by its mark.
+    /// Adds an autosave of this person's that is newer than the record, by its mark. With `None` there is none.
     #[must_use]
     pub fn with_autosave(mut self, mark: Option<String>) -> Self {
         self.autosave = mark;

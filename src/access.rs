@@ -608,6 +608,11 @@ impl Access {
 
     /// Whether the user holds `capability`, as Spatie's `can` answers: an unknown capability
     /// is one nobody holds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database has to be asked for it and doesn't answer, and with what the application's own `before`
+    /// callback of Spatie's fails with. Most questions ask nothing: what the person holds was read as the request came in.
     pub async fn can(&self, capability: &str) -> laravel::Result<bool> {
         match &self.0.grants {
             Grants::Held { names, exact_for: None } => return Ok(names.contains(capability)),
@@ -657,6 +662,10 @@ impl Access {
     ///     laravel::abort!(403);
     /// }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`can`](Self::can), and never where the application has switched it off for everyone.
     pub async fn writes_any_html(&self) -> laravel::Result<bool> {
         if !crate::http::settings().unfiltered_html {
             return Ok(false);
@@ -666,6 +675,10 @@ impl Access {
     }
 
     /// Whether the user holds every one of `capabilities`.
+    ///
+    /// # Errors
+    ///
+    /// As [`can`](Self::can). Those behind the first one they don't hold aren't asked about.
     pub async fn can_all<'a>(&self, capabilities: impl IntoIterator<Item = &'a str>) -> laravel::Result<bool> {
         for capability in capabilities {
             if !self.can(capability).await? {
@@ -683,6 +696,11 @@ impl Access {
     /// are open to nobody else. The capabilities for those screens are each needed, and none of
     /// them is enough alone: whoever can set a password or give a role can become anyone, so
     /// the admin doesn't try to judge who is "below" whom from a list of grants.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the roles can't be read from the database, which is asked for them once in a request, and as
+    /// [`can`](Self::can).
     pub async fn manages(&self) -> laravel::Result<bool> {
         let roles = self.roles().await?;
         let Some(administrator) = roles.iter().find(|known| known.name() == ADMINISTRATOR) else {
@@ -692,8 +710,8 @@ impl Access {
         self.holds_all(&administrator.capabilities).await
     }
 
-    /// Makes a change of a package's that only someone who manages users may make, as one
-    /// transaction that goes to its end once it has begun, whether or not the browser is still there.
+    /// Makes a change of a package's that only someone who manages users may make. It is one
+    /// transaction, and goes to its end once it has begun, whether or not the browser is still there.
     ///
     /// ```ignore
     /// async fn update(&self, request: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
@@ -854,8 +872,9 @@ impl Access {
         self.made_in_turn(admin.rooms(), seconds, change).await
     }
 
-    /// The same for a change that holds the account of the person behind the request, alone and from its first statement to its
-    /// end. `change` is given who they are by then, as [`now`](Self::now) says it.
+    /// Makes a change of a package's for this request, as [`made_within`](Self::made_within) does, that holds the account of the
+    /// person behind it, alone and from its first statement to its end. `change` is given who they are by then, as
+    /// [`now`](Self::now) says it.
     ///
     /// ```ignore
     /// access
@@ -910,9 +929,9 @@ impl Access {
         .await
     }
 
-    /// Makes a change of a package's for this request as [`made_within`](Self::made_within) does, in turn and for `seconds` or
-    /// what the request has left, and from its start again where another change was in its way, as
-    /// [`tried_within`](crate::tried_within) does. That says what may be in `change` and what may not.
+    /// Makes a change of a package's for this request, and makes it again from its start where another change was in its way. It
+    /// goes in turn and has `seconds` or what the request has left, as with [`made_within`](Self::made_within). What is tried
+    /// again, and what may be in `change` and what may not, is said at [`tried_within`](crate::tried_within).
     ///
     /// ```ignore
     /// access.tried_within(8, async move |_| store(&printer).await)
@@ -942,8 +961,9 @@ impl Access {
         .await
     }
 
-    /// The same for a change that holds the account of the person behind the request, as
-    /// [`made_held_within`](Self::made_held_within) does. Each try holds it anew, and is given who they are by then.
+    /// Makes a change of a package's for this request that holds the account of the person behind it, and makes it again from
+    /// its start where another change was in its way. It is [`made_held_within`](Self::made_held_within) with the tries of
+    /// [`tried_within`](Self::tried_within): each of them holds the account anew, and is given who they are by then.
     ///
     /// # Errors
     ///

@@ -98,7 +98,7 @@ impl Outside {
         }
     }
 
-    /// The same, and the servers that whoever runs the site named as their `own`: with `http://`, at any port, by a number or by
+    /// Takes the servers as well that whoever runs the site named as their `own`: with `http://`, at any port, by a number or by
     /// one word, wherever they are.
     ///
     /// Said twice, the servers of the second list are taken and those of the first aren't. A network that either of them closes
@@ -110,8 +110,8 @@ impl Outside {
         Self { own, ..self }
     }
 
-    /// The same for an address that came from outside: in a mail, a comment, the answer of another server. No servers of
-    /// anybody's [`Own`] are reached with it, whether they are named before this or after it, and its networks stay closed.
+    /// Makes this the rule for an address that came from outside: in a mail, a comment, the answer of another server. No servers
+    /// of anybody's [`Own`] are reached with it, whether they are named before this or after it, and its networks stay closed.
     /// And of such names a few are looked up at once, all others are refused meanwhile, so that nobody who sends the site many
     /// keeps a person's address from being looked up.
     pub fn from_strangers(self) -> Self {
@@ -404,8 +404,10 @@ impl Own {
         })
     }
 
-    /// The same for services that are asked over HTTP, each by its scheme too: `http://minio:9000, https://s3.corp`. Such a
-    /// service is asked by that scheme alone.
+    /// The services in `list` that are asked over HTTP, which is what the environment has in `setting`, each by its scheme, its
+    /// host and its port: `http://minio:9000, https://s3.corp`. Such a service is asked by that scheme alone.
+    ///
+    /// Read it once as the application starts too, as [`hosts`](Self::hosts).
     ///
     /// # Errors
     ///

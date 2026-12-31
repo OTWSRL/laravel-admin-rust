@@ -1045,8 +1045,9 @@ pub async fn transaction_within<T>(
     made_within(seconds, change).await?.known_to_be()
 }
 
-/// The same for a change that leaves a line in the log. The database may not say whether it is kept, when
-/// the connection breaks as it is asked, and then the line is there too, and says that:
+/// Makes a change of a package's that leaves a line in the log, as one transaction that has `seconds`, in the task it is
+/// called in as [`transaction_within`] does. The database may not say whether the change is kept, when the connection
+/// breaks as it is asked, and then the line is there too, and says that:
 ///
 /// ```ignore
 /// laravel::task::spawn(async move {

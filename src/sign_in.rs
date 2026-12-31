@@ -75,8 +75,8 @@ pub trait SignInStep: Send + Sync + 'static {
     /// [`Ways::none`].
     fn ways(&self, person: &Person, visit: &Visit) -> impl Future<Output = laravel::Result<Ways>> + Send;
 
-    /// A query that finds a row wherever this step may ask the person with the key `user_id` for a code by now, or `None`
-    /// where it is known to ask them for nothing, as while it is switched off.
+    /// A query that finds a row wherever this step may ask the person with the key `user_id` for a code by now. It is `None`
+    /// where the step is known to ask them for nothing, as while it is switched off.
     ///
     /// It is for a session [`ways`](Self::ways) answered "none" for, whose person has set something up since, or has
     /// had this browser forgotten. When a package asks again who is there ([`Access::now`](crate::Access::now)), as
@@ -364,9 +364,10 @@ impl Person {
         (self.there)(self.id.clone(), Holds::AgainstDeletion).await
     }
 
-    /// The same for a transaction that changes the account itself, or deletes it: the account is held by nobody else
-    /// until that is through. Two that ask at the same moment go one after the other, the second when it tries again as
-    /// above. Whatever else holds the account is in its way, a row that refers to it and isn't kept yet too.
+    /// Whether they are in the application's users table still, for a transaction that changes the account itself or deletes
+    /// it: nobody else holds the account until that is through. Two that ask at the same moment go one after the other, the
+    /// second when it tries again as [`is_there`](Self::is_there) says. Whatever else holds the account is in its way, a row
+    /// that refers to it and isn't kept yet too.
     ///
     /// Ask this before the transaction does anything about them: not after [`is_there`](Self::is_there), and not after it
     /// wrote a row that refers to the account. Either holds the account with others, and of two that did and then ask for it
@@ -508,7 +509,9 @@ async fn for_key_share(users: &db::Connection, asks: db::Builder) -> laravel::Re
     held.use_write_connection().scalar().await
 }
 
-/// What [`Person::is_there`] fails with while something else changes or deletes their account, [`Person::stays_there`] while
+/// The error of a question about somebody's account that something else is changing at this moment.
+///
+/// [`Person::is_there`] fails with it while something else changes or deletes their account, [`Person::stays_there`] while
 /// something deletes it or gives it another address, and [`Person::is_there_to_change`] while something else holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held;

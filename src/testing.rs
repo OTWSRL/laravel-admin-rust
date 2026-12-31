@@ -138,7 +138,8 @@ pub async fn user(name: &str, capabilities: &[&str]) -> laravel::Result<User> {
     Ok(made)
 }
 
-/// The same with a role that is there already: one of the admin's own, such as `administrator`, or one that the test made.
+/// Makes an account for `name`, as [`user`] does, with a role that is there already: one of the admin's own, such as
+/// `administrator`, or one that the test made.
 ///
 /// # Errors
 ///

@@ -101,10 +101,11 @@ impl Library {
         Ok(files)
     }
 
-    /// **The ids come from your own published records, and never from the request.** It answers with the files that the
-    /// records `ids` of the library stand for, each by its id, for a page of the site that anybody may open. Nobody's rights
-    /// are asked. A page that passed on an id from its address would hand out every file that the library shows to visitors,
-    /// one number after the other: the picture of a draft, next week's price list.
+    /// The files that the records `ids` of the library stand for, each by its id, for a page of the site that anybody may open.
+    ///
+    /// **The ids come from your own published records, and never from the request.** Nobody's rights are asked. A page that
+    /// passed on an id from its address would hand out every file that the library shows to visitors, one number after the
+    /// other: the picture of a draft, next week's price list.
     ///
     /// So the page looks its record up first, among those that are published:
     ///

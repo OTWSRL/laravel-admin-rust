@@ -1191,11 +1191,10 @@ impl Admin {
         self.routes.clone()
     }
 
-    /// Says of the mail driver `driver`, which the package or the application registered with the
-    /// framework (`app.mail().extend(driver, ..)`), in the place of one of its own too, whether mail
-    /// given to it reaches people: what
-    /// [`mail::reaches_people`](crate::mail::reaches_people) then answers for an application that
-    /// sends its mail through it.
+    /// Registers what says whether mail given to the mail driver `driver` reaches people. The driver is one that
+    /// the package or the application registered with the framework (`app.mail().extend(driver, ..)`), in the
+    /// place of one of the framework's own too. [`mail::reaches_people`](crate::mail::reaches_people) then answers
+    /// with this for an application that sends its mail through it.
     pub fn mail_driver(&mut self, driver: impl Into<String>, check: impl MailCheck) -> &mut Self {
         // The framework tells no two drivers apart by the size of a letter.
         let driver = driver.into().to_lowercase();

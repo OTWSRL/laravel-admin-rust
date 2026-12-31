@@ -1294,9 +1294,9 @@ impl Field {
         self
     }
 
-    /// Says that this select, in the first box at the side, is the status of what the screen
-    /// saves, and which of its values are a draft, something pending and something published.
-    /// The box then has WordPress's buttons in place of one: `Save Draft` (or `Save as
+    /// Says that this select is the status of what the screen saves. It stands in the first box at the side,
+    /// and its values `draft`, `pending` and `published` are those of a draft, of something pending and of
+    /// something published. The box then has WordPress's buttons in place of one: `Save Draft` (or `Save as
     /// Pending`) beside `Publish`, `Schedule` when a date in the same box lies ahead, `Submit
     /// for Review` for someone whose choices don't include the published value, and `Update`
     /// once the record is published, or `Schedule` and `Publish` where its date is moved ahead or into the past.
@@ -1404,8 +1404,8 @@ pub fn say_saved(request: &Request, words: impl Into<String>) {
 #[derive(Debug, Clone)]
 pub(crate) struct KeptAsStored(pub(crate) Vec<String>);
 
-/// Whether the formatted text `key` of this save was handed to the resource unfiltered because
-/// it was sent back exactly as the record held it, by someone who may not write any HTML.
+/// Whether the formatted text `key` of this save was handed to the resource unfiltered, as the
+/// record held it. It is, where someone who may not write any HTML sent it back exactly as it was.
 ///
 /// Such a text is not judged again: someone else was trusted to write it, and a save of
 /// something else on the form must not take its scripts out. So it rests on what the record held
@@ -2180,10 +2180,10 @@ pub trait Resource: Send + Sync + 'static {
         }
     }
 
-    /// Whether this resource checks, after each statement that writes a formatted text and inside
-    /// its transaction, that its database holds the text as it was written
+    /// Whether this resource checks that its database holds each formatted text as it was written.
+    /// It does so after each statement that writes one and inside its transaction
     /// ([`stored_as_written`], for each formatted text the statement names), and undoes the save
-    /// where it doesn't.
+    /// where the text isn't there as it was.
     ///
     /// **The answer is no until the resource says otherwise, and then every formatted text is
     /// refused for this resource, whoever sends it**, on every database, before

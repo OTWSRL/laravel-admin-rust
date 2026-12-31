@@ -458,7 +458,7 @@ impl OpenForm {
         Some((&key[..ends], &key[ends + 1..]))
     }
 
-    /// The same form as a program would send it, without the mark of what the screen showed, neither of the record nor of the
+    /// This form as a program would send it, without the mark of what the screen showed, neither of the record nor of the
     /// boxes. The admin and the packages can't tell then whether something has changed since, so whatever else they check has
     /// to hold by itself.
     #[must_use]
