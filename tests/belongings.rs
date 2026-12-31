@@ -1129,8 +1129,11 @@ async fn two_who_delete_at_one_moment_leave_nothing_with_nobody() -> laravel::Re
                 confirm(&app, &adas, &of_eve, dan.id),
                 confirm(&app, &kims, &of_dan, eve.id)
             );
-            one.assert_ok();
-            other.assert_ok();
+            // Whoever is heard once the other is through finds nobody there to give it to, and deletes nobody.
+            for answer in [&one, &other] {
+                let nobody_there = answer.status() == 422 && answer.text().contains("They aren't there any more.");
+                assert!(answer.status() == 200 || nobody_there, "{round}: {}", answer.text());
+            }
             let left = Account::query()
                 .filter(Account::name.is_in(["Eve", "Dan"]))
                 .count()
@@ -1146,6 +1149,32 @@ async fn two_who_delete_at_one_moment_leave_nothing_with_nobody() -> laravel::Re
                 .delete()
                 .await?;
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The same two, one after the other: the second one's choice is gone, and what was given stays where it is.
+#[laravel::test]
+async fn nobody_is_deleted_for_somebody_who_was_deleted_meanwhile() -> laravel::Result<()> {
+    let app = site(&Notes::default()).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        account("Kim", true).await?;
+        let (eve, dan) = (account("Eve", false).await?, account("Dan", false).await?);
+        keeps(&eve, 3).await?;
+        keeps(&dan, 3).await?;
+        let (adas, kims) = (enter(&app, "Ada").await, enter(&app, "Kim").await);
+        confirm(&app, &adas, &page_of(&[&eve]), dan.id).await.assert_ok();
+
+        let refused = confirm(&app, &kims, &page_of(&[&dan]), eve.id).await;
+        refused.assert_status(422);
+        assert_eq!(
+            refused.json()["errors"]["to"],
+            "They aren't there any more. Choose somebody else."
+        );
+        assert_eq!(kept().await?, of([("Dan", 6)]));
 
         Ok(())
     })
