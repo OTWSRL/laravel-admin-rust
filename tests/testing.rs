@@ -945,8 +945,18 @@ async fn a_clone_of_a_browser_is_another_tab_of_it() -> laravel::Result<()> {
         assert_eq!(tab.list("rooms").await.total(), 2);
 
         // They are one session: whoever leaves in one tab has left in the other.
+        let form = browser.form("rooms/new").await;
         tab.send(app.post("/admin/logout")).await.assert_redirect();
         browser.get("rooms").await.assert_redirect();
+        // What they send from there is answered as it is to the admin's own page, which stays as it stands.
+        for left in [
+            browser.sends(&form, &[("name", "Cellar"), ("key", "open")]).await,
+            browser.bulk("rooms", "paint", &["1"]).await,
+        ] {
+            left.assert_unauthorized();
+            assert_eq!(left.json()["nothing_changed"], true, "{}", left.text());
+        }
+        assert_eq!(house.kept().rooms.len(), 2);
 
         Ok(())
     })

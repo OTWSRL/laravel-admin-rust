@@ -123,18 +123,21 @@ impl<'a> Browser<'a> {
     /// whole page only.
     async fn visit(&mut self, path: &str) -> Reply {
         let address = self.address(path);
-        let version = self.app.scope(async || crate::http::version()).await;
-        let request = self
-            .app
-            .get(&address)
-            .header("x-inertia", "true")
-            .header("x-inertia-version", version);
+        let request = self.by_the_script(self.app.get(&address)).await;
         let reply = self.send(request).await;
         if reply.header("x-inertia-location") == Some(&address) {
             return self.get(&address).await;
         }
 
         reply
+    }
+
+    /// `request` as the admin's script sends it. It names itself: a page stays as it stands only where the script that is
+    /// served now runs in it.
+    async fn by_the_script(&self, request: TestRequest) -> TestRequest {
+        let version = self.app.scope(async || crate::http::version()).await;
+
+        request.header("x-inertia", "true").header("x-inertia-version", version)
     }
 
     /// The list at `path`, such as `site-notices`, or `site-notices?view=waiting` for one of its views.
@@ -263,10 +266,8 @@ impl<'a> Browser<'a> {
         if let Some(password) = &self.password {
             body["password"] = json!(as_typed(password));
         }
-        let request = request
-            .json(body)
-            .header("accept", "text/html, application/xhtml+xml")
-            .header("x-inertia", "true");
+        let request = request.json(body).header("accept", "text/html, application/xhtml+xml");
+        let request = self.by_the_script(request).await;
 
         self.sends_from_a_page(request).await
     }
