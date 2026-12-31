@@ -2372,7 +2372,7 @@ async fn one_person_has_two_uploads_on_their_way_and_no_more(app: Application) -
         futures_util::future::join_all(two.iter_mut().map(Flight::until_held)).await,
         [true, true]
     );
-    let waiting = on_disk();
+    let waiting = on_disk_when_settled().await;
     let third = send(&app, film("third.bin", &dees)).await;
     assert_told_to_come_back(&third, "a third while two wait");
     assert_eq!(on_disk(), waiting, "the folder after the third was told to come back");
