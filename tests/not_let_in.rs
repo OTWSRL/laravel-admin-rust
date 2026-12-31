@@ -326,7 +326,7 @@ async fn a_change_that_is_done_in_part_is_not_told_as_undone() -> laravel::Resul
 async fn a_page_from_before_an_update_is_told_nothing_it_can_not_read(app: Application) -> laravel::Result<()> {
     account("Ada", true).await?;
     let session = enter(&app, "Ada").await;
-    let gone = "/admin/users/4711/edit";
+    let gone = "/admin/users/987654/edit";
     for by in EVERYBODY {
         let request = app
             .put(gone)

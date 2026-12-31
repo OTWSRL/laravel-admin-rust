@@ -590,14 +590,17 @@ async fn it_says_nothing_of_whom_it_cant_delete() -> laravel::Result<()> {
         );
         assert_eq!((Account::query().count().await?, kept().await?["Ada"]), (2, 3));
 
-        // The same one twice, and more than a list has on a page.
-        let many = format!(
-            "/admin/users/delete?ids={}{}",
-            format!("{},", bob.id).repeat(3),
-            "5,".repeat(400)
-        );
+        // The same one three times, and then more than a list has on a page: ids far from any that the database gave out.
+        let nobodys: Vec<String> = (987_000..987_400).map(|id| id.to_string()).collect();
+        let many = format!("/admin/users/delete?ids={0},{0},{0},{1}", bob.id, nobodys.join(","));
         let answer = confirm(&app, &session, &many, NOBODY).await;
         assert_eq!(told(&app, &session, &answer).await, "1 user deleted.");
+        // Whoever stands behind as many as are taken is left out.
+        let eve = account("Eve", false).await?;
+        let behind = format!("/admin/users/delete?ids={},{}", nobodys.join(","), eve.id);
+        let answer = confirm(&app, &session, &behind, NOBODY).await;
+        assert_eq!(told(&app, &session, &answer).await, "No users were deleted.");
+        assert!(Account::query().filter(Account::id.eq(eve.id)).exists().await?);
 
         Ok(())
     })

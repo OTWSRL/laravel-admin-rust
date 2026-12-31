@@ -97,7 +97,7 @@ async fn every_answer_keeps_out_of_caches_frames_and_other_sites(app: Applicatio
     let refused = app.get("/admin/users").with_cookies_from(&sam).await;
     refused.assert_forbidden();
     assert_kept_to_itself(&refused, "a refusal");
-    let missing = app.get("/admin/users/999/edit").with_cookies_from(&ada).await;
+    let missing = app.get("/admin/users/987654/edit").with_cookies_from(&ada).await;
     missing.assert_not_found();
     assert_kept_to_itself(&missing, "a page that isn't there");
     let stale = app
