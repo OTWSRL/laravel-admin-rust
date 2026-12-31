@@ -2,6 +2,7 @@ import { expect, test, type Browser, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 import { merge, type Drawn } from '../resources/js/meanwhile';
 import type { FormField } from '../resources/js/types';
+import { LAST_GENRES } from './genres';
 import { editorStands } from './still';
 
 /**
@@ -439,7 +440,7 @@ test('what the form doesn’t take any more is named, and everything else is sti
 
     // The genre goes, and the bookmark is saved without it.
     mia.on('dialog', (dialog) => void dialog.accept());
-    await mia.goto('/admin/genres');
+    await mia.goto(LAST_GENRES);
     const row = mia.getByRole('row').filter({ hasText: genre });
     await row.hover();
     await row.getByRole('button', { name: 'Delete' }).click();

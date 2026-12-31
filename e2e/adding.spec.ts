@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
+import { LAST_GENRES } from './genres';
 
 async function signIn(page: Page) {
     await page.goto('/admin');
@@ -176,7 +177,7 @@ test('what is refused is said at the field it is about, and what was typed stays
     await expect(genres.choice(doomed)).toBeChecked();
     const other = await page.context().newPage();
     other.on('dialog', (dialog) => dialog.accept());
-    await other.goto('/admin/genres');
+    await other.goto(LAST_GENRES);
     const row = other.locator('.wp-list-table tbody tr', { hasText: doomed });
     await row.hover();
     await row.getByRole('button', { name: 'Delete' }).click();
@@ -240,7 +241,9 @@ test('a session that ended is said, and what the box says to do then works', asy
         data: { values: { name: `Forged ${run}` } },
     });
     expect([forged.status(), forged.headers()['x-csrf-error']]).toEqual([403, 'token-mismatch']);
-    await page.goto('/admin/genres');
+    // It would stand after the one that was added last.
+    await page.goto(LAST_GENRES);
+    await expect(page.getByRole('link', { name: `Edit Later ${run}`, exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: `Forged ${run}` })).toHaveCount(0);
 });
 
