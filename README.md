@@ -453,6 +453,9 @@ and takes a user name as well. Its link works for a day too.
 
 ## Upgrading from 0.2
 
+- **A line that holds one of Spatie's crates to one version, with `=`, is changed together with the admin's own line:**
+  `spatie-laravel-permission` is at 0.1.9 now. Cargo finds no version that fits both otherwise. A line without `=`, as under
+  "Installing", can stay as it is.
 - **The users are on the application's own database connection.** 0.2 also ran with a user model that names another one, and
   did only a part there of what it promises. Now every address of the admin's answers `503` on such an application, and the log
   says why at every start. The rest of the site goes on, and `migrate` runs. There is no switch that accepts it. An application
