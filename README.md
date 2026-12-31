@@ -4559,6 +4559,95 @@ app.admin().belongings(Notes);
 Such a page can stand behind an action of your own list as well: see "A page behind an action", below "An action for one
 record".
 
+### The texts a package keeps, and whoever looks through all of them
+
+A site moves to another address, or its pictures to another server, and what people wrote still says the old one: in posts,
+in earlier versions of them, in notes. Each package knows its own tables only. So a package that keeps texts says how they are
+gone through and how one of them is written, and whoever has to find something in all of them asks the admin.
+
+The package with the texts:
+
+```rust
+use laravel::db;
+use laravel::model::update;
+use otwdesign_admin::{Piece, RegistersAdmin, Text, Texts};
+
+struct NoteTexts;
+
+impl Texts for NoteTexts {
+    fn id(&self) -> &str {
+        "notes"
+    }
+
+    /// The next notes that the words may stand in.
+    async fn holding(&self, words: &str, piece: &Piece) -> laravel::Result<Vec<Text>> {
+        let behind: i64 = piece.behind().unwrap_or("0").parse()?;
+        let notes = Note::query()
+            .filter(Note::text.contains(words) & Note::id.gt(behind))
+            .order_by(Note::id.asc())
+            .limit(piece.at_most() as u64)
+            .get()
+            .await?;
+
+        Ok(notes
+            .into_iter()
+            .map(|note| Text::new(note.id, format!("Note {}", note.id), note.text))
+            .collect())
+    }
+
+    /// Writes the new text, if the old one is still what stands there.
+    async fn rewrite(&self, text: &Text, new: &str) -> laravel::Result<bool> {
+        let id: i64 = text.key().parse()?;
+
+        db::transaction(async |_| {
+            let held = Note::query().filter(Note::id.eq(id)).lock_for_update().first().await?;
+            let Some(mut note) = held.filter(|note| note.text == text.text()) else {
+                return Ok(false);
+            };
+            update!(note { text: new }).await?;
+
+            Ok(true)
+        })
+        .await
+    }
+}
+
+app.admin().texts(NoteTexts);
+```
+
+Whoever looks through them, here the command of a site that moved:
+
+```rust
+let mut texts = laravel::resolve::<Admin>().await?.texts_holding("http://old.example.com/");
+while let Some(found) = texts.next().await? {
+    for text in found {
+        let new = text.text().replace("http://old.example.com/", "https://www.example.com/");
+        if text.rewrite(&new).await? {
+            console.info(format!("{}: {}", text.package(), text.title()));
+        }
+    }
+}
+```
+
+- **Everything that may be shown again belongs to them**: what is in the Trash, an earlier version, what a form kept while
+  somebody typed. What is left out comes back with its old words on the day somebody restores it.
+- **`holding` may find too much, and never too little.** A database that takes `A` for `a`, or an underscore for any letter, finds
+  more than it should: the admin passes over what doesn't hold the words letter for letter. The order is one that no change of a text
+  turns round, such as that of the keys.
+- **`rewrite` writes only over what was read.** `false` says that somebody changed or deleted the text meanwhile; whoever asked
+  looks again. A text that wouldn't be kept whole is an error. Nobody edited it: its date and who changed it last stay as they
+  were, and a screen that has it open is told that it was changed.
+- **A few texts at a time.** Each may be as long as a book, so `next` reads ten at the most.
+- **In a table that may grow long, look through a hundred rows at a time**: first the last key of the next hundred, then the
+  words between the two keys. Asked for the first ten of a whole table, PostgreSQL may read and sort all of it for every ten.
+- **A package that fails is named in the error**, and the next `next` goes on with the package after it. `packages()` says whose
+  texts are looked through. None at all means that no package said which it keeps, and not that nothing holds the words.
+- **For a command, or whoever may go through every text of the site**: no person's rights are asked here.
+
+It costs nothing until somebody looks. `tests/texts.rs` has the notes and the command as they stand here. Posts and Pages says
+which texts it keeps, and the [media library](https://crates.io/crates/otwdesign-laravel-media) finds the addresses of files it
+moved in them (`media:move --texts`).
+
 ### A screen that others may add to
 
 A list and its columns ask nothing of the resource. A box does, since only the resource knows its transaction. It says

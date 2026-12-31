@@ -24,6 +24,7 @@ use crate::resource::{Action, AnyResource, Resource};
 use crate::section::{AnySection, Asks, Section};
 use crate::settings::{AnyScreen, SettingsScreen};
 use crate::sign_in::{self, AnyStep, SignInStep, Steps};
+use crate::texts::{AnyTexts, Texts, TextsHolding};
 use crate::whose::Whose;
 
 /// The admin's own pages, which neither a resource nor a page of a package's can be named after.
@@ -127,6 +128,7 @@ pub struct Admin {
     cards: Added<dyn AnyPage>,
     extensions: Added<Extends>,
     belongings: Added<dyn AnyBelongings>,
+    texts: Added<dyn AnyTexts>,
     previewed: Added<dyn AnyResource>,
     mail_checks: MailChecks,
     /// The names of the lines that mails stand in.
@@ -1166,6 +1168,38 @@ impl Admin {
         self.belongings.all()
     }
 
+    /// Adds the texts a package keeps, so that what has to be found in all of them is found in these too. See [`Texts`].
+    ///
+    /// The application doesn't start when two have one id.
+    pub fn texts(&mut self, texts: impl Texts) -> &mut Self {
+        self.texts.add(Arc::new(texts));
+        self
+    }
+
+    /// Goes through every text of every package that holds `words`, letter for letter: a few at a time, however many there are.
+    ///
+    /// It is for a command, or for work in the queue. It looks at every text of the site, of whoever wrote it, and asks nobody's
+    /// rights. What a package keeps and doesn't [register](Self::texts) isn't among them, and neither is what stands in the
+    /// application's own templates.
+    ///
+    /// ```ignore
+    /// // The site moved: every text that names its old address is given the new one.
+    /// let admin = laravel::resolve::<Admin>().await?;
+    /// let mut texts = admin.texts_holding("http://old.example.com/");
+    /// while let Some(found) = texts.next().await? {
+    ///     for text in found {
+    ///         let new = text.text().replace("http://old.example.com/", "https://www.example.com/");
+    ///         if text.rewrite(&new).await? {
+    ///             console.info(format!("{} was changed.", text.title()));
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn texts_holding(&self, words: impl Into<String>) -> TextsHolding {
+        TextsHolding::new(words.into(), self.texts.all())
+    }
+
     /// The pages added so far and from here on.
     pub(crate) fn cards(&self) -> Added<dyn AnyPage> {
         self.cards.clone()
@@ -1554,8 +1588,16 @@ impl Admin {
         let addresses = pages.iter().map(|page| ("page", page.slug(), page.label()));
         let belongings = self.belongings.all();
         let belongings = belongings.iter().map(|one| ("belongings", one.id(), one.id()));
+        let texts = self.texts.all();
+        let texts = texts.iter().map(|one| ("texts", one.id(), one.id()));
         let mut named: BTreeMap<(&str, &str), &str> = BTreeMap::new();
-        for (what, name, title) in sections.chain(shown).chain(screens).chain(addresses).chain(belongings) {
+        let named_ones = sections
+            .chain(shown)
+            .chain(screens)
+            .chain(addresses)
+            .chain(belongings)
+            .chain(texts);
+        for (what, name, title) in named_ones {
             if !is_slug(name) {
                 problems.push(format!(
                     "the admin's {what} `{title}` is named `{name}`, and needs a name of lowercase letters, digits, `-` \

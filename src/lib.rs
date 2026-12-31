@@ -57,6 +57,7 @@ mod stays;
 mod tables;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod texts;
 mod tree;
 mod unmade;
 mod user;
@@ -102,6 +103,7 @@ pub use section::{About, Act, Answer, Asks, Button, Card, CardItem, Section};
 pub use settings::{Group, SettingsScreen, When};
 pub use sign_in::{Checked, Held, Person, Sending, SignInStep, Visit, Way, Ways};
 pub use tables::begin_again;
+pub use texts::{FoundText, Text, Texts, TextsHolding};
 pub use tree::TreePage;
 pub use unmade::{BeginAgain, Unmade};
 pub use user::{AdminUser, EmailChangedByManager, IntegerKey, NewUser, UserChanges, UserColumn};
