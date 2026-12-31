@@ -169,7 +169,11 @@ impl Resource for Files {
     }
 
     fn columns(&self) -> Vec<Column> {
-        vec![Column::new("name", "File"), Column::new("size", "Bytes").numeric()]
+        vec![
+            Column::new("name", "File"),
+            // Whoever sorts by it looks for the biggest.
+            Column::new("size", "Bytes").sortable().highest_first().numeric(),
+        ]
     }
 
     fn searchable(&self) -> bool {
@@ -265,7 +269,7 @@ impl Resource for Files {
 
     async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
         let files = files();
-        let found: Vec<Row> = files
+        let mut found: Vec<(usize, &Kept)> = files
             .iter()
             .enumerate()
             .filter(|(_, (name, _))| !name.is_empty())
@@ -280,15 +284,21 @@ impl Resource for Files {
                 Some("document") => !is_picture(name),
                 _ => true,
             })
-            .map(|(index, (name, bytes))| row(index, name, bytes))
             .collect();
         let total = found.len() as u64;
-        // The newest first, as a library shows them.
+        // The newest first, as a library shows them. Of files of one size too.
+        found.reverse();
+        if let Some(sort) = &query.sort {
+            found.sort_by(|(_, (_, one)), (_, (_, other))| {
+                let order = one.len().cmp(&other.len());
+                if sort.descending { order.reverse() } else { order }
+            });
+        }
         let rows = found
             .into_iter()
-            .rev()
             .skip(query.offset() as usize)
             .take(query.per_page as usize)
+            .map(|(index, (name, bytes))| row(index, name, bytes))
             .collect();
 
         Ok(Listing { rows, total })

@@ -17,9 +17,10 @@ export interface Column<T> {
     numeric?: boolean;
     /**
      * Makes the header a link that sorts by this column (`sortable`): `url` sorts it, and `current`
-     * says how the list is sorted by it now, if it is.
+     * says how the list is sorted by it now, if it is. `hint` is read to screen readers after the
+     * label, for a click that does something else than one expects.
      */
-    sort?: { url: string; current?: 'asc' | 'desc' };
+    sort?: { url: string; current?: 'asc' | 'desc'; hint?: string };
     render(row: T): ReactNode;
 }
 
@@ -100,6 +101,7 @@ export function ListTable<T>({
                                         <span className="sorting-indicator asc" />
                                         <span className="sorting-indicator desc" />
                                     </span>
+                                    {column.sort.hint && <span className="screen-reader-text"> {column.sort.hint}</span>}
                                 </a>
                             ) : (
                                 column.label

@@ -38,13 +38,25 @@ export interface Action {
 /** The page that `action` leads to, for the records `ids`. */
 export const pageOf = ({ page }: Action, ids: string[]) => page && `${page}?ids=${ids.map(encodeURIComponent).join(',')}`;
 
+/** A column of a resource's list. */
+export interface ListColumn {
+    key: string;
+    label: string;
+    sortable: boolean;
+    /** The first click on its header puts the highest first. */
+    highest_first?: boolean;
+    /** The list stands by it before anybody sorts it, the way round that its first click gives. */
+    opens_sorted?: boolean;
+    numeric: boolean;
+}
+
 /** A resource's list, as its screen receives it. */
 export interface ListResource {
     slug: string;
     label: string;
     /** What one row and several rows are called. */
     noun: [string, string];
-    columns: { key: string; label: string; sortable: boolean; numeric: boolean }[];
+    columns: ListColumn[];
     searchable: boolean;
     bulk_actions: Action[];
     /** Whether the list has an "Add" button and each row an edit screen. */

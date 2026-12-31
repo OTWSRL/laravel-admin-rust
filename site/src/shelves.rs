@@ -44,7 +44,7 @@ impl Resource for Shelves {
 
     fn columns(&self) -> Vec<Column> {
         vec![
-            Column::new("name", "Name").sortable(),
+            Column::new("name", "Name").sortable().opens_sorted(),
             Column::new("room", "Room"),
             Column::new("note", "Note"),
         ]

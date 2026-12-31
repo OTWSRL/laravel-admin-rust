@@ -117,9 +117,13 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
     const titled = (row: ListRow) => (primary && cell(row, primary.key)) || row.id;
     const singular = headed(resource.noun[0]);
     const parents = parentsOf(rows);
+    /** The column the list stands by: the one that was asked for, or the one it opens with. */
+    const sorted = shown.orderby ?? resource.columns.find((column) => column.sortable && column.opens_sorted)?.key;
 
     const columns: Column<ListRow>[] = resource.columns.map((column) => {
-        const current = shown.orderby === column.key ? (shown.order ?? 'asc') : undefined;
+        const first = column.highest_first ? 'desc' : 'asc';
+        const current = sorted === column.key ? (shown.order ?? first) : undefined;
+        const next = current ? (current === 'asc' ? 'desc' : 'asc') : first;
         return {
             key: column.key,
             label: column.label,
@@ -127,8 +131,9 @@ export default function List({ resource, rows, shown, blocks, adding, card }: Pr
             // A second click on the sorted column turns the order around. A new sort starts at page one.
             sort: column.sortable
                 ? {
-                      url: url({ orderby: column.key, order: current === 'asc' ? 'desc' : 'asc', paged: 1 }),
+                      url: url({ orderby: column.key, order: next, paged: 1 }),
                       current,
+                      hint: !current && column.highest_first ? 'Sort descending.' : undefined,
                   }
                 : undefined,
             render: (row) => {

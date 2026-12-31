@@ -136,3 +136,32 @@ test('the form is at the left of the list, and above it on a phone', async ({ pa
     expect(narrow.one.y + narrow.one.height).toBeLessThanOrEqual(narrow.other.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
+
+test('a list that opens sorted by a column says so, and the first click turns it round', async ({ page }) => {
+    await signIn(page);
+    await page.goto(`/admin/shelves?s=turned-${run}`);
+    const form = page.locator('.col-left form');
+    for (const name of ['b', 'a', 'c']) {
+        await form.getByLabel('Name').fill(`turned-${run}-${name}`);
+        await form.getByRole('button', { name: 'Add Shelf' }).click();
+        await expect(names(page).filter({ hasText: `turned-${run}-${name}` })).toBeVisible();
+        await expect(form.getByLabel('Name')).toHaveValue('');
+    }
+    const head = page.getByRole('columnheader', { name: 'Name' });
+    const inOrder = (...of: string[]) => of.map((name) => `turned-${run}-${name}`);
+    await expect(names(page)).toHaveText(inOrder('a', 'b', 'c'));
+    await expect(head).toHaveAttribute('aria-sort', 'ascending');
+    // The arrow that says so is the dark one.
+    await expect(head.locator('.sorting-indicator.asc')).toHaveCSS('opacity', '1');
+    await expect(head.locator('.sorting-indicator.desc')).toHaveCSS('opacity', '0.35');
+
+    await head.getByRole('link').focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(`/admin/shelves?s=turned-${run}&orderby=name&order=desc`);
+    await expect(names(page)).toHaveText(inOrder('c', 'b', 'a'));
+    await expect(head).toHaveAttribute('aria-sort', 'descending');
+
+    await head.getByRole('link').click();
+    await expect(page).toHaveURL(`/admin/shelves?s=turned-${run}&orderby=name&order=asc`);
+    await expect(names(page)).toHaveText(inOrder('a', 'b', 'c'));
+});

@@ -56,6 +56,12 @@ pub struct Column {
     pub label: String,
     /// Whether the header sorts the list. The resource then honours [`ListQuery::sort`].
     pub sortable: bool,
+    /// Whether the first click on the header puts the highest first: see [`highest_first`](Self::highest_first).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub highest_first: bool,
+    /// Whether the list stands by this column before anybody sorts it: see [`opens_sorted`](Self::opens_sorted).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opens_sorted: bool,
     /// Right-aligned with tabular figures, for counts and totals.
     pub numeric: bool,
 }
@@ -67,6 +73,8 @@ impl Column {
             key: key.into(),
             label: label.into(),
             sortable: false,
+            highest_first: false,
+            opens_sorted: false,
             numeric: false,
         }
     }
@@ -75,6 +83,40 @@ impl Column {
     #[must_use]
     pub const fn sortable(mut self) -> Self {
         self.sortable = true;
+        self
+    }
+
+    /// Lets the first click on the header of a [sortable](Self::sortable) column put the highest first, and the second one
+    /// the lowest, for what people want to see the most or the latest of: a date, a size, a number of votes. Whoever has the
+    /// list read to them hears "Sort descending." with the header.
+    ///
+    /// ```
+    /// # use otwdesign_admin::Column;
+    /// Column::new("votes", "Votes").sortable().highest_first().numeric();
+    /// ```
+    ///
+    /// The resource does nothing for it: [`ListQuery::sort`] says which way round it is, as ever.
+    #[must_use]
+    pub const fn highest_first(mut self) -> Self {
+        self.highest_first = true;
+        self
+    }
+
+    /// Says that the list stands by this [sortable](Self::sortable) column where nobody asked for an order, the way round
+    /// that the column's first click gives: the lowest first, or the highest with [`highest_first`](Self::highest_first).
+    /// The header shows it then, and the first click turns the list round instead of leaving it as it is.
+    ///
+    /// ```
+    /// # use otwdesign_admin::Column;
+    /// // A list of posts, the latest first.
+    /// Column::new("date", "Date").sortable().highest_first().opens_sorted();
+    /// ```
+    ///
+    /// It changes no order: [`ListQuery::sort`] is `None` as before, and the resource answers with the order it says here,
+    /// in each of its views and for a search too. Say it of one column. Of several, the first counts.
+    #[must_use]
+    pub const fn opens_sorted(mut self) -> Self {
+        self.opens_sorted = true;
         self
     }
 
@@ -2733,7 +2775,26 @@ impl fmt::Debug for dyn AnyResource {
 mod tests {
     use laravel::prelude::Request;
 
-    use super::{Field, MAX_PER_PAGE, MOST_ABOVE, Row, Words, at_most_a_page, checksum, is_key, plain_name, say_saved};
+    use super::{
+        Column, Field, MAX_PER_PAGE, MOST_ABOVE, Row, Words, at_most_a_page, checksum, is_key, plain_name, say_saved,
+    };
+
+    /// A column that says nothing of its first click weighs nothing more, and each word is its own.
+    #[test]
+    fn a_column_says_only_what_differs_of_its_first_click() {
+        let told = |column: Column| serde_json::to_value(column).unwrap();
+        let date = || Column::new("date", "Date").sortable();
+        let plain = serde_json::json!({ "key": "date", "label": "Date", "sortable": true, "numeric": false });
+        assert_eq!(told(date()), plain);
+        for (column, key) in [
+            (date().highest_first(), "highest_first"),
+            (date().opens_sorted(), "opens_sorted"),
+        ] {
+            let mut expected = plain.clone();
+            expected[key] = true.into();
+            assert_eq!(told(column), expected);
+        }
+    }
 
     /// What the list reads of a row: one that says nothing weighs nothing more, and each word is its own.
     #[test]

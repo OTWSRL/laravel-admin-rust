@@ -456,6 +456,9 @@ and takes a user name as well. Its link works for a day too.
 - **A build that stops at `packages!`** names a file there that isn't the application's `Cargo.lock`. The Packages screen was
   empty for it until now. Name the application's own: `packages!()` is the one beside its `Cargo.toml`,
   `packages!("../Cargo.lock")` a workspace's, one folder up. Whoever sees packages on that screen has nothing to do.
+- **A `Column` written out field by field** (`Column { key, label, .. }` with every field named) no longer compiles, since it
+  has two more: `highest_first` and `opens_sorted`. `Column::new("title", "Title").sortable()` is as it was, and the two are
+  `false` in it.
 
 ## Upgrading from 0.2
 
@@ -2529,6 +2532,21 @@ impl Resource for Posts {
     }
 }
 ```
+
+The first click on the header of a sortable column puts the lowest first, and the second turns the list round. Two words
+of `Column` say it otherwise, as WordPress's own lists do for a date:
+
+```rust
+Column::new("votes", "Votes").sortable().highest_first().numeric()        // the first click: the most votes first
+Column::new("date", "Date").sortable().highest_first().opens_sorted()     // the list has the latest first already
+```
+
+- `highest_first` is for what people want to see the most or the latest of. A screen reader says "Sort descending." with
+  the header.
+- `opens_sorted` is for the column that the list stands by where nobody asked for an order: the lowest first, or the highest
+  with `highest_first`. Its header shows that, and its first click turns the list round instead of leaving it as it is. It
+  changes no order: `query.sort` is `None` as before, and what `list` answers then has to be in the order it says, in each view
+  and for a search too. Say it of one column.
 
 The names of columns, fields and bulk actions are lowercase letters, digits and `_`, starting with a letter. The
 application doesn't start with a column or a bulk action named otherwise, and a form with such a field answers

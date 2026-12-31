@@ -460,3 +460,37 @@ test('an upload carries the session\'s token, and is taken where the browser say
     expect(sent[0]?.['sec-fetch-site']).toBeUndefined();
     await expect(line.getByRole('link', { name: 'Edit' })).toBeVisible();
 });
+
+test('a column that begins with the highest is turned round by the second click, by keyboard too', async ({ page }) => {
+    await signIn(page);
+    // Neither the first nor the last one is the biggest.
+    const sizes: [string, number][] = [['small', 40], ['big', 90], ['middle', 60]];
+    await upload(page, sizes.map(([name, side]) => ({ name: `${name}-size-${run}.png`, buffer: png(side, side) })));
+    const list = `/admin/files?mode=list&s=size-${run}`;
+    await page.goto(list);
+    const shown = page.locator('.wp-list-table .row-title');
+    const names = (...of: string[]) => of.map((name) => `${name}-size-${run}.png`);
+    const bytes = page.getByRole('columnheader', { name: 'Bytes' });
+    const sort = bytes.getByRole('link');
+    await expect(shown).toHaveText(names('middle', 'big', 'small'));
+    await expect(bytes).not.toHaveAttribute('aria-sort');
+    // What a click will do is heard before it is made.
+    await expect(sort).toHaveAccessibleName('Bytes Sort descending.');
+
+    await sort.click();
+    await expect(page).toHaveURL(`${list}&orderby=size&order=desc`);
+    await expect(shown).toHaveText(names('big', 'middle', 'small'));
+    await expect(bytes).toHaveAttribute('aria-sort', 'descending');
+    await expect(sort).toHaveAccessibleName('Bytes');
+
+    await sort.focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(`${list}&orderby=size&order=asc`);
+    await expect(shown).toHaveText(names('small', 'middle', 'big'));
+    await expect(bytes).toHaveAttribute('aria-sort', 'ascending');
+
+    await sort.focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(`${list}&orderby=size&order=desc`);
+    await expect(shown).toHaveText(names('big', 'middle', 'small'));
+});
