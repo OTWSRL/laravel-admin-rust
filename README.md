@@ -28,7 +28,7 @@ Add the crate, and Spatie's permission crate beside it:
 ```toml
 [dependencies]
 otwdesign-laravel-admin = "0.2"
-spatie-laravel-permission = "0.1.7"
+spatie-laravel-permission = "0.1.9"
 ```
 
 Have a development build optimise the two crates that hash a password as well. This goes into the same `Cargo.toml`, or into

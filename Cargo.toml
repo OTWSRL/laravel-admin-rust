@@ -80,7 +80,7 @@ serde_json = "1.0.157"
 sha2 = "0.11"
 # Held to the exact release the admin was tested with. `access::grants_decide` reads how this
 # release reports its hooks, and a later one may report them differently.
-spatie-laravel-permission = "=0.1.7"
+spatie-laravel-permission = "=0.1.9"
 # Compares a token with the session's own without saying where they first differ, as the
 # framework's own check does, with the same crate.
 subtle = "2"

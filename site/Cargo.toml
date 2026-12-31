@@ -22,7 +22,7 @@ laravel = { package = "laravel-rust", version = "0.7", default-features = false,
 otwdesign-laravel-admin = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-spatie-laravel-permission = "0.1.7"
+spatie-laravel-permission = "0.1.9"
 
 [dev-dependencies]
 tempfile = "3"
