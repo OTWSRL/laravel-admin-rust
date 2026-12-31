@@ -4852,6 +4852,7 @@ one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is l
 on its way, since nobody is signed in any more, and `e2e/zone.spec.ts` with the days on which the clocks change. The
 whole script runs those eighteen in Firefox and WebKit as well (by
 hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
+checks the crate and the application in `site/` with the oldest Rust that `Cargo.toml` promises (`tests/oldest-rust.sh`),
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and
 makes a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it
 (`tools/fresh-install.sh`). The tests hash a password in the fewest rounds there are; that application hashes in the
@@ -4864,7 +4865,8 @@ What the whole script needs: Node and the packages of `package-lock.json` (it ru
 database servers running (below), ports 8765 and 8766 free, and the three browser engines Playwright drives,
 installed with `npx playwright install chromium firefox webkit`. It starts each engine before the long part and
 stops there, with that command, when one does not start: it never runs with an engine left out. `E2E_FIREFOX`
-names a Firefox to start when the installed build isn't the one this version of Playwright looks for.
+names a Firefox to start when the installed build isn't the one this version of Playwright looks for. The oldest Rust is
+installed with rustup beside the newest, and without it the script stops in the same way, with the command that installs it.
 
 `./test-all.sh --quick` is the part of it that needs no Docker and no browser, a few minutes long: types, build,
 format, lint, the documentation, the Rust tests and the links on SQLite, the other brand and the packed crate. Run it before a
@@ -4874,7 +4876,7 @@ never starts or stops them.
 
 `./test-all.sh --part <part>` runs one of five parts of the whole script, for a machine that ends a run after a while:
 `postgres`, `mysql` and `mariadb`, the Rust tests and the links on that server; `browsers`, the browser tests and the two
-administrators; and `rust`, everything else: format, lint, the documentation, the Rust tests and the links on SQLite, PostgreSQL 11, the other
+administrators; and `rust`, everything else: format, lint, the documentation, the oldest Rust, the Rust tests and the links on SQLite, PostgreSQL 11, the other
 brand, the packed crate and a new application. What all of them need is run in each. A release needs the five of them on one
 commit, which the last line of each names. All empty the same two databases, so they run at the same time only where each has
 servers of its own. A step that is in no part stops the script before it runs anything

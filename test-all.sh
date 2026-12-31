@@ -25,7 +25,8 @@
 # The browser tests run in Chromium, and the eighteen files named in playwright.config.ts (adding, away, box-files,
 # boxes, dashboard, extensions, history, leaving, library, lost-password, meanwhile, on-site, own-page, places,
 # pictures, printing, unsaved and zone) in Firefox and WebKit as well.
-# All three have to be installed: the script says how when one is not, and never runs without one.
+# All three have to be installed, and so has the oldest Rust that Cargo.toml promises (tests/oldest-rust.sh): the script says
+# how when one is not, and never runs without one.
 set -eu
 # A shell that sets this would send `cd` to another folder of the same name.
 unset CDPATH
@@ -79,6 +80,7 @@ parts_of() {
         "Rust: format, lint, documentation" | \
             "Rust tests on "* | \
             "Links to a new password at the same moment, on "* | \
+            "The oldest Rust that Cargo.toml promises" | \
             "What a change, a look and a migration ask of their server, on PostgreSQL 11" | \
             "The crate as it is packed" | \
             "The crate under another brand" | \
@@ -257,6 +259,10 @@ if [ -n "$quick" ]; then
     printf '\nQuick: the three database servers and the browser tests were not run.\n'
     exit 0
 fi
+
+step "The oldest Rust that Cargo.toml promises"
+# Before the long part, as the browsers below: a machine that doesn't have it is told so at once.
+if here; then ./tests/oldest-rust.sh; fi
 
 step "Browsers: Chromium, Firefox and WebKit"
 # Asked before the long part: what a browser does with an answer that comes while it sends a file,
