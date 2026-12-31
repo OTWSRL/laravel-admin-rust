@@ -149,7 +149,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/", async || "The site's own home page.");
-                route.get(SIGNS, signs::show).middleware(signs::Plain);
+                route.get("/signs/{*path}", signs::show).middleware(signs::Plain);
                 route.get("/kept/{index}", files::kept);
                 // The same files under a folder the library names nowhere: see `files::address_of`.
                 route.get("/stray/{index}", files::kept);
@@ -164,8 +164,8 @@ pub fn configure() -> ApplicationBuilder {
         })
 }
 
-/// Where a door sign is seen.
-const SIGNS: &str = "/signs/{slug}";
+/// Where a door sign is seen: under the room its own one is in.
+const SIGNS: &str = "/signs/{path}";
 
 /// A logo of the example site's own: a green square.
 const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect width="120" height="60" fill="#0a7d5c"/></svg>"##;

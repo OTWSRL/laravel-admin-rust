@@ -537,7 +537,8 @@ impl Row {
     /// Says that a visitor finds the record at this moment, by this slug: the row then has a "View"
     /// that leads to its page, for a resource that says [where its records are
     /// seen](Resource::on_site). It is said as [`OnSite::public_slug`](crate::OnSite::public_slug)
-    /// says it for the record's form, and stands on a [locked](Self::locked) row too.
+    /// says it for the record's form, a path where the address has `{path}`, and stands on a
+    /// [locked](Self::locked) row too.
     #[must_use]
     pub fn public_at(mut self, slug: impl Into<String>) -> Self {
         self.at = Some(slug.into());

@@ -112,22 +112,27 @@ pub struct Signs {
 }
 
 /// What a sign is found by on the site while it hangs: its room, and its number, since two rooms may have
-/// one name.
-fn slug(index: usize, values: &Values) -> Option<String> {
+/// one name. A room in another one ("Cellar / Archive") is found under it: `cellar/archive-3`.
+fn path(index: usize, values: &Values) -> Option<String> {
     if values["hangs"].is_empty() {
         return None;
     }
+    let words = |room: &str| {
+        let words = room.split(|c: char| !c.is_alphanumeric());
+        words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
+    };
     let room = values["room"].to_lowercase();
-    let mut parts: Vec<&str> = room.split(|c: char| !c.is_alphanumeric()).collect();
-    let number = index.to_string();
-    parts.push(&number);
-    parts.retain(|part| !part.is_empty());
+    let mut rooms: Vec<String> = room.split('/').map(words).filter(|room| !room.is_empty()).collect();
+    let numbered = rooms
+        .pop()
+        .map_or_else(|| index.to_string(), |room| format!("{room}-{index}"));
+    rooms.push(numbered);
 
-    Some(parts.join("-"))
+    Some(rooms.join("/"))
 }
 
-/// The key `find` hands the slug over under. It is no field of the form.
-const SLUG: &str = "slug";
+/// The key `find` hands the path over under. It is no field of the form.
+const PATH: &str = "path";
 
 impl Resource for Signs {
     fn slug(&self) -> &str {
@@ -197,8 +202,8 @@ impl Resource for Signs {
                 let row = Row::new(index)
                     .cell("room", &sign.now.values["room"])
                     .cell("hangs", hangs);
-                match slug(index, &sign.now.values) {
-                    Some(slug) => row.public_at(slug),
+                match path(index, &sign.now.values) {
+                    Some(path) => row.public_at(path),
                     None => row.previews(),
                 }
             })
@@ -216,8 +221,8 @@ impl Resource for Signs {
             return Ok(None);
         };
         let mut values = sign.now.values.clone();
-        if let Some(slug) = slug(index, &values) {
-            values.insert(SLUG.to_owned(), slug);
+        if let Some(path) = path(index, &values) {
+            values.insert(PATH.to_owned(), path);
         }
 
         Ok(Some(values))
@@ -286,7 +291,7 @@ impl OnSite for Signs {
     }
 
     fn public_slug(&self, values: &Values) -> Option<String> {
-        values.get(SLUG).cloned()
+        values.get(PATH).cloned()
     }
 
     fn previews(&self) -> bool {
@@ -302,13 +307,13 @@ impl OnSite for Signs {
     }
 }
 
-/// `GET /signs/{slug}`: a sign that hangs.
+/// `GET /signs/{*path}`: a sign that hangs.
 pub async fn show(Params(asked): Params<String>) -> laravel::Result<Html> {
     let signs = signs();
     let found = signs
         .iter()
         .enumerate()
-        .find(|(index, sign)| slug(*index, &sign.now.values).as_ref() == Some(&asked));
+        .find(|(index, sign)| path(*index, &sign.now.values).as_ref() == Some(&asked));
     let Some((_, sign)) = found else {
         laravel::abort!(404);
     };

@@ -85,6 +85,19 @@ test('a sign that hangs is linked to from its row, its form and the message afte
     expect((await page.request.get(address!)).status()).toBe(404);
 });
 
+test('a sign in a room of another one is linked to by its whole path', async ({ page }) => {
+    await sign(page, 'Attic / Loft', true);
+    const view = row(page, 'Attic / Loft').getByRole('link', { name: `View “${room('Attic / Loft')}”` });
+    const address = await view.getAttribute('href');
+    expect(address).toMatch(new RegExp(`^/signs/attic/loft-${run}-\\d+$`));
+    await expect(page.getByRole('status').getByRole('link', { name: 'View sign' })).toHaveAttribute('href', address!);
+
+    await edit(page, 'Attic / Loft');
+    await page.getByRole('link', { name: `http://127.0.0.1:8765${address}` }).click();
+    await expect(page).toHaveURL(address!);
+    await expect(page.getByRole('heading', { name: room('Attic / Loft'), level: 1 })).toBeVisible();
+});
+
 test('a sign that hangs nowhere is previewed from its row, on the site’s own page', async ({ page }) => {
     await sign(page, 'Cellar', false);
     await expect(page.getByRole('status')).toHaveText('Sign added.');

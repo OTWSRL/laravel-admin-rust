@@ -4276,6 +4276,16 @@ everything but letters, digits and `-._~` encoded, so whatever a row holds, the 
 path. A slug that no address leads to (an empty one, `..`) gives no link. `SiteAddress::of` answers the same address for a
 link of the package's own, in a box on the Dashboard, say.
 
+**Records that stand under others** can have the others in their address, as a page at `/about/team` has. Write `{path}` in
+place of `{slug}`, and answer with the path wherever the slug is said, `public_slug` and `Row::public_at`: the slugs from
+the top one down to the record's own, with a `/` between them. Each is written on its own, and a path with an empty part, a
+`.` or a `..` gives no link, so it stays on the site and under its address too. Where the application chooses the address,
+`SiteAddress::takes_a_path` says which of the two it wrote: only then is there anything to read of what stands above. Leave
+out of a path what a visitor doesn't find, since the path names it to them. The signs in `site/src/signs.rs` hang at
+`/signs/{path}`: one in "Cellar / Archive" at `/signs/cellar/archive-3`. The site's route for them is `/signs/{*path}`. For
+an address that is a path from its first `/`, write no such route: it would come before the files, the admin's style sheet
+among them. `route.fallback(…)` has what no route and no file has.
+
 **A preview is an address of the admin's**: `{admin}/signs/7/preview`. It answers with the site's own page, drawn by the
 function the site's own route draws it with. The site's address has no word that shows one, so its pages stay as they
 are, and as cheap, and no cache in front of them meets a draft.

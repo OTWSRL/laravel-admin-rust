@@ -502,6 +502,48 @@ async fn a_record_is_linked_to_where_a_visitor_finds_it() -> laravel::Result<()>
 }
 
 /// A person who may see the list and edit nothing finds what a visitor finds, and is offered no preview.
+/// Records that stand under others are linked to by their whole path, on the list and on the form, each part of it
+/// written on its own; one whose path leads nowhere has no link.
+#[laravel::test]
+async fn a_record_under_others_is_linked_to_by_its_path() -> laravel::Result<()> {
+    let wall = wall(|state| {
+        state.address = Some(SiteAddress::new("/notes/{path}").unwrap());
+        state.notes.remove("locked");
+        for (id, path) in [("4", "spring/open day"), ("5", "spring/../x"), ("6", "//evil.example")] {
+            state.notes.insert(id.to_owned(), values("Under", "", path));
+        }
+    });
+    let app = with(&wall).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let session = enter(&app, "Ada").await;
+        let list = inertia(&app, &session, "/admin/wall").await;
+        // The browser puts in what it is handed, whichever of the two the site wrote.
+        assert_eq!(list["props"]["resource"]["site"], "/notes/{slug}");
+        assert_eq!(
+            list["props"]["rows"],
+            json!([
+                { "id": "1", "cells": { "title": "Open" }, "at": "open-day" },
+                { "id": "2", "cells": { "title": "Draft" }, "preview": true },
+                { "id": "4", "cells": { "title": "Under" }, "at": "spring/open%20day" },
+                { "id": "5", "cells": { "title": "Under" } },
+                { "id": "6", "cells": { "title": "Under" } },
+            ])
+        );
+        for (id, site) in [
+            ("4", json!({ "at": "/notes/spring/open%20day", "previews": true })),
+            ("5", json!({ "previews": true })),
+            ("6", json!({ "previews": true })),
+        ] {
+            let form = inertia(&app, &session, &format!("/admin/wall/{id}/edit")).await;
+            assert_eq!(form["props"]["site"], site, "{id}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn a_reader_is_offered_no_preview() -> laravel::Result<()> {
     let wall = wall(|_| {});
