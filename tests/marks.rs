@@ -33,7 +33,8 @@ impl Queries {
         let seen = queries.clone();
         db::listen(move |query| {
             // A look is taken back behind its answer, so in a test, which runs in a transaction, that comes to any count.
-            if query.sql.starts_with("ROLLBACK TO") {
+            // So does the question how the password came, which is asked beside a sign-in's answer.
+            if query.sql.starts_with("ROLLBACK TO") || query.sql.contains("admin_password_links") {
                 return;
             }
             seen.0
@@ -398,8 +399,6 @@ async fn a_mark_that_stands_costs_no_statement() -> laravel::Result<()> {
                 browser.sign_in(&ada, false).await.assert_redirect_to("/admin");
                 browser.get("/admin").await.assert_ok();
             }
-            // A statement about where the password came from is run behind a sign-in's answer.
-            laravel::task::sleep(300.milliseconds()).await;
             step.heard();
             let mut cost = Vec::new();
             for how in ["looked", "held", "turn", "manager"] {
@@ -492,7 +491,6 @@ async fn whoever_has_nothing_left_to_be_asked_for_goes_on() -> laravel::Result<(
             let mut other = Browser::new(&app);
             other.sign_in(&ada, false).await.assert_redirect_to("/admin");
             other.get("/admin").await.assert_ok();
-            laravel::task::sleep(300.milliseconds()).await;
             queries.take();
             other.send(app.post(&path)).await.assert_ok();
             assert_eq!(again, queries.take().len(), "{how}");
