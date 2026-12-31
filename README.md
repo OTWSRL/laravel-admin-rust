@@ -514,7 +514,8 @@ and takes a user name as well. Its link works for a day too.
   goes on by those, and can set the one in their place.
 - **Fewer promises in the admin's words.** "Send password reset" says that the site is sending a link, where it said that one is on
   its way, and a user who is left without a way in to the admin is named so to whoever saved them. A user's form shows
-  "Capabilities given directly" only where there are any. A test that goes by those words finds the new ones.
+  "Capabilities given directly" only where there are any. A test that goes by those words finds the new ones. A user's form that was
+  open while the site was updated is refused once, as if somebody else had saved that user: open it again, and save it there.
 - **A step after the password can say that a code it accepted counts no more**: `mark_stands`, see "When a code counts no more".
   A step without it goes on as it did, with nothing to write. Once a step has it, whoever is signed in by a code is asked for
   one once more, before the next change they make or at a page within a quarter of an hour.
@@ -4425,7 +4426,8 @@ outlive them has [an owner after them](#what-somebody-has-when-they-are-deleted)
 ### What somebody has, when they are deleted
 
 "Delete" on the Users screen leads to a page that names whoever was chosen and says what is theirs: "12 posts, 1 page". It
-stays as it is, and is nobody's then, unless whoever deletes them chooses somebody to give it to. WordPress asks the same.
+asks what becomes of it, as WordPress does: whoever deletes them chooses somebody to give it to, or "Nobody: leave it as it is",
+and then it is nobody's. Nobody is deleted before one of the two is chosen.
 The admin knows no posts. It asks each package that says it has such things:
 
 ```rust

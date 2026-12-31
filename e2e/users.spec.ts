@@ -232,6 +232,9 @@ test('what somebody has is given to somebody else when they are deleted', async 
     await expect(content).toContainText('2 print jobs');
     const to = page.getByLabel('Give it to');
     await expect(to).toHaveValue('');
+    // It is chosen what becomes of it, and nobody is deleted before.
+    await page.getByRole('button', { name: 'Confirm Deletion' }).click();
+    await expect(content.getByRole('alert')).toHaveText('Choose who gets it, or “Nobody: leave it as it is”.');
     await to.selectOption({ label: 'Bob Reader (reader@example.test)' });
     await page.getByRole('button', { name: 'Confirm Deletion' }).click();
     await expect(page).toHaveURL('/admin/users');

@@ -281,6 +281,9 @@ async fn press(app: &Application, session: &TestResponse, page: &str, action: &s
         .await
 }
 
+/// The choice "Nobody: leave it as it is".
+const NOBODY: &str = ":nobody";
+
 /// Presses "Confirm Deletion" with `to` chosen.
 async fn confirm(app: &Application, session: &TestResponse, page: &str, to: impl ToString) -> TestResponse {
     press(app, session, page, "delete", json!({ "to": to.to_string() })).await
@@ -331,7 +334,7 @@ async fn the_page_names_them_and_what_is_theirs() -> laravel::Result<()> {
             words(&one)
         );
         let (chosen, choices) = field(&one, "to").expect("it asks who gets it");
-        assert_eq!(chosen, "", "leaving it is what happens unless somebody is chosen");
+        assert_eq!(chosen, "", "what becomes of it is for whoever deletes them to choose");
         let names: Vec<&str> = choices.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(
             names,
@@ -412,8 +415,8 @@ async fn what_is_theirs_is_left_or_given() -> laravel::Result<()> {
         };
         let session = enter(&app, "Ada").await;
 
-        // Left, which is what happens unless somebody is chosen.
-        let left = confirm(&app, &session, &page_of(&[bob]), "").await;
+        // Left, where that is chosen.
+        let left = confirm(&app, &session, &page_of(&[bob]), NOBODY).await;
         assert_eq!(told(&app, &session, &left).await, "1 user deleted.");
         assert_eq!(
             kept().await?,
@@ -511,6 +514,34 @@ async fn it_is_for_whoever_deletes_users() -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn nobody_is_deleted_before_it_is_chosen_what_becomes_of_theirs() -> laravel::Result<()> {
+    let notes = Notes::default();
+    let app = site(&notes).create();
+    app.scope(async || {
+        account("Ada", true).await?;
+        let (bob, dan) = (account("Bob", false).await?, account("Dan", false).await?);
+        keeps(&bob, 2).await?;
+        let session = enter(&app, "Ada").await;
+        let page = page_of(&[&bob, &dan]);
+
+        let refused = press(&app, &session, &page, "delete", json!({ "to": "" })).await;
+        refused.assert_status(422);
+        refused.assert_exact_json(json!({
+            "errors": { "to": "Choose who gets it, or “Nobody: leave it as it is”." }
+        }));
+        assert_eq!((Account::query().count().await?, notes.asked()), (3, 0));
+
+        // The page of somebody who has nothing asks nothing, and its button brings nothing.
+        let none = press(&app, &session, &page_of(&[&dan]), "delete", json!({})).await;
+        assert_eq!(told(&app, &session, &none).await, "1 user deleted.");
+        assert_eq!(kept().await?, BTreeMap::from([("Bob".to_owned(), 2)]));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn it_says_nothing_of_whom_it_cant_delete() -> laravel::Result<()> {
     let app = site(&Notes::default()).create();
     app.scope(async || {
@@ -543,7 +574,7 @@ async fn it_says_nothing_of_whom_it_cant_delete() -> laravel::Result<()> {
                 words(&parts)
             );
             assert_eq!(parts.len(), 1, "{ids}");
-            let answer = confirm(&app, &session, &page, "").await;
+            let answer = confirm(&app, &session, &page, NOBODY).await;
             assert_eq!(told(&app, &session, &answer).await, "No users were deleted.", "{ids}");
         }
 
@@ -552,7 +583,7 @@ async fn it_says_nothing_of_whom_it_cant_delete() -> laravel::Result<()> {
         assert!(words(&own).contains("can't delete your own account") && !words(&own).contains("note"));
         let both = parts(&app, &session, &page_of(&[&ada, &bob])).await;
         assert!(words(&both).contains("Bob: ") && !words(&both).contains("Ada: ") && !words(&both).contains("note"));
-        let answer = confirm(&app, &session, &page_of(&[&ada]), "").await;
+        let answer = confirm(&app, &session, &page_of(&[&ada]), NOBODY).await;
         assert_eq!(
             told(&app, &session, &answer).await,
             "You can't delete your own account."
@@ -565,7 +596,7 @@ async fn it_says_nothing_of_whom_it_cant_delete() -> laravel::Result<()> {
             format!("{},", bob.id).repeat(3),
             "5,".repeat(400)
         );
-        let answer = confirm(&app, &session, &many, "").await;
+        let answer = confirm(&app, &session, &many, NOBODY).await;
         assert_eq!(told(&app, &session, &answer).await, "1 user deleted.");
 
         Ok(())

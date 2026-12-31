@@ -26,6 +26,8 @@ const IN_THE_LIST: usize = 100;
 
 /// The keys of the page's fields and buttons.
 const TO: &str = "to";
+/// What the field says for "Nobody". No user's id begins with a colon in an address of the admin's.
+const NOBODY: &str = ":nobody";
 const SOUGHT: &str = "search";
 const SEARCH: &str = "find";
 const CONFIRM: &str = "delete";
@@ -83,7 +85,7 @@ impl<U: AdminUser> Deletion<U> {
     }
 
     /// The card with `to` chosen, or with those whom `sought` finds to choose from.
-    async fn drawn(&self, request: &Request, to: Option<&Person>, sought: &str) -> laravel::Result<Card> {
+    async fn drawn(&self, request: &Request, to: &To, sought: &str) -> laravel::Result<Card> {
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
         };
@@ -126,7 +128,7 @@ impl<U: AdminUser> Deletion<U> {
         card: Card,
         request: &Request,
         (theirs, is_all): (&[String], bool),
-        (going, to, sought): (usize, Option<&Person>, &str),
+        (going, to, sought): (usize, &To, &str),
     ) -> laravel::Result<Card> {
         let whose = if going == 1 { "this user" } else { "these users" };
         let mut card = card.heading(format!("Content owned by {whose}"));
@@ -154,7 +156,7 @@ impl<U: AdminUser> Deletion<U> {
         if looks && sought.is_empty() {
             people.clear();
         }
-        if let Some(to) = to
+        if let To::Somebody(to) = to
             && !people.iter().any(|(id, _)| id == to.id())
         {
             people.insert(0, (to.id().to_owned(), called(to.name(), to.email())));
@@ -168,9 +170,10 @@ impl<U: AdminUser> Deletion<U> {
         } else if looks && !sought.is_empty() && people.is_empty() {
             help = format!("Nobody was found for “{sought}”.");
         }
-        let chosen = to.map(Person::id).unwrap_or_default();
-        let nobody = [(String::new(), "Nobody: leave it as it is".to_owned())];
-        let mut who = Field::select(TO, "Give it to", nobody.into_iter().chain(people)).initial(chosen);
+        let nobody = [(NOBODY.to_owned(), "Nobody: leave it as it is".to_owned())];
+        let mut who = Field::select(TO, "Give it to", nobody.into_iter().chain(people))
+            .required()
+            .initial(to.chosen());
         if !help.is_empty() {
             who = who.help(help);
         }
@@ -197,13 +200,21 @@ impl<U: AdminUser> Deletion<U> {
         }
     }
 
-    async fn deleted(&self, request: &Request, to: &str) -> laravel::Result<Answer> {
+    /// `to` is what the field brought, and `None` where the page had no such field: they had nothing when it was drawn.
+    async fn deleted(&self, request: &Request, to: Option<&str>) -> laravel::Result<Answer> {
         let Some(access) = Access::of(request) else {
             laravel::abort!(403);
         };
         let to = match to {
-            "" => None,
-            id => match self.who_gets(id).await? {
+            None | Some(NOBODY) => None,
+            // As in WordPress: what becomes of it is chosen, and is nobody's by no oversight.
+            Some("") => {
+                return Ok(Answer::refused(Invalid::field(
+                    TO,
+                    "Choose who gets it, or “Nobody: leave it as it is”.",
+                )));
+            }
+            Some(id) => match self.who_gets(id).await? {
                 Ok(to) => Some(to),
                 Err(invalid) => return Ok(Answer::refused(invalid)),
             },
@@ -217,13 +228,31 @@ impl<U: AdminUser> Deletion<U> {
             return Ok(Answer::to_list("").say(notice));
         }
 
-        // Whoever goes on goes on with the one they chose, and not with "Nobody".
+        // Whoever goes on goes on with what they chose. One who isn't there any more is chosen no longer.
         let stays = match &to {
-            Some(to) => self.who_gets(to.id()).await?.ok(),
-            None => None,
+            Some(to) => self.who_gets(to.id()).await?.map_or(To::NotChosen, To::Somebody),
+            None => To::Nobody,
         };
 
-        Ok(Answer::show(self.drawn(request, stays.as_ref(), "").await?).say(notice))
+        Ok(Answer::show(self.drawn(request, &stays, "").await?).say(notice))
+    }
+}
+
+/// Who gets what is theirs, as far as it was chosen.
+enum To {
+    NotChosen,
+    Nobody,
+    Somebody(Person),
+}
+
+impl To {
+    /// The field's value.
+    fn chosen(&self) -> &str {
+        match self {
+            Self::NotChosen => "",
+            Self::Nobody => NOBODY,
+            Self::Somebody(person) => person.id(),
+        }
     }
 }
 
@@ -273,7 +302,7 @@ impl<U: AdminUser> HasCard for Deletion<U> {
     }
 
     fn card<'a>(&'a self, request: &'a Request, _: Option<&'a str>) -> Pending<'a, Option<Card>> {
-        Box::pin(async move { self.drawn(request, None, "").await.map(Some) })
+        Box::pin(async move { self.drawn(request, &To::NotChosen, "").await.map(Some) })
     }
 
     /// As the Users screen asks for each of its changes.
@@ -285,11 +314,11 @@ impl<U: AdminUser> HasCard for Deletion<U> {
         Box::pin(async move {
             match press.action() {
                 SEARCH => {
-                    let card = self.drawn(request, None, press.value(SOUGHT)).await?;
+                    let card = self.drawn(request, &To::NotChosen, press.value(SOUGHT)).await?;
 
                     Ok(Answer::show(card))
                 }
-                CONFIRM => self.deleted(request, press.value(TO)).await,
+                CONFIRM => self.deleted(request, press.brings(TO).then(|| press.value(TO))).await,
                 _ => laravel::abort!(403),
             }
         })

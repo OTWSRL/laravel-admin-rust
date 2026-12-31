@@ -70,6 +70,11 @@ impl Press {
     pub fn value(&self, key: &str) -> &str {
         self.values.get(key).map_or("", String::as_str)
     }
+
+    /// Whether the button brought a field `key`, also an empty one.
+    pub(crate) fn brings(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
 }
 
 /// What has a card: a resource, a package's own page, or a box on the Dashboard.
