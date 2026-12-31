@@ -761,7 +761,7 @@ impl WithTheUsers {
         Some(Self {
             theirs: U::META.connection?,
             model: std::any::type_name::<U>(),
-            said: Arc::default(),
+            said: Arc::new(Once::new()),
         })
     }
 }
