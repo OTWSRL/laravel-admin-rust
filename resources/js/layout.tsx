@@ -59,7 +59,14 @@ function visitInside(root: string, event: MouseEvent<HTMLElement>) {
  */
 export function AdminNotice({ seen, noun, children }: { seen?(record: string): string | undefined; noun?: string; children?: ReactNode }) {
     const { notice } = usePage<SharedProps>().props.admin;
-    if (!notice) return null;
+    const [over, setOver] = useState<typeof notice>();
+    // What was said of the last save is no word on one that came to nothing since. The line for that is lost.tsx's.
+    useEffect(() => {
+        const ends = [router.on('httpException', () => setOver(notice)), router.on('networkError', () => setOver(notice))];
+
+        return () => ends.forEach((end) => end());
+    }, [notice]);
+    if (!notice || notice === over) return null;
     const at = notice.record === undefined ? undefined : seen?.(notice.record);
 
     return (

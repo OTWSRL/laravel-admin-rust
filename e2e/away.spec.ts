@@ -90,6 +90,24 @@ test('a form that is sent once the session is over keeps what was typed, and goe
     expect(problems).toEqual([]);
 });
 
+test('what was said of the last save goes when the next one comes to nothing', async ({ page }) => {
+    await sign(page, 'Said');
+    await words(page).fill('Knock twice.');
+    await update(page).click();
+    await expect(page.locator('.notice-success')).toHaveText('Sign updated.');
+    await signsOutElsewhere(page);
+
+    await words(page).fill('Knock three times.');
+    await update(page).click();
+    await expect(said(page)).toContainText(SIGNED_OUT);
+    await expect(page.locator('.notice-success')).toHaveCount(0);
+
+    await signsInFromTheLink(page);
+    await update(page).click();
+    await expect(page.locator('.notice-success')).toHaveText('Sign updated.');
+    await expect(said(page)).toHaveCount(0);
+});
+
 test('a browser that is found out by the token of its session keeps what was typed as well', async ({ page, baseURL }) => {
     // As one that doesn't say where a request comes from, which none does on a site without https. The session's token
     // says it then.
