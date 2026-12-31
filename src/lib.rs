@@ -34,6 +34,7 @@ pub mod http;
 mod install;
 mod library;
 mod list;
+mod lock_file;
 mod lost_password;
 pub mod mail;
 mod new_hash;
@@ -107,6 +108,12 @@ pub use users::who_can;
 /// The framework, under a name the crate's macros can reach whatever the application calls it.
 #[doc(hidden)]
 pub use laravel as __laravel;
+
+/// What [`packages!`] has the compiler run.
+#[doc(hidden)]
+pub mod __lock_file {
+    pub use crate::lock_file::{Found, Kept, Unread, room};
+}
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 

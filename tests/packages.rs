@@ -18,6 +18,19 @@ fn with_packages() -> Application {
         .create()
 }
 
+/// This crate's lock file, read while the test runs: what a test takes into its program would be in there for another reason.
+fn lock_file() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap()
+}
+
+/// The first version that a lock file has of a crate.
+fn version_of<'a>(name: &str, lock: &'a str) -> &'a str {
+    lock.split_once(&format!("\nname = \"{name}\"\nversion = \""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(version, _)| version)
+        .unwrap()
+}
+
 fn cells<'a>(page: &'a Value, key: &str) -> Vec<&'a str> {
     page["props"]["rows"]
         .as_array()
@@ -66,11 +79,10 @@ async fn an_administrator_sees_what_the_application_is_built_from(app: Applicati
         cells(&all, "kind")[..4],
         ["Framework", "Laravel package", "Laravel package", "Rust crate"]
     );
-    let locked = include_str!("../Cargo.lock")
-        .split_once("name = \"spatie-laravel-permission\"\nversion = \"")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map(|(version, _)| version);
-    assert_eq!(Some(cells(&all, "version")[2]), locked);
+    assert_eq!(
+        cells(&all, "version")[2],
+        version_of("spatie-laravel-permission", &lock_file())
+    );
     assert_eq!(cells(&all, "source")[1..3], ["local", "crates.io"]);
     assert_eq!(
         all["props"]["resource"]["views"],
@@ -132,6 +144,33 @@ async fn an_application_that_hands_over_nothing_has_an_empty_list(app: Applicati
     assert_eq!(page["props"]["shown"]["total"], 0);
 
     Ok(())
+}
+
+/// The program of these tests is built with `packages!`, as an application's is, so it would be in this one too.
+#[test]
+fn the_lock_file_is_not_in_the_program() {
+    let lock = lock_file();
+    // As a text, for the standard library's own search: these are some hundred megabytes, and a test isn't optimised.
+    let program = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let program = String::from_utf8_lossy(&program);
+
+    assert!(
+        program.contains(DECOY_LOCK),
+        "a lock file that is in the program is found there"
+    );
+
+    // Each crate of a registry has its checksum in the file. The first, the last and some between them stand for all of it.
+    let checksums: Vec<&str> = lock
+        .lines()
+        .filter_map(|line| line.strip_prefix("checksum = \"")?.strip_suffix('"'))
+        .collect();
+    assert!(checksums.len() > 300, "{} checksums", checksums.len());
+    for checksum in checksums.iter().step_by(40).chain(checksums.last()) {
+        assert!(
+            !program.contains(checksum),
+            "the lock file is in the program: {checksum}"
+        );
+    }
 }
 
 /// A lock file in which a package from a registry carries the application's name and comes

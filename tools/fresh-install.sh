@@ -16,6 +16,10 @@
 # there are, to be quick. This application is told nothing of rounds, so it hashes in the framework's twelve, as a
 # site does, in the build a developer has. That takes some minutes the first time, and is nothing for the quick check.
 #
+# Then it is given the README's line for the Packages screen. Its lock file must not be in the program, a change of that file
+# has to be noticed by the next build, and a file that isn't the application's lock file has to stop the build, with a
+# sentence that says why.
+#
 # The registry is asked without the network first, from what Cargo has already downloaded, and
 # over the network when that isn't enough. What was built is kept in target/fresh-install-build.
 set -eu
@@ -253,6 +257,64 @@ if [(email, role) for email, _, role in people] != [("fresh@example.com", "admin
 if not people[0][1].startswith("$2y$12$"):
     sys.exit("The new application hashes a password in other rounds than the framework's twelve: " + people[0][1][:7])
 LOOK
+
+# The Packages screen: the README's own lines, in the application's builder, with another file in the place of its lock
+# file where $1 names one. The first line of the block is what the application has to bring in.
+block=$(printed 'app.admin().packages(otwdesign_admin::packages!());')
+cp src/lib.rs src/lib.rs.plain
+with_packages() {
+    {
+        printf '%s\n' "$block" | sed -n '/^use /p'
+        sed '$d' src/lib.rs.plain
+        printf '%s\n' "$block" | sed "/^use /d; s|packages!()|packages!($1)|"
+        echo '}'
+    } >src/lib.rs
+}
+# The build that is to be stopped, by what it says.
+is_stopped() {
+    with_packages "\"$1\""
+    # shellcheck disable=SC2086
+    if said=$(cargo build $offline --target-dir "$built" 2>&1); then
+        echo "An application is built with packages!(\"$1\")." >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$said" | grep -qF -- "$2"; then
+        printf '%s\n' "$said" "packages!(\"$1\") stops the build, and doesn't say: $2" >&2
+        exit 1
+    fi
+}
+with_packages ''
+# shellcheck disable=SC2086
+cargo build $offline --target-dir "$built"
+python3 -I - "$built/debug/fresh-install" <<'LOOK'
+import re, sys
+program = open(sys.argv[1], "rb").read()
+lock = open("Cargo.lock").read()
+def named(crate):
+    return re.search(r'^name = "%s"\nversion = "(.*)"$' % crate, lock, re.M).group(1)
+shown = "laravel-rust" + named("laravel-rust")
+if shown.encode() not in program:
+    sys.exit("The program doesn't hold what the Packages screen shows: " + shown)
+of_the_file = re.findall(r'^checksum = "(.*)"$', lock, re.M) + re.findall(r'^source = "(.*)"$', lock, re.M)
+if len(of_the_file) < 600:
+    sys.exit("The lock file has fewer checksums and sources than it had: " + str(len(of_the_file)))
+held = [text for text in set(of_the_file) if text.encode() in program]
+if held:
+    sys.exit("The lock file is in the program: " + str(sorted(held)[:3]))
+LOOK
+echo >>Cargo.lock
+# shellcheck disable=SC2086
+cargo build $offline --target-dir "$built" --message-format=json-render-diagnostics | python3 -I -c '
+import json, sys
+made = [json.loads(line) for line in sys.stdin if line.startswith("{")]
+if [m["fresh"] for m in made if m["reason"] == "compiler-artifact" and m["target"]["name"] == "app"] != [False]:
+    sys.exit("The lock file changed, and the application was not built again.")'
+is_stopped Cargo.toml '`Cargo.toml` is no lock file: it names no package.'
+sed 's/^name = "fresh-install"$/name = "another"/' Cargo.lock >another.lock
+is_stopped another.lock '`another.lock` is the lock file of something else: it doesn'"'"'t name `fresh-install`.'
+is_stopped no.lock "couldn't read"
+rm another.lock
+mv src/lib.rs.plain src/lib.rs
 
 # An application on the framework before, all of it, as the admin of that framework left it.
 manifest "${earlier%.*}"

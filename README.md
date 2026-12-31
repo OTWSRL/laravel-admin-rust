@@ -451,6 +451,12 @@ copy's own loses it. It mails whomever its provider finds, asked or not whether 
 whether an address has an account, sends as often as it is asked, puts the key in the address and moves it to a cookie,
 and takes a user name as well. Its link works for a day too.
 
+## Upgrading from 0.3
+
+- **A build that stops at `packages!`** names a file there that isn't the application's `Cargo.lock`. The Packages screen was
+  empty for it until now. Name the application's own: `packages!()` is the one beside its `Cargo.toml`,
+  `packages!("../Cargo.lock")` a workspace's, one folder up. Whoever sees packages on that screen has nothing to do.
+
 ## Upgrading from 0.2
 
 - **A line that holds one of Spatie's crates to one version, with `=`, is changed together with the admin's own line:**
@@ -841,7 +847,8 @@ use otwdesign_admin::RegistersAdmin;
 })
 ```
 
-In a workspace the lock file sits higher up: `packages!("../Cargo.lock")`. Without this line the screen is empty.
+In a workspace the lock file sits higher up: `packages!("../Cargo.lock")`. Another file, or a lock file that
+doesn't name the application, stops the build with a sentence that says so. Without this line the screen is empty.
 Laravel Rust 0.7 gives a package no way to read the application's list of service providers, so the screen shows
 dependencies, not providers.
 
@@ -1716,12 +1723,14 @@ screen has rules a plain list doesn't: who may change whom, the last administrat
 by a query (`User::query().filter(..).delete()`) keeps their roles in Spatie's tables, because no model was
 deleted for Spatie to hear of; delete users as models.
 
-**What is compiled in.** `packages!` reads the whole `Cargo.lock` into the application's binary, where the
-Packages screen's list is made from it. Whoever can read the binary can read the lock file: the names, versions
-and sources of everything the application is built from, private registries and repositories included. A credential
-written into a registry's or a repository's address in `Cargo.toml` (`https://user:token@…`) is in the lock file
-as it was written, and so in the binary too: keep credentials in Cargo's own credential store, where no lock
-file sees them.
+**What is compiled in.** `packages!` has the compiler read the application's `Cargo.lock`, and the program holds what the
+Packages screen shows: of each crate that the application depends on directly its name and version, and in a word what it is
+and where it came from (`crates.io`, `registry`, `git` or `local`). The file itself isn't in it: no address of a registry or a
+repository, no checksum, and no crate that only another crate asked for.
+The compiler has a habit of its own: a Rust program carries the paths of the source files that a panic would name, with the
+crates' names and versions in them, and the host of the registry or the name of the repository they came from. A credential written into a registry's or a
+repository's address in `Cargo.toml` (`https://user:token@…`) is in the lock file as it was written, for whoever can read the
+repository: keep credentials in Cargo's own credential store, where no lock file sees them.
 
 ## Adding to the menu
 
