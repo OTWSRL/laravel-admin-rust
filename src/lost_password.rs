@@ -28,6 +28,7 @@ use tokio::sync::Semaphore;
 
 use crate::behind::{one_change_for, one_look_beside};
 use crate::by_mail::{TABLE, row};
+use crate::counted;
 use crate::http::{client, enters, look, may_enter, public, settings, stored_spelling, within};
 use crate::mail::{Line, Private, Reach, leaves_site, reaches_people, whole_address};
 use crate::registry::{Admin, Rooms};
@@ -353,7 +354,7 @@ async fn by_a_manager<U: AdminUser>(
     let id = user.auth_id().to_string();
     let why = if !may_have_one(users, user).await? {
         NO_SIGN_IN
-    } else if rate_limit::attempt(
+    } else if counted::attempt(
         &format!("admin-lost-password:by-managers:{id}"),
         Limit::per_hour(BY_MANAGERS),
     )

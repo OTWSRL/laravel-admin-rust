@@ -13,11 +13,11 @@ use laravel::auth::Auth;
 use laravel::hash::Password;
 use laravel::inertia::{self, Page};
 use laravel::prelude::*;
-use laravel::rate_limit;
 use laravel::validation::{InvalidInput, ValidRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::access::{Access, password_mark};
+use crate::counted;
 
 use crate::http::{TOO_MANY, elsewhere, inside_admin, onward, password_try, settings};
 use crate::resource::AnyResource;
@@ -293,7 +293,7 @@ pub(crate) async fn typed_password<U: AdminUser>(
         return Ok(Typed::TooMany);
     };
     if auth.check_password(password).await? {
-        rate_limit::clear(&tries).await?;
+        counted::clear(&tries).await?;
         return Ok(Typed::Right);
     }
     tracing::warn!(

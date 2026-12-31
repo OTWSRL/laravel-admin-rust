@@ -18,7 +18,7 @@ use laravel::cookie::Cookie;
 use laravel::db;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel::rate_limit::{self, Limit};
+use laravel::rate_limit::Limit;
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -26,6 +26,7 @@ use subtle::ConstantTimeEq;
 use crate::access::{Access, everyone, password_mark};
 use crate::account;
 use crate::capability::ACCESS_ADMIN;
+use crate::counted;
 use crate::form::refuse;
 use crate::http::{INTENDED, client, elsewhere, inside_admin, leave, local, may_enter, onward, settings, unavailable};
 use crate::registry::Admin;
@@ -566,7 +567,7 @@ fn place(count: &str, place: usize) -> String {
 async fn take_a_try(count: &str) -> laravel::Result<Option<String>> {
     for number in 0..TRIES {
         let key = place(count, number);
-        if laravel::cache::add(&key, 1, TRIES_KEPT.minutes()).await? {
+        if counted::take(&key, TRIES_KEPT.minutes()).await? {
             return Ok(Some(key));
         }
     }
@@ -671,7 +672,7 @@ async fn send_by(
 
 /// Says in the log that an account has no try left, once a minute.
 async fn too_many(request: &Request, user: &str) -> laravel::Result<()> {
-    if rate_limit::attempt(&format!("admin-code:{user}:said"), Limit::per_minute(1))
+    if counted::attempt(&format!("admin-code:{user}:said"), Limit::per_minute(1))
         .await?
         .is_ok()
     {
@@ -958,12 +959,12 @@ pub async fn check<U: AdminUser>(auth: Auth<U>, request: Request) -> laravel::Re
         }
         Checked::Refused(why) => {
             // It was no guess.
-            laravel::cache::forget(&taken).await?;
+            counted::give_back(&taken).await?;
             return again(&why);
         }
     }
     // A right code gives its own try back, and none that a wrong one took.
-    laravel::cache::forget(&taken).await?;
+    counted::give_back(&taken).await?;
     if let Some(held) = held {
         session.forget(HELD);
         // Whoever has the framework's own two-factor sign-in on isn't asked for its code as well: they

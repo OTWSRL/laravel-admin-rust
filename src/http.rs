@@ -17,7 +17,7 @@ use laravel::http::middleware::{LimitBody, LimitUploads, PreventRequestForgery};
 use laravel::http::{Middleware, MiddlewareGroup, Next, StatusCode};
 use laravel::inertia::{self, Inertia, Page, Props, RootPage, props};
 use laravel::prelude::*;
-use laravel::rate_limit::{self, Limit};
+use laravel::rate_limit::Limit;
 use laravel::session::StartSession;
 use laravel::time::{ExactDuration, ToSpan};
 use laravel::validation::{InvalidInput, ValidRequest};
@@ -31,6 +31,7 @@ use crate::account;
 use crate::capability::ACCESS_ADMIN;
 use crate::code::{self, Begun, Waiting};
 use crate::config::{AdminConfig, LostPassword};
+use crate::counted;
 use crate::form::XSRF_COOKIE;
 use crate::on_site::{self, Drawn};
 use crate::registry::{Admin, MenuItem, menu_seen};
@@ -1135,7 +1136,7 @@ impl Refusals {
             .filter(|because| because != "Forbidden");
         let because: Option<String> = because.map(|because| because.chars().take(MAX_SAID_PATH).collect());
         let because = because.as_ref().map(tracing::field::debug);
-        let said = rate_limit::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
+        let said = counted::attempt(&format!("admin-refused:{user}:said"), Limit::per_minute(REFUSALS_SAID)).await;
         match said {
             Ok(Ok(_)) => {
                 tracing::warn!(user = %user, method = %method, path = ?path, because, "Admin: a change was refused");
@@ -1144,7 +1145,7 @@ impl Refusals {
             // that there were more than are written, so that the doors tried after the tenth
             // are not passed over without a word.
             Ok(Err(_)) => {
-                let more = rate_limit::attempt(&format!("admin-refused:{user}:more"), Limit::per_minute(1)).await;
+                let more = counted::attempt(&format!("admin-refused:{user}:more"), Limit::per_minute(1)).await;
                 if matches!(more, Ok(Ok(_))) {
                     tracing::warn!(
                         user = %user,
@@ -1619,7 +1620,7 @@ pub(crate) fn client(request: &Request) -> String {
 /// a whole /64, so a count of single addresses would hold nobody on IPv6. Nothing wider is taken for one client: a count that
 /// people with nothing to do with each other share lets one of them use up the others' tries.
 ///
-/// `Ok` carries the count's name, for [`rate_limit::clear`] once the password was right. `Err`
+/// `Ok` carries the count's name, for [`counted::clear`] once the password was right. `Err`
 /// says how long until there is a try again.
 pub(crate) async fn password_try(login: &str, client: &str) -> laravel::Result<Result<String, ExactDuration>> {
     let key = format!("admin-login:{login}|{client}");
@@ -1642,10 +1643,10 @@ pub(crate) async fn within(
     client: &str,
     said: &str,
 ) -> laravel::Result<Result<(), ExactDuration>> {
-    let Err(over) = rate_limit::attempt(key, limit).await? else {
+    let Err(over) = counted::attempt(key, limit).await? else {
         return Ok(Ok(()));
     };
-    if rate_limit::attempt(&format!("{key}:said"), Limit::per_minute(1))
+    if counted::attempt(&format!("{key}:said"), Limit::per_minute(1))
         .await?
         .is_ok()
     {
@@ -1682,10 +1683,10 @@ const SIGN_INS_SAID: u32 = 10;
 /// is told are as they were.
 async fn within_its_lines(client: &str) -> bool {
     let said = format!("admin-login-refused:{client}:said");
-    match rate_limit::attempt(&said, Limit::per_minute(SIGN_INS_SAID)).await {
+    match counted::attempt(&said, Limit::per_minute(SIGN_INS_SAID)).await {
         Ok(Ok(_)) => true,
         Ok(Err(_)) => {
-            let once = rate_limit::attempt(&format!("admin-login-refused:{client}:more"), Limit::per_minute(1)).await;
+            let once = counted::attempt(&format!("admin-login-refused:{client}:more"), Limit::per_minute(1)).await;
             if matches!(once, Ok(Ok(_))) {
                 tracing::warn!(
                     client,
@@ -1903,7 +1904,7 @@ pub async fn login<U: AdminUser>(
     if !crate::form::looks_like_email(&form.email) {
         // Nothing was looked up or hashed for this, so nothing bounds how often it is sent: it
         // is written down once a minute for a client.
-        if rate_limit::attempt(&format!("admin-login-odd:{network}:said"), Limit::per_minute(1))
+        if counted::attempt(&format!("admin-login-odd:{network}:said"), Limit::per_minute(1))
             .await?
             .is_ok()
         {
@@ -1978,13 +1979,13 @@ pub async fn login<U: AdminUser>(
         match code::begin(&*step, &request, &session, &user, form.remember).await? {
             Begun::Through(person) => asked_about = Some(person),
             Begun::Held => {
-                rate_limit::clear(&key).await?;
+                counted::clear(&key).await?;
                 return Ok(made(settings().url(code::PAGE)));
             }
             Begun::Refused(why) => return Err(refused::<U>(why)),
         }
     }
-    rate_limit::clear(&key).await?;
+    counted::clear(&key).await?;
     // Whoever has the framework's own two-factor sign-in on is not signed in here either: it asks
     // them for their code on the application's page ([`OnItsOwnPage`]). A step that got a code of its
     // own has signed them in by then, and never comes here. Whom it asked nothing gets here, and the

@@ -22,6 +22,7 @@ mod card;
 pub mod code;
 mod config;
 pub mod confirm;
+mod counted;
 mod dashboard;
 mod deletion;
 mod extension;
