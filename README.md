@@ -27,7 +27,7 @@ Add the crate, and Spatie's permission crate beside it:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = "0.3"
+otwdesign-laravel-admin = "0.4"
 spatie-laravel-permission = "0.1.9"
 ```
 
@@ -453,6 +453,8 @@ and takes a user name as well. Its link works for a day too.
 
 ## Upgrading from 0.3
 
+- **Change the lines of the admin's packages in your `Cargo.toml` together with the admin's own:** each is made for one version of
+  the admin. Posts and Pages is at 0.4, and Media, Two-step sign-in and Mail are at 0.3.
 - **A build that stops at `packages!`** names a file there that isn't the application's `Cargo.lock`. The Packages screen was
   empty for it until now. Name the application's own: `packages!()` is the one beside its `Cargo.toml`,
   `packages!("../Cargo.lock")` a workspace's, one folder up. Whoever sees packages on that screen has nothing to do.
@@ -4701,7 +4703,7 @@ package asks for among its `[dev-dependencies]`, beside a database driver of the
 ```toml
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "0.7", features = ["database-sqlite"] }
-otwdesign-laravel-admin = { version = "0.3", features = ["testing"] }
+otwdesign-laravel-admin = { version = "0.4", features = ["testing"] }
 ```
 
 This is a whole test file, `tests/notices.rs`:
