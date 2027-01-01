@@ -9,18 +9,19 @@
 # script is the check before a release.
 #
 # ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
-# long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests on that
-# server, and rust is what else isn't a browser's. Each by itself, on its own copy of the servers,
-# because all of them empty the same two databases. It is the whole only when every one has passed on one commit,
-# which is what the last line of each names. All but rust are in smaller parts again, each run by its own name:
+# long: rust, postgres, mysql, mysql80 (the oldest MySQL), mariadb, mariadb106 (the oldest MariaDB) and browsers. The five
+# in the middle are the Rust tests on that server, and rust is what else isn't a browser's. Each by itself, on its own copy
+# of the servers, because all of them empty the same two databases. It is the whole only when every one has passed on one
+# commit, which is what the last line of each names. All but rust are in smaller parts again, each run by its own name:
 # a server's tests that take longest and its others (postgres-long, postgres-rest), and the browser tests on one
 # database (browsers-sqlite). `parts_of` below says which step is in which, and
 # `servers_of` which servers a part asks for. On GitHub each of the smallest is a job of its own.
 #
 # The Rust tests, the browser tests and the concurrency check run on SQLite, PostgreSQL, MySQL
-# and MariaDB, and what a change, a look and a migration ask of their server on PostgreSQL 11 too,
-# which knows less of it. The servers come from tests/databases.yml and have to be running: this
-# script says how to start them, and never starts, stops or removes them itself.
+# and MariaDB, the Rust tests on MySQL 8.0.19 and MariaDB 10.6 too, the oldest the framework runs on, and what a change, a
+# look and a migration ask of their server on PostgreSQL 11, which knows less of it. The servers come from
+# tests/databases.yml and have to be running: this script says how to start them, and never starts, stops or removes them
+# itself.
 #
 # The browser tests run in Chromium, and the eighteen files named in playwright.config.ts (adding, away, box-files,
 # boxes, dashboard, extensions, history, leaving, library, lost-password, meanwhile, on-site, own-page, places,
@@ -39,7 +40,7 @@ cd "$(dirname "$0")"
 for script in test-all.sh tests/*.sh; do sh -n "$script"; done
 # Each of them is run with --part, and together they are the whole. What stands before the hyphen is a part as well:
 # all of those that begin with it.
-PARTS='rust postgres-long postgres-rest mysql-long mysql-rest mariadb-long mariadb-rest browsers-sqlite browsers-postgres browsers-mysql browsers-mariadb'
+PARTS='rust postgres-long postgres-rest mysql-long mysql-rest mysql80-long mysql80-rest mariadb-long mariadb-rest mariadb106-long mariadb106-rest browsers-sqlite browsers-postgres browsers-mysql browsers-mariadb'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -73,6 +74,8 @@ parts_of() {
         "Rust tests on postgres") echo postgres-long postgres-rest ;;
         "Rust tests on mysql") echo mysql-long mysql-rest ;;
         "Rust tests on mariadb") echo mariadb-long mariadb-rest ;;
+        "Rust tests on MySQL 8.0.19") echo mysql80-long mysql80-rest ;;
+        "Rust tests on MariaDB 10.6") echo mariadb106-long mariadb106-rest ;;
         "Links to a new password at the same moment, on postgres") echo postgres-long ;;
         "Links to a new password at the same moment, on mysql") echo mysql-long ;;
         "Links to a new password at the same moment, on mariadb") echo mariadb-long ;;
@@ -101,7 +104,7 @@ servers_of() {
         browsers) echo "postgres mysql mariadb" ;;
         browsers-sqlite) ;;
         browsers-*) echo "${1#browsers-}" ;;
-        '') echo "postgres postgres11 mysql mariadb" ;;
+        '') echo "postgres postgres11 mysql mysql80 mariadb mariadb106" ;;
         # A server's own, all of it or one of its two.
         *) echo "${1%-*}" ;;
     esac
@@ -290,6 +293,8 @@ for server in $servers; do
         exit 1
     fi
 done
+# The program in a server's container that runs SQL: the server's name without its version.
+client_of() { echo "${1%%[0-9]*}"; }
 # The copies of the tests' database that the framework makes, one for each test running at once.
 drop_copies() {
     for server in $servers; do
@@ -303,8 +308,8 @@ drop_copies() {
                 done
                 ;;
             *)
-                for copy in $(docker exec "admin-tests-$server-1" "$server" -uroot -N -B -e "SHOW DATABASES LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
-                    docker exec "admin-tests-$server-1" "$server" -uroot -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
+                for copy in $(docker exec "admin-tests-$server-1" "$(client_of "$server")" -uroot -N -B -e "SHOW DATABASES LIKE 'admin\_tests\_unit\_%'" 2>/dev/null); do
+                    docker exec "admin-tests-$server-1" "$(client_of "$server")" -uroot -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
                 done
                 ;;
         esac
@@ -323,7 +328,7 @@ for server in $servers; do
         case "$server" in
             postgres) docker exec admin-tests-postgres-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database" ;;
             postgres11) docker exec admin-tests-postgres11-1 psql -U postgres -qc "DROP DATABASE IF EXISTS $database" -c "CREATE DATABASE $database" ;;
-            *) docker exec "admin-tests-$server-1" "$server" -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database" ;;
+            *) docker exec "admin-tests-$server-1" "$(client_of "$server")" -uroot -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database" ;;
         esac
     done
 done
@@ -362,12 +367,38 @@ rust_tests() {
     case "$part" in
         *-long) ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace $(printf -- '--test %s ' $LONG) ;;
         *-rest)
-            ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace --lib --bins $(others)
-            ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace --doc
+            ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace --lib --bins $(others) &&
+                ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace --doc
             ;;
         *) ADMIN_TEST_DATABASE_URL=$1 cargo test --workspace ;;
     esac
 }
+
+# How a server stands, and since when: the same before a step and after it, unless the server ended in between.
+stands() { docker inspect --format '{{.State.Status}} since {{.State.StartedAt}}' "admin-tests-$1-1" 2>/dev/null || true; }
+# Stops the script if <server> doesn't stand as it did, with that as the reason and the server's last words. What was asked
+# of it from then on says only that a connection was lost, or refused. After a step that failed it is given a moment: a
+# server writes its last words before it is gone.
+still_stands() {
+    [ "$3" -eq 0 ] || sleep 3
+    [ "$(stands "$1")" != "$2" ] || return 0
+    echo >&2
+    docker logs --tail 60 "admin-tests-$1-1" >&2 || true
+    echo "The server admin-tests-$1-1 ended while this step ran, and that is why the step failed. Above are its last words." >&2
+    exit 1
+}
+# Runs what asks a server: <server> <command..>. It ends as the command does, unless the server ended.
+asks() {
+    asked=$1
+    shift
+    began=$(stands "$asked")
+    status=0
+    "$@" || status=$?
+    still_stands "$asked" "$began" "$status"
+    return "$status"
+}
+# The Rust tests on one server: <server> <its address>.
+tests_on() { asks "$1" rust_tests "$2/admin_tests"; }
 
 tests_on_sqlite
 step "Links to a new password at the same moment, on SQLite"
@@ -375,17 +406,21 @@ if here; then ./tests/links.sh sqlite; fi
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url _ <&3; do
     step "Rust tests on $name"
-    if here; then rust_tests "$url/admin_tests"; fi
+    if here; then tests_on "$name" "$url"; fi
     step "Links to a new password at the same moment, on $name"
-    if here; then ./tests/links.sh "$name"; fi
+    if here; then asks "$name" ./tests/links.sh "$name"; fi
 done 3<<LIST
 $SERVERS
 LIST
 step "What a change, a look and a migration ask of their server, on PostgreSQL 11"
 if here; then
-    ADMIN_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54340/admin_tests \
+    asks postgres11 env ADMIN_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54340/admin_tests \
         cargo test --lib --test change_within --test kept_or_not --test lost_password --test tables
 fi
+step "Rust tests on MySQL 8.0.19"
+if here; then tests_on mysql80 mysql://root@127.0.0.1:33089; fi
+step "Rust tests on MariaDB 10.6"
+if here; then tests_on mariadb106 mariadb://root@127.0.0.1:33099; fi
 
 other_brand
 
@@ -397,10 +432,16 @@ step "Browser tests on SQLite, eighteen files of them in Chromium, Firefox and W
 # The engines are asked for once: what they do with an upload, a page loaded as a document or the focus
 # does not depend on the database.
 if here; then E2E_ENGINES=all npx playwright test; fi
+# Stops the script with <what went wrong>, unless it is that the server ended.
+stopped() {
+    still_stands "$name" "$stood" 1
+    echo "$1" >&2
+    exit 1
+}
 password=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 while IFS='|' read -r name url sql <&3; do
     step "Browser tests on $name"
-    if here; then E2E_DATABASE="$name" npx playwright test; fi
+    if here; then asks "$name" env E2E_DATABASE="$name" npx playwright test; fi
 
     step "Two administrators at once on $name"
     here || continue
@@ -412,6 +453,7 @@ while IFS='|' read -r name url sql <&3; do
     # kept out of e2e/.run, which the application's start empties.
     mkdir -p target
     log="$PWD/target/e2e-serve.log"
+    stood=$(stands "$name")
     E2E_DATABASE="$name" E2E_PASSWORD="$password" ./e2e/serve.sh >/dev/null 2>"$log" &
     site=$!
     tries=0
@@ -422,8 +464,7 @@ while IFS='|' read -r name url sql <&3; do
     until [ -n "$(listeners)" ]; do
         tries=$((tries + 1))
         if [ "$tries" -gt 1200 ] || ! kill -0 "$site" 2>/dev/null; then
-            echo "The application didn't start on $name. Its log is $log." >&2
-            exit 1
+            stopped "The application didn't start on $name. Its log is $log."
         fi
         sleep 0.5
     done
@@ -433,14 +474,12 @@ while IFS='|' read -r name url sql <&3; do
         # Only the application this script started is waited for: once it is gone, whatever
         # answers on the port is something else.
         if [ "$tries" -gt 1200 ] || ! kill -0 "$site" 2>/dev/null; then
-            echo "The application didn't start on $name. Its log is $log." >&2
-            exit 1
+            stopped "The application didn't start on $name. Its log is $log."
         fi
         sleep 0.5
     done
     if ! kill -0 "$site" 2>/dev/null; then
-        echo "The application stopped on $name before it could be checked." >&2
-        exit 1
+        stopped "The application stopped on $name before it could be checked."
     fi
     the_site_listens "$name"
     status=0
@@ -449,6 +488,7 @@ while IFS='|' read -r name url sql <&3; do
     kill "$site" 2>/dev/null || true
     wait "$site" 2>/dev/null || true
     site=
+    still_stands "$name" "$stood" "$status"
     [ "$status" -eq 0 ] || exit "$status"
 done 3<<LIST
 $SERVERS

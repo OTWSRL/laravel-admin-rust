@@ -7,7 +7,8 @@
 # the parts ran together has to be what the whole ran, and none of the tests may be in two of them. The tests are
 # counted one file at a time, by what cargo itself says there is. Each part has to ask for the servers that
 # its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a step is left without a
-# part, and another is added that says none: both have to stop the script before it has run anything.
+# part, and another is added that says none: both have to stop the script before it has run anything. And a server ends
+# while it is asked, by each program that asks one: that has to be the reason the script gives.
 set -eu
 unset CDPATH E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")/.."
@@ -21,10 +22,26 @@ cp playwright.config.ts "$work/"
 WORK=$work
 export WORK
 
-# Writes down its name, what it was given and which database it was told, and does nothing.
+# Writes down what was run. If that fits $ASKS, the answer is $SAYS, and the server $ENDS ends: at once, or a moment after
+# an answer that isn't 0.
+cat >"$work/bin/ran" <<'STANDIN'
+#!/bin/sh
+printf '%s\n' "$1" >>"$WORK/ran"
+if [ -n "${ASKS:-}" ] && printf '%s\n' "$1" | grep -qE "$ASKS"; then
+    [ "$SAYS" -eq 0 ] && when=ended || when=ending
+    echo "$ENDS" >"$WORK/$when"
+    exit "$SAYS"
+fi
+STANDIN
+# That moment is over when somebody has waited for it, and nobody here has to.
+cat >"$work/bin/sleep" <<'STANDIN'
+#!/bin/sh
+[ ! -f "$WORK/ending" ] || mv "$WORK/ending" "$WORK/ended"
+STANDIN
+# Its name, what it was given and which database it was told is all there is to it: it does nothing.
 cat >"$work/bin/stand-in" <<'STANDIN'
 #!/bin/sh
-printf '%s %s | %s %s %s\n' "$(basename "$0")" "$*" "${E2E_DATABASE:-}" "${ADMIN_TEST_DATABASE_URL:-}" "${E2E_ENGINES:-}" >>"$WORK/ran"
+exec "$WORK/bin/ran" "$(basename "$0") $* | ${E2E_DATABASE:-} ${ADMIN_TEST_DATABASE_URL:-} ${E2E_ENGINES:-}"
 STANDIN
 # What `cargo test` runs, a line for each: whether it is this package's or the example site's, what it is, and its name.
 cargo metadata --no-deps --format-version 1 | python3 -c '
@@ -42,7 +59,7 @@ for package in said["packages"]:
 # Of the tests each is written down by itself, as cargo would pick them. It has to be told of none that isn't there.
 cat >"$work/bin/cargo" <<'STANDIN'
 #!/bin/sh
-wrote() { printf 'cargo %s | %s\n' "$1" "${ADMIN_TEST_DATABASE_URL:-}" >>"$WORK/ran"; }
+wrote() { "$WORK/bin/ran" "cargo $1 | ${ADMIN_TEST_DATABASE_URL:-}" || exit; }
 if [ "$1" != test ]; then
     wrote "$*"
     exit
@@ -65,7 +82,7 @@ while [ "$#" -gt 0 ]; do
 done
 for one in ${picked:-.*:.*}; do
     found=$(grep -x "$whose ${one%%:*} ${one#*:}" "$WORK/targets") || { echo "cargo has no $one" >&2; exit 1; }
-    printf '%s\n' "$found" | while IFS= read -r target; do wrote "test $target"; done
+    printf '%s\n' "$found" | while IFS= read -r target; do wrote "test $target"; done || exit
 done
 STANDIN
 # The start script refuses what the script checks that it refuses. With a server's name it
@@ -74,11 +91,12 @@ cat >"$work/e2e/serve.sh" <<'STANDIN'
 #!/bin/sh
 if [ -n "${E2E_DATABASE_URL:-}" ]; then echo "E2E_DATABASE_URL is not read" >&2; exit 1; fi
 case "$E2E_DATABASE" in
-    postgres | mysql | mariadb) echo "serve.sh | $E2E_DATABASE" >>"$WORK/ran" ;;
+    postgres | mysql | mariadb) "$WORK/bin/ran" "serve.sh | $E2E_DATABASE" || exit ;;
     *) echo "E2E_DATABASE is one of sqlite, postgres, mysql or mariadb" >&2; exit 1 ;;
 esac
+[ ! -f "$WORK/ended" ] || exit 0
 echo $$ >"$WORK/listens"
-exec sleep 60
+exec /bin/sleep 60
 STANDIN
 # On the port listens what the start script became, for as long as it is there.
 cat >"$work/bin/lsof" <<'STANDIN'
@@ -95,7 +113,10 @@ for word in "$@"; do
     echo "$server" >>"$WORK/asked"
     case " $UP " in *" $server "*) ;; *) exit 1 ;; esac
 done
-if [ "$1" = inspect ]; then echo "running healthy"; fi
+case "$1" in
+    inspect) if [ "$(cat "$WORK/ended" 2>/dev/null)" = "$server" ]; then echo exited; else echo "running healthy"; fi ;;
+    logs) echo "the last words of $server" ;;
+esac
 STANDIN
 cat >"$work/bin/git" <<'STANDIN'
 #!/bin/sh
@@ -110,7 +131,7 @@ done
 # Runs the copy with the options given. What it said is in $work/said, the steps it named in
 # $work/steps, and what it ran in $work/ran.
 run() {
-    rm -f "$work/ran" "$work/asked" "$work/listens"
+    rm -f "$work/ran" "$work/asked" "$work/listens" "$work/ended" "$work/ending"
     : >"$work/ran"
     : >"$work/asked"
     status=0
@@ -175,6 +196,43 @@ for group in $(printf '%s\n' $parts | sed -n 's/-.*//p' | sort -u); do
     done
 done
 
+# A server that ended is the reason, whatever was said by what asked it, and no reason while it stands. Each program that
+# asks a server is known by the server's name or port in what it was given, and tried in the part that runs it.
+export ASKS ENDS SAYS
+port_of() { sed -n "/^  $1:\$/,/healthcheck:/s/.*\"127.0.0.1:\([0-9]*\):.*/\1/p" tests/databases.yml; }
+# Runs <part>, in which <server> ends, and holds that it is the reason.
+ends() {
+    ENDS=$2
+    run --part "$1"
+    [ "$status" -eq 1 ] && grep -qx "the last words of $2" "$work/said" &&
+        grep -q "^The server admin-tests-$2-1 ended while this step ran, and that is why the step failed\." "$work/said" ||
+        fail "$2 ended while $program asked it and said $SAYS, and that isn't the reason"
+}
+for part in $parts; do
+    UP=$(starts "$part")
+    for server in $UP; do
+        its=" $server( |\$)|:$(port_of "$server")/"
+        programs=$(grep -E "$its" "$work/$part.ran" | cut -d' ' -f1 | sort -u)
+        [ -n "$programs" ] || fail "nothing asks $server in the part $part"
+        for program in $programs; do
+            ASKS="^$program.*($its)"
+            SAYS=7
+            ends "$part" "$server"
+            # The other servers' programs are run by the lines that run PostgreSQL's.
+            case "$server" in postgres*) ;; *) continue ;; esac
+            SAYS=0
+            ends "$part" "$server"
+            SAYS=7
+            ENDS=
+            run --part "$part"
+            # Of an application that is gone the script says in its own words that it didn't start.
+            [ "$program" != serve.sh ] && its_own=7 || its_own=1
+            [ "$status" -eq "$its_own" ] && ! grep -q 'ended while' "$work/said" || fail "$server stands, and $program failed for a reason of its own"
+            [ "$(grep -cE "$ASKS" "$work/ran")" -eq 1 ] || fail "$program failed, and the part $part went on"
+        done
+    done
+done
+ASKS=
 UP=$all
 
 # What is no part is refused, and so is more than one: the others would be left out without a word.

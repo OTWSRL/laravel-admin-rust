@@ -4988,7 +4988,9 @@ build picks a driver. An application always does. Here the tests and `site/` pic
 tests, the browser tests against the small application in `site/`, a check of what two copies of it do with links to a
 new password at the same moment (`tests/links.sh`), each on SQLite, PostgreSQL, MySQL and MariaDB, and one of two
 administrators acting at the same moment, on the three servers. What a change, a look and a migration ask of their
-server is run on PostgreSQL 11 as well, the oldest version the crate was run on. The browser tests run in Chromium.
+server is run on PostgreSQL 11 as well, and all of the Rust tests on MySQL 8.0.19 and MariaDB 10.6: the oldest versions
+the crate was run on. If a server ends in the middle of a step, the script says so as its reason, with the server's last
+words. The browser tests run in Chromium.
 Eighteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
@@ -5026,10 +5028,11 @@ push, and the whole script before a release. The servers are containers from
 `tests/databases.yml`, so Docker has to be running, with all of them started as said below: the script itself
 never starts or stops them.
 
-`./test-all.sh --part <part>` runs one of five parts of the whole script, for a machine that ends a run after a while:
-`postgres`, `mysql` and `mariadb`, the Rust tests and the links on that server; `browsers`, the browser tests and the two
-administrators; and `rust`, everything else: format, lint, the documentation, the oldest Rust, the Rust tests and the links on SQLite, PostgreSQL 11, the other
-brand, the packed crate and a new application. What all of them need is run in each. A release needs the five of them on one
+`./test-all.sh --part <part>` runs one of seven parts of the whole script, for a machine that ends a run after a while:
+`postgres`, `mysql` and `mariadb`, the Rust tests and the links on that server; `mysql80` and `mariadb106`, the Rust tests on
+the oldest MySQL and the oldest MariaDB; `browsers`, the browser tests and the two administrators; and `rust`, everything
+else: format, lint, the documentation, the oldest Rust, the Rust tests and the links on SQLite, PostgreSQL 11, the other
+brand, the packed crate and a new application. What all of them need is run in each. A release needs the seven of them on one
 commit, which the last line of each names. All empty the same two databases, so they run at the same time only where each has
 servers of its own. A step that is in no part stops the script before it runs anything
 (`tests/parts.sh`).
@@ -5078,10 +5081,11 @@ the database it runs on. So it runs on its own SQLite file, or, with `E2E_DATABA
 no address. It starts the application in a folder of its own, `e2e/.run`, with settings it writes there and none
 of the shell's: neither what the shell exports nor `site/.env` decides where the tables are dropped. An address in
 `E2E_DATABASE_URL`, which it once read, is refused out loud.
-`./test-all.sh` uses the three containers of the Compose project `admin-tests`, on whichever Docker engine the
-`docker` command talks to, and never starts, stops or removes them: it asks for all three running and healthy,
+`./test-all.sh` uses the six containers of the Compose project `admin-tests`, on whichever Docker engine the
+`docker` command talks to, and never starts, stops or removes them: it asks for all six running and healthy,
 and says how to start them when they aren't
-(`docker compose -p admin-tests -f tests/databases.yml up -d --wait`). On them it empties only its own two
+(`docker compose -p admin-tests -f tests/databases.yml up -d --wait`). The image of MySQL 8.0.19 is for `amd64` alone; on
+another processor Docker has to translate it. On them it empties only its own two
 databases, `admin_tests` and `admin_e2e`, and the copies the tests make of the first.
 
 ## License

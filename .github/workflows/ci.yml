@@ -1,6 +1,6 @@
 # Everything here is what ./test-all.sh runs on a developer's machine: the frontend, format, lint, the oldest Rust that
-# Cargo.toml promises, the Rust tests on SQLite, PostgreSQL, MySQL and MariaDB, the browser tests, two administrators at
-# once, and the crate as it is packed, under another brand and in a new application.
+# Cargo.toml promises, the Rust tests on SQLite, PostgreSQL, MySQL and MariaDB, the oldest of these two among them, the
+# browser tests, two administrators at once, and the crate as it is packed, under another brand and in a new application.
 #
 # Each part that script names is a job of its own, and they run side by side. tests/parts.sh holds that no step and no
 # test file falls between the parts, and that each job starts the servers its part asks for and no others.
@@ -45,8 +45,12 @@ jobs:
           - { part: postgres-rest, servers: postgres }
           - { part: mysql-long, servers: mysql }
           - { part: mysql-rest, servers: mysql }
+          - { part: mysql80-long, servers: mysql80 }
+          - { part: mysql80-rest, servers: mysql80 }
           - { part: mariadb-long, servers: mariadb }
           - { part: mariadb-rest, servers: mariadb }
+          - { part: mariadb106-long, servers: mariadb106 }
+          - { part: mariadb106-rest, servers: mariadb106 }
           - { part: browsers-sqlite, servers: '' }
           - { part: browsers-postgres, servers: postgres }
           - { part: browsers-mysql, servers: mysql }
