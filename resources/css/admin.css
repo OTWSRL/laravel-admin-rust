@@ -31,6 +31,8 @@
   --wp-focus: 0 0 0 1.5px var(--wp-highlight);
 
   color-scheme: light;
+  /* With the bar's room in it: a page that fits in the window doesn't scroll. */
+  box-sizing: border-box;
   min-height: 100vh;
   background: var(--wp-page-bg);
   color: var(--wp-text);
@@ -41,8 +43,8 @@
   line-height: 1.4;
 }
 
-body:has(> .cms-admin),
-body:has(> .cms-login) {
+/* Under a page that is shorter than its menu. The script draws the pages into an element of the body. */
+body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
   background: #f0f0f0;
   color-scheme: light;
 }
@@ -2548,12 +2550,25 @@ body:has(> .cms-login) {
   .cms-login form .input {
     font-size: 24px;
   }
+
+  .cms-admin .cms-die {
+    margin-right: 12px;
+  }
+
+  .cms-login .cms-die {
+    margin-inline: 10px;
+  }
 }
 
 /* The admin bar scrolls away on small phones, as in WordPress. */
 @media (max-width: 600px) {
   .cms-admin #wpadminbar {
     position: absolute;
+  }
+
+  /* As wide as the bar, which its button is not. */
+  .cms-admin #wpadminbar .menupop {
+    position: static;
   }
 
   .cms-admin #wpadminbar .ab-sub-wrapper {
