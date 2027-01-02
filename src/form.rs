@@ -1354,7 +1354,9 @@ async fn add_record<U: AdminUser>(
     boxes.into_request(request);
     request.extensions_mut().insert(Words::default());
 
-    Ok(contained(resource.create(request, &values).await)?.and_then(|id| id))
+    let added = contained(resource.create(request, &values).await)?.and_then(|id| id);
+
+    Ok(added.map_err(|invalid| invalid.on_a_form(&fields)))
 }
 
 /// What `request` sent for the boxes that packages have on the form of `resource`, taken out of its `values` and
@@ -1671,7 +1673,7 @@ pub(crate) async fn put<U: AdminUser>(
         Ok(Some(Ok(()))) => Put::Done,
         Ok(None) => Put::Gone,
         Ok(Some(Err(invalid))) | Err(invalid) if invalid.is_stale() => Put::Stale,
-        Ok(Some(Err(invalid))) | Err(invalid) => Put::Refused(invalid),
+        Ok(Some(Err(invalid))) | Err(invalid) => Put::Refused(invalid.on_a_form(fields)),
     })
 }
 

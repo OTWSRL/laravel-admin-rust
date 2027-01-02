@@ -104,6 +104,7 @@ test('a role is added with its capabilities, edited and deleted', async ({ page 
     await expect(page.getByLabel('Name')).toBeDisabled();
     await expect(page.getByLabel('Add, edit and delete roles')).toBeChecked();
     await expect(page.getByLabel('Add, edit and delete roles')).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Update Role' })).toHaveCount(0);
     await page.getByRole('link', { name: 'All Roles' }).click();
 
     await page.getByRole('link', { name: 'Add Role' }).click();

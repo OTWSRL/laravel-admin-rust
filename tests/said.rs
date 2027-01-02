@@ -30,7 +30,16 @@ impl Letters {
             say_saved(request, format!("Letter sent to <b>{}</b>.", values["to"]));
         }
 
-        (values["to"] == "nobody").then(|| Invalid::field("to", "Write to somebody."))
+        match &*values["to"] {
+            "nobody" => Some(Invalid::field("to", "Write to somebody.")),
+            "the moon" => Some(
+                Invalid::form("Nothing goes out today.")
+                    .and("to", "Nobody lives there.")
+                    .and("stamp", "It has no stamp.")
+                    .and("weight", "It is too heavy."),
+            ),
+            _ => None,
+        }
     }
 }
 
@@ -189,6 +198,45 @@ async fn the_page_says_what_the_resource_said_of_a_save_that_is_kept() -> larave
         assert_eq!(
             said(&app, &added, "/admin/letters/1/edit").await,
             success("Letter sent to <b>Kit</b>.")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// The form has no stamp and no weight on it, so nobody would be shown what is said at those.
+#[laravel::test]
+async fn what_is_wrong_with_a_field_that_is_not_on_the_form_is_said_above_it() -> laravel::Result<()> {
+    let app = with_letters(Letters::default());
+    app.scope(async || {
+        role_with("writer", &["access_admin", "edit_letters"]).await?;
+        account_as("Wes", "writer").await?;
+        let wes = enter(&app, "Wes").await;
+        let add = |to: &str| {
+            app.post("/admin/letters")
+                .with_cookies_from(&wes)
+                .form(letter(to, "draft"))
+        };
+        add("Ada").await.assert_redirect();
+        let wrong = json!({
+            "to": "Nobody lives there.",
+            "_form": "Nothing goes out today. It has no stamp. It is too heavy.",
+        });
+        for form in ["/admin/letters/new", "/admin/letters/0/edit"] {
+            let refused = match form {
+                "/admin/letters/new" => add("the moon").await,
+                _ => save(&app, &wes, "the moon", "draft").await,
+            };
+            refused.assert_redirect_to(form);
+            assert_eq!(inertia(&app, &refused, form).await["props"]["errors"], wrong, "{form}");
+        }
+        // A page's script that adds one is told the same.
+        let refused = add("the moon").header("accept", "application/json").await;
+        refused.assert_status(422);
+        assert_eq!(
+            refused.json()["errors"],
+            json!({ "to": [wrong["to"]], "_form": [wrong["_form"]] })
         );
 
         Ok(())
