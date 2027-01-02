@@ -1237,6 +1237,7 @@ mod tests {
             Field::checklist("a", "A", [("x", "X", 0)]),
             Field::date_time("a", "A"),
             Field::number("a", "A"),
+            Field::color("a", "A"),
         ] {
             assert!(undrawn(field));
         }

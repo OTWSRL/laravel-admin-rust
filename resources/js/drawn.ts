@@ -1,6 +1,7 @@
 // A field of a package's as it is drawn outside the admin's own script: its label, what it is filled in with, its help
 // and a place for what is wrong. The files that draw sections, settings screens and boxes each have it built in.
 
+import { picked } from './color';
 import { digits } from './digits';
 import type { FormField } from './types';
 
@@ -41,8 +42,37 @@ export function line(label: Node | string, ...control: (Node | string)[]): HTMLE
     return element('tr', {}, element('th', { scope: 'row' }, label), element('td', {}, ...control));
 }
 
-/** The box, the boxes or the list a field is filled in with, and how to read and empty it. */
-function control(field: FormField, id: string, value: string): { root: HTMLElement; value(): string; clear?(): void } {
+/** What a field is filled in with, what stands beside that, and how to read and empty it. */
+interface Control {
+    root: HTMLElement;
+    beside?: HTMLElement;
+    value(): string;
+    clear?(): void;
+}
+
+/** A box for a colour, and the browser's own picker beside it. Each follows the other. */
+function color(field: FormField, id: string, value: string): Control {
+    const box = element('input', { id, size: '9', maxlength: String(field.max), autocomplete: 'off', spellcheck: 'false' });
+    const picker = element('input', { type: 'color', 'aria-label': `Pick ${field.label}` });
+    picker.disabled = field.disabled;
+    const follow = () => {
+        const { value, isNone } = picked(box.value);
+        picker.value = value;
+        picker.classList.toggle('is-none', isNone);
+    };
+    box.value = value;
+    follow();
+    box.addEventListener('input', follow);
+    picker.addEventListener('input', () => {
+        box.value = picker.value;
+        follow();
+    });
+
+    return { root: box, beside: picker, value: () => box.value };
+}
+
+/** The box, the boxes or the list for a field of its type. */
+function control(field: FormField, id: string, value: string): Control {
     if (field.type === 'checkbox') {
         const box = element('input', { id, type: 'checkbox' });
         box.checked = value === '1';
@@ -73,6 +103,7 @@ function control(field: FormField, id: string, value: string): { root: HTMLEleme
 
         return { root: box, value: () => box.value };
     }
+    if (field.type === 'color') return color(field, id, value);
     if (field.type === 'textarea') {
         const box = element('textarea', { id, class: 'large-text', rows: '5', maxlength: String(field.max) });
         box.value = value;
@@ -100,8 +131,8 @@ function control(field: FormField, id: string, value: string): { root: HTMLEleme
 }
 
 /** A control in its row, with its help under it and a place for what is wrong. */
-export function row(label: string, required: boolean, help: string | null, id: string, made: ReturnType<typeof control>): Drawn {
-    const { root } = made;
+export function row(label: string, required: boolean, help: string | null, id: string, made: Control): Drawn {
+    const { root, beside } = made;
     const wrong = element('p', { id: `${id}-error`, class: 'field-error', role: 'alert' });
     const under = help ? [element('p', { id: `${id}-help`, class: 'description' }, help)] : [];
     const several = root instanceof HTMLFieldSetElement;
@@ -115,7 +146,7 @@ export function row(label: string, required: boolean, help: string | null, id: s
     describe(...helps);
 
     return {
-        row: line(name, root, wrong, ...under),
+        row: line(name, root, ...(beside ? [beside] : []), wrong, ...under),
         root,
         value: made.value,
         secret: Boolean(made.clear),

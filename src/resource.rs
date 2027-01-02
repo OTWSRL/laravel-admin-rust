@@ -790,6 +790,8 @@ pub enum FieldKind {
         /// The largest.
         largest: i64,
     },
+    /// A colour, as `#` and six digits: `#2271b1`. See [`Field::color`].
+    Color,
     /// Formatted text, written in an editor with a Visual and a Text tab and stored as HTML.
     ///
     /// As in WordPress, whoever holds the `unfiltered_html` capability (the Administrator and
@@ -1180,6 +1182,33 @@ impl Field {
             };
         }
         self
+    }
+
+    /// A colour, such as a theme's accent: a box in which it is typed, and beside it the browser's own picker.
+    ///
+    /// Its value is `#` and six digits from `0` to `9` and `a` to `f`, in small letters, or empty where the field was left
+    /// empty. Nothing else is handed on, so what comes from the form can be put into a style as it is:
+    ///
+    /// ```
+    /// use otwdesign_admin::{Field, Values};
+    ///
+    /// // In `Resource::fields`, or a `Group` of a settings screen:
+    /// let field = Field::color("accent", "Accent color").required().initial("#2271b1");
+    ///
+    /// // On a page, from what was stored:
+    /// fn style(values: &Values) -> String {
+    ///     format!(":root {{ --accent: {}; }}", values["accent"])
+    /// }
+    /// # let stored = Values::from([("accent".to_owned(), "#2271b1".to_owned())]);
+    /// # assert_eq!(style(&stored), ":root { --accent: #2271b1; }");
+    /// ```
+    ///
+    /// `#1D4ED8` is handed on as `#1d4ed8`. A name such as `red`, the short `#fff`, a colour that lets through what is behind
+    /// it and a call such as `rgb(0, 0, 0)` are refused beside the field. So is what the record holds already when it is no
+    /// colour, as of a column that something else wrote: unlike a text, it isn't kept for being there.
+    pub fn color(key: impl Into<String>, label: impl Into<String>) -> Self {
+        // More than any has, as a number: what is longer is refused for what it is, and not cut in the box.
+        Self::new(key, label, FieldKind::Color, 255)
     }
 
     /// Formatted text, stored as HTML that the admin has cleaned. Up to 16,000 characters of

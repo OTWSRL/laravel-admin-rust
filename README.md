@@ -2450,9 +2450,9 @@ choices only, of drop-downs and tick boxes that stand before it: `When::is("by",
 `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
 one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
 has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
-in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, drop-downs, tick boxes, times,
-files of the library and choices that are searched for: a screen with another kind, which is formatted text or a box of tags,
-doesn't open, and the log says which field it is.
+in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, colours, drop-downs, tick
+boxes, times, files of the library and choices that are searched for: a screen with another kind, which is formatted text or a box
+of tags, doesn't open, and the log says which field it is.
 
 **A picture, a file, and one of many.** A logo from the library, and the page that visitors see first, among however many
 there are:
@@ -3506,7 +3506,7 @@ where what is about no field is under `_form`. Someone signed out is answered `4
 with the header `X-CSRF-Error: token-mismatch`, which can also mean that the session has ended. The next page says
 nothing of it, neither that a record was added nor what was wrong. "+ Add Topic" (below) is such a script.
 
-Field kinds: `text`, `email`, `password`, `textarea`, `number`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
+Field kinds: `text`, `email`, `password`, `textarea`, `number`, `color`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
 `date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
 marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
@@ -3571,6 +3571,29 @@ A box in the browser of the type `number` would do less: it hands a script nothi
 
 A card has no such field, as it has no date: what a card's button brings is a text that nobody has judged. Take a text
 there, and read the number in `act`.
+
+**A colour** (`Field::color`) is a box to type it in, with the browser's own picker beside it:
+
+```rust
+Field::color("accent", "Accent color").required().initial("#2271b1"),
+```
+
+Its value is `#` and six digits from `0` to `9` and `a` to `f`, in small letters, or empty where the field may be left empty. So
+what a form hands on can stand in a style as it is, which is how a theme takes one:
+
+```html
+<style>:root { --accent: {{ accent }}; }</style>
+```
+
+`#1D4ED8` is handed on as `#1d4ed8`. Everything else is refused beside the field ("Enter a color for Accent color, such as
+#2271b1."): a name such as `red`, the short `#fff`, `#1d4ed880`, which lets through what is behind it, and `rgb(29, 78, 216)`. That
+goes for what the record holds already, too. A text from before a rule is kept while nobody changes it, and a colour isn't: a
+record whose column something else wrote `red` into is saved once a colour has been chosen. What you print without a form having
+handed it on, you hold to this yourself.
+
+The picker can't show that there is no colour, so it is struck through while the box holds none. It is called "Pick Accent color"
+to a screen reader. In Safari the Tab key passes it by, as it does every box of that kind: the box beside it takes all that it
+could give. A card has no field for a colour, for the reason it has no number.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
@@ -4473,11 +4496,10 @@ One with a `title` has a box, one with `columns` has columns, and either is enou
 Pages has a whole one (`site/src/seo.rs`), and that of Media another for its library (`site/src/credits.rs`). A resource of the
 application's own is extended in the same way.
 
-- **What stands in a box** is what [a settings screen](#a-settings-screen) has, but for a password: one line or
-  several, an email address, a number, a drop-down, tick boxes, a date, and `Field::when` for one that shows by another's
-  choice. It can hold [a picture or a file of the library](#a-picture-or-a-file-in-a-box) too, which a settings screen can't.
-  Formatted text and tags can't be in one. Its fields are checked as the form's own are, and what is wrong with one stands
-  at it.
+- **What stands in a box** is what [a settings screen](#a-settings-screen) has, but for a password and a choice that is searched
+  for: one line or several, an email address, a number, a colour, a drop-down, tick boxes, a date, [a picture or a file of the
+  library](#a-picture-or-a-file-in-a-box), and `Field::when` for one that shows by another's choice. Formatted text and tags
+  can't be in one. Its fields are checked as the form's own are, and what is wrong with one stands at it.
 - **Saved together, or not at all.** `save` is called for a box somebody changed, and for each record that is added
   from a form. `Err(Invalid::field(..))` from it refuses the whole save, and an error undoes it. So do three seconds,
   which all boxes of a form have together. No mail is sent and no service called from there: a database that ends a
@@ -5052,7 +5074,7 @@ administrators acting at the same moment, on the three servers. What a change, a
 server is run on PostgreSQL 11 as well, and all of the Rust tests on MySQL 8.0.19 and MariaDB 10.6: the oldest versions
 the crate was run on. If a server ends in the middle of a step, the script says so as its reason, with the server's last
 words. The browser tests run in Chromium.
-Nineteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Twenty files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -5064,10 +5086,10 @@ it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at
 `e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
 one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it,
 `e2e/meanwhile.spec.ts` with two people at one record, `e2e/away.spec.ts` with a form that is answered while it is still
-on its way, since nobody is signed in any more, `e2e/zone.spec.ts` with the days on which the clocks change, and
-`e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for. The
-whole script runs those nineteen in Firefox and WebKit as well (by
-hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
+on its way, since nobody is signed in any more, `e2e/zone.spec.ts` with the days on which the clocks change,
+`e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for, and
+`e2e/color.spec.ts` with the browser's own picker for a colour. The whole script runs those twenty in Firefox and WebKit as well
+(by hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 checks the crate and the application in `site/` with the oldest Rust that `Cargo.toml` promises (`tests/oldest-rust.sh`),
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and
 makes a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it

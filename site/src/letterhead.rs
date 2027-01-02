@@ -1,4 +1,4 @@
-//! What stands on the house's letters: the example of a settings screen with files of the library.
+//! What stands on the house's letters: the example of a settings screen with files of the library and a colour.
 //! Kept in memory.
 //!
 //! An editor sets it as well, and may not see the library. They have the words, and both files stay
@@ -43,6 +43,11 @@ impl SettingsScreen for Letterhead {
                         .pictures()
                         .buttons("Set logo", "Replace logo", "Remove logo")
                         .help("It is printed 4 cm wide."),
+                )
+                .field(
+                    Field::color("ink", "Ink")
+                        .initial("#1d2327")
+                        .help("What the name is printed in. Leave it empty for black."),
                 ),
             Group::new("In the envelope")
                 .field(Field::checkbox("encloses", "Enclose a leaflet"))

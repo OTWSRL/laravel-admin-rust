@@ -223,6 +223,12 @@ fn whole_number(label: &str, typed: &str, smallest: i64, largest: i64) -> Result
         .ok_or_else(|| format!("{label} can't be more than {largest}."))
 }
 
+/// Whether `text` is a colour as a style sheet has it and nothing beside it: `#` and six hexadecimal digits.
+pub(crate) fn is_color(text: &str) -> bool {
+    text.strip_prefix('#')
+        .is_some_and(|digits| digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+}
+
 /// What is wrong with `value` as the field's value, if anything.
 ///
 /// `room` is how much the value may hold: the field's own limit, or what the record holds now
@@ -257,6 +263,7 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
             Some("Enter an email address in plain letters and digits, such as name@example.com.".to_owned())
         }
         FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => Some(no_such_choice(field)),
+        FieldKind::Color if !is_color(value) => Some(format!("Enter a color for {label}, such as #2271b1.")),
         // A lookup's choices are one page of many, so its value isn't held to them here: whether
         // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
         // is held to what a choice's value can be, a line of plain text.
@@ -436,9 +443,9 @@ impl Room {
             _ => (0, 0),
         };
         // A list's own reading holds each of its parts to the field's limit, and their number to
-        // the list's. A number's holds it to its range.
+        // the list's. A number's holds it to its range, and a colour has one length.
         let limit = match field.kind {
-            FieldKind::Checklist(_) | FieldKind::Tags(_) | FieldKind::Number { .. } => usize::MAX,
+            FieldKind::Checklist(_) | FieldKind::Tags(_) | FieldKind::Number { .. } | FieldKind::Color => usize::MAX,
             _ => field.max,
         };
 
@@ -623,6 +630,7 @@ pub(crate) fn clean_noting(
             }
             // One spelling of each minute, so that what is stored reads as what is shown.
             FieldKind::DateTime => date_time(typed.trim()).unwrap_or_else(|| typed.trim().to_owned()),
+            FieldKind::Color => typed.trim().to_ascii_lowercase(),
             _ => typed.trim().to_owned(),
         };
         let as_stored = !value.is_empty()

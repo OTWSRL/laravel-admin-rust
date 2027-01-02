@@ -117,11 +117,11 @@ pub trait SettingsScreen: Send + Sync + 'static {
     /// which counts until a value is stored. A choice of roles is a
     /// [`checklist`](Field::checklist) of [`role_choices`](crate::role_choices).
     ///
-    /// A field is a text, an address, a password, several lines, a number, a drop-down, tick boxes, a
-    /// time, a choice that is searched for or a file of the admin's library:
+    /// A field is a text, an address, a password, several lines, a number, a colour, a drop-down, tick
+    /// boxes, a time, a choice that is searched for or a file of the admin's library:
     /// [`text`](Field::text), [`email`](Field::email), [`password`](Field::password),
-    /// [`textarea`](Field::textarea), [`number`](Field::number), [`select`](Field::select),
-    /// [`checkbox`](Field::checkbox), [`checklist`](Field::checklist),
+    /// [`textarea`](Field::textarea), [`number`](Field::number), [`color`](Field::color),
+    /// [`select`](Field::select), [`checkbox`](Field::checkbox), [`checklist`](Field::checklist),
     /// [`date_time`](Field::date_time), [`lookup`](Field::lookup) and
     /// [`attachment`](Field::attachment). The screen doesn't open with another kind.
     ///

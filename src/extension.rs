@@ -136,8 +136,8 @@ pub trait Extension: Send + Sync + 'static {
     /// none there is no box on that form.
     ///
     /// They are what [a settings screen](crate::SettingsScreen) draws, but for a password and a choice that
-    /// is searched for: one line or several, an email address, a number, a drop-down, a tick box or several,
-    /// a date, and a picture or a file of the library, [`Field::attachment`]. The value of that is the file's
+    /// is searched for: one line or several, an email address, a number, a colour, a drop-down, a tick box or
+    /// several, a date, and a picture or a file of the library, [`Field::attachment`]. The value of that is the file's
     /// id, and the admin shows the file behind it. Whoever may not see the library has no such field. A field shows by another's choice with
     /// [`Field::when`]. Their names are the extension's own: it doesn't matter
     /// what the resource's fields are called.

@@ -2,6 +2,7 @@ import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Block, cx, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useAutosave, type Said } from '../autosave';
+import { picked } from '../color';
 import { digits } from '../digits';
 import { AdminNotice, headed } from '../layout';
 import { keepsWords } from '../leaving';
@@ -380,6 +381,31 @@ function Control({ field, value, invalid, describedBy, onChange, ...remembered }
                     onChange={(event) => onChange(event.target.value)}
                 />
             );
+        case 'color': {
+            const { value: color, isNone } = picked(value);
+
+            return (
+                <>
+                    <input
+                        {...shared}
+                        size={9}
+                        maxLength={field.max}
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={value}
+                        onChange={(event) => onChange(event.target.value)}
+                    />
+                    <input
+                        type="color"
+                        className={isNone ? 'is-none' : undefined}
+                        aria-label={`Pick ${field.label}`}
+                        disabled={shared.disabled}
+                        value={color}
+                        onChange={(event) => onChange(event.target.value)}
+                    />
+                </>
+            );
+        }
         default: {
             const number = digits(field);
 
