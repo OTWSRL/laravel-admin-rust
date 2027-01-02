@@ -76,6 +76,7 @@ fn dist_holds_what_the_frontend_builds_and_the_brands_pictures_and_nothing_else(
         "panels.js",
         "password.js",
         "revisions.js",
+        "settings.js",
         "style.css",
     ]
     .map(str::to_owned)

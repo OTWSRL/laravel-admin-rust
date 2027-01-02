@@ -82,11 +82,13 @@ export function box(host: HTMLElement, first: Options) {
     };
     const draw = () => {
         const make = (values: Record<string, string>) => {
+            /** The file that the server says a field holds, while it holds that one. */
+            const shown = ({ key, attachment }: FormField) => (own(values, key) === own(options.first, key) ? attachment : undefined);
             fields = new Map(
                 options.fields.map((field) => [
                     field.key,
                     WITH_FILES && field.type === 'attachment'
-                        ? ofTheLibrary(field, own(values, field.key), options)
+                        ? ofTheLibrary(field, `${options.id}-${field.key}`, own(values, field.key), options.files!, shown(field))
                         : drawn(field, `${options.id}-${field.key}`, own(values, field.key)),
                 ]),
             );

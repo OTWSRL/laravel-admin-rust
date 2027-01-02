@@ -18,10 +18,11 @@ use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
 use crate::card::Press;
+use crate::extension::BOX;
 use crate::history::AnyHistory;
 use crate::on_site::{AnyOnSite, SiteAddress};
 use crate::section::{Answer, Asks, Card};
-use crate::settings::When;
+use crate::settings::{OWN_PASSWORD, When};
 use crate::tree::MOST_ABOVE;
 
 /// The most rows one page of a list may hold, whatever a resource asks for.
@@ -790,6 +791,8 @@ pub enum FieldKind {
         /// The largest.
         largest: i64,
     },
+    /// A colour, as `#` and six digits: `#2271b1`. See [`Field::color`].
+    Color,
     /// Formatted text, written in an editor with a Visual and a Text tab and stored as HTML.
     ///
     /// As in WordPress, whoever holds the `unfiltered_html` capability (the Administrator and
@@ -998,6 +1001,10 @@ impl Field {
     ///   plain text within [`max`](Self::max) characters, 255 unless set, and then asks the
     ///   resource, in [`allows_choice`](Resource::allows_choice), whether it is a choice of this
     ///   person's. Until the resource answers that, every value is refused.
+    ///
+    /// On a settings screen both are the screen's: see
+    /// [`SettingsScreen::groups`](crate::SettingsScreen::groups) and
+    /// [`allows_choice`](crate::SettingsScreen::allows_choice).
     pub fn lookup<V: Into<String>, L: Into<String>>(
         key: impl Into<String>,
         label: impl Into<String>,
@@ -1178,6 +1185,33 @@ impl Field {
         self
     }
 
+    /// A colour, such as a theme's accent: a box in which it is typed, and beside it the browser's own picker.
+    ///
+    /// Its value is `#` and six digits from `0` to `9` and `a` to `f`, in small letters, or empty where the field was left
+    /// empty. Nothing else is handed on, so what comes from the form can be put into a style as it is:
+    ///
+    /// ```
+    /// use otwdesign_admin::{Field, Values};
+    ///
+    /// // In `Resource::fields`, or a `Group` of a settings screen:
+    /// let field = Field::color("accent", "Accent color").required().initial("#2271b1");
+    ///
+    /// // On a page, from what was stored:
+    /// fn style(values: &Values) -> String {
+    ///     format!(":root {{ --accent: {}; }}", values["accent"])
+    /// }
+    /// # let stored = Values::from([("accent".to_owned(), "#2271b1".to_owned())]);
+    /// # assert_eq!(style(&stored), ":root { --accent: #2271b1; }");
+    /// ```
+    ///
+    /// `#1D4ED8` is handed on as `#1d4ed8`. A name such as `red`, the short `#fff`, a colour that lets through what is behind
+    /// it and a call such as `rgb(0, 0, 0)` are refused beside the field. So is what the record holds already when it is no
+    /// colour, as of a column that something else wrote: unlike a text, it isn't kept for being there.
+    pub fn color(key: impl Into<String>, label: impl Into<String>) -> Self {
+        // More than any has, as a number: what is longer is refused for what it is, and not cut in the box.
+        Self::new(key, label, FieldKind::Color, 255)
+    }
+
     /// Formatted text, stored as HTML that the admin has cleaned. Up to 16,000 characters of
     /// HTML unless [`max`](Self::max) says otherwise, as a [`textarea`](Self::textarea) takes
     /// and for the same reason: that many fit a MySQL `TEXT` column, which holds 65,535 bytes,
@@ -1210,6 +1244,10 @@ impl Field {
     /// refused beside the field, and nothing is stored. A value sent back as
     /// [`find`](Resource::find) gave it is not asked about, so a record keeps a file that whoever
     /// saves it could not choose.
+    ///
+    /// On a [settings screen](crate::SettingsScreen::groups) and in a
+    /// [box on another's form](crate::Extension::fields) the admin does all of that by itself: who has the
+    /// field, and which file it shows.
     pub fn attachment(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::Attachment, MAX_ID)
     }
@@ -1313,6 +1351,9 @@ impl Field {
     }
 
     /// Shows the field without letting it be changed. What the browser sends for it is ignored.
+    ///
+    /// The form of a record where every field is so, and no package has a box, is there to be read: it has no button that
+    /// saves.
     #[must_use]
     pub const fn disabled(mut self) -> Self {
         self.disabled = true;
@@ -1415,7 +1456,7 @@ impl Field {
 pub type Values = BTreeMap<String, String>;
 
 /// What is wrong with the values that were sent, by field key, in words for the person filling
-/// in the form.
+/// in the form. A problem with a field that isn't on this form is shown above it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Invalid(pub(crate) BTreeMap<String, String>);
 
@@ -1728,7 +1769,9 @@ const MAX_SEARCHED: usize = 100;
 ///
 /// The box asks the form's own address, `{admin}/{resource}/new` or `…/{id}/edit`, with two
 /// values in the query string: `lookup`, the field's key, and `s`, the text.
-/// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`.
+/// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`. On a
+/// [settings screen](crate::SettingsScreen) it is the screen's address, and the answer is from its
+/// [`groups`](crate::SettingsScreen::groups).
 ///
 /// The text is handed on trimmed, and only when it is one to a hundred characters of a plain
 /// line, by the rule a lookup's own value is held to. That refuses a control character (a line
@@ -1745,6 +1788,16 @@ const MAX_SEARCHED: usize = 100;
 /// character), and search only among what [`fields`](Resource::fields)' request may be shown.
 #[must_use]
 pub fn searched(request: &Request, key: &str) -> Option<String> {
+    let (_, text) = looked_up(request).filter(|(field, _)| field == key)?;
+    let text = text.trim();
+    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && crate::form::plain_line(text);
+
+    typed.then(|| text.to_owned())
+}
+
+/// The key of the [lookup](Field::lookup) whose search box sent `request`, and what stands in the box. `None` for a request
+/// that no search box sent, and where either is given twice: neither is the one that was meant.
+pub(crate) fn looked_up(request: &Request) -> Option<(String, String)> {
     let query = request.uri().query()?;
     let (mut field, mut text) = (None, None);
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
@@ -1753,16 +1806,12 @@ pub fn searched(request: &Request, key: &str) -> Option<String> {
             "s" => &mut text,
             _ => continue,
         };
-        // Said twice, neither is the one that was meant.
-        if said.replace(value).is_some() {
+        if said.replace(value.into_owned()).is_some() {
             return None;
         }
     }
-    let text = text.filter(|_| field.as_deref() == Some(key))?;
-    let text = text.trim();
-    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && crate::form::plain_line(text);
 
-    typed.then(|| text.to_owned())
+    Some((field?, text.unwrap_or_default()))
 }
 
 /// What a form's [`fingerprint`] is made of: a value for each of the `fields` this person was given, from what
@@ -1791,15 +1840,22 @@ pub fn shown(fields: &[Field], found: &Values) -> Values {
 /// one. Whoever may set passwords here could tell by a longer mark when they have set the one that was there before,
 /// and find it by trying. By these they can't: many passwords have the same.
 fn mark(password: &str) -> String {
-    if password.is_empty() {
+    let mut mark = sealed(password);
+    mark.truncate(4);
+
+    mark
+}
+
+/// What stands for `text` where somebody may see that it changed and not what it is: the same for the same text, and nobody
+/// makes it without the application's key. Empty for no text.
+pub(crate) fn sealed(text: &str) -> String {
+    if text.is_empty() {
         return String::new();
     }
     // No page of the admin's is served without a key: the framework has none to seal the session's cookie with.
     let key = laravel::config().app.key.clone().unwrap_or_default();
-    let mut mark = checksum(&(checksum(&key) + password));
-    mark.truncate(4);
 
-    mark
+    checksum(&(checksum(&key) + text))
 }
 
 /// `values` as the page is sent them: with nothing for a password.
@@ -1917,6 +1973,24 @@ impl Invalid {
     pub fn and(mut self, key: impl Into<String>, message: impl Into<String>) -> Self {
         self.0.insert(key.into(), message.into());
         self
+    }
+
+    /// What a resource says of a form that has `fields`, where the form can show it. A problem with a field that isn't on it is said
+    /// above it: under that name no page shows it, and nobody would know why nothing was saved.
+    pub(crate) fn on_a_form(self, fields: &[Field]) -> Self {
+        let has_a_place = |key: &str| {
+            [FORM, STALE, OWN_PASSWORD].contains(&key)
+                || key.starts_with(BOX)
+                || fields.iter().any(|field| field.key == key)
+        };
+        let (mut placed, others): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            self.0.into_iter().partition(|(key, _)| has_a_place(key));
+        if others.is_empty() {
+            return Self(placed);
+        }
+        let said: Vec<String> = placed.remove(FORM).into_iter().chain(others.into_values()).collect();
+
+        Self(placed).and(FORM, said.join(" "))
     }
 
     /// The problems of both.

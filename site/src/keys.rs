@@ -38,6 +38,7 @@ impl Extension for Keys {
                 .required()
                 .max(8)
                 .when(When::is("opens", "card")),
+            Field::color("tag", "Its tag").when(When::is("opens", "key")),
             Field::text("holder", "Who has it")
                 .max(40)
                 .help("Left empty, it hangs at the desk.")

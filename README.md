@@ -454,7 +454,7 @@ and takes a user name as well. Its link works for a day too.
 ## Upgrading from 0.3
 
 - **Change the lines of the admin's packages in your `Cargo.toml` together with the admin's own:** each is made for one version of
-  the admin. Posts and Pages is at 0.4, and Media, Two-step sign-in and Mail are at 0.3.
+  the admin. Content, with its posts and pages, is at 0.4, and Media, Two-step sign-in and Mail are at 0.3.
 - **A build that stops at `packages!`** names a file there that isn't the application's `Cargo.lock`. The Packages screen was
   empty for it until now. Name the application's own: `packages!()` is the one beside its `Cargo.toml`,
   `packages!("../Cargo.lock")` a workspace's, one folder up. Whoever sees packages on that screen has nothing to do.
@@ -602,7 +602,7 @@ done the rest.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 - **A formatted text is read back where it is written, or it is not saved.** One rule, for everyone, on every database: a resource without the call takes no formatted text from anyone. After each statement that writes a formatted text, inside its transaction, the resource calls `stored_as_written(tx, table, column, key, id, text)` for each one the statement names, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, a formatted text goes back to the form with "… can't be saved as formatted text on this screen yet …", whoever sent it, and a line in the log names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on a save that writes a formatted text and on no other: an update leaves out a text the row holds already. The admin itself runs none. Where a row doesn't hold what was written, the log says which column, once a minute. A database can store less of a text than it was sent, or other characters, and a formatted text is safe to show only as it was written: an Editor's change to a text holds what a Contributor wrote in it. Nothing changes in how a text is stored, searched or counted.
-- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. Posts and Pages has a command for its own entries. No save changes such a text by itself.
+- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. The Content package has a command for its own entries. No save changes such a text by itself.
 - **A formatted text that ends unfinished is refused where it is typed, whoever saves.** 0.1.0 stored it as it was from someone who writes any HTML, or as no text at all where the open piece came first; from anyone else the filter left out the open piece, and with it everything after a forgotten quote, and the form said it was saved. Now it goes back to the form with everything that was typed: "… was not saved: the HTML that begins with “…” is never finished. Find it on the Text tab, finish it or take it out, and save again." A stored text sent back unchanged is never refused, and a text with an SVG picture, a formula, a select, a template or a frameset in it is taken as it is typed.
 - **A user who holds several roles keeps them when the form's role is left as it was.** The Users form shows the first role and says the others beside it ("This user also holds: …"); saved untouched, it took the others away before. Another role chosen is still the one role the user is left with.
 - **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
@@ -1762,16 +1762,19 @@ adds an item with the same path under it, and that one is shown instead. Someone
 may open something under it, is shown it leading to the first of those. The application doesn't start when no top item
 has the path `under` names.
 
-One path is always there: `settings`. An item put under it stands under "Settings", which the admin adds to the menu
-itself, where WordPress has it, for whoever may open something there, and only while there is something. So a package
-whose settings belong to no item of its own has a place for them, and two packages have the same one:
+Two paths are always there: `settings` and `appearance`. An item put under one of them stands under "Settings" or under
+"Appearance", which the admin adds to the menu itself, where WordPress has it, for whoever may open something there, and
+only while there is something. So a package has a place for settings that belong to no item of its own, and one for what
+decides how the site looks, and two packages have the same ones:
 
 ```rust
 app.admin().settings(Reading).under("settings").order(20);
+app.admin().settings(Colors).under("appearance");
 ```
 
-"Settings" is no page, and leads to the first screen under it that the person may open. An application that has a top
-item of its own with the path `settings` keeps its own.
+Neither is a page: each leads to the first one under it that the person may open. What stands there can be a settings
+screen, a page of your own or a route's, as under any item. An application that has a top item of its own with one of these
+paths keeps its own.
 
 The page an item points at is one the admin draws ("A page of your own", below), or a route of your own beside it:
 
@@ -2489,13 +2492,68 @@ app.admin().settings(Reminders).under("notes");
 ```
 
 It is at `{admin}/settings/reminders`, and its menu item, which `settings` returns, shows for whoever holds the
-capability: here under the notes, and with `.under("settings")` under "Settings" ("Adding to the menu"). A field's default is its `initial` value until something is stored. `field_when` shows a field for some
-choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined with `.and(..)` and
-`.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
-one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
-has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
-in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, drop-downs, tick boxes and times: a screen with
-another kind, such as a lookup or a file of the library, doesn't open, and the log says which field it is.
+capability: here under the notes, with `.under("settings")` under "Settings", and with `.under("appearance")` under
+"Appearance" ("Adding to the menu"). A field's default is its `initial` value until something is stored. `field_when`
+shows a field for some choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined
+with `.and(..)` and `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives
+the roles by id, so one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is
+neither `required` nor has an `initial` value can be left on "—", which is the empty text. A password is never sent to
+the page, and has no value in `save` when it was left empty. The fields are texts, addresses, passwords, several lines,
+numbers, colours, drop-downs, tick boxes, times, files of the library and choices that are searched for: a screen with
+another kind, which is formatted text or a box of tags, doesn't open, and the log says which field it is.
+
+**A picture, a file, and one of many.** A logo from the library, and the page that visitors see first, among however many
+there are:
+
+```rust
+use otwdesign_admin::{Field, Group, searched};
+
+async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
+    // The pages this person may see: the one that is stored first, then up to a hundred by what was typed.
+    let pages = self.pages_for(request, searched(request, "home").as_deref()).await?;
+
+    Ok(vec![
+        Group::new("Your site")
+            .field(Field::attachment("logo", "Logo").pictures())
+            .field(Field::lookup("home", "Homepage", pages)),
+    ])
+}
+
+/// Asked before anything is saved, of a page that somebody chose.
+async fn allows_choice(&self, request: &Request, _key: &str, value: &str) -> laravel::Result<bool> {
+    self.is_offered(request, value).await
+}
+```
+
+- **A file is its id in the library**, as text, and empty for none. The admin does the rest: it finds the files that are stored
+  and shows them, all in one question to the library, and holds one that somebody chose to the library before anything is
+  saved. So neither `Library` nor `.shows(..)` is needed, from whichever package the library is. `required`, `disabled`,
+  `buttons` and `field_when` work as on any form.
+- **Whoever may not see the library has no such field**, and nothing on their page says that there is one. An id that they
+  send all the same is refused. A group that has nothing else in it isn't there for them. The same goes for a site without a
+  library.
+- **A searched choice** is a lookup as a form has it ("One of many, by searching", below). `groups` answers with the choices for
+  this request, and offers only what this person may see: a name they aren't shown elsewhere must not be a choice's name here.
+  `allows_choice` says whether what came back is one of them. **Its answer is no until the screen writes it.** It isn't asked
+  about a choice that stays. One that can be taken away is looked at again in `save`.
+- **What nobody touched stays.** Every save is one of the whole screen, so what isn't shown to somebody must not be lost when
+  they change something else. A file or a searched choice is sent only once somebody has changed it, and one that isn't sent is
+  the one that is stored. `check` and `save` are handed it in `values`, whoever saves, so all of `values` can be stored; a
+  message of yours doesn't name such a value.
+- **What is stored and can't be shown** is a file that is gone or that the library keeps from this person, and a choice that
+  isn't among theirs. The screen says that there is one ("The picture that was chosen here is gone, or it isn't shown to you",
+  "A choice that isn't in your list") and never which. It stays until somebody takes another or takes it off.
+- **The search** is `GET {admin}/settings/site?lookup=home&s=about` with `Accept: application/json`, and its answer is the
+  choices and nothing else, each a pair of a value and a name. It is behind everything that the screen is behind, the password
+  included, and loads no settings.
+- **When the library can't answer**, the screen doesn't open, and a save in which somebody chose a file isn't made.
+
+Such a screen is drawn by a file of its own, `settings.js` (9 kB; 4 kB gzipped), in the place of `panels.js`, and a file on it by
+the `media.js` that every form's own field for a file loads (21 kB; 7 kB gzipped). The library is asked once when the screen is
+drawn and holds a file, and once by a save that chose one. No other screen loads any of it or runs a statement for it. Where the
+library's pictures come from another site, a click that leads to the screen loads the page as a document, so that its policy can
+name that site ("Pictures from another site"). The example site has one of each, which have nothing to do with each other: a
+letterhead (`site/src/letterhead.rs`), and who answers the phone (`site/src/phone.rs`).
 
 **The admin keeps no settings.** It has no table of its own, and an application has its own place for them, so `load`
 and `save` are the package's: a table, or [`laravel-settings`](https://crates.io/crates/laravel-settings), the port of
@@ -3153,8 +3211,9 @@ when the form had no such field, and then what is stored stays as it is.
 - **A deleted file** leaves its id in your column: the library doesn't know who holds one. The form shows the field
   empty to whoever may choose another, and their next save sends it empty. Everywhere else, read an id without a
   file as none.
-- **A form of records and nowhere else.** A settings screen and a section on Profile don't take the field, since
-  nothing there would hold its value to the library.
+- **On a settings screen and in a box on another's form** the admin does all of this by itself: give it the field, and
+  store the id ("A settings screen", above, and "A picture or a file in a box", below). A section on Profile and a card don't
+  take the field, since nothing there would hold its value to the library.
 - **A sign-in that waits for its code** (a package's step after the password, above) gets nothing of a file: the
   library's list, the form and the save are behind the admin's door, and `Access::of` is `None` before it.
 - **No library, or someone who may not see it:** `Library::of` is `None`, the form has no such field, and a value
@@ -3446,6 +3505,7 @@ fn editable(&self) -> bool { true }
 async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> { .. }
 
 // Returns the new record's id, or what is wrong: Invalid::field("title", "That title is taken.")
+// What is said of a field that isn't on this form, and Invalid::form("…"), stand above it.
 async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> { .. }
 
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }
@@ -3495,10 +3555,11 @@ where what is about no field is under `_form`. Someone signed out is answered `4
 with the header `X-CSRF-Error: token-mismatch`, which can also mean that the session has ended. The next page says
 nothing of it, neither that a record was added nor what was wrong. "+ Add Topic" (below) is such a script.
 
-Field kinds: `text`, `email`, `password`, `textarea`, `number`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
+Field kinds: `text`, `email`, `password`, `textarea`, `number`, `color`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
 `date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
-marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
+marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). Where all of them are disabled, and no package has a box there, the form has
+no button that saves. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
 of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
 too: it starts with a letter or digit, and its host ends in a name), text holds none of the characters that
@@ -3560,6 +3621,29 @@ A box in the browser of the type `number` would do less: it hands a script nothi
 
 A card has no such field, as it has no date: what a card's button brings is a text that nobody has judged. Take a text
 there, and read the number in `act`.
+
+**A colour** (`Field::color`) is a box to type it in, with the browser's own picker beside it:
+
+```rust
+Field::color("accent", "Accent color").required().initial("#2271b1"),
+```
+
+Its value is `#` and six digits from `0` to `9` and `a` to `f`, in small letters, or empty where the field may be left empty. So
+what a form hands on can stand in a style as it is, which is how a theme takes one:
+
+```html
+<style>:root { --accent: {{ accent }}; }</style>
+```
+
+`#1D4ED8` is handed on as `#1d4ed8`. Everything else is refused beside the field ("Enter a color for Accent color, such as
+#2271b1."): a name such as `red`, the short `#fff`, `#1d4ed880`, which lets through what is behind it, and `rgb(29, 78, 216)`. That
+goes for what the record holds already, too. A text from before a rule is kept while nobody changes it, and a colour isn't: a
+record whose column something else wrote `red` into is saved once a colour has been chosen. What you print without a form having
+handed it on, you hold to this yourself.
+
+The picker can't show that there is no colour, so it is struck through while the box holds none. It is called "Pick Accent color"
+to a screen reader. In Safari the Tab key passes it by, as it does every box of that kind: the box beside it takes all that it
+could give. A card has no field for a colour, for the reason it has no number.
 
 **A date and time** (`Field::date_time`) is the browser's own date-and-time box. Its value is `2026-12-22T14:30`
 or empty: a day the calendar has and a minute the clock has, in one spelling, with no time zone. The resource
@@ -3668,6 +3752,9 @@ a change of that field only where the old one's value changes with it: two owner
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
 
+**On a settings screen** the choices are from its `groups`, and its own `allows_choice` answers for them: see "A settings
+screen", above.
+
 **Any number of them** has two fields, drawn as WordPress's Categories and Tags boxes are. A form with either loads
 one more file of the admin's, `fields.js` (10 kB; 4 kB gzipped), and no other page does.
 
@@ -3731,12 +3818,12 @@ field takes may be saved with as many as it had, so that they can be taken off o
 > written, and a database can store something else than it was sent. A resource with a formatted-text field
 > reads back what it wrote, inside the transaction that wrote it, with `stored_as_written(..)`, and says so in
 > `checks_what_it_stored` (the code is a few lines below, under "Checking what was stored"). **Until it does,
-> every formatted text is refused for that resource, whoever sends it, on every database.** Posts and Pages
+> every formatted text is refused for that resource, whoever sends it, on every database.** The Content package
 > checks on its own transaction.
 
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
-headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
-value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
+headings, bold, italic, lists, quotes, alignment, links, tables, code samples, notes and pictures by address, and a
+Visual and a Text tab. Its value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
 that many fit a MySQL `TEXT` column (65,535 bytes), the column a migration's `table.text(..)` makes, whatever the
 characters. Raise it with `.max(..)` only for a column that holds that many characters at four bytes each, such as
 a `MEDIUMTEXT`. The admin doesn't know the column and can't look.
@@ -3824,7 +3911,7 @@ out of the update: written again, it is read again by the connection of the mome
 U+2003C whole, written again as it stood on a connection whose `collation_connection` was `tis620_thai_ci`, held a
 `<` in its place. And a text the update does name is read back, whatever the request sent: somebody else may have
 changed the row since the form was drawn, and then the record's own text of a moment ago is a text this save writes.
-Posts and Pages does both.
+The Content package does both.
 
 Where the row doesn't hold what was written, the log says so too, at `error`, once a minute for each table and column:
 the person who wrote is told on the form, and whoever runs the site learns that a column is too short or that a
@@ -3876,7 +3963,7 @@ made to be odd: without one of the five, the same answer for each; with one, abo
 reads on from is not named, and about 1 in 4 of the whole ones is.)
 
 **Texts stored before 0.1.1** were checked by nobody: a package goes through its own tables with that function once
-after the update, and a person finishes what it names. Posts and Pages has a command for its entries.
+after the update, and a person finishes what it names. The Content package has a command for its entries.
 
 Who may save what follows WordPress:
 
@@ -3886,17 +3973,25 @@ Who may save what follows WordPress:
   trusts with its pages: a script one of them saves runs for every visitor of a page that prints the text, an
   administrator signed in to the same site included. Give the capability to nobody you wouldn't give the site to.
 - **Everyone else's HTML is filtered when it is saved** (`otwdesign_admin::filter_html`). Kept: `p`, `br`, `hr`,
-  `h1` to `h6`, `div`, `span`, `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
-  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`), `figure`, `figcaption`,
+  `h1` to `h6`, `div`, `span`, `blockquote`, `aside`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
+  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`, and the `scope` of a `th`, which
+  says which cells it names), `figure`, `figcaption`,
   the usual ways to mark words (`strong`, `b`, `em`, `i`, `u`, `s`, `strike`, `del`, `ins`, `sub`, `sup`, `small`,
   `mark`, `abbr`, `cite`, `q`, `kbd`, `var`), `a` with `href`, `title` and `target="_blank"`, and `img` with `src`,
   `alt`, `title`, `width` and `height`. A link leads to the web, to mail, to a telephone or to a place on the same
   site, and gets `rel="noopener noreferrer"`; a picture comes from the web or from the same site. The one style
-  kept is which side a block's text is aligned to. A picture, and nothing else, keeps three of its classes, as
-  WordPress writes them: how it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its
-  sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is
-  (`wp-image-` and a number). Each is written by the filter when it was typed to the letter, one of each at most;
-  a class is a hook for a page's styles and scripts, so no other name is ever written. Everything else is left out, and the text inside a tag that is
+  kept is which side a block's text is aligned to. Four elements keep classes, each of them its own and no other:
+
+  | Element | Its classes |
+  |---|---|
+  | `img` | How it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is (`wp-image-` and a number), as WordPress writes them, one of each at most |
+  | `aside`, a note | `note`, and with it `is-tip` or `is-warning` |
+  | `figure`, a code sample with the name of its file | `code` |
+  | `code` right inside a `pre`, a code sample | `language-` and the name of a language: at most 32 small letters, digits, `+`, `#`, `.`, `_` and `-`, of which the first is a letter or a digit |
+
+  Each is written by the filter when it was typed to the letter. A class is a hook for a page's styles and scripts, so no
+  other name is ever written. Anybody who may write here can write these, so a script of the page's that goes by one of them,
+  as one that colours code does, reads what anybody wrote. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
 - **A part of a list or of a table is kept only right inside what holds such parts**, as the filter itself wrote
@@ -3917,7 +4012,9 @@ Who may save what follows WordPress:
   way, is left out. So every end tag in a filtered text ends the element the filter wrote it for, and none ends an
   element of the page the text is printed in. That was run in Chromium on 1,200,000 generated texts and in WebKit on 200,000, each
   printed inside a page's own `div`, list item, numbered item, table cell and term's meaning: none changed the
-  page's block, list or table. It is a run, not a proof, and it is a promise about a filtered text printed as a block:
+  page's block, list or table. Another 60,000, with notes, code samples and header cells among them, were printed inside a
+  page's own `div`, numbered item and table cell in Chromium, Firefox and WebKit, and none changed those either. It is a run,
+  not a proof, and it is a promise about a filtered text printed as a block:
   in a `div`, a list item or a cell. Printed inside a page's own paragraph, heading or link, a block in the text
   still ends that element, as it would in any HTML.
 - **A text that says nothing is stored as no text**, and doesn't fill a required field: white space, empty
@@ -3988,7 +4085,11 @@ or written by the filter. Print the title beside it escaped, like any text.
   trust, such as an import or a comment form. It is safe to call on text of any size. Its answer is safe only
   as it was written, like any formatted text: whatever stores it calls `stored_as_written` after the write, in
   the same transaction, as a resource does ("Checking what was stored" above).
-- **The editor is a file of its own**, `editor.js` (1.55 MB; 457 KB once a proxy in front of the application
+- `otwdesign_admin::read_html(html)` hands out a text's tags and the words between them as a browser reads them,
+  for a page that lists a text's headings, sums it up in its first words or writes its addresses anew. A search for
+  `<h2` finds one in a comment, in a script and in the text of a picture too. It filters nothing: what it hands out is
+  as safe as the text was.
+- **The editor is a file of its own**, `editor.js` (1.56 MB; 461 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
   it loaded before. Until it has come, and if it never does, the field is a plain box holding the HTML, which
@@ -3996,7 +4097,8 @@ or written by the filter. Print the title beside it escaped, like any text.
   someone writing in the box at that moment goes on writing, on the Text tab, with the cursor where it was.
 - **The Visual tab runs nothing of the text it is shown**, and doesn't keep everything: TinyMCE takes scripts
   and handlers out of what it shows, and shuts frames. So a text with code in it opens on the Text tab, and the
-  Visual tab says, before anything is typed there, that changing the text there removes or changes that code.
+  Visual tab says, before anything is typed there, that changing the text there removes or changes that code. What a code
+  sample shows is text and none of that.
   A text that is opened, looked at in both tabs and saved is saved as it was, to the character: the text changes
   only when the person changes it.
 
@@ -4029,7 +4131,8 @@ person and nothing else.
 The editor itself looks and works as WordPress's classic one, with WordPress's own icons: the Visual and Text tabs at its top right, the
 toolbar in one row with a second behind its last button (which the browser remembers), the Text tab's buttons
 (`b`, `i`, `link`, `b-quote`, `del`, `ins`, `img`, `ul`, `ol`, `li`, `code`), and the line at the bottom with the
-place of the cursor and the number of words.
+place of the cursor and the number of words. Three buttons stand there that WordPress leaves to plugins: see "Tables, code
+samples and notes" below.
 
 What the admin checks before a resource is asked anything:
 
@@ -4056,6 +4159,60 @@ one record applies it to the record it loaded, by that record's own key, and nev
 
 Cells are plain text; the page shows them as text, never as HTML. The address uses WordPress's names: `s`,
 `orderby`, `order`, `paged`, and `view` for a view.
+
+#### Tables, code samples and notes
+
+Three buttons of the editor write what a handbook needs beside its text. It is plain HTML: a theme draws it with a style
+sheet and no script, and it says the same in a feed, in a search and to whoever hears the page. This is all of it, to the
+letter:
+
+```html
+<table>
+<thead>
+<tr>
+<th scope="col">Name</th>
+<th scope="col">What it is</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>One</td>
+<td>The first</td>
+</tr>
+</tbody>
+</table>
+
+<pre><code class="language-rust">let a = "&lt;b&gt;";</code></pre>
+
+<figure class="code">
+<figcaption>src/main.rs</figcaption>
+<pre><code class="language-rust">let a = 1;</code></pre>
+</figure>
+
+<aside class="note is-tip">
+<p><strong>Tip:</strong> Read this.</p>
+<p>More.</p>
+</aside>
+```
+
+- **A table** is drawn from a grid. Its first row names the columns, in a `thead`, and "Header row" in the button's menu makes
+  it a row like the others (`td` in the `tbody`) and back. Cells that were merged have a `colspan` or a `rowspan`, and an
+  empty cell holds a no-break space. No width, border or colour is ever written: how a table looks is the theme's.
+- **A code sample** is a `pre` with one `code` in it and nothing else. The class names the language, as Markdown writes it and as
+  the scripts that colour code read it; a plain text has none. With the name of a file it stands in a `figure` with the class
+  `code`, under that name. It is written in a window of its own, and in the Visual tab it is one thing, as a picture is: a double
+  click or the button opens it again. A `pre` that has anything else in it, or on it, is text there as before.
+- **A note** is an `aside` with the class `note`. A tip has `is-tip` beside it and a warning `is-warning`. Its first paragraph
+  begins with the word for what it is, in `strong`: "Note:", "Tip:" or "Warning:". The word is part of the text, so a theme adds
+  none. A note can hold more paragraphs, a list or a sample.
+
+A theme has these to draw: `table`, `th` and `td`; `pre code` and `figure.code figcaption`; `.note`, `.note.is-tip` and
+`.note.is-warning`. Whoever isn't trusted with HTML of their own writes all three as well: the filter keeps exactly these
+classes (see "Everyone else's HTML is filtered", above).
+
+One of these that stands in a text already, with its line ends as above, stays as it is to the letter, whatever else is changed
+in that text. So does what Markdown makes, a `th` that says no `scope` and a sample with a line end before its `</code>`, and a
+sample in a language that the window doesn't offer.
 
 #### Leaving a form with something typed in it
 
@@ -4273,7 +4430,7 @@ impl History for Signs {
 
 A version is made where the record is written: in the resource's own `update`, in the transaction that changes it. The
 admin has no part in that, so a save costs what the resource makes it cost. `site/src/signs.rs` in this repository is a
-whole one, kept in memory; [Posts and Pages](https://crates.io/crates/otwdesign-laravel-content) keeps its own in the
+whole one, kept in memory; [Content](https://crates.io/crates/otwdesign-laravel-content) keeps its own in the
 database.
 
 What the admin sees to, for every resource:
@@ -4358,7 +4515,7 @@ impl OnSite for Signs {
 }
 ```
 
-`site/src/signs.rs` in this repository is a whole one, and Posts and Pages does the same for its entries.
+`site/src/signs.rs` in this repository is a whole one, and the Content package does the same for its entries.
 
 **The address** is a path where the site is on the host the admin is on, as a browser sees it: `/signs/{slug}`. It is a
 whole address, `https://www.example.com/signs/{slug}`, where the site is on another. `SiteAddress::new` takes it only as
@@ -4460,11 +4617,10 @@ One with a `title` has a box, one with `columns` has columns, and either is enou
 Pages has a whole one (`site/src/seo.rs`), and that of Media another for its library (`site/src/credits.rs`). A resource of the
 application's own is extended in the same way.
 
-- **What stands in a box** is what [a settings screen](#a-settings-screen) has, but for a password: one line or
-  several, an email address, a number, a drop-down, tick boxes, a date, and `Field::when` for one that shows by another's
-  choice. It can hold [a picture or a file of the library](#a-picture-or-a-file-in-a-box) too, which a settings screen can't.
-  Formatted text and tags can't be in one. Its fields are checked as the form's own are, and what is wrong with one stands
-  at it.
+- **What stands in a box** is what [a settings screen](#a-settings-screen) has, but for a password and a choice that is searched
+  for: one line or several, an email address, a number, a colour, a drop-down, tick boxes, a date, [a picture or a file of the
+  library](#a-picture-or-a-file-in-a-box), and `Field::when` for one that shows by another's choice. Formatted text and tags
+  can't be in one. Its fields are checked as the form's own are, and what is wrong with one stands at it.
 - **Saved together, or not at all.** `save` is called for a box somebody changed, and for each record that is added
   from a form. `Err(Invalid::field(..))` from it refuses the whole save, and an error undoes it. So do three seconds,
   which all boxes of a form have together. No mail is sent and no service called from there: a database that ends a
@@ -4691,7 +4847,7 @@ while let Some(found) = texts.next().await? {
   texts are looked through. None at all means that no package said which it keeps, and not that nothing holds the words.
 - **For a command, or whoever may go through every text of the site**: no person's rights are asked here.
 
-It costs nothing until somebody looks. `tests/texts.rs` has the notes and the command as they stand here. Posts and Pages says
+It costs nothing until somebody looks. `tests/texts.rs` has the notes and the command as they stand here. Content says
 which texts it keeps, and the [media library](https://crates.io/crates/otwdesign-laravel-media) finds the addresses of files it
 moved in them (`media:move --texts`).
 
@@ -5014,10 +5170,11 @@ them. Ask for them inside the change: they are then written to by the addresses 
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
-  tags), `panels.js` (the code page, sections, cards and settings screens), `password.js` (the page behind the link
+  tags), `panels.js` (the code page, sections, cards and settings screens), `settings.js` (a settings screen with a choice that
+is searched for or a file of the library), `password.js` (the page behind the link
 of a lost password), `revisions.js` (the screen that compares two versions of a record), `frame.js` (a page with HTML
 of a package's own), `box.js` (a box another package has on a form) and `box-files.js` (the same for a box with a file of
-the library in it), each of the last nine built on its own so that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
+the library in it), each of the last ten built on its own so that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
 without Node; a change to `resources/` or `brand/` is committed with the `dist/` it builds. The published crate
 carries `resources/` and the files that build it beside `dist/`, so whoever has the built script has its source. The
 built files hold other people's code under their own licences (TinyMCE under the GPL, with what it carries inside it;
@@ -5038,7 +5195,7 @@ administrators acting at the same moment, on the three servers. What a change, a
 server is run on PostgreSQL 11 as well, and all of the Rust tests on MySQL 8.0.19 and MariaDB 10.6: the oldest versions
 the crate was run on. If a server ends in the middle of a step, the script says so as its reason, with the server's last
 words. The browser tests run in Chromium.
-Eighteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Twenty-two files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -5050,9 +5207,12 @@ it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at
 `e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
 one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it,
 `e2e/meanwhile.spec.ts` with two people at one record, `e2e/away.spec.ts` with a form that is answered while it is still
-on its way, since nobody is signed in any more, and `e2e/zone.spec.ts` with the days on which the clocks change. The
-whole script runs those eighteen in Firefox and WebKit as well (by
-hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
+on its way, since nobody is signed in any more, `e2e/zone.spec.ts` with the days on which the clocks change,
+`e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for,
+`e2e/color.spec.ts` with the browser's own picker for a colour, `e2e/menu.spec.ts` with a menu that goes along with the page
+until its end is seen, and `e2e/editor-blocks.spec.ts` with the HTML of a table, a code sample and a note. The whole script
+runs those twenty-two in Firefox and WebKit as well
+(by hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 checks the crate and the application in `site/` with the oldest Rust that `Cargo.toml` promises (`tests/oldest-rust.sh`),
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and
 makes a new application as "Installing" says, builds it as `cargo run` does and runs the commands from there in it

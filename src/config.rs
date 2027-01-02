@@ -3,6 +3,8 @@
 use laravel::config::{Env, Section};
 use laravel::time::tz::TimeZone;
 
+use crate::form::is_color;
+
 /// The admin's settings, which an application overrides with environment variables or with
 /// `config.section_mut::<AdminConfig>()` in `with_config`.
 #[derive(Debug, Clone, Section)]
@@ -321,11 +323,7 @@ impl AdminConfig {
     /// into the page's style, which takes nothing else.
     #[must_use]
     pub fn has_plain_color(&self) -> bool {
-        self.color.as_deref().is_none_or(|color| {
-            color
-                .strip_prefix('#')
-                .is_some_and(|digits| digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()))
-        })
+        self.color.as_deref().is_none_or(is_color)
     }
 
     /// Whether the footer's line, when one is given, is a line: no longer than a line is, and

@@ -223,11 +223,15 @@ body {
     clear: both;
 }
 
-/* The plain box of a formatted text has the height of the editor that takes its place (31px of tabs, 420px and two
-   borders), and goes at the moment the editor comes, so nothing under it moves. */
+/* The plain box of a formatted text has the height of the editor that takes its place (31px of tabs, or 44px with "Add
+   Media" beside them, then 420px and two borders), and goes at the moment the editor comes, so nothing under it moves. */
 .cms-admin .rich-text + textarea {
     display: block;
     height: 453px;
+}
+
+.cms-admin .rich-text.has-media + textarea {
+    height: 466px;
 }
 
 .cms-admin .rich-text:not(:empty) + textarea {
@@ -239,6 +243,10 @@ body {
    the editor is in it, whose height is the person's to change, and that text takes no room. */
 .cms-admin .rich-text:not(:empty, :has(.tox-tinymce)) {
     min-height: 453px;
+}
+
+.cms-admin .rich-text.has-media:not(:empty, :has(.tox-tinymce)) {
+    min-height: 466px;
 }
 
 .cms-admin .admin-editor-visual > textarea {
@@ -367,6 +375,32 @@ body {
     min-height: 1.4em;
     color: #646970;
     font-size: 13px;
+}
+
+/* The browser's picker beside a box for a colour. Where there is none it is struck through, and shows no colour. */
+.cms-admin input[type='color'] {
+    box-sizing: border-box;
+    width: 40px;
+    height: 40px;
+    margin: 0 1px 0 4px;
+    padding: 4px;
+    border: 1px solid var(--wp-input-border);
+    border-radius: 2px;
+    background: #fff;
+    vertical-align: top;
+    cursor: pointer;
+}
+
+.cms-admin input[type='color'].is-none {
+    background: linear-gradient(to top right, #fff 47%, #d63638 47% 53%, #fff 53%);
+}
+
+.cms-admin input[type='color'].is-none::-webkit-color-swatch {
+    visibility: hidden;
+}
+
+.cms-admin input[type='color'].is-none::-moz-color-swatch {
+    visibility: hidden;
 }
 
 /* A question the page asks itself, where the browser's own would hold it up. */

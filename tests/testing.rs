@@ -14,7 +14,7 @@ use otwdesign_admin::testing::{Browser, PASSWORD, Queries, User, site, user, use
 use otwdesign_admin::{
     About, Act, Action, Answer, Asks, Attachment as Photo, Boxes, BulkAction, Button, Card, Column, DashboardBox,
     Extension, Field, Group, Invalid, ListQuery, Listing, Notice, Person, Press, RegistersAdmin, Resource, Row,
-    Section, SettingsScreen, Uploads, Values,
+    Section, SettingsScreen, Uploads, Values, searched,
 };
 
 /// What the package keeps, in memory.
@@ -32,6 +32,8 @@ struct Kept {
     signs: BTreeMap<String, Values>,
     /// The site that the photos are shown from, when it is another one.
     photos_are_at: Option<&'static str>,
+    /// The porter who has left. Nobody can choose them any more.
+    left: Option<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -420,6 +422,62 @@ impl SettingsScreen for Opening {
                 .field(Field::text("opens", "Opens").required().initial("9"))
                 .field(Field::text("closes", "Closes").initial("17")),
         ])
+    }
+
+    async fn load(&self) -> laravel::Result<Values> {
+        Ok(self.0.kept().settings.clone())
+    }
+
+    async fn save(&self, values: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        self.0.kept().settings = values;
+
+        Ok(Ok(()))
+    }
+}
+
+/// The porch: some words, a photo, and the porter, who is searched for.
+struct Porch(House);
+
+impl Porch {
+    fn porters(&self, searched: Option<String>) -> Vec<(&'static str, &'static str)> {
+        let typed = searched.unwrap_or_default().to_lowercase();
+        let left = self.0.kept().left;
+
+        [("ann", "Ann"), ("ben", "Ben")]
+            .into_iter()
+            .filter(|(id, name)| Some(*id) != left && name.to_lowercase().contains(&typed))
+            .collect()
+    }
+}
+
+impl SettingsScreen for Porch {
+    fn slug(&self) -> &str {
+        "porch"
+    }
+
+    fn label(&self) -> &str {
+        "Porch"
+    }
+
+    fn capability(&self) -> &str {
+        "keep_rooms"
+    }
+
+    async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
+        Ok(vec![
+            Group::new("At the door")
+                .field(Field::text("words", "Words"))
+                .field(Field::attachment("photo", "Photo").pictures())
+                .field(Field::lookup(
+                    "porter",
+                    "Porter",
+                    self.porters(searched(request, "porter")),
+                )),
+        ])
+    }
+
+    async fn allows_choice(&self, _: &Request, _: &str, value: &str) -> laravel::Result<bool> {
+        Ok(self.porters(None).iter().any(|(id, _)| *id == value))
     }
 
     async fn load(&self) -> laravel::Result<Values> {
@@ -1005,9 +1063,10 @@ async fn the_admin_may_have_another_address() -> laravel::Result<()> {
     .await
 }
 
-/// The site with a library in it, and a package whose box on the form of the rooms takes a file of that.
+/// The site with a library in it, and two places that take a file of that: a package's box on the form of the rooms, and a
+/// settings screen.
 fn with_signs(house: &House) -> Application {
-    let (photos, sign) = (Photos(house.clone()), Sign(house.clone()));
+    let (photos, sign, porch) = (Photos(house.clone()), Sign(house.clone()), Porch(house.clone()));
 
     with(house)
         .with_services(move |app| {
@@ -1016,6 +1075,7 @@ fn with_signs(house: &House) -> Application {
             admin.resource(photos);
             admin.library("photos");
             admin.extend("rooms", sign);
+            admin.settings(porch);
         })
         .create()
 }
@@ -1075,6 +1135,55 @@ async fn a_file_in_a_box_goes_by_its_id() -> laravel::Result<()> {
             let said = browser.saves("rooms/1/edit", &[("box-sign-photo", "")]).await;
             assert_eq!(said.notice(), "Room updated.");
             assert_eq!(sign(), values(&[("words", "Come in"), ("photo", "")]));
+
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_settings_screen_keeps_the_file_and_the_choice_that_nobody_changed() -> laravel::Result<()> {
+    for photos_are_at in [None, Some("https://photos.example.com")] {
+        let house = House::default();
+        house.kept().photos_are_at = photos_are_at;
+        let app = with_signs(&house);
+        app.scope(async || {
+            let eve = user("Eve", &["access_admin", "see_rooms", "keep_rooms", "see_photos"]).await?;
+            let mut browser = Browser::of(&app, &eve).await.with_password(PASSWORD);
+            let porch = || ["words", "photo", "porter"].map(|key| house.kept().settings[key].clone());
+
+            let all = [("words", "Ring"), ("photo", "1"), ("porter", "ann")];
+            assert_eq!(browser.saves("settings/porch", &all).await.notice(), "Settings saved.");
+            assert_eq!(porch(), ["Ring", "1", "ann"]);
+            let form = browser.form("settings/porch").await;
+            assert_eq!(
+                (form.value("photo").as_str(), form.value("porter").as_str()),
+                ("1", "ann")
+            );
+
+            // Who is no porter and what is no photo are refused.
+            let wrong = browser
+                .saves("settings/porch", &[("photo", "2"), ("porter", "cleo")])
+                .await;
+            assert_eq!(wrong.problem("photo"), "Choose a picture for Photo from the library.");
+            assert_eq!(wrong.problem("porter"), "Choose one of the options for Porter.");
+
+            // Ann has left and Cal doesn't see the photos. He is shown neither, and both stay when he saves.
+            house.kept().left = Some("ann");
+            let mut cals = Browser::of(&app, &cal().await?).await.with_password(PASSWORD);
+            let form = cals.form("settings/porch").await;
+            assert_eq!((form.value("photo").as_str(), form.value("porter").as_str()), ("", ""));
+            let said = cals.sends(&form, &[("words", "Knock")]).await;
+            assert_eq!(said.notice(), "Settings saved.");
+            assert_eq!(porch(), ["Knock", "1", "ann"]);
+
+            // Taken off by name.
+            let none = [("photo", ""), ("porter", "")];
+            assert_eq!(browser.saves("settings/porch", &none).await.notice(), "Settings saved.");
+            assert_eq!(porch(), ["Knock", "", ""]);
 
             Ok::<(), laravel::Error>(())
         })

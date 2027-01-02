@@ -74,7 +74,7 @@ use crate::form::{
     unreadable_choice,
 };
 use crate::http::local;
-use crate::library::Library;
+use crate::library::{Library, library_of, take_files};
 use crate::registry::Admin;
 use crate::resource::{
     AnyResource, Attachment, Column, FORM, Field, FieldKind, Invalid, Place, Row, Values, fingerprint, is_key, shown,
@@ -135,10 +135,10 @@ pub trait Extension: Send + Sync + 'static {
     /// The fields of the box, on the form of the record `id`, or on the one that adds a record. With
     /// none there is no box on that form.
     ///
-    /// They are what [a settings screen](crate::SettingsScreen) draws, but for a password: one line or
-    /// several, an email address, a number, a drop-down, a tick box or several, a date. And a picture or a
-    /// file of the library, [`Field::attachment`]: its value is the file's id, and the admin shows the file
-    /// behind it. Whoever may not see the library has no such field. A field shows by another's choice with
+    /// They are what [a settings screen](crate::SettingsScreen) draws, but for a password and a choice that
+    /// is searched for: one line or several, an email address, a number, a colour, a drop-down, a tick box or
+    /// several, a date, and a picture or a file of the library, [`Field::attachment`]. The value of that is the file's
+    /// id, and the admin shows the file behind it. Whoever may not see the library has no such field. A field shows by another's choice with
     /// [`Field::when`]. Their names are the extension's own: it doesn't matter
     /// what the resource's fields are called.
     fn fields(&self, request: &Request, id: Option<&str>) -> impl Future<Output = laravel::Result<Vec<Field>>> + Send {
@@ -411,20 +411,6 @@ async fn asked(
     let held = held(&fields, stored);
 
     Ok(Some((fields, held)))
-}
-
-/// Whether any of `fields` takes a file of the admin's library.
-fn take_files(fields: &[Field]) -> bool {
-    fields.iter().any(|field| field.kind == FieldKind::Attachment)
-}
-
-/// The library that a box of `fields` chooses from, as `access` may see it. Nothing is asked for a box without a file.
-async fn library_of(fields: &[Field], access: &Access) -> laravel::Result<Option<Library>> {
-    if take_files(fields) {
-        Library::of(access).await
-    } else {
-        Ok(None)
-    }
 }
 
 /// What `held` says of the fields that aren't files. It is all that is said to whoever may not see the library: neither

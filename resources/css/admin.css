@@ -131,7 +131,16 @@ body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
 
 .cms-admin {
   position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   padding-top: 32px;
+}
+
+/* The menu's column and the screen share one cell. So the column is as high as the page, and the page at least as high as its
+   menu. */
+.cms-admin #adminmenumain,
+.cms-admin #wpcontent {
+  grid-area: 1 / 1;
 }
 
 .cms-admin #wpadminbar {
@@ -316,6 +325,12 @@ body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
   background: var(--wp-menu-bg);
 }
 
+.cms-admin #adminmenumain {
+  display: grid;
+  align-items: end;
+  justify-self: start;
+}
+
 .cms-admin #adminmenuback {
   position: absolute;
   top: 0;
@@ -324,19 +339,13 @@ body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
   z-index: 1;
 }
 
+/* It stands at the end of its column, and never below the window. So one that fits fills the window and stays where it is, and a
+   longer one goes along with the page until its last entry is seen. */
 .cms-admin #adminmenuwrap {
-  position: absolute;
-  top: 32px;
-  left: 0;
+  position: sticky;
+  bottom: 0;
   z-index: 9990;
-}
-
-/* WordPress keeps the menu in view while it fits (`sticky-menu`). */
-@media (min-height: 600px) {
-  .cms-admin #adminmenuback,
-  .cms-admin #adminmenuwrap {
-    position: fixed;
-  }
+  min-height: calc(100vh - 32px);
 }
 
 .cms-admin #adminmenu {
@@ -1075,9 +1084,14 @@ body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
   clip-path: polygon(14% 44%, 0 62%, 38% 100%, 100% 23%, 86% 9%, 38% 70%);
 }
 
-:is(.cms-admin, .cms-login) input[type='checkbox']:disabled {
+:is(.cms-admin, .cms-login) input[type='checkbox']:disabled:not(:checked) {
   border-color: #dcdcde;
   background: #f6f7f7;
+}
+
+/* A ticked one keeps its colour and is paler, as in WordPress: its tick is white. */
+:is(.cms-admin, .cms-login) input[type='checkbox']:disabled:checked {
+  opacity: 0.7;
 }
 
 :is(.cms-admin, .cms-login) .regular-text {
@@ -2234,6 +2248,7 @@ body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
 
 @media (max-width: 782px) {
   .cms-admin {
+    display: block;
     padding-top: 46px;
     overflow-x: clip;
   }
@@ -2306,7 +2321,9 @@ body:has(> :is(.cms-admin, .cms-login), > * > :is(.cms-admin, .cms-login)) {
 
   .cms-admin.wp-responsive-open #adminmenuwrap {
     top: 46px;
+    bottom: auto;
     z-index: 100;
+    min-height: 0;
   }
 
   .cms-admin #adminmenu {

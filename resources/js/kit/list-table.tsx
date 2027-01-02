@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { cx } from './button';
 import { RowToggle } from './row-toggle';
 import { SelectAll } from './select-all';
@@ -180,22 +180,26 @@ export function Views({ label, views }: { label: string; views: readonly View[] 
         <nav aria-label={label} className="views">
             <ul className="subsubsub">
                 {views.map((view, index) => (
-                    <li key={view.href}>
-                        <a
-                            href={view.href}
-                            className={view.current ? 'current' : undefined}
-                            aria-current={view.current ? 'page' : undefined}
-                        >
-                            {view.label}
-                            {view.count !== undefined && (
-                                <>
-                                    {' '}
-                                    <span className="count">({view.count})</span>
-                                </>
-                            )}
-                        </a>
-                        {index < views.length - 1 && ' |'}
-                    </li>
+                    <Fragment key={view.href}>
+                        {/* Between the items, for whoever copies them or has them read out. */}
+                        {index > 0 && ' '}
+                        <li>
+                            <a
+                                href={view.href}
+                                className={view.current ? 'current' : undefined}
+                                aria-current={view.current ? 'page' : undefined}
+                            >
+                                {view.label}
+                                {view.count !== undefined && (
+                                    <>
+                                        {' '}
+                                        <span className="count">({view.count})</span>
+                                    </>
+                                )}
+                            </a>
+                            {index < views.length - 1 && ' |'}
+                        </li>
+                    </Fragment>
                 ))}
             </ul>
         </nav>

@@ -223,6 +223,12 @@ fn whole_number(label: &str, typed: &str, smallest: i64, largest: i64) -> Result
         .ok_or_else(|| format!("{label} can't be more than {largest}."))
 }
 
+/// Whether `text` is a colour as a style sheet has it and nothing beside it: `#` and six hexadecimal digits.
+pub(crate) fn is_color(text: &str) -> bool {
+    text.strip_prefix('#')
+        .is_some_and(|digits| digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+}
+
 /// What is wrong with `value` as the field's value, if anything.
 ///
 /// `room` is how much the value may hold: the field's own limit, or what the record holds now
@@ -256,13 +262,12 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
         FieldKind::Email if !looks_like_email(value) => {
             Some("Enter an email address in plain letters and digits, such as name@example.com.".to_owned())
         }
-        FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
-            Some(format!("Choose one of the options for {label}."))
-        }
+        FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => Some(no_such_choice(field)),
+        FieldKind::Color if !is_color(value) => Some(format!("Enter a color for {label}, such as #2271b1.")),
         // A lookup's choices are one page of many, so its value isn't held to them here: whether
         // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
         // is held to what a choice's value can be, a line of plain text.
-        FieldKind::Lookup(_) if !plain_line(value) => Some(format!("Choose one of the options for {label}.")),
+        FieldKind::Lookup(_) if !plain_line(value) => Some(no_such_choice(field)),
         _ => None,
     }
 }
@@ -438,9 +443,9 @@ impl Room {
             _ => (0, 0),
         };
         // A list's own reading holds each of its parts to the field's limit, and their number to
-        // the list's. A number's holds it to its range.
+        // the list's. A number's holds it to its range, and a colour has one length.
         let limit = match field.kind {
-            FieldKind::Checklist(_) | FieldKind::Tags(_) | FieldKind::Number { .. } => usize::MAX,
+            FieldKind::Checklist(_) | FieldKind::Tags(_) | FieldKind::Number { .. } | FieldKind::Color => usize::MAX,
             _ => field.max,
         };
 
@@ -625,6 +630,7 @@ pub(crate) fn clean_noting(
             }
             // One spelling of each minute, so that what is stored reads as what is shown.
             FieldKind::DateTime => date_time(typed.trim()).unwrap_or_else(|| typed.trim().to_owned()),
+            FieldKind::Color => typed.trim().to_ascii_lowercase(),
             _ => typed.trim().to_owned(),
         };
         let as_stored = !value.is_empty()
@@ -663,6 +669,11 @@ pub(crate) fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]
     Some(written.iter().fold(Invalid::default(), |invalid, (key, label)| {
         invalid.and_unchecked(key, label)
     }))
+}
+
+/// What a person is told of a value that is no choice of theirs, whatever the reason is.
+pub(crate) fn no_such_choice(field: &Field) -> String {
+    format!("Choose one of the options for {}.", field.label)
 }
 
 /// What a person is told of an attachment field's value that names no file they may choose for
@@ -751,7 +762,7 @@ async fn not_a_choice(
                 id: value,
             });
         } else if !resource.allows_choice(request, id, &field.key, value).await? {
-            invalid = invalid.and(&field.key, format!("Choose one of the options for {}.", field.label));
+            invalid = invalid.and(&field.key, no_such_choice(field));
         }
     }
     let invalid = invalid.with(not_of_the_library(request, &chosen).await?);
@@ -1343,7 +1354,9 @@ async fn add_record<U: AdminUser>(
     boxes.into_request(request);
     request.extensions_mut().insert(Words::default());
 
-    Ok(contained(resource.create(request, &values).await)?.and_then(|id| id))
+    let added = contained(resource.create(request, &values).await)?.and_then(|id| id);
+
+    Ok(added.map_err(|invalid| invalid.on_a_form(&fields)))
 }
 
 /// What `request` sent for the boxes that packages have on the form of `resource`, taken out of its `values` and
@@ -1660,7 +1673,7 @@ pub(crate) async fn put<U: AdminUser>(
         Ok(Some(Ok(()))) => Put::Done,
         Ok(None) => Put::Gone,
         Ok(Some(Err(invalid))) | Err(invalid) if invalid.is_stale() => Put::Stale,
-        Ok(Some(Err(invalid))) | Err(invalid) => Put::Refused(invalid),
+        Ok(Some(Err(invalid))) | Err(invalid) => Put::Refused(invalid.on_a_form(fields)),
     })
 }
 
@@ -1756,7 +1769,7 @@ fn answer(status: u16, taken: Taken) -> Response {
     laravel::http::Json(taken).into_response().with_status(status)
 }
 
-fn refused(status: u16, message: impl Into<String>) -> Response {
+pub(crate) fn refused(status: u16, message: impl Into<String>) -> Response {
     answer(
         status,
         Taken {

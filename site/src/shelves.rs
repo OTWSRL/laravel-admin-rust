@@ -85,6 +85,7 @@ impl Resource for Shelves {
                 .max(40)
                 .help("What is written on it."),
             Field::select("room", "Room", ROOMS),
+            Field::color("paint", "Paint").help("Leave it empty for bare wood."),
             Field::textarea("note", "Note").max(200),
         ])
     }

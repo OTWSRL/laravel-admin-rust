@@ -23,9 +23,10 @@ use std::borrow::Cow;
 const MAX_OPEN: usize = 50;
 
 /// Elements that hold other things, and that the filter writes.
-const HOLDING: [&str; 47] = [
+const HOLDING: [&str; 48] = [
     "a",
     "abbr",
+    "aside",
     "b",
     "blockquote",
     "caption",
@@ -84,7 +85,8 @@ const TABLE_INSIDES: [&str; 5] = ["table", "tbody", "tfoot", "thead", "tr"];
 const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
 
 /// Elements whose start ends an open paragraph in a browser: a paragraph holds none of them.
-const ENDS_A_PARAGRAPH: [&str; 18] = [
+const ENDS_A_PARAGRAPH: [&str; 19] = [
+    "aside",
     "blockquote",
     "div",
     "dl",
@@ -191,8 +193,9 @@ fn inside_a_table(open: &[usize]) -> bool {
 }
 
 /// Elements that say nothing by themselves: a text made of these and of spaces is no text.
-const SILENT: [&str; 25] = [
+const SILENT: [&str; 26] = [
     "a",
+    "aside",
     "b",
     "blockquote",
     "br",
@@ -646,8 +649,10 @@ impl<'a> Iterator for Attributes<'a> {
         }
         let name = &self.text[start..self.at];
         self.skip_spaces();
+        // What has no value has an empty piece of the text, as all others have a piece of it.
+        let none = &self.text[self.at..self.at];
         if bytes.get(self.at) != Some(&b'=') {
-            return Some((name, ""));
+            return Some((name, none));
         }
         self.at += 1;
         self.skip_spaces();
@@ -666,7 +671,7 @@ impl<'a> Iterator for Attributes<'a> {
                     }
                 }
             }
-            Some(b'>') | None => "",
+            Some(b'>') | None => none,
             Some(_) => {
                 let from = self.at;
                 while self.at < bytes.len() && !is_space(bytes[self.at]) && bytes[self.at] != b'>' {
@@ -819,8 +824,59 @@ const ALIGNMENTS: [&str; 4] = ["alignleft", "aligncenter", "alignright", "alignn
 /// Which of its sizes a picture is shown in, as WordPress names it.
 const SIZES: [&str; 4] = ["size-thumbnail", "size-medium", "size-large", "size-full"];
 
-/// The most classes read of one picture. No picture the editor writes has more than three.
+/// The most classes read of one element. Nothing the editor writes has more than three.
 const MAX_CLASSES: usize = 16;
+
+/// The classes typed for one element, each as it was typed.
+fn typed_classes(typed: &str) -> impl Iterator<Item = &str> {
+    typed
+        .split(|c: char| c.is_ascii_whitespace())
+        .filter(|class| !class.is_empty())
+        .take(MAX_CLASSES)
+}
+
+/// What a note may be more closely.
+const NOTE_KINDS: [&str; 2] = ["is-tip", "is-warning"];
+
+/// The classes of a note: `note`, and which kind of one. Without the first the kinds say nothing.
+fn note_classes(typed: &str) -> String {
+    if !typed_classes(typed).any(|class| class == "note") {
+        return String::new();
+    }
+    let kind = typed_classes(typed).find(|class| NOTE_KINDS.contains(class));
+
+    kind.map_or_else(|| "note".to_owned(), |kind| format!("note {kind}"))
+}
+
+/// Whether `class` names the language of a code sample: `language-rust`, as HTML's own standard
+/// does and every script that colours code reads it. The name is one of small letters, digits
+/// and what stands in names like `c++`, `c#`, `objective-c` and `asp.net`.
+fn is_language(class: &str) -> bool {
+    class.strip_prefix("language-").is_some_and(|name| {
+        name.len() <= 32
+            && name.starts_with(|first: char| first.is_ascii_lowercase() || first.is_ascii_digit())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"+#._-".contains(&byte))
+    })
+}
+
+/// The classes the element `name` may carry of those `typed`, written out; `within` is the
+/// element it stands right inside. Each of these names means something on its own element and is
+/// written on no other: a picture's ([`picture_classes`]), a note's, `code` on a figure that holds
+/// a code sample and its file's name, and the sample's language on the `code` in its `pre`.
+fn classes(name: &str, within: Option<&str>, typed: &str) -> String {
+    match (name, within) {
+        ("img", _) => picture_classes(typed),
+        ("aside", _) => note_classes(typed),
+        ("figure", _) if typed_classes(typed).any(|class| class == "code") => "code".to_owned(),
+        ("code", Some("pre")) => typed_classes(typed)
+            .find(|class| is_language(class))
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
 
 /// The classes a picture may carry, written out: how it is aligned, which size it is, and
 /// which record of the library it is (`wp-image-12`). One of each at most, the first typed,
@@ -831,11 +887,7 @@ const MAX_CLASSES: usize = 16;
 /// makes it some other name, which is left out.
 fn picture_classes(typed: &str) -> String {
     let (mut alignment, mut size, mut record) = (None, None, None);
-    for class in typed
-        .split(|c: char| c.is_ascii_whitespace())
-        .filter(|class| !class.is_empty())
-        .take(MAX_CLASSES)
-    {
+    for class in typed_classes(typed) {
         if let Some(known) = ALIGNMENTS.iter().find(|known| **known == class) {
             alignment.get_or_insert(*known);
         } else if let Some(known) = SIZES.iter().find(|known| **known == class) {
@@ -866,6 +918,9 @@ fn picture_classes(typed: &str) -> String {
     written
 }
 
+/// The cells a header cell may say it is for.
+const SCOPES: [&str; 4] = ["col", "row", "colgroup", "rowgroup"];
+
 /// A whole number of one to `digits` digits, as typed.
 fn number(value: &str, digits: usize) -> Option<&str> {
     let value = value.trim();
@@ -884,6 +939,7 @@ struct Carried<'a> {
     height: Option<&'a str>,
     colspan: Option<&'a str>,
     rowspan: Option<&'a str>,
+    scope: Option<&'a str>,
     title: Option<&'a str>,
     style: Option<&'a str>,
     class: Option<&'a str>,
@@ -906,6 +962,7 @@ impl<'a> Carried<'a> {
                 "height" => &mut carried.height,
                 "colspan" => &mut carried.colspan,
                 "rowspan" => &mut carried.rowspan,
+                "scope" => &mut carried.scope,
                 "title" => &mut carried.title,
                 "style" => &mut carried.style,
                 "class" => &mut carried.class,
@@ -928,13 +985,21 @@ fn write_number(out: &mut String, name: &str, value: Option<&str>, digits: usize
     }
 }
 
-/// Writes the opening tag of `name` with what it may carry of `rest`. `false` when the element
-/// is left out altogether: a picture with no address it may have.
-fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
+/// Writes the opening tag of `name`, right inside the element `within`, with what it may carry of
+/// `rest`. `false` when the element is left out altogether: a picture with no address it may have.
+fn write_open(out: &mut String, name: &str, within: Option<&str>, rest: &str) -> bool {
     let carried = Carried::of(rest);
     let from = out.len();
     out.push('<');
     out.push_str(name);
+    if let Some(typed) = carried.class {
+        let classes = classes(name, within, typed);
+        if !classes.is_empty() {
+            out.push_str(" class=\"");
+            out.push_str(&classes);
+            out.push('"');
+        }
+    }
     match name {
         "a" => {
             if let Some(href) = carried.href.and_then(|raw| address(raw, &LINK_SCHEMES)) {
@@ -955,13 +1020,6 @@ fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
                 out.truncate(from);
                 return false;
             };
-            // Only a picture carries classes, and only the ones `picture_classes` writes.
-            let classes = carried.class.map(picture_classes).unwrap_or_default();
-            if !classes.is_empty() {
-                out.push_str(" class=\"");
-                out.push_str(&classes);
-                out.push('"');
-            }
             out.push_str(" src=\"");
             write_value(out, &src);
             out.push_str("\" alt=\"");
@@ -973,6 +1031,14 @@ fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
         "td" | "th" => {
             write_number(out, "colspan", carried.colspan, 2);
             write_number(out, "rowspan", carried.rowspan, 2);
+            if name == "th"
+                && let Some(typed) = carried.scope.map(str::trim)
+                && let Some(scope) = SCOPES.iter().find(|scope| typed.eq_ignore_ascii_case(scope))
+            {
+                out.push_str(" scope=\"");
+                out.push_str(scope);
+                out.push('"');
+            }
         }
         _ => {}
     }
@@ -999,12 +1065,25 @@ fn write_open(out: &mut String, name: &str, rest: &str) -> bool {
 
 /// HTML that is safe to show, made of what `html` says.
 ///
-/// Kept: paragraphs, headings, lists, quotes, tables, links, pictures by address, and the usual
-/// ways to mark words. Of attributes: a link's address, title and `target="_blank"`; a
-/// picture's address, text and size, and of its classes the ones that say how it is aligned,
-/// which of its sizes it is and which record of the library it is; a cell's span; and which
-/// side a block's text is aligned to. Everything else is left out, and the text inside a tag that is left out stays, as in
-/// WordPress: a script's source is shown as text, and never run.
+/// Kept: paragraphs, headings, lists, quotes, notes, tables, links, pictures by address, and the
+/// usual ways to mark words. Of attributes: a link's address, title and `target="_blank"`; a
+/// picture's address, text and size; a cell's span and which cells a header cell is for; and
+/// which side a block's text is aligned to. Of classes, each on its own element and nowhere else:
+/// how a picture is aligned, which of its sizes it is and which record of the library it is;
+/// `note`, `is-tip` and `is-warning` on an `<aside>`; `code` on a `<figure>`; and
+/// `language-…` on the `<code>` right inside a `<pre>`. Everything else is left out, and the text
+/// inside a tag that is left out stays, as in WordPress: a script's source is shown as text, and
+/// never run.
+///
+/// ```
+/// use otwdesign_admin::filter_html;
+///
+/// let typed = r#"<aside class="note is-tip big" onclick="run()"><p>Try <b>this</b>.</p></aside><script>run()</script>"#;
+/// assert_eq!(
+///     filter_html(typed),
+///     r#"<aside class="note is-tip"><p>Try <b>this</b>.</p></aside>run()"#
+/// );
+/// ```
 ///
 /// The work is one pass over `html` and the answer is at most a few times as long, so this is
 /// safe to call on text of any size from anyone.
@@ -1031,7 +1110,7 @@ pub fn filter_html(html: &str) -> String {
                         for _ in 0..paragraph_ended_by(&open, alone) {
                             end_innermost(&mut out, &mut open, &mut opened);
                         }
-                        write_open(&mut out, alone, rest);
+                        write_open(&mut out, alone, None, rest);
                     }
                     continue;
                 }
@@ -1064,9 +1143,10 @@ pub fn filter_html(html: &str) -> String {
                     for _ in 0..paragraph + part.unwrap_or_default() {
                         end_innermost(&mut out, &mut open, &mut opened);
                     }
+                    let within = open.last().map(|innermost| HOLDING[*innermost]);
                     if open.len() == MAX_OPEN {
                         left_out[place] += 1;
-                    } else if write_open(&mut out, name, rest) {
+                    } else if write_open(&mut out, name, within, rest) {
                         open.push(place);
                         opened[place] += 1;
                     }
@@ -1179,6 +1259,92 @@ pub fn ends_inside_a_tag(html: &str) -> bool {
     read.open.is_some() || (read.in_two_ways && End::of(html, Reading::Picture).open.is_some())
 }
 
+/// One piece of a text in HTML, in the order they stand in it: see [`read_html`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlPiece<'a> {
+    /// Text between tags, as it is written: an `&amp;` is still one. There is no `<` in it, so any number of these printed one
+    /// behind the other make no tag: a `<` that begins none is handed out as `&lt;`, a piece of its own.
+    Text(&'a str),
+    /// Where an element begins: `<h2 class="lead">`.
+    Start(HtmlTag<'a>),
+    /// Where one ends, with the name that is written there: `</h2>`.
+    End(&'a str),
+}
+
+/// A tag that begins an element: see [`HtmlPiece::Start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlTag<'a> {
+    name: &'a str,
+    rest: &'a str,
+}
+
+impl<'a> HtmlTag<'a> {
+    /// The element's name as it is written, in small letters or others.
+    #[must_use]
+    pub const fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// Whether it begins an element of this name, in whatever letters it is written.
+    #[must_use]
+    pub fn is(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// Its attributes, each with its value as it is written, without the quotes: an `&amp;` in it is still one. An attribute
+    /// without a value has an empty one. Of two with one name a browser takes the first.
+    pub fn attributes(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+        Attributes::of(self.rest)
+    }
+
+    /// What is written for the attribute `name`.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&'a str> {
+        self.attributes()
+            .find(|(written, _)| written.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+}
+
+/// What a text in HTML is made of, as a browser reads it: its tags, and the text between them. It is the reader
+/// [`filter_html`] is built on.
+///
+/// A page that looks for the headings of a text, that wants its words without the tags or that writes addresses anew reads it
+/// with this, and not with a search for `<h2`: that is found in a comment, in a script and in the `alt` of a picture too.
+///
+/// ```
+/// use otwdesign_admin::{HtmlPiece, read_html};
+///
+/// let html = "<h2>Why?</h2><!-- <h2>No</h2> --><p title='<h2>'>Because &amp; so.</p>";
+/// let words: String = read_html(html)
+///     .filter_map(|piece| match piece {
+///         HtmlPiece::Text(text) => Some(text),
+///         _ => None,
+///     })
+///     .collect();
+///
+/// assert_eq!(words, "Why?Because &amp; so.");
+/// ```
+///
+/// Comments are left out, and so is what stands inside a `<script>`, a `<style>`, a `<textarea>` and the other elements whose
+/// content is no markup. So is a tag that the text ends in.
+///
+/// Names, values and texts are pieces of `html` itself, so where one stands can be told by where it begins. That holds for the
+/// empty value of an attribute without one too, and not for the `&lt;` that stands for a `<` by itself. It builds nothing and
+/// filters nothing: what it reads may have any tag and any attribute. Inside an `<svg>`, a `<math>`, a `<template>`, a
+/// `<select>` or a `<frameset>` a browser reads a few elements by other rules, which this doesn't know.
+#[must_use = "it reads as it is asked"]
+pub fn read_html(html: &str) -> impl Iterator<Item = HtmlPiece<'_>> {
+    Pieces::read(html, Reading::Html).map(|piece| match piece {
+        Piece::Text(text) => HtmlPiece::Text(text),
+        Piece::Less => HtmlPiece::Text("&lt;"),
+        Piece::Tag {
+            name, closing: true, ..
+        } => HtmlPiece::End(name),
+        Piece::Tag { name, rest, .. } => HtmlPiece::Start(HtmlTag { name, rest }),
+    })
+}
+
 /// The elements inside which a browser doesn't switch to [reading a content as no
 /// markup](Reading::Html) at each start tag it otherwise does so at: in the standard's tree
 /// construction, foreign content, a template's own insertion modes, a select's, a frameset's.
@@ -1257,6 +1423,86 @@ pub(crate) fn bare(html: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_handed_out_as_a_browser_reads_it() {
+        let html = "<H2 class=lead ID='a&amp;b' hidden>Why &amp; how</H2><!-- <h2>No</h2> --><p title=\"<h2>\">2 < 3\
+                    <script>document.write('<h2>No</h2>')</script><br/>Done</p ><h3";
+        let mut said = Vec::new();
+        for piece in read_html(html) {
+            said.push(match piece {
+                HtmlPiece::Text(text) => text.to_owned(),
+                HtmlPiece::Start(tag) => format!("<{} {:?}>", tag.name(), tag.attributes().collect::<Vec<_>>()),
+                HtmlPiece::End(name) => format!("</{name}>"),
+            });
+        }
+
+        assert_eq!(
+            said,
+            [
+                r#"<H2 [("class", "lead"), ("ID", "a&amp;b"), ("hidden", "")]>"#,
+                "Why &amp; how",
+                "</H2>",
+                r#"<p [("title", "<h2>")]>"#,
+                "2 ",
+                "&lt;",
+                " 3",
+                "<script []>",
+                "</script>",
+                "<br []>",
+                "Done",
+                "</p>",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tag_says_what_it_is_and_the_first_of_two_attributes() {
+        let Some(HtmlPiece::Start(tag)) = read_html("<h2 id=one Id=two>").next() else {
+            panic!("a tag");
+        };
+
+        assert!(tag.is("h2") && tag.is("H2") && !tag.is("h"));
+        assert_eq!(tag.attribute("ID"), Some("one"));
+        assert_eq!(tag.attribute("class"), None);
+    }
+
+    #[test]
+    fn words_without_their_tags_never_make_a_tag() {
+        for html in [
+            "<<b>script>alert(1)</script>",
+            "<<i></i>img src=x onerror=alert(1)>",
+            "<",
+            "</",
+            "a <<<b>b</b>",
+        ] {
+            let words: String = read_html(html)
+                .filter_map(|piece| match piece {
+                    HtmlPiece::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(!words.contains('<'), "{html}: {words}");
+        }
+    }
+
+    #[test]
+    fn names_values_and_texts_are_pieces_of_the_text_itself() {
+        let html = "<p>x</p><a href=\"/about\" download title='' rel= >y</a><video controls></video>";
+        for piece in read_html(html) {
+            let parts = match piece {
+                HtmlPiece::Text(part) | HtmlPiece::End(part) => vec![part],
+                HtmlPiece::Start(tag) => tag.attributes().fold(vec![tag.name()], |parts, (name, value)| {
+                    [parts, vec![name, value]].concat()
+                }),
+            };
+            for part in parts {
+                let begins = (part.as_ptr() as usize).checked_sub(html.as_ptr() as usize);
+                let there = begins.and_then(|begins| html.get(begins..begins + part.len()));
+                assert_eq!(there, Some(part), "{piece:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_lists_are_in_order_and_share_nothing() {
@@ -1531,9 +1777,31 @@ mod tests {
             "<table><thead><tr><th colspan=\"2\">H</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
             "<p><img src=\"/uploads/a.png\" alt=\"A &quot;cat&quot;\" width=\"300\" height=\"200\"></p>",
             "<p>Line<br>break, <u>under</u>, <s>struck</s>, <sub>1</sub><sup>2</sup>, <code>x</code></p>",
+            // What the buttons for a table, a code sample and a note write.
+            "<table>\n<thead>\n<tr>\n<th scope=\"col\">Name</th>\n<th scope=\"col\">What it is</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n\
+             <th scope=\"row\">a</th>\n<td>\u{a0}</td>\n</tr>\n</tbody>\n</table>",
+            "<pre><code>plain</code></pre>",
+            "<pre><code class=\"language-rust\">fn main() {\n\n\tif a &lt; b &amp;&amp; c &gt; d {}\n}</code></pre>",
+            "<figure class=\"code\">\n<figcaption>src/main.rs</figcaption>\n<pre><code class=\"language-rust\">fn main() {}</code></pre>\n</figure>",
+            "<aside class=\"note\">\n<p><strong>Note:</strong> Read this.</p>\n<ul>\n<li>And this</li>\n</ul>\n</aside>",
+            "<aside class=\"note is-tip\">\n<p><strong>Tip:</strong> Try it.</p>\n</aside>",
+            "<aside class=\"note is-warning\">\n<p><strong>Warning:</strong> Don't.</p>\n</aside>",
         ] {
             assert_eq!(filter_html(kept), kept);
         }
+    }
+
+    /// The README says to whoever makes a theme what the editor writes, and that the filter keeps
+    /// it for everyone. (e2e/editor-blocks.spec.ts holds the editor to the same lines.)
+    #[test]
+    fn what_the_readme_gives_to_a_theme_is_kept_to_the_letter() {
+        let (_, part) = include_str!("../README.md")
+            .split_once("#### Tables, code samples and notes")
+            .expect("the README has the part");
+        let (_, html) = part.split_once("```html\n").expect("and its sample");
+        let (html, _) = html.split_once("```").expect("which ends");
+        assert!(html.contains("<aside class=\"note is-tip\">"), "{html}");
+        assert_eq!(filter_html(html), html);
     }
 
     /// A page prints a filtered text inside an element of its own. An item, a term or a part
@@ -1844,6 +2112,7 @@ mod tests {
             "<p class=\"alignleft\">x</p>",
             "<a class=\"alignleft size-full wp-image-1\" href=\"/x\">x</a>",
             "<figure class=\"alignleft\"><figcaption class=\"wp-image-1\">x</figcaption></figure>",
+            "<aside class=\"alignleft\"><pre class=\"size-full\"><code class=\"wp-image-1\">x</code></pre></aside>",
             "<div class=\"aligncenter\">x</div><span class=size-full>y</span>",
             "<table class=alignleft><tr class=alignleft><td class=alignleft>x</td></tr></table>",
         ] {
@@ -1854,6 +2123,234 @@ mod tests {
         // Many classes are read up to a bound, and no further.
         let many = format!("<img class=\"{} alignleft\" src=/a.png>", "x ".repeat(MAX_CLASSES));
         assert_eq!(filter_html(&many), "<img src=\"/a.png\" alt=\"\">");
+    }
+
+    /// Every element that the filter writes, with every class that it knows and some that it doesn't: exactly these come
+    /// out, so a name that one more element would carry fails here, and so does one name more.
+    #[test]
+    fn each_class_is_written_on_its_own_element_and_on_no_other() {
+        let typed = [
+            "alignleft",
+            "size-full",
+            "wp-image-1",
+            "note",
+            "is-tip",
+            "is-warning",
+            "note is-tip",
+            "note is-warning",
+            "note is-danger",
+            "code",
+            "language-rust",
+            "lang-rust",
+            "hidden",
+            "screen-reader-text",
+            "button",
+        ];
+        let around = |name: &str| match name {
+            "li" => ("<ul>", "</ul>"),
+            "dd" | "dt" => ("<dl>", "</dl>"),
+            "caption" | "tbody" | "tfoot" | "thead" | "tr" => ("<table>", "</table>"),
+            "td" | "th" => ("<table><tr>", "</tr></table>"),
+            _ => ("", ""),
+        };
+        let mut written = Vec::new();
+        for (name, (before, after)) in HOLDING.iter().chain(&ALONE).map(|name| (*name, around(name))).chain([
+            ("code", ("<pre>", "</pre>")),
+            ("code", ("<pre><b>", "</b></pre>")),
+            ("code", ("<figure>", "</figure>")),
+        ]) {
+            for classes in typed {
+                let html = filter_html(&format!("{before}<{name} src=\"/a.png\" class=\"{classes}\">x{after}"));
+                assert!(html.contains(&format!("<{name}")), "{name} isn't written: {html}");
+                if let Some((_, rest)) = html.split_once("class=\"") {
+                    let kept = rest.split('"').next().unwrap();
+                    written.push(format!("{before}{name}: {classes} -> {kept}"));
+                }
+            }
+        }
+        assert_eq!(
+            written,
+            [
+                "aside: note -> note",
+                "aside: note is-tip -> note is-tip",
+                "aside: note is-warning -> note is-warning",
+                "aside: note is-danger -> note",
+                "figure: code -> code",
+                "img: alignleft -> alignleft",
+                "img: size-full -> size-full",
+                "img: wp-image-1 -> wp-image-1",
+                "<pre>code: language-rust -> language-rust",
+            ]
+        );
+    }
+
+    /// The same names typed in other ways. Each is one name, to the letter.
+    #[test]
+    fn a_sample_and_a_note_are_named_to_the_letter_and_once() {
+        for (typed, written) in [
+            (
+                "<aside class=\"is-tip  note\">x</aside>",
+                "<aside class=\"note is-tip\">x</aside>",
+            ),
+            (
+                "<aside class=\"\n\tnote \">x</aside>",
+                "<aside class=\"note\">x</aside>",
+            ),
+            (
+                "<aside class=\"note note\">x</aside>",
+                "<aside class=\"note\">x</aside>",
+            ),
+            // One kind, the first typed.
+            (
+                "<aside class=\"note is-warning is-tip\">x</aside>",
+                "<aside class=\"note is-warning\">x</aside>",
+            ),
+            (
+                "<aside class=\"note is-danger evil\">x</aside>",
+                "<aside class=\"note\">x</aside>",
+            ),
+            // No note, and so no kind of one.
+            ("<aside class=\"is-tip\">x</aside>", "<aside>x</aside>"),
+            ("<aside>x</aside>", "<aside>x</aside>"),
+            ("<aside class=\"Note IS-TIP\">x</aside>", "<aside>x</aside>"),
+            (
+                "<aside class=\"notes note- -note note,is-tip\">x</aside>",
+                "<aside>x</aside>",
+            ),
+            ("<aside class=\"n&#111;te\">x</aside>", "<aside>x</aside>"),
+            ("<aside class=\"note&#32;is-tip\">x</aside>", "<aside>x</aside>"),
+            ("<aside class=\"note\u{a0}is-tip\">x</aside>", "<aside>x</aside>"),
+            ("<aside class=\"note\u{0}\">x</aside>", "<aside>x</aside>"),
+            ("<aside class='note\" onclick=\"alert(1)'>x</aside>", "<aside>x</aside>"),
+            (
+                "<aside class=\"note\" id=\"a\" role=\"alert\" style=\"position: fixed\" onclick=\"alert(1)\">x</aside>",
+                "<aside class=\"note\">x</aside>",
+            ),
+            // The first of two is the one a browser takes.
+            ("<aside class=evil class=note>x</aside>", "<aside>x</aside>"),
+            ("<ASIDE CLASS=note>x</ASIDE>", "<aside class=\"note\">x</aside>"),
+            // A note is a block, as a quote is.
+            (
+                "<p>a<aside class=\"note\">b</p>c</aside>d",
+                "<p>a</p><aside class=\"note\">bc</aside>d",
+            ),
+            (
+                "<figure class=\"wide code\">x</figure>",
+                "<figure class=\"code\">x</figure>",
+            ),
+            ("<figure class=\"Code codes code-x\">x</figure>", "<figure>x</figure>"),
+            ("<figure class=\"c&#111;de\">x</figure>", "<figure>x</figure>"),
+            // A language is the word of the sample right inside its `pre`.
+            (
+                "<pre><code class=\"evil language-sh language-rust\">x</code></pre>",
+                "<pre><code class=\"language-sh\">x</code></pre>",
+            ),
+            (
+                "<pre>$ <code class=\"language-sh\">ls</code></pre>",
+                "<pre>$ <code class=\"language-sh\">ls</code></pre>",
+            ),
+            ("<code class=\"language-rust\">x</code>", "<code>x</code>"),
+            (
+                "<pre><code class=\"language-a\"><code class=\"language-b\">x</code></code></pre>",
+                "<pre><code class=\"language-a\"><code>x</code></code></pre>",
+            ),
+            ("<pre class=\"language-rust\">x</pre>", "<pre>x</pre>"),
+        ] {
+            assert_eq!(filter_html(typed), written, "{typed}");
+            assert_eq!(filter_html(written), written, "{typed}, again");
+        }
+
+        let language = |typed: &str| {
+            let html = filter_html(&format!("<pre><code class=\"{typed}\">x</code></pre>"));
+            let inside = html
+                .strip_prefix("<pre><code")
+                .and_then(|html| html.strip_suffix(">x</code></pre>"));
+            inside.unwrap_or_else(|| panic!("{typed:?}: {html}")).to_owned()
+        };
+        // The names as the scripts that colour code, and Markdown, write them.
+        for name in [
+            "rust",
+            "c",
+            "c++",
+            "c#",
+            "objective-c",
+            "asp.net",
+            "1c",
+            "x86_64",
+            &"a".repeat(32),
+        ] {
+            assert_eq!(
+                language(&format!("language-{name}")),
+                format!(" class=\"language-{name}\"")
+            );
+        }
+        for name in [
+            "",
+            "Rust",
+            "-rust",
+            ".rust",
+            "ru/st",
+            "../rust",
+            "ru:st",
+            "ru&st",
+            "ru&#115;t",
+            "ru'st",
+            "ru<st",
+            "ru=st",
+            "r\u{fc}st",
+            "rust\u{0}",
+            "rust\u{a0}x",
+            &"a".repeat(33),
+        ] {
+            assert_eq!(language(&format!("language-{name}")), "", "{name:?}");
+        }
+        for class in [
+            "rust",
+            "Language-rust",
+            "xlanguage-rust",
+            "language",
+            "language_rust",
+            "languag&#101;-rust",
+        ] {
+            assert_eq!(language(class), "", "{class:?}");
+        }
+        // As many are read as of a picture's, and no more.
+        let many = format!("{}language-rust", "x ".repeat(MAX_CLASSES));
+        assert_eq!(language(&many), "");
+        let many = format!("<aside class=\"{}note\">x</aside>", "x ".repeat(MAX_CLASSES));
+        assert_eq!(filter_html(&many), "<aside>x</aside>");
+    }
+
+    /// Which cells a header cell is for, in one of the four words HTML has for it.
+    #[test]
+    fn a_header_cell_says_which_cells_it_is_for() {
+        let cell = |typed: &str| {
+            let html = filter_html(&format!("<table><tr><{typed}>x</table>"));
+            let inside = html
+                .strip_prefix("<table><tr><")
+                .and_then(|html| html.split_once(">x<"));
+            inside.unwrap_or_else(|| panic!("{typed}: {html}")).0.to_owned()
+        };
+        for scope in ["col", "row", "colgroup", "rowgroup"] {
+            let written = format!("th scope=\"{scope}\"");
+            assert_eq!(cell(&written), written);
+            assert_eq!(cell(&format!("td scope={scope}")), "td");
+        }
+        for (typed, written) in [
+            ("th scope=\" COL \"", "th scope=\"col\""),
+            (
+                "th scope=row style=\"text-align: right\" rowspan=3 colspan=2",
+                "th colspan=\"2\" rowspan=\"3\" scope=\"row\" style=\"text-align: right;\"",
+            ),
+            ("th scope=auto", "th"),
+            ("th scope=\"col row\"", "th"),
+            ("th scope='col\" onclick=\"alert(1)'", "th"),
+            ("th scope=c&#111;l", "th"),
+            ("th scope", "th"),
+        ] {
+            assert_eq!(cell(typed), written, "{typed}");
+        }
+        assert_eq!(filter_html("<p scope=\"col\">x</p>"), "<p>x</p>");
     }
 
     #[test]
@@ -1994,6 +2491,7 @@ mod tests {
             "<p><br></p>",
             "<p>&nbsp;</p><p>&#160;&#xa0;\u{a0}</p>",
             "<div><strong> </strong></div>",
+            "<aside class=\"note\"><p></p></aside>",
             "<!-- only a note -->",
         ] {
             assert!(blank(nothing), "{nothing:?}");
@@ -2089,6 +2587,17 @@ mod tests {
                     "pictures with classes",
                     fill("<img class=\"alignleft size-full wp-image-1\" src=x>"),
                 ),
+                ("notes", fill("<aside class=\"note is-warning\">")),
+                (
+                    "a note's classes",
+                    format!("<aside class=\"{}\">", fill("note is-tip x ")),
+                ),
+                ("samples", fill("<pre><code class=\"language-rust\">x</code></pre>")),
+                (
+                    "a sample's language",
+                    format!("<pre><code class=\"language-{}\">x", fill("a")),
+                ),
+                ("header cells", format!("<table><tr>{}", fill("<th scope=col>"))),
                 ("styles", format!("<p style=\"{}\">", fill("a:b;"))),
                 ("closing what is open", format!("{}{}", fill("<b>"), fill("</b>"))),
                 ("one long name", format!("<{}>", fill("a"))),

@@ -2,11 +2,13 @@ import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Block, cx, FormField as Row, FormTable, Notice, PASSWORD, PasswordBox, PasswordRow, SubmitButton, asTyped } from '../kit';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useAutosave, type Said } from '../autosave';
+import { picked } from '../color';
 import { digits } from '../digits';
 import { AdminNotice, headed } from '../layout';
 import { keepsWords } from '../leaving';
 import { merge, type Merged } from '../meanwhile';
 import { usePreview } from '../preview';
+import { SEARCH_MAX, SEARCH_WAIT, choicesOf, saidOf, type Choice } from '../search';
 import { sure } from '../sure';
 import { type Action, type FormField, type Kept, type Library, type NewRecord, type OnSite, pageOf, type SharedProps } from '../types';
 import { holds } from '../when';
@@ -49,9 +51,6 @@ interface ControlProps {
     describedBy: string | undefined;
     onChange(value: string): void;
 }
-
-/** A choice of a lookup: the value, and the name it is shown by. */
-type Choice = [string, string];
 
 /** What the form remembers for a lookup: choices that it held before, which may be none of those that the server sent now. */
 interface Remembered {
@@ -147,7 +146,7 @@ function RichText({
 
     return (
         <>
-            <div ref={host} className="rich-text" />
+            <div ref={host} className={library?.pick && !field.disabled ? 'rich-text has-media' : 'rich-text'} />
             {!ready && (
                 <textarea
                     id={`field-${field.key}`}
@@ -165,17 +164,11 @@ function RichText({
     );
 }
 
-/** How long the search box waits after the last key before it asks, in milliseconds. */
-const SEARCH_WAIT = 250;
-/** The longest text the search box takes, and the most choices a lookup shows: the server's own two limits. */
-const SEARCH_MAX = 100;
-const CHOICES_MAX = 100;
-
 /**
  * The choices of the lookup field `key` in what the server answered a search with, or null when the answer
  * isn't this form's fields: a sign-in page, a refusal, another screen, or anything that isn't shaped as choices.
  */
-function choicesIn(answer: unknown, component: string, key: string): [string, string][] | null {
+function choicesIn(answer: unknown, component: string, key: string): Choice[] | null {
     if (typeof answer !== 'object' || answer === null) return null;
     const page = answer as { component?: unknown; props?: unknown };
     if (page.component !== component || typeof page.props !== 'object' || page.props === null) return null;
@@ -185,11 +178,8 @@ function choicesIn(answer: unknown, component: string, key: string): [string, st
         (one): one is { options: unknown[] } =>
             typeof one === 'object' && one !== null && one.key === key && one.type === 'lookup' && Array.isArray(one.options),
     );
-    if (!field) return null;
-    const pair = (one: unknown): one is [string, string] =>
-        Array.isArray(one) && one.length === 2 && typeof one[0] === 'string' && typeof one[1] === 'string';
 
-    return field.options.every(pair) ? field.options.slice(0, CHOICES_MAX) : null;
+    return field ? choicesOf(field.options) : null;
 }
 
 /**
@@ -252,21 +242,11 @@ function Lookup({ field, value, invalid, describedBy, onChange, known, remember 
             .then((answer: unknown) => {
                 if (mine !== turn.current) return;
                 const choices = choicesIn(answer, component, field.key);
-                if (choices === null) {
-                    setSaid('The search could not be run. Reload the page and try again.');
-                    return;
-                }
-                setFound(choices);
-                setSaid(
-                    choices.length === 0
-                        ? 'Nothing found.'
-                        : choices.length >= CHOICES_MAX
-                          ? `The first ${CHOICES_MAX} found. Type more to narrow them.`
-                          : `${choices.length} found.`,
-                );
+                if (choices !== null) setFound(choices);
+                setSaid(saidOf(choices));
             })
             .catch(() => {
-                if (mine === turn.current) setSaid('The search could not be run. Reload the page and try again.');
+                if (mine === turn.current) setSaid(saidOf(null));
             })
             .finally(() => {
                 if (mine === turn.current) flying.current = null;
@@ -401,6 +381,31 @@ function Control({ field, value, invalid, describedBy, onChange, ...remembered }
                     onChange={(event) => onChange(event.target.value)}
                 />
             );
+        case 'color': {
+            const { value: color, isNone } = picked(value);
+
+            return (
+                <>
+                    <input
+                        {...shared}
+                        size={9}
+                        maxLength={field.max}
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={value}
+                        onChange={(event) => onChange(event.target.value)}
+                    />
+                    <input
+                        type="color"
+                        className={isNone ? 'is-none' : undefined}
+                        aria-label={`Pick ${field.label}`}
+                        disabled={shared.disabled}
+                        value={color}
+                        onChange={(event) => onChange(event.target.value)}
+                    />
+                </>
+            );
+        }
         default: {
             const number = digits(field);
 
@@ -763,7 +768,9 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                 ) : null,
         };
     };
-    const save = id === null ? title : `Update ${singular}`;
+    // Nobody changes some records here: the Administrator role, or what a program writes. There is nothing to save then.
+    const fixed = id !== null && fields.every((field) => field.disabled);
+    const save = fixed ? null : id === null ? title : `Update ${singular}`;
     const heading = fields.find((field) => field.place === 'title');
     // What may be done to the record itself, as links beside the button that saves: "Delete permanently".
     const beside =
@@ -846,7 +853,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             aria-busy={preview.busy || undefined}
             onClick={() => void preview.open()}
         >
-            {at === undefined ? 'Preview' : 'Preview Changes'}
+            {at === undefined || !props.history ? 'Preview' : 'Preview Changes'}
             <span className="screen-reader-text"> (opens in a new tab)</span>
         </button>
     ) : null;
@@ -930,7 +937,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                             {proof && <PasswordRow id="own-password">{proof}</PasswordRow>}
                         </FormTable>
                         {revisions && <p>{revisions}</p>}
-                        <SubmitButton disabled={saving}>{save}</SubmitButton>
+                        {save !== null && <SubmitButton disabled={saving}>{save}</SubmitButton>}
                         {look}
                         {beside}
                         {kept}
@@ -999,7 +1006,8 @@ function PostScreen({
     fields: FormField[];
     heading: FormField;
     part(field: FormField): Part;
-    save: string;
+    /** What the button that saves says, or null where nothing on the form can be changed. */
+    save: string | null;
     /** The box for the person's own password, where each change takes it. */
     proof: ReactNode;
     /** What may be done to the record itself, shown beside the button that saves. */
@@ -1149,16 +1157,18 @@ function PostScreen({
                                         <div id="major-publishing-actions">
                                             {kept}
                                             {beside && <div id="delete-action">{beside}</div>}
-                                            <div id="publishing-action">
-                                                <button
-                                                    type="submit"
-                                                    className="button button-primary button-large"
-                                                    disabled={saving}
-                                                    onClick={() => press(buttons.chooses)}
-                                                >
-                                                    {buttons.main}
-                                                </button>
-                                            </div>
+                                            {buttons.main !== null && (
+                                                <div id="publishing-action">
+                                                    <button
+                                                        type="submit"
+                                                        className="button button-primary button-large"
+                                                        disabled={saving}
+                                                        onClick={() => press(buttons.chooses)}
+                                                    >
+                                                        {buttons.main}
+                                                    </button>
+                                                </div>
+                                            )}
                                             <div className="clear" />
                                         </div>
                                     )}
@@ -1203,8 +1213,8 @@ function publishing(
     inside: FormField[],
     part: (field: FormField) => Part,
     stored: Record<string, string> | null,
-    save: string,
-): { main: string; chooses: Record<string, string>; beside: string | null } {
+    save: string | null,
+): { main: string | null; chooses: Record<string, string>; beside: string | null } {
     const field = inside.find((field) => field.status && field.type === 'select' && !field.disabled);
     if (!field?.status) return { main: save, chooses: {}, beside: null };
     const { draft, pending, published } = field.status;

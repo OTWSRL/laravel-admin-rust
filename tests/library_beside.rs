@@ -1,6 +1,6 @@
 //! The admin's library beside what a package adds to signing in, to Profile and to settings: a
-//! sign-in that waits for its code learns nothing of a file, and a place that couldn't hold a
-//! file to the library doesn't offer one.
+//! sign-in that waits for its code learns nothing of a file, a settings screen holds its file to the
+//! library, and a place that couldn't do that doesn't offer one.
 
 mod common;
 #[path = "common/step.rs"]
@@ -143,6 +143,7 @@ fn with_files(builder: ApplicationBuilder, kept: &Kept) -> ApplicationBuilder {
         admin.resource(Files(kept.clone()));
         admin.resource(Posters(kept.clone()));
         admin.library("files");
+        admin.settings(Look(kept.clone()));
     })
 }
 
@@ -179,17 +180,16 @@ async fn a_sign_in_that_waits_for_its_code_learns_nothing_of_the_library() -> la
                 assert_eq!(script.status().as_u16(), 401, "{path}: {}", script.text());
                 assert!(!script.text().contains("hills"));
             }
-            browser
-                .cookies(app.get("/admin/posters/0/edit"))
-                .await
-                .assert_redirect_to(sent_to);
-            let mut answers = Vec::new();
-            for id in ["1", "2"] {
-                let save = app.put("/admin/posters/0/edit").form([("values[picture]", id)]);
-                answers.push(told(&browser.cookies(save).await));
+            for (path, field) in [("/admin/posters/0/edit", "values[picture]"), (LOOK, "values[logo]")] {
+                browser.cookies(app.get(path)).await.assert_redirect_to(sent_to);
+                let mut answers = Vec::new();
+                for id in ["1", "2"] {
+                    let save = app.put(path).form([(field, id)]);
+                    answers.push(told(&browser.cookies(save).await));
+                }
+                assert_eq!(answers[0], answers[1]);
+                assert_eq!(answers[0].1.as_deref(), Some(sent_to));
             }
-            assert_eq!(answers[0], answers[1]);
-            assert_eq!(answers[0].1.as_deref(), Some(sent_to));
         }
         assert_eq!(kept.asked(), Vec::<String>::new());
         assert_eq!(kept.picture(), "");
@@ -208,7 +208,9 @@ async fn a_sign_in_that_waits_for_its_code_learns_nothing_of_the_library() -> la
     .await
 }
 
-/// A screen that keeps a logo as if it were a form of records.
+const LOOK: &str = "/admin/settings/look";
+
+/// A settings screen with a logo.
 struct Look(Kept);
 
 impl SettingsScreen for Look {
@@ -238,14 +240,14 @@ impl SettingsScreen for Look {
         Ok(Values::new())
     }
 
-    async fn save(&self, _: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
-        self.0.note("saved".to_owned());
+    async fn save(&self, values: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        self.0.note(format!("saved {}", values["logo"]));
 
         Ok(Ok(()))
     }
 }
 
-/// A section that does the same, on the page or only on the card a button answers with.
+/// A section with a portrait, on the page or only on the card a button answers with.
 struct Portrait {
     at_once: bool,
 }
@@ -282,37 +284,29 @@ impl Section for Portrait {
     }
 }
 
-/// Nothing would ask the library about the value, so the screen doesn't open and saves nothing.
+/// A library that says one file at a time is enough: it is asked for the one that was chosen.
 #[laravel::test]
-async fn a_settings_screen_with_a_file_of_the_library_does_not_open() -> laravel::Result<()> {
+async fn a_settings_screen_holds_its_file_to_the_library() -> laravel::Result<()> {
     let kept = Kept::default();
-    let screens = kept.clone();
-    let app = with_files(bare(), &kept)
-        .with_env("APP_DEBUG", "true")
-        .with_services(move |app| {
-            app.admin().settings(Look(screens.clone()));
-        })
-        .create();
+    let app = with_files(bare(), &kept).create();
     app.scope(async || {
         account("Ada", true).await?;
         let session = enter(&app, "Ada").await;
-        for request in [
-            app.get("/admin/settings/look"),
-            app.put("/admin/settings/look").form([("values[logo]", "1")]),
-        ] {
-            let answer = request.with_cookies_from(&session).await;
-            assert_eq!(answer.status().as_u16(), 500);
-            let why = "the field `logo`, of a kind a settings screen doesn";
-            assert!(answer.text().contains(why), "{}", answer.text());
+        let page = inertia(&app, &session, LOOK).await;
+        let seen = page["props"]["options"]["seen"].as_str().unwrap();
+        for (id, done) in [("2", vec!["file 2"]), ("1", vec!["file 1", "saved 1"])] {
+            let save = app.put(LOOK).form([("seen", seen), ("values[logo]", id)]);
+            save.with_cookies_from(&session).await.assert_redirect_to(LOOK);
+            assert_eq!(kept.asked(), done);
         }
-        assert_eq!(kept.asked(), Vec::<String>::new());
 
         Ok(())
     })
     .await
 }
 
-/// The same on Profile: a line in the section's place, on the page and on an action's answer.
+/// A section holds nothing to the library, so it can't have such a field. There is a line in its place, on the page and on an
+/// action's answer.
 #[laravel::test]
 async fn a_section_with_a_file_of_the_library_is_a_section_that_failed() -> laravel::Result<()> {
     keep_the_log();

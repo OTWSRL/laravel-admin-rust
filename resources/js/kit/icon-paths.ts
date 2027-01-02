@@ -47,6 +47,10 @@ const shapes = {
         d: 'M4 1.5h7.5l4.5 4.5v12.5H4ZM11 2.6V6.5h3.9ZM6.2 9h7.6v1.4h-7.6ZM6.2 12h7.6v1.4h-7.6ZM6.2 15h5v1.4h-5Z',
         holes: true,
     },
+    // A brush, like Dashicons' admin-appearance.
+    appearance: {
+        d: 'M18.7 1.3c-.9-.8-2.1-.6-3 .2L8 9.3 10.7 12l7.8-7.7c.9-.9 1-2.1.2-3ZM7 10.4c-2-.2-3.6.9-4.1 2.8-.4 1.7-.7 2.9-2.1 3.7 3.4 1.9 8.3 1.3 9-2.6.1-.5.1-.9 0-1.3Z',
+    },
     tools: { d: 'M3 2.5h14v4.8h-14ZM8.7 7.3h2.6v11.2h-2.6Z' },
     megaphone: { d: 'M2 7.5h3.5L14 3v14l-8.5-4.5H2ZM6 13l1.6 5.5h2.2L8.4 13ZM15.5 8.6h3v2.8h-3Z' },
     calendar: {

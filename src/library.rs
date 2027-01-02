@@ -8,7 +8,7 @@ use laravel::prelude::Request;
 use crate::access::Access;
 use crate::form::bounded;
 use crate::registry::Admin;
-use crate::resource::{Action, AnyResource, Attachment};
+use crate::resource::{Action, AnyResource, Attachment, Field, FieldKind};
 use crate::user::IntegerKey;
 
 /// The admin's library of files, for someone who may choose from it: the resource named with
@@ -56,6 +56,11 @@ impl Library {
     /// The library, when it is the resource at `slug`. Whoever calls this has asked for the right to see its list.
     pub(crate) async fn under(slug: &str) -> laravel::Result<Option<Self>> {
         Ok(named().await?.filter(|library| library.slug() == slug).map(Self))
+    }
+
+    /// The resource it is.
+    pub(crate) fn as_resource(&self) -> &dyn AnyResource {
+        &*self.0
     }
 
     /// The file behind the record `id` of the library, for the person `request` is from, or
@@ -163,6 +168,23 @@ impl Library {
         }
 
         Ok(files)
+    }
+}
+
+/// Whether any of `fields` takes a file of the admin's library.
+pub(crate) fn take_files<'a>(fields: impl IntoIterator<Item = &'a Field>) -> bool {
+    fields.into_iter().any(|field| field.kind == FieldKind::Attachment)
+}
+
+/// The library that `fields` choose from, as `access` may see it. Nothing is asked where none of them takes a file.
+pub(crate) async fn library_of<'a>(
+    fields: impl IntoIterator<Item = &'a Field>,
+    access: &Access,
+) -> laravel::Result<Option<Library>> {
+    if take_files(fields) {
+        Library::of(access).await
+    } else {
+        Ok(None)
     }
 }
 
