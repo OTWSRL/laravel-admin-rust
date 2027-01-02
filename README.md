@@ -1839,6 +1839,32 @@ typed password is held against is the account the admin's door let the request i
 back to. To know only whether the password was typed lately, on a page that is there either way, ask
 [`confirm::is_typed`](#a-card-with-buttons-and-a-record-that-is-looked-at), which writes nothing down.
 
+A script has the password typed on the page it belongs to, so that nothing that stands there is lost. Its route says that
+it is needed, with the status that Laravel has for it:
+
+```rust
+use laravel::http::StatusCode;
+
+if !otwdesign_admin::confirm::is_typed(&request) {
+    let why = json!({ "message": "Type your password to clear the floor." });
+    return Ok(Json(why).into_response().with_status(StatusCode::LOCKED));   // 423
+}
+```
+
+The script asks for it in a field of its own, sends it to the admin's `confirm` as JSON, and asks for JSON:
+
+```js
+const typed = await fetch('/admin/confirm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-XSRF-TOKEN': token },
+    body: JSON.stringify({ password: field.value }),
+});
+```
+
+`204` says that it is theirs: it counts for fifteen minutes, as one typed on the admin's page does, and the script sends its
+first request again. `422` says that it isn't, or that there were too many tries, and its `message` says which. The
+floor plan of the example site does this (`site/resources/floor/files/plan.js`).
+
 ### A page of your own
 
 A report, an import, a tool: what isn't a list of records and isn't a setting. Say what is on it, and the admin draws it

@@ -421,6 +421,102 @@ async fn a_right_password_is_taken_and_starts_the_count_again(app: Application) 
     Ok(())
 }
 
+/// A script of a page that stands open has the password typed on that page: it sends it and asks for
+/// JSON, and is answered with what became of it and not with a page to go to.
+#[laravel::test(app = create)]
+async fn a_script_has_the_password_typed_on_its_own_page(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let bob = account("Bob", false).await?;
+    let path = format!("/admin/users/{}/edit", bob.id);
+    let session = enter(&app, "Ada").await;
+    app.travel(16.minutes());
+    // Another tab is sent to type it, and its way back is kept.
+    let form = || app.get(&path).with_cookies_from(&session);
+    form().await.assert_redirect_to(CONFIRM);
+    let sent = |body: Value| {
+        app.post(CONFIRM)
+            .from("/admin/accounts")
+            .with_cookies_from(&session)
+            .header("accept", "application/json")
+            .json(body)
+    };
+
+    for (password, why) in [
+        (json!("not her password"), "That isn't your password."),
+        (json!(""), "The password field is required."),
+        (Value::Null, "The password field is required."),
+    ] {
+        let wrong = sent(json!({ "password": password })).await;
+        wrong.assert_status(422);
+        assert_eq!(
+            wrong.json(),
+            json!({ "message": why, "errors": { "password": [why] } }),
+            "{password}"
+        );
+        assert_eq!(wrong.header("location"), None);
+    }
+    form().await.assert_redirect_to(CONFIRM);
+
+    let right = sent(json!({ "password": PASSWORD })).await;
+    right.assert_status(204);
+    assert_eq!(right.header("location"), None);
+    form().await.assert_ok();
+    // It counts as long as one typed on the admin's own page, and that page still leads the other tab back.
+    app.travel(14.minutes());
+    form().await.assert_ok();
+    confirm(&app, &session, PASSWORD).await.assert_redirect_to(&path);
+
+    Ok(())
+}
+
+/// It is no door of another kind: the tries are the same five, and whoever isn't let in types nothing there.
+#[laravel::test(app = create)]
+async fn a_script_has_the_tries_that_everyone_has(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    account("Eve", false).await?;
+    let session = enter(&app, "Ada").await;
+    app.travel(16.minutes());
+    let sent = |password: &str| {
+        app.post(CONFIRM)
+            .header("accept", "application/json")
+            .json(json!({ "password": password }))
+    };
+    for _ in 0..3 {
+        sent("a guess").with_cookies_from(&session).await.assert_status(422);
+    }
+    for _ in 0..2 {
+        let wrong = confirm(&app, &session, "a guess").await;
+        assert_eq!(said(&app, &wrong).await, json!({ "password": WRONG }));
+    }
+    let over = sent(PASSWORD).with_cookies_from(&session).await;
+    over.assert_status(422);
+    assert_eq!(over.json()["errors"], json!({ "password": [TOO_MANY] }));
+    app.get("/admin/users/new")
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to(CONFIRM);
+
+    sent(PASSWORD).await.assert_status(401);
+    let eve = named("Eve").await?;
+    sent(PASSWORD).acting_as(&eve).await.assert_status(403);
+
+    Ok(())
+}
+
+#[laravel::test(app = without_the_confirmation)]
+async fn a_script_finds_nothing_to_type_it_at_where_nothing_asks(app: Application) -> laravel::Result<()> {
+    account("Ada", true).await?;
+    let session = enter(&app, "Ada").await;
+    app.post(CONFIRM)
+        .with_cookies_from(&session)
+        .header("accept", "application/json")
+        .json(json!({ "password": PASSWORD }))
+        .await
+        .assert_status(404);
+
+    Ok(())
+}
+
 /// What a session says of when the password was typed is believed only when it can be true:
 /// a time in the last quarter of an hour, and not one still to come.
 /// `GET /kept`: what the session keeps of a typed password, for the tests to read.
