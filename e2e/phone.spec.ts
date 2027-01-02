@@ -66,6 +66,16 @@ test('the menu stands behind its button, and the page keeps its ground under a l
     await expect(users).toBeHidden();
 });
 
+test('an open menu that fits the phone makes the page no longer', async ({ page }) => {
+    await page.setViewportSize({ width: WIDE, height: 1400 });
+    await signIn(page);
+    const scrolls = () => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
+    expect(await scrolls()).toBe(0);
+    await page.getByRole('button', { name: 'Menu', exact: true }).tap();
+    await expect(page.locator('#adminmenu').getByRole('link', { name: 'Users', exact: true })).toBeVisible();
+    expect(await scrolls()).toBe(0);
+});
+
 test('the menu of the account is as wide as the phone, and signs out', async ({ page }) => {
     await signIn(page);
     await page.locator('#wp-admin-bar-my-account').getByRole('button').first().tap();

@@ -1,6 +1,6 @@
 import { Link, router, usePage } from '@inertiajs/react';
 import { AdminIcon, cx, Notice, type AdminIconSource } from './kit';
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { leaves } from './leaving';
 import { signedOut } from './typed';
 import type { MenuItem, SharedProps } from './types';
@@ -145,6 +145,16 @@ function AccountMenu({ name, root }: { name: string; root: string }) {
     );
 }
 
+/** What flies out of a menu item moves up by what would be below the window, and never under the bar, as in WordPress. */
+function keepInWindow({ currentTarget }: SyntheticEvent<HTMLElement>) {
+    const flyout = currentTarget.querySelector<HTMLElement>('.wp-submenu')!;
+    flyout.style.top = '';
+    const { top, bottom } = flyout.getBoundingClientRect();
+    const below = Math.min(bottom - window.innerHeight, top - 32);
+    // Where the items stand in the menu itself, `top` says nothing: on a phone, and once their section is open.
+    if (below > 0) flyout.style.top = `${flyout.offsetTop - below}px`;
+}
+
 /** WordPress's admin frame: the bar on top, the menu on the left, the screen, and the footer. */
 export function AdminLayout({ children }: { children: ReactNode }) {
     const { props, url } = usePage<SharedProps>();
@@ -232,6 +242,8 @@ export function AdminLayout({ children }: { children: ReactNode }) {
                                             inside.length > 0 && 'wp-has-submenu',
                                             isCurrent ? 'wp-has-current-submenu wp-menu-open' : 'wp-not-current-submenu',
                                         )}
+                                        onMouseEnter={keepInWindow}
+                                        onFocus={keepInWindow}
                                     >
                                         <Link
                                             href={itemUrl(root, item)}

@@ -24,6 +24,14 @@ test('the users list shows each role and narrows to one', async ({ page }) => {
 
     const views = page.getByRole('navigation', { name: 'Users views' });
     await expect(views.getByRole('link', { name: 'All' })).toHaveAttribute('aria-current', 'page');
+    // Copied or read out, they are words with a bar and a space between them.
+    const names = await views.getByRole('link').allTextContents();
+    expect(names).toContain('Editor');
+    const heard = await views.evaluate((links) => {
+        window.getSelection()!.selectAllChildren(links);
+        return [links.textContent, window.getSelection()!.toString().trim()];
+    });
+    expect(heard).toEqual([names.join(' | '), names.join(' | ')]);
     await views.getByRole('link', { name: 'Editor' }).click();
     await expect(page).toHaveURL('/admin/users?view=editor');
     await expect(page.locator('.wp-list-table tbody td.column-name .row-title')).toHaveText(['Cara Cole']);
@@ -102,8 +110,13 @@ test('a role is added with its capabilities, edited and deleted', async ({ page 
     // The administrator's role is shown, and nothing in it can be changed.
     await page.getByRole('link', { name: 'Edit Administrator' }).click();
     await expect(page.getByLabel('Name')).toBeDisabled();
-    await expect(page.getByLabel('Add, edit and delete roles')).toBeChecked();
-    await expect(page.getByLabel('Add, edit and delete roles')).toBeDisabled();
+    const held = page.getByLabel('Add, edit and delete roles');
+    await expect(held).toBeChecked();
+    await expect(held).toBeDisabled();
+    // Paler than one that can be changed, and its tick is seen: white on the admin's colour, which is the example site's green.
+    await expect(held).toHaveCSS('background-color', 'rgb(10, 125, 92)');
+    await expect(held).toHaveCSS('opacity', '0.7');
+    expect(await held.evaluate((box) => getComputedStyle(box, '::before').backgroundColor)).toBe('rgb(255, 255, 255)');
     await page.getByRole('link', { name: 'All Roles' }).click();
 
     await page.getByRole('link', { name: 'Add Role' }).click();
