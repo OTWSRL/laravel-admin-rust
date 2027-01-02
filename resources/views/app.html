@@ -2,6 +2,8 @@
 <html lang="en">
     <head>
         <meta charset="utf-8">
+        {#- Without it a phone lays the page out as wide as a desk's and shows it small: no rule for narrow screens counts. -#}
+        <meta name="viewport" content="width=device-width, initial-scale=1">
         {#- The files are named by path alone. A full address would carry whatever host and scheme the
             request claimed, into a page a cache may keep or a proxy may serve over TLS. -#}
         <link rel="stylesheet" href="{{ "/vendor/" ~ (vendor_asset("admin", "style.css") | split("/vendor/") | last) }}">

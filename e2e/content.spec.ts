@@ -231,6 +231,28 @@ test('a screen with a title is laid out as WordPress lays out a post', async ({ 
     await expect(page.locator('#submitdiv').getByRole('button', { name: 'Save Draft' })).toBeVisible();
 });
 
+test('the Visual tab warns of a handler however it is written, and not of a text that only names one', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    await expect(visualOf(page)).toBeVisible();
+    const warning = page.locator('.admin-editor-note');
+    for (const [html, warns] of [
+        ['<p onclick="a()">x</p>', true],
+        ['<p\nONCLICK = a()>x</p>', true],
+        ['<p><a href="/x"onclick="a()">x</a></p>', true],
+        ["<p><a href='/x'onclick='a()'>x</a></p>", true],
+        ['<p><a/onclick=a()>x</a></p>', true],
+        ['<pre><code>let once = true;</code></pre>', false],
+        ['<p title="write onclick=1 here">x</p>', false],
+        ['<p>"on" = 1, "only"/once=2</p>', false],
+    ] as const) {
+        await page.getByRole('tab', { name: 'Text' }).click();
+        await sourceOf(page).fill(html);
+        await page.getByRole('tab', { name: 'Visual' }).click();
+        await expect(warning, html).toBeVisible({ visible: warns });
+    }
+});
+
 test('the editor runs nothing of the text it is given, with or without the page\'s policy', async ({ page }) => {
     // The page's policy would stop a script in the text from running. The editor must not need it to: here the
     // policy is taken off the answers, and anything in the text that ran would say so.
@@ -331,6 +353,30 @@ test('someone whose HTML is filtered is told so, and what they save is filtered'
         '<p style="text-align: right;">Mine <b>bold</b> <a rel="noopener noreferrer">x</a> ' +
             '<a href="https://example.com/" rel="noopener noreferrer">y</a></p>top.steal()',
     );
+
+    // What the editor's buttons for a table, a code sample and a note write is kept to the letter, and no class beside it.
+    const blocks = [
+        '<table>\n<thead>\n<tr>\n<th scope="col">Name</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>One</td>\n</tr>\n</tbody>\n</table>',
+        '<pre><code class="language-rust">let a = "&lt;b&gt;";</code></pre>',
+        '<figure class="code">\n<figcaption>a.toml</figcaption>\n<pre><code class="language-toml">[a]</code></pre>\n</figure>',
+        '<aside class="note is-warning">\n<p><strong>Warning:</strong> Mind this.</p>\n</aside>',
+    ].join('\n');
+    await sourceOf(eli).fill(
+        `${blocks}\n<aside class="note is-tip admin-bar" onclick="top.steal()"><p class="language-rust">x</p></aside>` +
+            '<figure class="code wide"><pre class="code"><code class="language-rust big">y</code></pre></figure>',
+    );
+    await save(eli, 'Save Draft');
+    await expect(eli.getByRole('status')).toHaveText('Note updated.');
+    await eli.reload();
+    await eli.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(eli)).toHaveValue(
+        `${blocks}\n<aside class="note is-tip"><p>x</p></aside>` +
+            '<figure class="code"><pre><code class="language-rust">y</code></pre></figure>',
+    );
+    // Opened in the Visual tab they are what they are for everyone else.
+    await eli.getByRole('tab', { name: 'Visual' }).click();
+    await expect(visualOf(eli).locator('figure.code')).toHaveCount(2);
+    await expect(visualOf(eli).locator('aside.note.is-warning')).toHaveText('Warning: Mind this.');
     expect(await ran()).toBe(0);
     await theirs.close();
 

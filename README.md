@@ -3802,8 +3802,8 @@ field takes may be saved with as many as it had, so that they can be taken off o
 > checks on its own transaction.
 
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
-headings, bold, italic, lists, quotes, alignment, links and pictures by address, and a Visual and a Text tab. Its
-value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
+headings, bold, italic, lists, quotes, alignment, links, tables, code samples, notes and pictures by address, and a
+Visual and a Text tab. Its value is HTML, up to 16,000 characters unless `.max(..)` says otherwise: as many as a textarea takes, because
 that many fit a MySQL `TEXT` column (65,535 bytes), the column a migration's `table.text(..)` makes, whatever the
 characters. Raise it with `.max(..)` only for a column that holds that many characters at four bytes each, such as
 a `MEDIUMTEXT`. The admin doesn't know the column and can't look.
@@ -3953,17 +3953,25 @@ Who may save what follows WordPress:
   trusts with its pages: a script one of them saves runs for every visitor of a page that prints the text, an
   administrator signed in to the same site included. Give the capability to nobody you wouldn't give the site to.
 - **Everyone else's HTML is filtered when it is saved** (`otwdesign_admin::filter_html`). Kept: `p`, `br`, `hr`,
-  `h1` to `h6`, `div`, `span`, `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
-  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`), `figure`, `figcaption`,
+  `h1` to `h6`, `div`, `span`, `blockquote`, `aside`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
+  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`, and the `scope` of a `th`, which
+  says which cells it names), `figure`, `figcaption`,
   the usual ways to mark words (`strong`, `b`, `em`, `i`, `u`, `s`, `strike`, `del`, `ins`, `sub`, `sup`, `small`,
   `mark`, `abbr`, `cite`, `q`, `kbd`, `var`), `a` with `href`, `title` and `target="_blank"`, and `img` with `src`,
   `alt`, `title`, `width` and `height`. A link leads to the web, to mail, to a telephone or to a place on the same
   site, and gets `rel="noopener noreferrer"`; a picture comes from the web or from the same site. The one style
-  kept is which side a block's text is aligned to. A picture, and nothing else, keeps three of its classes, as
-  WordPress writes them: how it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its
-  sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is
-  (`wp-image-` and a number). Each is written by the filter when it was typed to the letter, one of each at most;
-  a class is a hook for a page's styles and scripts, so no other name is ever written. Everything else is left out, and the text inside a tag that is
+  kept is which side a block's text is aligned to. Four elements keep classes, each of them its own and no other:
+
+  | Element | Its classes |
+  |---|---|
+  | `img` | How it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is (`wp-image-` and a number), as WordPress writes them, one of each at most |
+  | `aside`, a note | `note`, and with it `is-tip` or `is-warning` |
+  | `figure`, a code sample with the name of its file | `code` |
+  | `code` right inside a `pre`, a code sample | `language-` and the name of a language: at most 32 small letters, digits, `+`, `#`, `.`, `_` and `-`, of which the first is a letter or a digit |
+
+  Each is written by the filter when it was typed to the letter. A class is a hook for a page's styles and scripts, so no
+  other name is ever written. Anybody who may write here can write these, so a script of the page's that goes by one of them,
+  as one that colours code does, reads what anybody wrote. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
 - **A part of a list or of a table is kept only right inside what holds such parts**, as the filter itself wrote
@@ -3984,7 +3992,9 @@ Who may save what follows WordPress:
   way, is left out. So every end tag in a filtered text ends the element the filter wrote it for, and none ends an
   element of the page the text is printed in. That was run in Chromium on 1,200,000 generated texts and in WebKit on 200,000, each
   printed inside a page's own `div`, list item, numbered item, table cell and term's meaning: none changed the
-  page's block, list or table. It is a run, not a proof, and it is a promise about a filtered text printed as a block:
+  page's block, list or table. Another 60,000, with notes, code samples and header cells among them, were printed inside a
+  page's own `div`, numbered item and table cell in Chromium, Firefox and WebKit, and none changed those either. It is a run,
+  not a proof, and it is a promise about a filtered text printed as a block:
   in a `div`, a list item or a cell. Printed inside a page's own paragraph, heading or link, a block in the text
   still ends that element, as it would in any HTML.
 - **A text that says nothing is stored as no text**, and doesn't fill a required field: white space, empty
@@ -4059,7 +4069,7 @@ or written by the filter. Print the title beside it escaped, like any text.
   for a page that lists a text's headings, sums it up in its first words or writes its addresses anew. A search for
   `<h2` finds one in a comment, in a script and in the text of a picture too. It filters nothing: what it hands out is
   as safe as the text was.
-- **The editor is a file of its own**, `editor.js` (1.55 MB; 457 KB once a proxy in front of the application
+- **The editor is a file of its own**, `editor.js` (1.56 MB; 461 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
   it loaded before. Until it has come, and if it never does, the field is a plain box holding the HTML, which
@@ -4067,7 +4077,8 @@ or written by the filter. Print the title beside it escaped, like any text.
   someone writing in the box at that moment goes on writing, on the Text tab, with the cursor where it was.
 - **The Visual tab runs nothing of the text it is shown**, and doesn't keep everything: TinyMCE takes scripts
   and handlers out of what it shows, and shuts frames. So a text with code in it opens on the Text tab, and the
-  Visual tab says, before anything is typed there, that changing the text there removes or changes that code.
+  Visual tab says, before anything is typed there, that changing the text there removes or changes that code. What a code
+  sample shows is text and none of that.
   A text that is opened, looked at in both tabs and saved is saved as it was, to the character: the text changes
   only when the person changes it.
 
@@ -4100,7 +4111,8 @@ person and nothing else.
 The editor itself looks and works as WordPress's classic one, with WordPress's own icons: the Visual and Text tabs at its top right, the
 toolbar in one row with a second behind its last button (which the browser remembers), the Text tab's buttons
 (`b`, `i`, `link`, `b-quote`, `del`, `ins`, `img`, `ul`, `ol`, `li`, `code`), and the line at the bottom with the
-place of the cursor and the number of words.
+place of the cursor and the number of words. Three buttons stand there that WordPress leaves to plugins: see "Tables, code
+samples and notes" below.
 
 What the admin checks before a resource is asked anything:
 
@@ -4127,6 +4139,60 @@ one record applies it to the record it loaded, by that record's own key, and nev
 
 Cells are plain text; the page shows them as text, never as HTML. The address uses WordPress's names: `s`,
 `orderby`, `order`, `paged`, and `view` for a view.
+
+#### Tables, code samples and notes
+
+Three buttons of the editor write what a handbook needs beside its text. It is plain HTML: a theme draws it with a style
+sheet and no script, and it says the same in a feed, in a search and to whoever hears the page. This is all of it, to the
+letter:
+
+```html
+<table>
+<thead>
+<tr>
+<th scope="col">Name</th>
+<th scope="col">What it is</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>One</td>
+<td>The first</td>
+</tr>
+</tbody>
+</table>
+
+<pre><code class="language-rust">let a = "&lt;b&gt;";</code></pre>
+
+<figure class="code">
+<figcaption>src/main.rs</figcaption>
+<pre><code class="language-rust">let a = 1;</code></pre>
+</figure>
+
+<aside class="note is-tip">
+<p><strong>Tip:</strong> Read this.</p>
+<p>More.</p>
+</aside>
+```
+
+- **A table** is drawn from a grid. Its first row names the columns, in a `thead`, and "Header row" in the button's menu makes
+  it a row like the others (`td` in the `tbody`) and back. Cells that were merged have a `colspan` or a `rowspan`, and an
+  empty cell holds a no-break space. No width, border or colour is ever written: how a table looks is the theme's.
+- **A code sample** is a `pre` with one `code` in it and nothing else. The class names the language, as Markdown writes it and as
+  the scripts that colour code read it; a plain text has none. With the name of a file it stands in a `figure` with the class
+  `code`, under that name. It is written in a window of its own, and in the Visual tab it is one thing, as a picture is: a double
+  click or the button opens it again. A `pre` that has anything else in it, or on it, is text there as before.
+- **A note** is an `aside` with the class `note`. A tip has `is-tip` beside it and a warning `is-warning`. Its first paragraph
+  begins with the word for what it is, in `strong`: "Note:", "Tip:" or "Warning:". The word is part of the text, so a theme adds
+  none. A note can hold more paragraphs, a list or a sample.
+
+A theme has these to draw: `table`, `th` and `td`; `pre code` and `figure.code figcaption`; `.note`, `.note.is-tip` and
+`.note.is-warning`. Whoever isn't trusted with HTML of their own writes all three as well: the filter keeps exactly these
+classes (see "Everyone else's HTML is filtered", above).
+
+One of these that stands in a text already, with its line ends as above, stays as it is to the letter, whatever else is changed
+in that text. So does what Markdown makes, a `th` that says no `scope` and a sample with a line end before its `</code>`, and a
+sample in a language that the window doesn't offer.
 
 #### Leaving a form with something typed in it
 
@@ -5108,7 +5174,7 @@ administrators acting at the same moment, on the three servers. What a change, a
 server is run on PostgreSQL 11 as well, and all of the Rust tests on MySQL 8.0.19 and MariaDB 10.6: the oldest versions
 the crate was run on. If a server ends in the middle of a step, the script says so as its reason, with the server's last
 words. The browser tests run in Chromium.
-Twenty files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Twenty-one files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -5121,8 +5187,9 @@ it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at
 one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it,
 `e2e/meanwhile.spec.ts` with two people at one record, `e2e/away.spec.ts` with a form that is answered while it is still
 on its way, since nobody is signed in any more, `e2e/zone.spec.ts` with the days on which the clocks change,
-`e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for, and
-`e2e/color.spec.ts` with the browser's own picker for a colour. The whole script runs those twenty in Firefox and WebKit as well
+`e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for,
+`e2e/color.spec.ts` with the browser's own picker for a colour, and `e2e/editor-blocks.spec.ts` with the HTML of a table, a
+code sample and a note. The whole script runs those twenty-one in Firefox and WebKit as well
 (by hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 checks the crate and the application in `site/` with the oldest Rust that `Cargo.toml` promises (`tests/oldest-rust.sh`),
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and

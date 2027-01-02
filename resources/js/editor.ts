@@ -19,6 +19,7 @@ import 'tinymce/plugins/link';
 import 'tinymce/plugins/lists';
 import 'tinymce/plugins/image';
 import 'tinymce/plugins/wordcount';
+import { addNotes, addSamples, addTables } from './blocks';
 import { DASHICONS } from './dashicons';
 
 export interface Options {
@@ -110,8 +111,8 @@ export interface Mounted {
 // TinyMCE skin), laid over TinyMCE's.
 const STYLE = `
 .admin-editor{position:relative}
-.admin-editor-tabs{display:flex;justify-content:flex-end;padding:0;height:31px;align-items:flex-end}
-.admin-editor-media{margin:0 auto 4px 0;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0 10px 0 7px;font-size:13px}
+.admin-editor-tabs{display:flex;justify-content:flex-end;padding:0;min-height:31px;align-items:flex-end}
+.admin-editor .button.admin-editor-media{display:inline-flex;align-items:center;gap:4px;margin:0 auto 4px 0;padding:0 7px 0 5px}
 .admin-editor-media svg{width:18px;height:18px;fill:currentColor}
 .admin-editor-tab{box-sizing:content-box;position:relative;top:1px;height:20px;margin:5px 0 0 5px;padding:3px 8px 4px;border:1px solid #dcdcde;border-radius:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46153846;cursor:pointer}
 .admin-editor-tab:hover{background:#fff;color:#1d2327}
@@ -141,7 +142,10 @@ const STYLE = `
 .admin-editor .tox .tox-tbtn--select:hover,.admin-editor .tox .tox-tbtn--select:focus{border-color:#8c8f94;background:#fff;box-shadow:none}
 .admin-editor .tox .tox-tbtn--select .tox-tbtn__select-label{width:auto;min-width:74px;font-size:13px;font-weight:400;cursor:pointer}
 .admin-editor .tox .tox-tbtn--bespoke{background:#fff}
+.admin-editor .tox .tox-tbtn--select:not([data-mce-name=blocks]){min-width:0;width:44px;margin:2px;padding:0 2px;border-color:transparent;background:none}
+.admin-editor .tox .tox-tbtn--select:enabled:not([data-mce-name=blocks]):hover,.admin-editor .tox .tox-tbtn--select:not([data-mce-name=blocks]):focus,.admin-editor .tox .tox-tbtn--select.tox-tbtn--enabled:not([data-mce-name=blocks]){border-color:#50575e;background:#f0f0f1}
 .admin-editor .tox .tox-tbtn .tox-tbtn__select-chevron svg{fill:#50575e;transform:none}
+.admin-editor .tox .tox-tbtn--select:disabled svg{fill:#a7aaad}
 .admin-editor .tox .tox-split-button{margin:2px;border:1px solid transparent;border-radius:2px}
 .admin-editor .tox .tox-split-button .tox-tbtn{margin:0;border:0}
 .admin-editor .tox .tox-split-button:hover{border-color:#50575e;background:#f0f0f1;box-shadow:inset 0 1px 0 #fff,0 1px 0 rgba(0,0,0,.08)}
@@ -160,6 +164,8 @@ const STYLE = `
 .admin-quicktags .is-strong{font-weight:700}.admin-quicktags .is-em{font-style:italic}.admin-quicktags .is-del{text-decoration:line-through}.admin-quicktags .is-link{text-decoration:underline}
 .admin-editor-source{display:block;box-sizing:border-box;width:100%;min-height:420px;margin:1px 0 0;padding:10px;border:0;box-shadow:none;border-radius:0;outline:0;background:#fff;color:#2c3338;font-family:Consolas,Monaco,monospace;font-size:13px;line-height:150%;resize:vertical}
 .admin-editor-source:focus{border:0!important;box-shadow:none!important;outline:0!important}
+.tox.tox-tinymce-aux{z-index:100100}
+.tox.tox-tinymce-aux .tox-dialog .tox-textarea-wrap .tox-textarea{min-height:320px;font-family:Consolas,Monaco,monospace;font-size:13px;line-height:1.5;tab-size:4;white-space:pre}
 `;
 
 /** How the text looks in the Visual tab: as WordPress's classic editor shows it. */
@@ -168,7 +174,15 @@ const CONTENT_STYLE =
     'img{max-width:100%;height:auto}' +
     // A picture's sides, as WordPress's themes draw them.
     'img.alignleft{float:left;margin:.5em 1em .5em 0}img.alignright{float:right;margin:.5em 0 .5em 1em}' +
-    'img.aligncenter{display:block;margin-left:auto;margin-right:auto}';
+    'img.aligncenter{display:block;margin-left:auto;margin-right:auto}' +
+    // What the buttons for a table, a code sample and a note write. Each theme draws these in its own way.
+    'th,td{padding:.4em .6em;text-align:left;vertical-align:top}th{background:#f6f7f7}' +
+    'pre{padding:.8em 1em;border:1px solid #dcdcde;background:#f6f7f7;font:13px/1.5 Consolas,Monaco,monospace;tab-size:4;overflow-x:auto}' +
+    'pre code{padding:0;background:none;font:inherit}' +
+    'figure.code{display:block;margin:1em 0}figure.code pre{margin:0}' +
+    'figure.code figcaption{margin:0;padding:.4em 1em;border:1px solid #dcdcde;border-bottom:0;color:#50575e;font:12px/1.5 Consolas,Monaco,monospace;text-align:left}' +
+    'aside.note{margin:1em 0;padding:.1em 1em;border-left:4px solid #72aee6;background:#f0f6fc}' +
+    'aside.note.is-tip{border-color:#00a32a;background:#edfaef}aside.note.is-warning{border-color:#dba617;background:#fcf9e8}';
 
 function style() {
     if (document.getElementById('admin-editor-style')) return;
@@ -195,8 +209,20 @@ function element<K extends keyof HTMLElementTagNameMap>(
  * on elements. Such a text opens on the Text tab, and the Visual tab says so before anything is typed there.
  */
 function code(html: string): boolean {
-    return /<(script|style|iframe|object|embed|form|input|button|select|textarea|svg|math|link|meta|video|audio|canvas|noscript|template)\b|\son[a-z]+\s*=/i.test(
-        html,
+    if (
+        /<(script|style|iframe|object|embed|form|input|button|select|textarea|svg|math|link|meta|video|audio|canvas|noscript|template)\b/i.test(
+            html,
+        )
+    ) {
+        return true;
+    }
+    // A code sample may say `let once = true`, which reads like a handler. Only a text that has something of the kind is
+    // parsed, in a document that runs and loads nothing, to see whether an element carries one.
+    return (
+        /[\s"'/]on[a-z]+\s*=/i.test(html) &&
+        [...new DOMParser().parseFromString(html, 'text/html').querySelectorAll('*')].some((element) =>
+            element.getAttributeNames().some((name) => /^on[a-z]/.test(name)),
+        )
     );
 }
 
@@ -400,7 +426,7 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             plugins: 'link lists image wordcount',
             // WordPress's two rows. The second is shown by the last button of the first.
             toolbar: [
-                'blocks bold italic bullist numlist blockquote alignleft aligncenter alignright link unlink wpadv',
+                'blocks bold italic bullist numlist blockquote alignleft aligncenter alignright link unlink table codesample note wpadv',
                 'strikethrough hr forecolor pastetext removeformat image outdent indent undo redo',
             ],
             block_formats:
@@ -420,6 +446,16 @@ export function mount(host: HTMLElement, options: Options): Mounted {
                     ]),
                 ),
             },
+            // A table is rows and cells, with one row that names the columns. How wide it is and how it is drawn is the
+            // theme's, so nothing of that is written and nothing in the editor changes it.
+            table_default_attributes: {},
+            table_default_styles: {},
+            table_default_header_rows: 1,
+            table_header_type: 'sectionCells',
+            table_use_colgroups: false,
+            object_resizing: 'img',
+            // Enter on an empty last line leaves a quote, and a note.
+            end_container_on_empty_block: 'blockquote,aside',
             // Addresses and characters are written as they were typed.
             convert_urls: false,
             entity_encoding: 'raw',
@@ -452,15 +488,21 @@ export function mount(host: HTMLElement, options: Options): Mounted {
                         return () => undefined;
                     },
                 });
-                // Only what the person does in the Visual tab is a change. Being handed the text is not.
-                made.on('input change undo redo ExecCommand', () => {
-                    if (giving || tab !== 'visual' || !made.isDirty()) return;
-                    const html = made.getContent();
-                    if (html === text) return;
-                    text = html;
-                    given = html;
-                    options.onChange(text);
-                });
+                addTables(made);
+                addSamples(made);
+                addNotes(made);
+                // Only what the person does in the Visual tab is a change. Being handed the text is not. This listens from the
+                // editor's start on and so behind everything else that does, which may still mend what was typed.
+                made.on('init', () =>
+                    made.on('input change undo redo ExecCommand', () => {
+                        if (giving || tab !== 'visual' || !made.isDirty()) return;
+                        const html = made.getContent();
+                        if (html === text) return;
+                        text = html;
+                        given = html;
+                        options.onChange(text);
+                    }),
+                );
             },
         })
         .then(([made]) => {

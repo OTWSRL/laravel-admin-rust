@@ -337,8 +337,8 @@ test('the end of a menu that is longer than the window can be reached, and a men
         await page.mouse.wheel(0, 10_000);
         await expect.poll(() => page.evaluate(() => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 1)).toBe(true);
         for (const item of [first, last]) await expect(item).toBeInViewport({ ratio: 1 });
-        // Under the bar at the top, where it began.
-        expect(await page.locator('#adminmenuwrap').evaluate((menu) => menu.getBoundingClientRect().top)).toBe(32);
+        // Under the bar at the top, or with the space above it that a page has which doesn't scroll.
+        expect([32, 44]).toContain(await page.locator('#adminmenuwrap').evaluate((menu) => menu.getBoundingClientRect().top));
     }
 });
 
@@ -427,4 +427,16 @@ test('a menu icon named after something every object has is drawn as the general
     expect(general).toBeTruthy();
     expect(drawn.slice(0, names.length)).toEqual(names.map(() => general));
     expect(problems).toEqual([]);
+});
+
+test("a page that fits in the window doesn't scroll", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 1600 });
+    const scrolls = () => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
+    await page.goto('/admin/login');
+    await expect(page.getByRole('heading', { name: 'OTW Admin' })).toBeVisible();
+    expect(await scrolls(), 'the sign-in page').toBe(0);
+
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    expect(await scrolls(), 'the dashboard').toBe(0);
 });

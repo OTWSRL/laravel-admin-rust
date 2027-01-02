@@ -223,11 +223,15 @@ body {
     clear: both;
 }
 
-/* The plain box of a formatted text has the height of the editor that takes its place (31px of tabs, 420px and two
-   borders), and goes at the moment the editor comes, so nothing under it moves. */
+/* The plain box of a formatted text has the height of the editor that takes its place (31px of tabs, or 44px with "Add
+   Media" beside them, then 420px and two borders), and goes at the moment the editor comes, so nothing under it moves. */
 .cms-admin .rich-text + textarea {
     display: block;
     height: 453px;
+}
+
+.cms-admin .rich-text.has-media + textarea {
+    height: 466px;
 }
 
 .cms-admin .rich-text:not(:empty) + textarea {
@@ -239,6 +243,10 @@ body {
    the editor is in it, whose height is the person's to change, and that text takes no room. */
 .cms-admin .rich-text:not(:empty, :has(.tox-tinymce)) {
     min-height: 453px;
+}
+
+.cms-admin .rich-text.has-media:not(:empty, :has(.tox-tinymce)) {
+    min-height: 466px;
 }
 
 .cms-admin .admin-editor-visual > textarea {
