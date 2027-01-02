@@ -146,7 +146,7 @@ function RichText({
 
     return (
         <>
-            <div ref={host} className="rich-text" />
+            <div ref={host} className={library?.pick && !field.disabled ? 'rich-text has-media' : 'rich-text'} />
             {!ready && (
                 <textarea
                     id={`field-${field.key}`}

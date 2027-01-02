@@ -110,8 +110,8 @@ export interface Mounted {
 // TinyMCE skin), laid over TinyMCE's.
 const STYLE = `
 .admin-editor{position:relative}
-.admin-editor-tabs{display:flex;justify-content:flex-end;padding:0;height:31px;align-items:flex-end}
-.admin-editor-media{margin:0 auto 4px 0;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0 10px 0 7px;font-size:13px}
+.admin-editor-tabs{display:flex;justify-content:flex-end;padding:0;min-height:31px;align-items:flex-end}
+.admin-editor .button.admin-editor-media{display:inline-flex;align-items:center;gap:4px;margin:0 auto 4px 0;padding:0 7px 0 5px}
 .admin-editor-media svg{width:18px;height:18px;fill:currentColor}
 .admin-editor-tab{box-sizing:content-box;position:relative;top:1px;height:20px;margin:5px 0 0 5px;padding:3px 8px 4px;border:1px solid #dcdcde;border-radius:0;background:#f0f0f1;color:#646970;font-size:13px;line-height:1.46153846;cursor:pointer}
 .admin-editor-tab:hover{background:#fff;color:#1d2327}

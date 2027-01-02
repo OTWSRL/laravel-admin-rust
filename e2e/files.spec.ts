@@ -291,6 +291,16 @@ test('Add Media puts a file of the library into a text, as it is chosen and plac
     const before = scripts.filter((path) => path.endsWith('/media.js')).length;
     const add = page.getByRole('button', { name: 'Add Media' });
     await expect(add).toBeVisible();
+    // It stands above the editor at its left, as WordPress has it, in one row with the two tabs at the right.
+    const [button, sign, tab, box] = await Promise.all(
+        [add, add.locator('svg'), page.getByRole('tab', { name: 'Visual' }), page.locator('.admin-editor-box')].map(
+            async (one) => (await one.boundingBox())!,
+        ),
+    );
+    expect(Math.abs(button!.x - box!.x)).toBeLessThanOrEqual(1);
+    expect(Math.round(box!.y - button!.y - button!.height)).toBe(4);
+    expect(tab!.y).toBeGreaterThanOrEqual(button!.y);
+    expect(Math.abs(sign!.y + sign!.height / 2 - button!.y - button!.height / 2)).toBeLessThanOrEqual(1);
     await page.getByLabel('Title').fill(`With a picture ${run}`);
     await visual.click();
     await page.keyboard.type('Before. ');
