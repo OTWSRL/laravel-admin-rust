@@ -118,7 +118,7 @@ test('what was done on the page before is said on the Dashboard, once', async ({
     await page.getByLabel('Name', { exact: true }).fill('Cleo');
     await page.getByLabel('Desk', { exact: true }).fill('6');
     // The package's route sends its reader back to the floor plan. They go to the Dashboard instead.
-    await page.locator('#wpbody-content form').evaluate(async (form: HTMLFormElement) => {
+    await page.locator('#wpbody-content form[method="post"]').evaluate(async (form: HTMLFormElement) => {
         await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form) as never), redirect: 'manual' });
     });
     await page.goto('/admin');
