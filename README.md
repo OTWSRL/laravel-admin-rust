@@ -454,7 +454,7 @@ and takes a user name as well. Its link works for a day too.
 ## Upgrading from 0.3
 
 - **Change the lines of the admin's packages in your `Cargo.toml` together with the admin's own:** each is made for one version of
-  the admin. Posts and Pages is at 0.4, and Media, Two-step sign-in and Mail are at 0.3.
+  the admin. Content, with its posts and pages, is at 0.4, and Media, Two-step sign-in and Mail are at 0.3.
 - **A build that stops at `packages!`** names a file there that isn't the application's `Cargo.lock`. The Packages screen was
   empty for it until now. Name the application's own: `packages!()` is the one beside its `Cargo.toml`,
   `packages!("../Cargo.lock")` a workspace's, one folder up. Whoever sees packages on that screen has nothing to do.
@@ -602,7 +602,7 @@ done the rest.
 - **A disabled field has no entry in the values a resource is handed.** In 0.1.0 it arrived empty under its own key, and a resource that wrote back what it was handed emptied what it stored. Read with `values.get(..)`: `values["key"]` of a disabled field now panics.
 - **A list item or a table part typed without its list or table is stored as its text.** For someone whose HTML is filtered, `<li>one</li><li>two</li>` with no `<ul>` round it is stored as `onetwo`; 0.1.0 kept the items, which let a text add items to a page's own list.
 - **A formatted text is read back where it is written, or it is not saved.** One rule, for everyone, on every database: a resource without the call takes no formatted text from anyone. After each statement that writes a formatted text, inside its transaction, the resource calls `stored_as_written(tx, table, column, key, id, text)` for each one the statement names, ends the transaction with `Invalid::not_as_written(key, label).into()` when the answer is no, and answers yes in `Resource::checks_what_it_stored`. Until it does, a formatted text goes back to the form with "… can't be saved as formatted text on this screen yet …", whoever sent it, and a line in the log names the call. The check is one statement of the resource's own on MySQL, MariaDB and PostgreSQL, on a save that writes a formatted text and on no other: an update leaves out a text the row holds already. The admin itself runs none. Where a row doesn't hold what was written, the log says which column, once a minute. A database can store less of a text than it was sent, or other characters, and a formatted text is safe to show only as it was written: an Editor's change to a text holds what a Contributor wrote in it. Nothing changes in how a text is stored, searched or counted.
-- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. Posts and Pages has a command for its own entries. No save changes such a text by itself.
+- **Look once for formatted texts that were stored cut.** Under 0.1.0, on MySQL or MariaDB outside strict mode, a formatted text that didn't fit its column was stored cut, and it is still there: what a page prints after it can be read into its open end. `otwdesign_admin::ends_inside_a_tag(html)` says of a stored text that it may end unfinished (inside a tag, a comment, or the content of a style, a script or the like): go through your own tables' formatted texts with it once, look at what it names, and finish or take out what stands at the very end. The Content package has a command for its own entries. No save changes such a text by itself.
 - **A formatted text that ends unfinished is refused where it is typed, whoever saves.** 0.1.0 stored it as it was from someone who writes any HTML, or as no text at all where the open piece came first; from anyone else the filter left out the open piece, and with it everything after a forgotten quote, and the form said it was saved. Now it goes back to the form with everything that was typed: "… was not saved: the HTML that begins with “…” is never finished. Find it on the Text tab, finish it or take it out, and save again." A stored text sent back unchanged is never refused, and a text with an SVG picture, a formula, a select, a template or a frameset in it is taken as it is typed.
 - **A user who holds several roles keeps them when the form's role is left as it was.** The Users form shows the first role and says the others beside it ("This user also holds: …"); saved untouched, it took the others away before. Another role chosen is still the one role the user is left with.
 - **A select keeps a value its record holds that is no option any more.** Sent back as stored, it is saved untouched and its box shows it as itself; 0.1.0 showed the first option in its place and refused the save. Another value is held to the options, as before. A resource that must not keep such a value answers for it in `update`.
@@ -3715,7 +3715,7 @@ field takes may be saved with as many as it had, so that they can be taken off o
 > written, and a database can store something else than it was sent. A resource with a formatted-text field
 > reads back what it wrote, inside the transaction that wrote it, with `stored_as_written(..)`, and says so in
 > `checks_what_it_stored` (the code is a few lines below, under "Checking what was stored"). **Until it does,
-> every formatted text is refused for that resource, whoever sends it, on every database.** Posts and Pages
+> every formatted text is refused for that resource, whoever sends it, on every database.** The Content package
 > checks on its own transaction.
 
 **Formatted text** (`Field::rich_text`) is written in WordPress's classic editor: TinyMCE, with a toolbar for
@@ -3808,7 +3808,7 @@ out of the update: written again, it is read again by the connection of the mome
 U+2003C whole, written again as it stood on a connection whose `collation_connection` was `tis620_thai_ci`, held a
 `<` in its place. And a text the update does name is read back, whatever the request sent: somebody else may have
 changed the row since the form was drawn, and then the record's own text of a moment ago is a text this save writes.
-Posts and Pages does both.
+The Content package does both.
 
 Where the row doesn't hold what was written, the log says so too, at `error`, once a minute for each table and column:
 the person who wrote is told on the form, and whoever runs the site learns that a column is too short or that a
@@ -3860,7 +3860,7 @@ made to be odd: without one of the five, the same answer for each; with one, abo
 reads on from is not named, and about 1 in 4 of the whole ones is.)
 
 **Texts stored before 0.1.1** were checked by nobody: a package goes through its own tables with that function once
-after the update, and a person finishes what it names. Posts and Pages has a command for its entries.
+after the update, and a person finishes what it names. The Content package has a command for its entries.
 
 Who may save what follows WordPress:
 
@@ -4256,7 +4256,7 @@ impl History for Signs {
 
 A version is made where the record is written: in the resource's own `update`, in the transaction that changes it. The
 admin has no part in that, so a save costs what the resource makes it cost. `site/src/signs.rs` in this repository is a
-whole one, kept in memory; [Posts and Pages](https://crates.io/crates/otwdesign-laravel-content) keeps its own in the
+whole one, kept in memory; [Content](https://crates.io/crates/otwdesign-laravel-content) keeps its own in the
 database.
 
 What the admin sees to, for every resource:
@@ -4341,7 +4341,7 @@ impl OnSite for Signs {
 }
 ```
 
-`site/src/signs.rs` in this repository is a whole one, and Posts and Pages does the same for its entries.
+`site/src/signs.rs` in this repository is a whole one, and the Content package does the same for its entries.
 
 **The address** is a path where the site is on the host the admin is on, as a browser sees it: `/signs/{slug}`. It is a
 whole address, `https://www.example.com/signs/{slug}`, where the site is on another. `SiteAddress::new` takes it only as
@@ -4674,7 +4674,7 @@ while let Some(found) = texts.next().await? {
   texts are looked through. None at all means that no package said which it keeps, and not that nothing holds the words.
 - **For a command, or whoever may go through every text of the site**: no person's rights are asked here.
 
-It costs nothing until somebody looks. `tests/texts.rs` has the notes and the command as they stand here. Posts and Pages says
+It costs nothing until somebody looks. `tests/texts.rs` has the notes and the command as they stand here. Content says
 which texts it keeps, and the [media library](https://crates.io/crates/otwdesign-laravel-media) finds the addresses of files it
 moved in them (`media:move --texts`).
 
