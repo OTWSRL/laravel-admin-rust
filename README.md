@@ -1972,6 +1972,24 @@ async fn map(request: Request) -> laravel::Result<Framed> {
       return () => clearInterval(timer);
   }
   ```
+- **What would be lost with the page is asked about** when a script says that it holds something. Its function gets a second
+  argument for that:
+
+  ```js
+  export default function (page, { unsaved }) {
+      const name = page.querySelector('input');
+      name.addEventListener('input', () => unsaved(name.value !== name.defaultValue));
+  }
+  ```
+
+  From `unsaved(true)` to `unsaved(false)` the admin asks as it does for
+  [a form of its own](#leaving-a-form-with-something-typed-in-it): at a link, at Log Out and at a step back or forward, and the
+  browser at a reload, a closed tab and another address. Each script of a page has its own word, and the page goes without a
+  question once none of them holds anything. The word ends with the page. A form of the page that is sent asks nothing; a script
+  that sends one calls `requestSubmit()`, since a browser tells nobody of `submit()`.
+- **A place behind the `#` is the page's own**: `<a href="#part">`, or one that a script puts into the address. Going to it, and a
+  step back or forward from one to another, leaves the page as it stands, with what was typed in it, and asks nothing. A script
+  hears `hashchange` for it, as on any page, and for no step that leads to another page.
 - **A stylesheet counts while the page is shown**, and for no other page. The admin's own classes are there to use:
   `button button-primary`, `form-table`, `wp-list-table widefat striped`, `notice notice-success`.
 - **A form in it** posts as any form does, with `{{ csrf_field() }}` in it, to a route of yours, which redirects back.
@@ -1981,7 +1999,7 @@ async fn map(request: Request) -> laravel::Result<Framed> {
 - A file that nothing serves is left out, and the log names it.
 
 The example site has one of each: a stationery cupboard (`site/src/cupboard.rs`) and a floor plan
-(`site/src/floor_plan.rs`). The cards are drawn by `panels.js`, the HTML is put into its place by `frame.js` (1 kB), and
+(`site/src/floor_plan.rs`). The cards are drawn by `panels.js`, the HTML is put into its place by `frame.js` (2 kB), and
 only these pages fetch them. An application without such a page has no route, no query and no byte of page data more; with
 one, every page carries its item in the menu, some 60 bytes.
 
@@ -4058,7 +4076,8 @@ neither has a package whose box is on the form: what is typed or chosen there co
 - **It asks also after an autosave.** That is a copy: the record is as it was.
 - **The form beside a list** asks where the list is sorted, searched or paged, which would empty it. An action of the list leaves the
   form as it is and asks nothing of the kind, and neither does what is done to the record itself, such as "Move to Trash".
-- **Settings screens and cards with buttons don't ask**, and neither does a page of a package's own.
+- **Settings screens and cards with buttons don't ask.** A page of a package's own asks when its script says that it holds
+  something: `unsaved`, under [Adding to the menu](#adding-to-the-menu).
 
 Chromium, Firefox and WebKit are tested on a desktop. Safari on an iPhone and an iPad is not checked: Apple's browser there may
 close a tab without a question.

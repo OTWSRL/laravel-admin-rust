@@ -210,6 +210,19 @@ test('the admin works over plain HTTP under a name of its own', async ({ page, b
     await expect(page.locator('.wp-list-table')).toContainText('cara@example.test');
     await page.locator('#adminmenu').getByRole('link', { name: 'Accounts' }).click();
     await expect(page.locator('.wp-list-table')).toContainText('Bob Reader');
+
+    // A step back asks the server here. One between two places of a package's own page is that page's, and stays in it.
+    await page.locator('#adminmenu').getByRole('link', { name: 'Floor plan' }).click();
+    const half = page.getByLabel('Name', { exact: true });
+    await half.fill('Half a na');
+    await page.getByRole('link', { name: 'Give somebody a desk' }).click();
+    await expect(page).toHaveURL(`${named}/admin/floor-plan#floor-seat`);
+    await page.goBack();
+    await expect(page).toHaveURL(`${named}/admin/floor-plan`);
+    await expect(half).toHaveValue('Half a na');
+    await half.fill('');
+    await page.goBack();
+    await expect(page.getByRole('heading', { name: 'Accounts', level: 1 })).toBeVisible();
     expect(problems).toEqual([]);
 
     // Nothing is encrypted in the history here. Signing out still leaves nothing to go back to: it

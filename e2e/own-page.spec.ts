@@ -220,11 +220,136 @@ test('a script of such a page has the password typed where the page stands', asy
     await page.route(`**${clearing}`, (route) => route.abort());
     await clear.click();
     await expect(said).toHaveText('Nothing was changed.');
+    // A half typed name would hold the page back.
+    await name.fill('');
     await page.reload();
     await expect(page.locator('.floor-desks li', { hasText: 'Free' })).toHaveCount(6);
     await page.goto('/admin/users/new');
     await expect(page.getByRole('heading', { name: 'Add User', level: 1 })).toBeVisible();
     expect(heard).toEqual([]);
+});
+
+/**
+ * The plan's links to its own places behind the `#`, and the steps back and forward between them: nothing is asked and nothing
+ * is drawn anew. So what was typed stays, and what a script did to the page.
+ */
+for (const typed of ['', 'Half a na']) {
+    test(`a place of such a page behind the \`#\` is its own, ${typed ? 'with a name half typed' : 'with nothing typed'} in it`, async ({ page }) => {
+        const heard = errors(page);
+        /** What each question is answered with. One that isn't expected is said No to, and counted. */
+        const answers: boolean[] = [];
+        let asked = 0;
+        page.on('dialog', (dialog) => {
+            asked += 1;
+            void (answers.shift() ? dialog.accept() : dialog.dismiss());
+        });
+        // So low that the form is out of sight while one looks at the desks.
+        await page.setViewportSize({ width: 1280, height: 320 });
+        await signIn(page, 'admin@example.test');
+        await page.locator('#adminmenu').getByRole('link', { name: 'Floor plan' }).click();
+        const name = page.getByLabel('Name', { exact: true });
+        const desks = page.locator('.floor-desks');
+        const toSeat = page.getByRole('link', { name: 'Give somebody a desk' });
+        const toDesks = page.getByRole('link', { name: 'Up to the desks' });
+        await name.fill(typed);
+        // What a script of the page's would do: it keeps something in the page, and listens to where one goes.
+        await page.evaluate(() => {
+            const moves: string[] = [];
+            document.querySelector('.floor-desks')?.setAttribute('data-stands', '');
+            window.addEventListener('hashchange', () => moves.push(window.location.hash));
+            Object.assign(window, { moves });
+        });
+        const moves = () => page.evaluate(() => (window as unknown as { moves: string[] }).moves.splice(0));
+        const step = (by: number) => page.evaluate((by) => history.go(by), by);
+        const stands = async (at: string) => {
+            await expect(page).toHaveURL(`/admin/floor-plan${at}`);
+            await expect(name).toHaveValue(typed);
+            await expect(desks).toHaveAttribute('data-stands', '');
+            await expect(current(page)).toHaveText('Floor plan');
+        };
+        const goes = async (way: () => Promise<unknown>, at: string) => {
+            await way();
+            await expect.poll(moves).toEqual([at]);
+            await stands(at);
+        };
+
+        // Each step leads the view to where it was there. The field that was typed into may still be on its way into sight.
+        await expect(async () => {
+            await page.evaluate(() => window.scrollTo(0, 37));
+            await page.waitForFunction(() => history.state?.documentScrollPosition?.top === 37, undefined, { timeout: 1_000 });
+        }).toPass();
+        await goes(() => toSeat.click(), '#floor-seat');
+        await expect(name).toBeInViewport();
+        await goes(() => toDesks.click(), '#floor-desks');
+        await expect(desks.locator('li').first()).toBeInViewport();
+        await goes(() => step(-1), '#floor-seat');
+        await expect(name).toBeInViewport();
+        await goes(() => step(-1), '');
+        await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(37);
+        await goes(() => step(1), '#floor-seat');
+        await goes(() => step(1), '#floor-desks');
+        await goes(() => step(-2), '');
+        await goes(() => step(2), '#floor-desks');
+        expect(asked).toBe(0);
+
+        // What leads elsewhere is the admin's. Whoever stays is where they were, also where a script put that into the address.
+        for (const at of typed ? ['#floor-desks', '#a-place-of-its-own'] : []) {
+            await page.evaluate((at) => history.replaceState(history.state, '', at), at);
+            await step(-3);
+            await expect.poll(() => asked).toBe(1);
+            asked = 0;
+            await stands(at);
+            // The page lies on top of the one that the step would have led to.
+            await goes(() => toSeat.click(), '#floor-seat');
+            await goes(() => toDesks.click(), '#floor-desks');
+        }
+        answers.push(true);
+        await step(-3);
+        await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+        expect(asked).toBe(typed ? 1 : 0);
+        // No script of the page heard of a step that led out of it.
+        expect(await moves()).toEqual([]);
+
+        // The way back leads to the place, on a page that is drawn anew.
+        await step(2);
+        await expect(page).toHaveURL('/admin/floor-plan#floor-seat');
+        await expect(desks).toBeVisible();
+        await expect(desks).not.toHaveAttribute('data-stands');
+        await expect(current(page)).toHaveText('Floor plan');
+        // Also where a link to it was followed twice, for which a browser forgets what is kept of the place.
+        await toSeat.click();
+        await toSeat.click();
+        await page.locator('#adminmenu').getByRole('link', { name: 'Cupboard' }).click();
+        await expect(page.getByRole('heading', { level: 1 })).toHaveText('What is left in the cupboard');
+        await step(-1);
+        await expect(page).toHaveURL('/admin/floor-plan#floor-seat');
+        await expect(page.getByRole('heading', { level: 1 })).toHaveText('Floor 1');
+        expect(heard).toEqual([]);
+    });
+}
+
+/** A browser without `navigation` tells of no step: where one stands is then what the admin's router noted at the last. */
+test('whoever stays on such a page is at the place they were, in an older browser too', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(window, 'navigation', { value: undefined }));
+    let asked = 0;
+    page.on('dialog', (dialog) => {
+        asked += 1;
+        void dialog.dismiss();
+    });
+    await signIn(page, 'admin@example.test');
+    await page.locator('#adminmenu').getByRole('link', { name: 'Floor plan' }).click();
+    const name = page.getByLabel('Name', { exact: true });
+    await name.fill('Half a na');
+    await page.getByRole('link', { name: 'Give somebody a desk' }).click();
+    await page.getByRole('link', { name: 'Up to the desks' }).click();
+    await expect(page).toHaveURL('/admin/floor-plan#floor-desks');
+    await page.evaluate(() => history.back());
+    await expect(page).toHaveURL('/admin/floor-plan#floor-seat');
+    expect(asked).toBe(0);
+    await page.evaluate(() => history.go(-2));
+    await expect.poll(() => asked).toBe(1);
+    await expect(page).toHaveURL('/admin/floor-plan#floor-seat');
+    await expect(name).toHaveValue('Half a na');
 });
 
 test('a page whose files do not come is shown without them', async ({ page }) => {

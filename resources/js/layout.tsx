@@ -25,7 +25,8 @@ function itemUrl(root: string, item: MenuItem): string {
 
 /** The item the current page belongs to: the longest address the page's path starts with. */
 function currentItem(root: string, menu: MenuItem[], url: string): MenuItem | undefined {
-    const path = url.split(/[?#]/)[0] ?? '';
+    // Once a place behind the `#` was gone to, the router has the site's name in it too.
+    const path = new URL(url, window.location.href).pathname;
     return menu
         .filter((item) => {
             const address = itemUrl(root, item);

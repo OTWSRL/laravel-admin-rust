@@ -350,6 +350,20 @@ impl Framed {
     ///     button.addEventListener('click', () => page.classList.toggle('is-wide'));
     /// }
     /// ```
+    ///
+    /// A second argument is for a script that holds something which would be lost with the page. While it has said so, the
+    /// admin asks before the page is left: at a link, a step back, a reload and a closed tab. Each script has its own word,
+    /// which ends with the page, and a form of the page that is sent asks nothing.
+    ///
+    /// ```js
+    /// export default function (page, { unsaved }) {
+    ///     const name = page.querySelector('input');
+    ///     name.addEventListener('input', () => unsaved(name.value !== name.defaultValue));
+    /// }
+    /// ```
+    ///
+    /// A place behind the `#` is the page's own. A step from one to another leaves the page as it stands and asks nothing, and
+    /// a script hears `hashchange` for it, as on any page.
     pub fn script(mut self, namespace: impl Into<String>, path: impl Into<String>) -> Self {
         self.scripts.push(Asset {
             namespace: namespace.into(),

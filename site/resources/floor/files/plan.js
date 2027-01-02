@@ -41,7 +41,7 @@ function password(dialog, why) {
 }
 
 // Called each time the plan is shown, with the element that holds it. What it returns is called when the plan is left.
-export default function (page) {
+export default function (page, { unsaved }) {
     const said = page.querySelector('.floor-said');
     page.querySelector('.floor-desks').addEventListener('click', ({ target }) => {
         const who = target.dataset?.who;
@@ -60,6 +60,10 @@ export default function (page) {
             desk.lastChild.textContent = ' Free';
         }
     });
+    // A name that was typed and has no desk yet would be lost. The admin asks before the plan is left.
+    const seat = page.querySelector('#floor-seat');
+    const fields = [...seat.querySelectorAll('input')];
+    seat.addEventListener('input', () => unsaved(fields.some((field) => field.value !== field.defaultValue)));
     // Something that would go on after the page is left.
     document.body.classList.add('has-floor-plan');
 

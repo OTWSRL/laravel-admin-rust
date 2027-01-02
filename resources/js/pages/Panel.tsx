@@ -1,6 +1,7 @@
 import { Head, router, usePage } from '@inertiajs/react';
 import { Block } from '../kit';
 import { AdminLayout, AdminNotice } from '../layout';
+import { keepsWords } from '../leaving';
 import { signedOut } from '../typed';
 import type { SharedProps } from '../types';
 
@@ -17,7 +18,8 @@ interface Props {
 
 /** A page whose content is drawn from data by a file of its own: a package's settings, or the page that asks for a code. */
 export default function Panel({ src, draw, title, alone, options }: Props) {
-    const { admin, errors } = usePage<SharedProps>().props;
+    const { props, url } = usePage<SharedProps>();
+    const { admin, errors } = props;
     const { name, logo, root } = admin;
     const send = (method: 'post' | 'put', url: string, data: Record<string, string>, onFinish: () => void) =>
         router[method](url, data, {
@@ -28,7 +30,7 @@ export default function Panel({ src, draw, title, alone, options }: Props) {
             },
         });
     // Cards are drawn anew when they change. A form keeps what was typed into it, and is told.
-    const panel = <Block key={draw === 'sections' ? JSON.stringify(options) : undefined} src={src} draw={draw} options={{ name, logo, root, title, errors, send, ...options }} />;
+    const panel = <Block key={draw === 'sections' ? JSON.stringify(options) : undefined} src={src} draw={draw} options={{ name, logo, root, title, errors, send, url, keepsWords, ...options }} />;
     const head = <Head title={`${title} · ${name}`} />;
     if (alone)
         return (

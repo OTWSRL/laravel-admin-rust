@@ -2,8 +2,9 @@
     {%- for other in [1, 2] %}
     <a href="/admin/floor-plan/{{ other }}"{% if other == floor %} aria-current="page"{% endif %}>Floor {{ other }}</a>
     {%- endfor %}
+    <a href="#floor-seat">Give somebody a desk</a>
 </p>
-<ol class="floor-desks">
+<ol class="floor-desks" id="floor-desks">
     {%- for desk in desks %}
     <li><button type="button" class="button" data-who="{{ desk.who }}" onclick="document.title = 'taken over'">Desk {{ loop.index }}</button> {{ desk.who or "Free" }}</li>
     {%- endfor %}
@@ -24,7 +25,7 @@
         </p>
     </form>
 </dialog>
-<form method="post" action="/admin/floor-plan/{{ floor }}">
+<form method="post" action="/admin/floor-plan/{{ floor }}" id="floor-seat">
     {{ csrf_field() }}
     <table class="form-table" role="presentation">
         <tr>
@@ -43,4 +44,5 @@
     </table>
     <p class="submit"><button type="submit" class="button button-primary">Give them this desk</button></p>
 </form>
+<p><a href="#floor-desks">Up to the desks</a></p>
 <script>document.title = 'taken over';</script>

@@ -514,3 +514,268 @@ test('a step back asks where the browser can’t keep its history secret, too', 
     await expect(heading(page, 'Tasks')).toBeVisible();
     expect(heard.asked).toEqual([LOST, LOST]);
 });
+
+/**
+ * A package's own page says by its script that it holds something. The example's floor plan says so of a name that has no desk
+ * yet. What no script of the example does is done by others, which the tests put beside it.
+ */
+
+const who = (page: Page) => page.getByLabel('Name', { exact: true });
+const give = (page: Page) => page.getByRole('button', { name: 'Give them this desk' });
+
+async function openPlan(page: Page) {
+    await menu(page, 'Floor plan').click();
+    await expect(heading(page, 'Floor 1')).toBeVisible();
+    await expect(page.locator('body')).toHaveClass(/has-floor-plan/);
+}
+
+/** How many times the page has asked the browser to hear of it before it is left. */
+async function countsListeners(page: Page) {
+    await page.addInitScript(() => {
+        const standing = new Set<unknown>();
+        const { addEventListener: adds, removeEventListener: removes } = window;
+        const counts = (type: string, change: () => void) => type === 'beforeunload' && change();
+        window.addEventListener = function (this: Window, ...[type, listener, ...more]: Parameters<typeof adds>) {
+            counts(type, () => standing.add(listener));
+            return adds.call(this, type, listener, ...more);
+        } as typeof adds;
+        window.removeEventListener = function (this: Window, ...[type, listener, ...more]: Parameters<typeof removes>) {
+            counts(type, () => standing.delete(listener));
+            return removes.call(this, type, listener, ...more);
+        } as typeof removes;
+        Object.assign(window, { standing });
+    });
+
+    return () => page.evaluate(() => (window as unknown as { standing: Set<unknown> }).standing.size);
+}
+
+type Given = { unsaved(has: boolean): void };
+type Handed = { given: Given[] };
+
+/** Puts so many scripts beside the plan's own, each of which hands out what the admin gave it. */
+async function withOthers(page: Page, many: number) {
+    await page.route('**/vendor/floor/other-*.js', (route) =>
+        route.fulfill({ contentType: 'text/javascript', body: 'export default (page, given) => void (window.given ??= []).push(given);' }),
+    );
+    await page.route(/\/admin\/floor-plan/, async (route) => {
+        if (route.request().headers()['x-inertia'] === undefined || route.request().method() !== 'GET') return route.continue();
+        const response = await route.fetch();
+        const json = await response.json();
+        for (let one = 0; one < many; one += 1) json.props.options.scripts.push(`/vendor/floor/other-${one}.js`);
+        await route.fulfill({ response, json });
+    });
+}
+
+/** What the script `at` of them says of itself. They are counted on from page to page. */
+async function says(page: Page, at: number, has: boolean) {
+    await page.waitForFunction((at) => (window as unknown as Partial<Handed>).given?.[at] !== undefined, at);
+    await page.evaluate(([at, has]) => (window as unknown as Handed).given[at]?.unsaved(has), [at, has] as const);
+}
+
+test('what the script of a package’s page holds is asked about on each way out of it', async ({ page }) => {
+    const heard = questions(page);
+    await signIn(page);
+    await menu(page, 'Cupboard').click();
+    await expect(heading(page, 'What is left in the cupboard')).toBeVisible();
+    await openPlan(page);
+    await menu(page, 'Notes').click();
+    await expect(heading(page, 'Notes')).toBeVisible();
+    await step(page, -1);
+    await expect(heading(page, 'Floor 1')).toBeVisible();
+    expect(heard.asked).toEqual([]);
+
+    await who(page).fill('Half a na');
+    const account = page.getByRole('button', { name: /Howdy/ });
+    for (const way of [
+        () => menu(page, 'Tasks').click(),
+        () => page.getByRole('link', { name: 'Floor 2' }).click(),
+        // Forward first: whoever stays has nothing in front of them any more.
+        () => step(page, 1),
+        () => step(page, -1),
+        // The page lies behind itself by now, which is the one way that loses nothing. What lies behind that is another.
+        () => step(page, -3),
+        async () => {
+            await account.click();
+            await page.getByRole('button', { name: 'Log Out' }).click();
+        },
+    ]) {
+        heard.asked.length = 0;
+        await way();
+        await expect.poll(() => heard.asked).toEqual([LOST]);
+        await expect(page).toHaveURL('/admin/floor-plan');
+        await expect(who(page)).toHaveValue('Half a na');
+        await expect(page.locator('body')).toHaveClass(/has-floor-plan/);
+    }
+
+    // Whoever goes is asked once, and the page after it has nothing to lose.
+    heard.leaves = true;
+    heard.asked.length = 0;
+    await page.getByRole('link', { name: 'Floor 2' }).click();
+    await expect(heading(page, 'Floor 2')).toBeVisible();
+    await expect(who(page)).toHaveValue('');
+    await menu(page, 'Notes').click();
+    await expect(heading(page, 'Notes')).toBeVisible();
+    expect(heard.asked).toEqual([LOST]);
+    await step(page, -1);
+    await expect(heading(page, 'Floor 2')).toBeVisible();
+    await who(page).fill('Half a na');
+    await step(page, 1);
+    await expect(heading(page, 'Notes')).toBeVisible();
+    expect(heard.asked).toEqual([LOST, LOST]);
+});
+
+test('a reload and a closed tab are asked about while such a page holds something, and only then', async ({ page }) => {
+    const heard = questions(page);
+    const standing = await countsListeners(page);
+    await signIn(page);
+    const atRest = await standing();
+    await openPlan(page);
+    expect(await standing()).toBe(atRest);
+    await who(page).fill('Half a na');
+    expect(await standing()).toBe(atRest + 1);
+    for (const way of [
+        () => reload(page),
+        () => page.evaluate(() => void setTimeout(() => location.assign('/admin/shelves'))),
+        () => page.close({ runBeforeUnload: true }),
+    ]) {
+        heard.asked.length = 0;
+        await way();
+        await expect.poll(() => heard.asked).toEqual(['the browser']);
+        expect(page.isClosed()).toBe(false);
+        await expect(who(page)).toHaveValue('Half a na');
+    }
+
+    // Taken back, there is nothing to ask about, and nobody who listens: a page that does may not be kept for a step back.
+    await who(page).fill('');
+    expect(await standing()).toBe(atRest);
+    heard.asked.length = 0;
+    await page.reload();
+    await who(page).fill('Half a na');
+    heard.leaves = true;
+    await menu(page, 'Notes').click();
+    await expect(heading(page, 'Notes')).toBeVisible();
+    expect(await standing()).toBe(atRest);
+    expect(heard.asked).toEqual([LOST]);
+});
+
+test('such a page is held by each of its scripts, and by none that was left', async ({ page }) => {
+    const heard = questions(page);
+    await signIn(page);
+    await withOthers(page, 2);
+    await openPlan(page);
+    const isAsked = async () => {
+        heard.asked.length = 0;
+        await menu(page, 'Notes').click();
+        await expect.poll(() => heard.asked).toEqual([LOST]);
+        await expect(heading(page, 'Floor 1')).toBeVisible();
+    };
+    await says(page, 0, true);
+    await says(page, 1, true);
+    await isAsked();
+    await says(page, 0, false);
+    await isAsked();
+    // Said twice is said once.
+    await says(page, 1, true);
+    await says(page, 1, false);
+    heard.asked.length = 0;
+    await menu(page, 'Notes').click();
+    await expect(heading(page, 'Notes')).toBeVisible();
+    expect(heard.asked).toEqual([]);
+
+    // One that forgets to take it back holds its own page and no other: none of the admin's, and no such page in its place.
+    await openPlan(page);
+    await says(page, 2, true);
+    heard.leaves = true;
+    await page.getByRole('link', { name: 'Floor 2' }).click();
+    await expect(heading(page, 'Floor 2')).toBeVisible();
+    await says(page, 4, false);
+    expect(heard.asked).toEqual([LOST]);
+    heard.leaves = false;
+    // Nor does one that says it once its page was left.
+    await says(page, 2, false);
+    await says(page, 2, true);
+    await menu(page, 'Notes').click();
+    await expect(heading(page, 'Notes')).toBeVisible();
+    await says(page, 4, true);
+    await menu(page, 'Shelves').click();
+    await expect(heading(page, 'Shelves')).toBeVisible();
+    await page.reload();
+    await expect(heading(page, 'Shelves')).toBeVisible();
+    expect(heard.asked).toEqual([LOST]);
+});
+
+test('the form of such a page is sent without a question, and asked about again where that led nowhere', async ({ page }) => {
+    const heard = questions(page);
+    await signIn(page);
+    await openPlan(page);
+    await who(page).fill('Nia');
+    await page.getByLabel('Desk', { exact: true }).fill('5');
+    await give(page).click();
+    await expect(page.locator('.notice')).toContainText('Nia has desk 5.');
+    expect(heard.asked).toEqual([]);
+
+    // From here on no page comes of it, and this one goes on standing.
+    let posts = 0;
+    await page.route('**/admin/floor-plan/1', async (route) => {
+        posts += 1;
+        await route.fulfill({ status: 204 });
+    });
+    const isAsked = async () => {
+        for (const [way, asks] of [
+            [() => reload(page), 'the browser'],
+            [() => menu(page, 'Notes').click(), LOST],
+        ] as const) {
+            heard.asked.length = 0;
+            await way();
+            await expect.poll(() => heard.asked).toEqual([asks]);
+            await expect(who(page)).toHaveValue('Half a na');
+        }
+    };
+    await who(page).fill('Half a na');
+    await give(page).click({ noWaitAfter: true });
+    await expect.poll(() => posts).toBe(1);
+    expect(heard.asked).toEqual([]);
+    await isAsked();
+
+    // One that was sent while the page held nothing says nothing of what is typed after it. The browser leaves for a form at
+    // once, so a second later it leaves for something else.
+    await who(page).fill('');
+    await who(page).press('Enter', { noWaitAfter: true });
+    await expect.poll(() => posts).toBe(2);
+    // Typed by the keys alone: `fill` would wait for the page that this form doesn't bring.
+    await page.keyboard.type('Half a na');
+    await page.waitForTimeout(1_100);
+    await isAsked();
+});
+
+test('a form that leads nowhere by itself is no way out of such a page', async ({ page }) => {
+    const heard = questions(page);
+    await signIn(page);
+    await openPlan(page);
+    await who(page).fill('Half a na');
+    /** Sends a form that is made like `html`, and loads the page again at once. */
+    const sends = (html: string, prevents = false) =>
+        page.evaluate(
+            ([html, prevents]) => {
+                const place = document.createElement('div');
+                document.querySelector('.floor-links')?.after(place);
+                place.innerHTML = html;
+                if (prevents) window.addEventListener('submit', (event) => event.preventDefault(), { once: true });
+                place.querySelector('button')?.click();
+                setTimeout(() => location.reload());
+            },
+            [html, prevents] as const,
+        );
+    for (const [html, prevents] of [
+        ['<form method="post" action="/admin/floor-plan"><button>Send</button></form>', true],
+        ['<dialog open><form method="dialog"><button>Close</button></form></dialog>', false],
+        ['<dialog open><form method="post"><button formmethod="dialog">Close</button></form></dialog>', false],
+        ['<form action="about:blank" target="elsewhere"><button>Open</button></form>', false],
+        ['<form action="about:blank"><button formtarget="elsewhere">Open</button></form>', false],
+    ] as const) {
+        heard.asked.length = 0;
+        await sends(html, prevents);
+        await expect.poll(() => heard.asked, html).toEqual(['the browser']);
+        await expect(who(page)).toHaveValue('Half a na');
+    }
+});
