@@ -5176,7 +5176,7 @@ administrators acting at the same moment, on the three servers. What a change, a
 server is run on PostgreSQL 11 as well, and all of the Rust tests on MySQL 8.0.19 and MariaDB 10.6: the oldest versions
 the crate was run on. If a server ends in the middle of a step, the script says so as its reason, with the server's last
 words. The browser tests run in Chromium.
-Twenty-one files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Twenty-two files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -5190,8 +5190,9 @@ one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is l
 `e2e/meanwhile.spec.ts` with two people at one record, `e2e/away.spec.ts` with a form that is answered while it is still
 on its way, since nobody is signed in any more, `e2e/zone.spec.ts` with the days on which the clocks change,
 `e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for,
-`e2e/color.spec.ts` with the browser's own picker for a colour, and `e2e/editor-blocks.spec.ts` with the HTML of a table, a
-code sample and a note. The whole script runs those twenty-one in Firefox and WebKit as well
+`e2e/color.spec.ts` with the browser's own picker for a colour, `e2e/menu.spec.ts` with a menu that goes along with the page
+until its end is seen, and `e2e/editor-blocks.spec.ts` with the HTML of a table, a code sample and a note. The whole script
+runs those twenty-two in Firefox and WebKit as well
 (by hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 checks the crate and the application in `site/` with the oldest Rust that `Cargo.toml` promises (`tests/oldest-rust.sh`),
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and

@@ -423,6 +423,8 @@ export function mount(host: HTMLElement, options: Options): Mounted {
             min_height: 240,
             resize: true,
             toolbar_mode: 'wrap',
+            // On a phone it would be one row that goes on beyond the edge, and say nothing of what is there.
+            mobile: { toolbar_mode: 'wrap' },
             plugins: 'link lists image wordcount',
             // WordPress's two rows. The second is shown by the last button of the first.
             toolbar: [
