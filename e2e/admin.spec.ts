@@ -370,3 +370,15 @@ test('a menu icon named after something every object has is drawn as the general
     expect(drawn.slice(0, names.length)).toEqual(names.map(() => general));
     expect(problems).toEqual([]);
 });
+
+test("a page that fits in the window doesn't scroll", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 1600 });
+    const scrolls = () => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
+    await page.goto('/admin/login');
+    await expect(page.getByRole('heading', { name: 'OTW Admin' })).toBeVisible();
+    expect(await scrolls(), 'the sign-in page').toBe(0);
+
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    expect(await scrolls(), 'the dashboard').toBe(0);
+});
