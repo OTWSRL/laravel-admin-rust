@@ -4071,8 +4071,8 @@ or written by the filter. Print the title beside it escaped, like any text.
 
 - **The filter reads a text once, front to back.** It builds no tree and calls no HTML parser, so its work grows
   with the length of the text and with nothing else, whatever the text is built like: the longest text a field
-  takes is filtered in under 6 ms (38 ms in an unoptimised build), and 2 MB, the most the framework reads of a
-  request, in about 30 ms, measured on an Apple M2. Nothing waits for anything else. What makes its answer safe is what it writes, not
+  takes is filtered in under 6 ms (under 80 ms in an unoptimised build), and 2 MB, the most the framework reads of a
+  request, in about 30 ms, measured on an Apple M2 with the texts that take it longest. Nothing waits for anything else. What makes its answer safe is what it writes, not
   how it reads: text with every `<` and `>` as an entity, and tags it writes itself from the list above, never
   a tag copied from what was typed. Elements are closed in the order they were opened, at most fifty deep.
   A text's length is asked before it is read, and again of what the filter wrote, which can be longer: each link
