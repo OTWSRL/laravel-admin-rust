@@ -331,6 +331,30 @@ test('someone whose HTML is filtered is told so, and what they save is filtered'
         '<p style="text-align: right;">Mine <b>bold</b> <a rel="noopener noreferrer">x</a> ' +
             '<a href="https://example.com/" rel="noopener noreferrer">y</a></p>top.steal()',
     );
+
+    // What the editor's buttons for a table, a code sample and a note write is kept to the letter, and no class beside it.
+    const blocks = [
+        '<table>\n<thead>\n<tr>\n<th scope="col">Name</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>One</td>\n</tr>\n</tbody>\n</table>',
+        '<pre><code class="language-rust">let a = "&lt;b&gt;";</code></pre>',
+        '<figure class="code">\n<figcaption>a.toml</figcaption>\n<pre><code class="language-toml">[a]</code></pre>\n</figure>',
+        '<aside class="note is-warning">\n<p><strong>Warning:</strong> Mind this.</p>\n</aside>',
+    ].join('\n');
+    await sourceOf(eli).fill(
+        `${blocks}\n<aside class="note is-tip admin-bar" onclick="top.steal()"><p class="language-rust">x</p></aside>` +
+            '<figure class="code wide"><pre class="code"><code class="language-rust big">y</code></pre></figure>',
+    );
+    await save(eli, 'Save Draft');
+    await expect(eli.getByRole('status')).toHaveText('Note updated.');
+    await eli.reload();
+    await eli.getByRole('tab', { name: 'Text' }).click();
+    await expect(sourceOf(eli)).toHaveValue(
+        `${blocks}\n<aside class="note is-tip"><p>x</p></aside>` +
+            '<figure class="code"><pre><code class="language-rust">y</code></pre></figure>',
+    );
+    // Opened in the Visual tab they are what they are for everyone else.
+    await eli.getByRole('tab', { name: 'Visual' }).click();
+    await expect(visualOf(eli).locator('figure.code')).toHaveCount(2);
+    await expect(visualOf(eli).locator('aside.note.is-warning')).toHaveText('Warning: Mind this.');
     expect(await ran()).toBe(0);
     await theirs.close();
 

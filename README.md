@@ -3953,17 +3953,25 @@ Who may save what follows WordPress:
   trusts with its pages: a script one of them saves runs for every visitor of a page that prints the text, an
   administrator signed in to the same site included. Give the capability to nobody you wouldn't give the site to.
 - **Everyone else's HTML is filtered when it is saved** (`otwdesign_admin::filter_html`). Kept: `p`, `br`, `hr`,
-  `h1` to `h6`, `div`, `span`, `blockquote`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
-  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`), `figure`, `figcaption`,
+  `h1` to `h6`, `div`, `span`, `blockquote`, `aside`, `pre`, `code`, `ul`, `ol`, `li`, `dl`, `dt`, `dd`, tables (`table`,
+  `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` with `colspan` and `rowspan`, and the `scope` of a `th`, which
+  says which cells it names), `figure`, `figcaption`,
   the usual ways to mark words (`strong`, `b`, `em`, `i`, `u`, `s`, `strike`, `del`, `ins`, `sub`, `sup`, `small`,
   `mark`, `abbr`, `cite`, `q`, `kbd`, `var`), `a` with `href`, `title` and `target="_blank"`, and `img` with `src`,
   `alt`, `title`, `width` and `height`. A link leads to the web, to mail, to a telephone or to a place on the same
   site, and gets `rel="noopener noreferrer"`; a picture comes from the web or from the same site. The one style
-  kept is which side a block's text is aligned to. A picture, and nothing else, keeps three of its classes, as
-  WordPress writes them: how it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its
-  sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is
-  (`wp-image-` and a number). Each is written by the filter when it was typed to the letter, one of each at most;
-  a class is a hook for a page's styles and scripts, so no other name is ever written. Everything else is left out, and the text inside a tag that is
+  kept is which side a block's text is aligned to. Four elements keep classes, each of them its own and no other:
+
+  | Element | Its classes |
+  |---|---|
+  | `img` | How it is aligned (`alignleft`, `aligncenter`, `alignright`, `alignnone`), which of its sizes it is (`size-thumbnail`, `size-medium`, `size-large`, `size-full`) and which record of the library it is (`wp-image-` and a number), as WordPress writes them, one of each at most |
+  | `aside`, a note | `note`, and with it `is-tip` or `is-warning` |
+  | `figure`, a code sample with the name of its file | `code` |
+  | `code` right inside a `pre`, a code sample | `language-` and the name of a language: at most 32 small letters, digits, `+`, `#`, `.`, `_` and `-`, of which the first is a letter or a digit |
+
+  Each is written by the filter when it was typed to the letter. A class is a hook for a page's styles and scripts, so no
+  other name is ever written. Anybody who may write here can write these, so a script of the page's that goes by one of them,
+  as one that colours code does, reads what anybody wrote. Everything else is left out, and the text inside a tag that is
   left out stays, as in WordPress: a script's source is shown as text, and never run. The form says so under the
   editor to anyone whose HTML is filtered.
 - **A part of a list or of a table is kept only right inside what holds such parts**, as the filter itself wrote
@@ -3984,7 +3992,9 @@ Who may save what follows WordPress:
   way, is left out. So every end tag in a filtered text ends the element the filter wrote it for, and none ends an
   element of the page the text is printed in. That was run in Chromium on 1,200,000 generated texts and in WebKit on 200,000, each
   printed inside a page's own `div`, list item, numbered item, table cell and term's meaning: none changed the
-  page's block, list or table. It is a run, not a proof, and it is a promise about a filtered text printed as a block:
+  page's block, list or table. Another 60,000, with notes, code samples and header cells among them, were printed inside a
+  page's own `div`, numbered item and table cell in Chromium, Firefox and WebKit, and none changed those either. It is a run,
+  not a proof, and it is a promise about a filtered text printed as a block:
   in a `div`, a list item or a cell. Printed inside a page's own paragraph, heading or link, a block in the text
   still ends that element, as it would in any HTML.
 - **A text that says nothing is stored as no text**, and doesn't fill a required field: white space, empty
