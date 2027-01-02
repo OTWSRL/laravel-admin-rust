@@ -41,7 +41,7 @@
   line-height: 1.4;
 }
 
-body:has(> .cms-admin),
+body:has(> * > .cms-admin),
 body:has(> .cms-login) {
   background: #f0f0f0;
   color-scheme: light;
@@ -314,6 +314,17 @@ body:has(> .cms-login) {
   background: var(--wp-menu-bg);
 }
 
+/* As tall as the page. So the menu in it stays in view while it fits, as WordPress's does, and one that is longer than the
+   window goes along with the page until its end is there. */
+.cms-admin #adminmenumain {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  box-sizing: border-box;
+  padding-top: 32px;
+}
+
 .cms-admin #adminmenuback {
   position: absolute;
   top: 0;
@@ -323,18 +334,9 @@ body:has(> .cms-login) {
 }
 
 .cms-admin #adminmenuwrap {
-  position: absolute;
+  position: sticky;
   top: 32px;
-  left: 0;
   z-index: 9990;
-}
-
-/* WordPress keeps the menu in view while it fits (`sticky-menu`). */
-@media (min-height: 600px) {
-  .cms-admin #adminmenuback,
-  .cms-admin #adminmenuwrap {
-    position: fixed;
-  }
 }
 
 .cms-admin #adminmenu {

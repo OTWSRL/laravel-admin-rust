@@ -317,6 +317,31 @@ test('the items under another are shown beside it, and below it while its sectio
     await expect(users.locator('.wp-submenu a')).toHaveCount(0);
 });
 
+test('the end of a menu that is longer than the window can be reached, and a menu that fits stays in view', async ({ page }) => {
+    await signIn(page, 'admin@example.test');
+    const first = page.locator('#adminmenu').getByRole('link', { name: 'Dashboard', exact: true });
+    const last = page.getByRole('button', { name: 'Collapse Menu' });
+    const end = await last.evaluate((button) => Math.ceil(button.getBoundingClientRect().bottom));
+    // On a page that is shorter than the menu, and on one that is longer.
+    for (const path of ['/admin', '/admin/accounts']) {
+        await page.setViewportSize({ width: 1280, height: end - 20 });
+        await page.goto(path);
+        await expect(first).toBeInViewport({ ratio: 1 });
+        await expect(last).not.toBeInViewport({ ratio: 1 });
+        await page.mouse.move(700, 300);
+        await page.mouse.wheel(0, 10_000);
+        await expect(last).toBeInViewport({ ratio: 1 });
+
+        await page.setViewportSize({ width: 1280, height: end + 20 });
+        await page.goto(path);
+        await page.mouse.wheel(0, 10_000);
+        await expect.poll(() => page.evaluate(() => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 1)).toBe(true);
+        for (const item of [first, last]) await expect(item).toBeInViewport({ ratio: 1 });
+        // Under the bar at the top, where it began.
+        expect(await page.locator('#adminmenuwrap').evaluate((menu) => menu.getBoundingClientRect().top)).toBe(32);
+    }
+});
+
 test('a list has its own entry above what a package puts under it', async ({ page }) => {
     await signIn(page, 'admin@example.test');
     // The settings screen under Notes was added alone: "All Notes" is the admin's.
