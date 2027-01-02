@@ -141,7 +141,7 @@ test('a logo is chosen, stays while something else is wrong, is shown from anoth
     await expect(logo.picture).toBeVisible();
     await page.getByLabel('Name').fill(`House ${run}`);
     const sent = await saves(page);
-    expect(Object.keys(sent).sort()).toEqual(['encloses', 'logo', 'name']);
+    expect(Object.keys(sent).sort()).toEqual(['encloses', 'ink', 'logo', 'name']);
     await saved(page);
     await expect.poll(() => isDrawn(logo.picture)).toBe(true);
 
@@ -149,7 +149,7 @@ test('a logo is chosen, stays while something else is wrong, is shown from anoth
     await openLetterhead(page);
     await expect(logo.picture).toHaveAttribute('alt', new RegExp(`far-logo-${run}`));
     await expect.poll(() => isDrawn(logo.picture)).toBe(true);
-    expect(Object.keys(await saves(page)).sort()).toEqual(['encloses', 'name']);
+    expect(Object.keys(await saves(page)).sort()).toEqual(['encloses', 'ink', 'name']);
     await openLetterhead(page);
     await choose(page, 'Logo', 'Replace logo', `flag-${run}`, 'Set logo');
     await saves(page);
@@ -197,7 +197,7 @@ test('a picture that is gone is said to be, stays while somebody saves something
     const gone = page.getByText("The picture that was chosen here is gone, or it isn't shown to you.");
     await expect(gone).toBeVisible();
     await page.getByLabel('Name').fill(`Still ${run}`);
-    expect(Object.keys(await saves(page)).sort()).toEqual(['encloses', 'name']);
+    expect(Object.keys(await saves(page)).sort()).toEqual(['encloses', 'ink', 'name']);
     await openLetterhead(page);
     await expect(page.getByLabel('Name')).toHaveValue(`Still ${run}`);
     await expect(gone).toBeVisible();
