@@ -3402,6 +3402,7 @@ fn editable(&self) -> bool { true }
 async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> { .. }
 
 // Returns the new record's id, or what is wrong: Invalid::field("title", "That title is taken.")
+// What is said of a field that isn't on this form, and Invalid::form("…"), stand above it.
 async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> { .. }
 
 async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> { .. }

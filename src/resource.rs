@@ -18,10 +18,11 @@ use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
 use crate::card::Press;
+use crate::extension::BOX;
 use crate::history::AnyHistory;
 use crate::on_site::{AnyOnSite, SiteAddress};
 use crate::section::{Answer, Asks, Card};
-use crate::settings::When;
+use crate::settings::{OWN_PASSWORD, When};
 use crate::tree::MOST_ABOVE;
 
 /// The most rows one page of a list may hold, whatever a resource asks for.
@@ -1415,7 +1416,7 @@ impl Field {
 pub type Values = BTreeMap<String, String>;
 
 /// What is wrong with the values that were sent, by field key, in words for the person filling
-/// in the form.
+/// in the form. A problem with a field that isn't on this form is shown above it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Invalid(pub(crate) BTreeMap<String, String>);
 
@@ -1917,6 +1918,24 @@ impl Invalid {
     pub fn and(mut self, key: impl Into<String>, message: impl Into<String>) -> Self {
         self.0.insert(key.into(), message.into());
         self
+    }
+
+    /// What a resource says of a form that has `fields`, where the form can show it. A problem with a field that isn't on it is said
+    /// above it: under that name no page shows it, and nobody would know why nothing was saved.
+    pub(crate) fn on_a_form(self, fields: &[Field]) -> Self {
+        let has_a_place = |key: &str| {
+            [FORM, STALE, OWN_PASSWORD].contains(&key)
+                || key.starts_with(BOX)
+                || fields.iter().any(|field| field.key == key)
+        };
+        let (mut placed, others): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            self.0.into_iter().partition(|(key, _)| has_a_place(key));
+        if others.is_empty() {
+            return Self(placed);
+        }
+        let said: Vec<String> = placed.remove(FORM).into_iter().chain(others.into_values()).collect();
+
+        Self(placed).and(FORM, said.join(" "))
     }
 
     /// The problems of both.
