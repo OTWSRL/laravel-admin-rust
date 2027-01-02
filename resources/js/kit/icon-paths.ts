@@ -58,6 +58,9 @@ const shapes = {
         holes: true,
     },
     email: { d: 'M1.5 4h17v12.5h-17ZM3.1 5.6V14.9H16.9V5.6L10 11Z', holes: true },
+    database: {
+        d: 'M3 4.6a7 2.6 0 1 0 14 0a7 2.6 0 1 0 -14 0ZM3 6.8c1.4 1.3 4 1.9 7 1.9s5.6-.6 7-1.9v3.2c0 1.4-3.1 2.6-7 2.6s-7-1.2-7-2.6ZM3 12.2c1.4 1.3 4 1.9 7 1.9s5.6-.6 7-1.9v3.2c0 1.4-3.1 2.6-7 2.6s-7-1.2-7-2.6Z',
+    },
 } satisfies Record<string, Shape>;
 
 /** One of the admin's built-in menu icons. */
