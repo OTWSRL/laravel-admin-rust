@@ -1314,6 +1314,9 @@ impl Field {
     }
 
     /// Shows the field without letting it be changed. What the browser sends for it is ignored.
+    ///
+    /// The form of a record where every field is so, and no package has a box, is there to be read: it has no button that
+    /// saves.
     #[must_use]
     pub const fn disabled(mut self) -> Self {
         self.disabled = true;

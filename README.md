@@ -3481,7 +3481,8 @@ nothing of it, neither that a record was added nor what was wrong. "+ Add Topic"
 Field kinds: `text`, `email`, `password`, `textarea`, `number`, `select`, `lookup`, `checklist`, `tags`, `checkbox`,
 `date_time`, `rich_text` and `attachment` (see "Files" below). `values` holds one entry for each of the
 fields the resource gave for this request and for nothing else: whatever else the browser sent is dropped. A field
-marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). `.initial(value)` sets what the add screen
+marked `.disabled()` is shown and never read, and `values` has no entry for it: a resource writes what it is handed and leaves the rest of its record as it is (read with `values.get(..)`; `values["key"]` of a disabled field panics). Where all of them are disabled, and no package has a box there, the form has
+no button that saves. `.initial(value)` sets what the add screen
 starts with. Each value is trimmed (a password is not, and holds no control character), within the field's length, and
 of the field's kind: an email is a plain ASCII address such as `name@host.example` (the one rule the sign-in has
 too: it starts with a letter or digit, and its host ends in a name), text holds none of the characters that

@@ -763,7 +763,9 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                 ) : null,
         };
     };
-    const save = id === null ? title : `Update ${singular}`;
+    // Nobody changes some records here: the Administrator role, or what a program writes. There is nothing to save then.
+    const fixed = id !== null && fields.every((field) => field.disabled);
+    const save = fixed ? null : id === null ? title : `Update ${singular}`;
     const heading = fields.find((field) => field.place === 'title');
     // What may be done to the record itself, as links beside the button that saves: "Delete permanently".
     const beside =
@@ -846,7 +848,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
             aria-busy={preview.busy || undefined}
             onClick={() => void preview.open()}
         >
-            {at === undefined ? 'Preview' : 'Preview Changes'}
+            {at === undefined || !props.history ? 'Preview' : 'Preview Changes'}
             <span className="screen-reader-text"> (opens in a new tab)</span>
         </button>
     ) : null;
@@ -930,7 +932,7 @@ export function EditForm(props: Props & { becomes?(seen: string): void }) {
                             {proof && <PasswordRow id="own-password">{proof}</PasswordRow>}
                         </FormTable>
                         {revisions && <p>{revisions}</p>}
-                        <SubmitButton disabled={saving}>{save}</SubmitButton>
+                        {save !== null && <SubmitButton disabled={saving}>{save}</SubmitButton>}
                         {look}
                         {beside}
                         {kept}
@@ -999,7 +1001,8 @@ function PostScreen({
     fields: FormField[];
     heading: FormField;
     part(field: FormField): Part;
-    save: string;
+    /** What the button that saves says, or null where nothing on the form can be changed. */
+    save: string | null;
     /** The box for the person's own password, where each change takes it. */
     proof: ReactNode;
     /** What may be done to the record itself, shown beside the button that saves. */
@@ -1149,16 +1152,18 @@ function PostScreen({
                                         <div id="major-publishing-actions">
                                             {kept}
                                             {beside && <div id="delete-action">{beside}</div>}
-                                            <div id="publishing-action">
-                                                <button
-                                                    type="submit"
-                                                    className="button button-primary button-large"
-                                                    disabled={saving}
-                                                    onClick={() => press(buttons.chooses)}
-                                                >
-                                                    {buttons.main}
-                                                </button>
-                                            </div>
+                                            {buttons.main !== null && (
+                                                <div id="publishing-action">
+                                                    <button
+                                                        type="submit"
+                                                        className="button button-primary button-large"
+                                                        disabled={saving}
+                                                        onClick={() => press(buttons.chooses)}
+                                                    >
+                                                        {buttons.main}
+                                                    </button>
+                                                </div>
+                                            )}
                                             <div className="clear" />
                                         </div>
                                     )}
@@ -1203,8 +1208,8 @@ function publishing(
     inside: FormField[],
     part: (field: FormField) => Part,
     stored: Record<string, string> | null,
-    save: string,
-): { main: string; chooses: Record<string, string>; beside: string | null } {
+    save: string | null,
+): { main: string | null; chooses: Record<string, string>; beside: string | null } {
     const field = inside.find((field) => field.status && field.type === 'select' && !field.disabled);
     if (!field?.status) return { main: save, chooses: {}, beside: null };
     const { draft, pending, published } = field.status;
