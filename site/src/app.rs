@@ -114,12 +114,13 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().section(Signatures);
             app.admin().capability(reminders::MANAGE, "Change when notes remind");
             app.admin().settings(Reminders).under("notes");
-            // Two more that have nothing to do with each other: one with files of the library, and one with a choice that
-            // is searched for. An editor has both, and is shown less on each.
+            // Two more that have nothing to do with each other: one with files of the library and a colour, and one with a
+            // choice that is searched for. An editor has both, and is shown less on each. Neither belongs to an item of
+            // anybody's, so they stand under the admin's own.
             app.admin()
                 .capability(letterhead::MANAGE, "Change the letterhead")
                 .roles([otwdesign_admin::capability::EDITOR]);
-            app.admin().settings(Letterhead).under("settings");
+            app.admin().settings(Letterhead).under("appearance");
             app.admin()
                 .capability(phone::MANAGE, "Change who answers the phone")
                 .roles([otwdesign_admin::capability::EDITOR]);

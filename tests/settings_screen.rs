@@ -256,14 +256,13 @@ async fn a_settings_screen_is_drawn_saved_and_shown_again() -> laravel::Result<(
     .await
 }
 
-/// A screen that belongs to no item of its package's stands under "Settings", which nobody added. It leads to the
-/// screen, is there for whoever may open that, and is no page itself.
-#[laravel::test]
-async fn a_screen_put_under_settings_has_an_item_to_stand_under() -> laravel::Result<()> {
+/// A screen that belongs to no item of its package's stands under "Settings", or under "Appearance" when it says how the site
+/// looks, and nobody added either. The item leads to the screen, is there for whoever may open that, and is no page itself.
+async fn stands_under(parent: &'static str, label: &str) -> laravel::Result<()> {
     let app = bare()
-        .with_services(|app| {
+        .with_services(move |app| {
             app.admin().capability("manage_letters", "Change how letters are sent");
-            app.admin().settings(Letters::default()).under("settings").order(20);
+            app.admin().settings(Letters::default()).under(parent).order(20);
         })
         .create();
     app.scope(async || {
@@ -275,8 +274,8 @@ async fn a_screen_put_under_settings_has_an_item_to_stand_under() -> laravel::Re
                 "Ada",
                 404,
                 vec![
-                    json!(["Letters", "settings/letters", "settings/letters"]),
-                    json!(["Settings", "settings/letters", null]),
+                    json!([label, "settings/letters", null, parent]),
+                    json!(["Letters", "settings/letters", "settings/letters", null]),
                 ],
             ),
             ("Eve", 403, vec![]),
@@ -284,20 +283,31 @@ async fn a_screen_put_under_settings_has_an_item_to_stand_under() -> laravel::Re
             let session = enter(&app, name).await;
             let page = inertia(&app, &session, "/admin").await;
             let menu = page["props"]["admin"]["menu"].as_array().unwrap();
-            let settings: Vec<Value> = menu
+            let mut there: Vec<Value> = menu
                 .iter()
                 .filter(|item| item["path"].as_str().unwrap().starts_with("settings"))
-                .map(|item| json!([item["label"], item["path"], item["under"]]))
+                .map(|item| json!([item["label"], item["path"], item["under"], item["icon"]]))
                 .collect();
-            assert_eq!(settings, shown, "{name}");
-            for path in ["/admin/settings", "/admin/no-such-page"] {
-                app.get(path).with_cookies_from(&session).await.assert_status(status);
+            there.sort_by_key(|item| item[2].is_string());
+            assert_eq!(there, shown, "{name}");
+            for path in [format!("/admin/{parent}"), "/admin/no-such-page".to_owned()] {
+                app.get(&path).with_cookies_from(&session).await.assert_status(status);
             }
         }
 
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn a_screen_put_under_settings_has_an_item_to_stand_under() -> laravel::Result<()> {
+    stands_under("settings", "Settings").await
+}
+
+#[laravel::test]
+async fn a_screen_put_under_appearance_has_an_item_to_stand_under() -> laravel::Result<()> {
+    stands_under("appearance", "Appearance").await
 }
 
 #[laravel::test]

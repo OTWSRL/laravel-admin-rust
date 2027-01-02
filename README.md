@@ -1762,16 +1762,19 @@ adds an item with the same path under it, and that one is shown instead. Someone
 may open something under it, is shown it leading to the first of those. The application doesn't start when no top item
 has the path `under` names.
 
-One path is always there: `settings`. An item put under it stands under "Settings", which the admin adds to the menu
-itself, where WordPress has it, for whoever may open something there, and only while there is something. So a package
-whose settings belong to no item of its own has a place for them, and two packages have the same one:
+Two paths are always there: `settings` and `appearance`. An item put under one of them stands under "Settings" or under
+"Appearance", which the admin adds to the menu itself, where WordPress has it, for whoever may open something there, and
+only while there is something. So a package has a place for settings that belong to no item of its own, and one for what
+decides how the site looks, and two packages have the same ones:
 
 ```rust
 app.admin().settings(Reading).under("settings").order(20);
+app.admin().settings(Colors).under("appearance");
 ```
 
-"Settings" is no page, and leads to the first screen under it that the person may open. An application that has a top
-item of its own with the path `settings` keeps its own.
+Neither is a page: each leads to the first one under it that the person may open. What stands there can be a settings
+screen, a page of your own or a route's, as under any item. An application that has a top item of its own with one of these
+paths keeps its own.
 
 The page an item points at is one the admin draws ("A page of your own", below), or a route of your own beside it:
 
@@ -2445,14 +2448,15 @@ app.admin().settings(Reminders).under("notes");
 ```
 
 It is at `{admin}/settings/reminders`, and its menu item, which `settings` returns, shows for whoever holds the
-capability: here under the notes, and with `.under("settings")` under "Settings" ("Adding to the menu"). A field's default is its `initial` value until something is stored. `field_when` shows a field for some
-choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined with `.and(..)` and
-`.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
-one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
-has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
-in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, colours, drop-downs, tick
-boxes, times, files of the library and choices that are searched for: a screen with another kind, which is formatted text or a box
-of tags, doesn't open, and the log says which field it is.
+capability: here under the notes, with `.under("settings")` under "Settings", and with `.under("appearance")` under
+"Appearance" ("Adding to the menu"). A field's default is its `initial` value until something is stored. `field_when`
+shows a field for some choices only, of drop-downs and tick boxes that stand before it: `When::is("by", "http")`, joined
+with `.and(..)` and `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives
+the roles by id, so one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is
+neither `required` nor has an `initial` value can be left on "—", which is the empty text. A password is never sent to
+the page, and has no value in `save` when it was left empty. The fields are texts, addresses, passwords, several lines,
+numbers, colours, drop-downs, tick boxes, times, files of the library and choices that are searched for: a screen with
+another kind, which is formatted text or a box of tags, doesn't open, and the log says which field it is.
 
 **A picture, a file, and one of many.** A logo from the library, and the page that visitors see first, among however many
 there are:

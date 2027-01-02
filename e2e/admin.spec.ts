@@ -354,6 +354,39 @@ test('a list has its own entry above what a package puts under it', async ({ pag
     await expect(page.locator('#adminmenu [aria-current="page"]')).toHaveText(['All Notes']);
 });
 
+test('what belongs to no item stands under one of the admin’s own, each at its place and with an icon', async ({ page, browser }) => {
+    await signIn(page, 'admin@example.test');
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    const named = (name: string) =>
+        page.locator('#adminmenu > li').filter({ has: page.locator('.wp-menu-name', { hasText: new RegExp(`^${name}$`) }) });
+    const names = await page.locator('#adminmenu > li .wp-menu-name').allTextContents();
+    // Before the packages and behind the roles, as WordPress has them round Plugins and Users.
+    expect(names.slice(names.indexOf('Appearance'), names.indexOf('Appearance') + 2)).toEqual(['Appearance', 'Packages']);
+    expect(names.indexOf('Settings')).toBeGreaterThan(names.indexOf('Roles'));
+
+    const icon = (name: string) => named(name).locator('.wp-menu-image path').getAttribute('d');
+    const general = await icon('Tasks');
+    for (const [name, inside] of [['Appearance', 'Letterhead'], ['Settings', 'Phone']] as const) {
+        expect(await icon(name)).not.toBe(general);
+        await named(name).hover();
+        await expect(named(name).locator('.wp-submenu a')).toHaveText([inside]);
+        // The item itself leads to the first page under it.
+        await named(name).locator('a.menu-top').click();
+        await expect(page.getByRole('heading', { name: inside, level: 1 })).toBeVisible();
+        await expect(named(name)).toHaveClass(/wp-menu-open/);
+        await expect(page.locator('#adminmenu [aria-current="page"]')).toHaveText([inside]);
+    }
+
+    // Whoever may open nothing under them has neither.
+    const other = await (await browser.newContext()).newPage();
+    await signIn(other, 'dev@example.test');
+    await expect(other.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+    for (const name of ['Appearance', 'Settings']) {
+        await expect(other.locator('#adminmenu').getByText(name, { exact: true })).toHaveCount(0);
+    }
+    await other.context().close();
+});
+
 test('someone who may open only a page under an item is led to it', async ({ page }) => {
     await signIn(page, 'cara@example.test');
 
