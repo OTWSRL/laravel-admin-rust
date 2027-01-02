@@ -649,8 +649,10 @@ impl<'a> Iterator for Attributes<'a> {
         }
         let name = &self.text[start..self.at];
         self.skip_spaces();
+        // What has no value has an empty piece of the text, as all others have a piece of it.
+        let none = &self.text[self.at..self.at];
         if bytes.get(self.at) != Some(&b'=') {
-            return Some((name, ""));
+            return Some((name, none));
         }
         self.at += 1;
         self.skip_spaces();
@@ -669,7 +671,7 @@ impl<'a> Iterator for Attributes<'a> {
                     }
                 }
             }
-            Some(b'>') | None => "",
+            Some(b'>') | None => none,
             Some(_) => {
                 let from = self.at;
                 while self.at < bytes.len() && !is_space(bytes[self.at]) && bytes[self.at] != b'>' {
@@ -1327,8 +1329,9 @@ impl<'a> HtmlTag<'a> {
 /// Comments are left out, and so is what stands inside a `<script>`, a `<style>`, a `<textarea>` and the other elements whose
 /// content is no markup. So is a tag that the text ends in.
 ///
-/// Names, values and texts are pieces of `html` itself, so where one stands can be told by where it begins. It builds nothing
-/// and filters nothing: what it reads may have any tag and any attribute. Inside an `<svg>`, a `<math>`, a `<template>`, a
+/// Names, values and texts are pieces of `html` itself, so where one stands can be told by where it begins. That holds for the
+/// empty value of an attribute without one too, and not for the `&lt;` that stands for a `<` by itself. It builds nothing and
+/// filters nothing: what it reads may have any tag and any attribute. Inside an `<svg>`, a `<math>`, a `<template>`, a
 /// `<select>` or a `<frameset>` a browser reads a few elements by other rules, which this doesn't know.
 #[must_use = "it reads as it is asked"]
 pub fn read_html(html: &str) -> impl Iterator<Item = HtmlPiece<'_>> {
@@ -1484,18 +1487,20 @@ mod tests {
     }
 
     #[test]
-    fn a_name_and_a_value_are_pieces_of_the_text_itself() {
-        let html = "<p>x</p><a href=\"/about\">y</a>";
-        let within = html.as_bytes().as_ptr_range();
-        let tag = read_html(html)
-            .find_map(|piece| match piece {
-                HtmlPiece::Start(tag) if tag.is("a") => Some(tag),
-                _ => None,
-            })
-            .unwrap();
-
-        for part in [tag.name(), tag.attribute("href").unwrap()] {
-            assert!(within.contains(&part.as_ptr()), "{part}");
+    fn names_values_and_texts_are_pieces_of_the_text_itself() {
+        let html = "<p>x</p><a href=\"/about\" download title='' rel= >y</a><video controls></video>";
+        for piece in read_html(html) {
+            let parts = match piece {
+                HtmlPiece::Text(part) | HtmlPiece::End(part) => vec![part],
+                HtmlPiece::Start(tag) => tag.attributes().fold(vec![tag.name()], |parts, (name, value)| {
+                    [parts, vec![name, value]].concat()
+                }),
+            };
+            for part in parts {
+                let begins = (part.as_ptr() as usize).checked_sub(html.as_ptr() as usize);
+                let there = begins.and_then(|begins| html.get(begins..begins + part.len()));
+                assert_eq!(there, Some(part), "{piece:?}");
+            }
         }
     }
 
