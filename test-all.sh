@@ -23,9 +23,9 @@
 # tests/databases.yml and have to be running: this script says how to start them, and never starts, stops or removes them
 # itself.
 #
-# The browser tests run in Chromium, and the eighteen files named in playwright.config.ts (adding, away, box-files,
+# The browser tests run in Chromium, and the nineteen files named in playwright.config.ts (adding, away, box-files,
 # boxes, dashboard, extensions, history, leaving, library, lost-password, meanwhile, on-site, own-page, places,
-# pictures, printing, unsaved and zone) in Firefox and WebKit as well.
+# pictures, printing, settings-fields, unsaved and zone) in Firefox and WebKit as well.
 # All three have to be installed, and so has the oldest Rust that Cargo.toml promises (tests/oldest-rust.sh): the script says
 # how when one is not, and never runs without one.
 set -eu
@@ -428,7 +428,7 @@ packed_crate
 
 fresh_install
 
-step "Browser tests on SQLite, eighteen files of them in Chromium, Firefox and WebKit"
+step "Browser tests on SQLite, nineteen files of them in Chromium, Firefox and WebKit"
 # The engines are asked for once: what they do with an upload, a page loaded as a document or the focus
 # does not depend on the database.
 if here; then E2E_ENGINES=all npx playwright test; fi

@@ -1,34 +1,35 @@
-// A field that takes a file of the library, in a package's box on another package's form. It is in dist/box-files.js alone:
-// see box.ts.
+// A field that takes a file of the library, outside the admin's own script: in a package's box on another package's form,
+// where it is in dist/box-files.js alone (see box.ts), and on a settings screen (see settings-fields.ts).
 //
 // The file is shown and chosen by the script that does so for the form's own files, dist/media.js. It is fetched from the
 // address that a form names it by, so a page has it once.
 
-import type { Options } from './box';
-import { element, own, row, type Drawn } from './drawn';
-import type { Attachment, FormField } from './types';
+import { element, row, type Drawn } from './drawn';
+import type { Attachment, FormField, Library } from './types';
 
-/** The files that were chosen on this page, by their ids: a box may be drawn again before the server has heard of them. */
+/** The files that were chosen on this page, by their ids: a form may be drawn again before the server has heard of them. */
 const chosen = new Map<string, Attachment>();
 
 interface Media {
     field(host: HTMLElement, options: object): void;
 }
 
-/** The field, with the file that it holds and the buttons that choose another and take it off. */
-export function ofTheLibrary(field: FormField, value: string, box: Options): Drawn {
-    const id = `${box.id}-${field.key}`;
+/**
+ * The field, with the file that it holds and the buttons that choose another and take it off. `shown` is the file that the
+ * server says it holds.
+ */
+export function ofTheLibrary(field: FormField, id: string, value: string, library: Library, shown?: Attachment): Drawn {
     let held = value;
     // It has no name of its own: what the library's script draws in it has the field's.
     const root = element('fieldset', { id, class: 'panel-choices' });
-    void (import(/* @vite-ignore */ box.files!.src) as Promise<Media>)
+    void (import(/* @vite-ignore */ library.src) as Promise<Media>)
         .then((media) =>
             media.field(root, {
                 ...field,
                 id: `${id}-file`,
                 value,
-                attachment: chosen.get(value) ?? (value === own(box.first, field.key) ? field.attachment : undefined),
-                library: box.files,
+                attachment: shown ?? chosen.get(value),
+                library,
                 onChange(now: string, file?: Attachment) {
                     held = now;
                     if (file) chosen.set(now, file);

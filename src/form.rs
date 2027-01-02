@@ -256,13 +256,11 @@ fn problem(field: &Field, value: &str, adding: bool, room: Room) -> Option<Strin
         FieldKind::Email if !looks_like_email(value) => {
             Some("Enter an email address in plain letters and digits, such as name@example.com.".to_owned())
         }
-        FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => {
-            Some(format!("Choose one of the options for {label}."))
-        }
+        FieldKind::Select(options) if !options.iter().any(|(option, _)| option == value) => Some(no_such_choice(field)),
         // A lookup's choices are one page of many, so its value isn't held to them here: whether
         // it is a choice of this person's is asked of the resource, in `not_a_choice`. First it
         // is held to what a choice's value can be, a line of plain text.
-        FieldKind::Lookup(_) if !plain_line(value) => Some(format!("Choose one of the options for {label}.")),
+        FieldKind::Lookup(_) if !plain_line(value) => Some(no_such_choice(field)),
         _ => None,
     }
 }
@@ -665,6 +663,11 @@ pub(crate) fn unchecked(resource: &dyn AnyResource, written: &[(String, String)]
     }))
 }
 
+/// What a person is told of a value that is no choice of theirs, whatever the reason is.
+pub(crate) fn no_such_choice(field: &Field) -> String {
+    format!("Choose one of the options for {}.", field.label)
+}
+
 /// What a person is told of an attachment field's value that names no file they may choose for
 /// it, whatever the reason is.
 pub(crate) fn no_such_file(field: &Field) -> String {
@@ -751,7 +754,7 @@ async fn not_a_choice(
                 id: value,
             });
         } else if !resource.allows_choice(request, id, &field.key, value).await? {
-            invalid = invalid.and(&field.key, format!("Choose one of the options for {}.", field.label));
+            invalid = invalid.and(&field.key, no_such_choice(field));
         }
     }
     let invalid = invalid.with(not_of_the_library(request, &chosen).await?);
@@ -1756,7 +1759,7 @@ fn answer(status: u16, taken: Taken) -> Response {
     laravel::http::Json(taken).into_response().with_status(status)
 }
 
-fn refused(status: u16, message: impl Into<String>) -> Response {
+pub(crate) fn refused(status: u16, message: impl Into<String>) -> Response {
     answer(
         status,
         Taken {

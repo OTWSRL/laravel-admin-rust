@@ -2450,8 +2450,62 @@ choices only, of drop-downs and tick boxes that stand before it: `When::is("by",
 `.or(..)`. A field that doesn't show is not judged, and keeps what is stored. `role_choices` gives the roles by id, so
 one that is renamed stays chosen. A drop-down that starts on a choice always has one; one that is neither `required` nor
 has an `initial` value can be left on "—", which is the empty text. A password is never sent to the page, and has no value
-in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, drop-downs, tick boxes and times: a screen with
-another kind, such as a lookup or a file of the library, doesn't open, and the log says which field it is.
+in `save` when it was left empty. The fields are texts, addresses, passwords, several lines, numbers, drop-downs, tick boxes, times,
+files of the library and choices that are searched for: a screen with another kind, which is formatted text or a box of tags,
+doesn't open, and the log says which field it is.
+
+**A picture, a file, and one of many.** A logo from the library, and the page that visitors see first, among however many
+there are:
+
+```rust
+use otwdesign_admin::{Field, Group, searched};
+
+async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
+    // The pages this person may see: the one that is stored first, then up to a hundred by what was typed.
+    let pages = self.pages_for(request, searched(request, "home").as_deref()).await?;
+
+    Ok(vec![
+        Group::new("Your site")
+            .field(Field::attachment("logo", "Logo").pictures())
+            .field(Field::lookup("home", "Homepage", pages)),
+    ])
+}
+
+/// Asked before anything is saved, of a page that somebody chose.
+async fn allows_choice(&self, request: &Request, _key: &str, value: &str) -> laravel::Result<bool> {
+    self.is_offered(request, value).await
+}
+```
+
+- **A file is its id in the library**, as text, and empty for none. The admin does the rest: it finds the files that are stored
+  and shows them, all in one question to the library, and holds one that somebody chose to the library before anything is
+  saved. So neither `Library` nor `.shows(..)` is needed, from whichever package the library is. `required`, `disabled`,
+  `buttons` and `field_when` work as on any form.
+- **Whoever may not see the library has no such field**, and nothing on their page says that there is one. An id that they
+  send all the same is refused. A group that has nothing else in it isn't there for them. The same goes for a site without a
+  library.
+- **A searched choice** is a lookup as a form has it ("One of many, by searching", below). `groups` answers with the choices for
+  this request, and offers only what this person may see: a name they aren't shown elsewhere must not be a choice's name here.
+  `allows_choice` says whether what came back is one of them. **Its answer is no until the screen writes it.** It isn't asked
+  about a choice that stays. One that can be taken away is looked at again in `save`.
+- **What nobody touched stays.** Every save is one of the whole screen, so what isn't shown to somebody must not be lost when
+  they change something else. A file or a searched choice is sent only once somebody has changed it, and one that isn't sent is
+  the one that is stored. `check` and `save` are handed it in `values`, whoever saves, so all of `values` can be stored; a
+  message of yours doesn't name such a value.
+- **What is stored and can't be shown** is a file that is gone or that the library keeps from this person, and a choice that
+  isn't among theirs. The screen says that there is one ("The picture that was chosen here is gone, or it isn't shown to you",
+  "A choice that isn't in your list") and never which. It stays until somebody takes another or takes it off.
+- **The search** is `GET {admin}/settings/site?lookup=home&s=about` with `Accept: application/json`, and its answer is the
+  choices and nothing else, each a pair of a value and a name. It is behind everything that the screen is behind, the password
+  included, and loads no settings.
+- **When the library can't answer**, the screen doesn't open, and a save in which somebody chose a file isn't made.
+
+Such a screen is drawn by a file of its own, `settings.js` (9 kB; 4 kB gzipped), in the place of `panels.js`, and a file on it by
+the `media.js` that every form's own field for a file loads (21 kB; 7 kB gzipped). The library is asked once when the screen is
+drawn and holds a file, and once by a save that chose one. No other screen loads any of it or runs a statement for it. Where the
+library's pictures come from another site, a click that leads to the screen loads the page as a document, so that its policy can
+name that site ("Pictures from another site"). The example site has one of each, which have nothing to do with each other: a
+letterhead (`site/src/letterhead.rs`), and who answers the phone (`site/src/phone.rs`).
 
 **The admin keeps no settings.** It has no table of its own, and an application has its own place for them, so `load`
 and `save` are the package's: a table, or [`laravel-settings`](https://crates.io/crates/laravel-settings), the port of
@@ -3109,8 +3163,9 @@ when the form had no such field, and then what is stored stays as it is.
 - **A deleted file** leaves its id in your column: the library doesn't know who holds one. The form shows the field
   empty to whoever may choose another, and their next save sends it empty. Everywhere else, read an id without a
   file as none.
-- **A form of records and nowhere else.** A settings screen and a section on Profile don't take the field, since
-  nothing there would hold its value to the library.
+- **On a settings screen and in a box on another's form** the admin does all of this by itself: give it the field, and
+  store the id ("A settings screen", above, and "A picture or a file in a box", below). A section on Profile and a card don't
+  take the field, since nothing there would hold its value to the library.
 - **A sign-in that waits for its code** (a package's step after the password, above) gets nothing of a file: the
   library's list, the form and the save are behind the admin's door, and `Access::of` is `None` before it.
 - **No library, or someone who may not see it:** `Library::of` is `None`, the form has no such field, and a value
@@ -3623,6 +3678,9 @@ a change of that field only where the old one's value changes with it: two owner
 
 A lookup is otherwise a select: `.required()`, `.initial(..)`, `.disabled()` (shown, with no search box, and never
 read), `.help(..)`, and the form's fingerprint all treat it the same way.
+
+**On a settings screen** the choices are from its `groups`, and its own `allows_choice` answers for them: see "A settings
+screen", above.
 
 **Any number of them** has two fields, drawn as WordPress's Categories and Tags boxes are. A form with either loads
 one more file of the admin's, `fields.js` (10 kB; 4 kB gzipped), and no other page does.
@@ -4969,10 +5027,11 @@ them. Ask for them inside the change: they are then written to by the addresses 
   written with WordPress's class names.
   `npm run build` writes `dist/`, which the crate embeds: `app.js`, `style.css`, `editor.js` (the editor for
   formatted text), `media.js` (the building blocks for files), `fields.js` (the tree of tick boxes and the box of
-  tags), `panels.js` (the code page, sections, cards and settings screens), `password.js` (the page behind the link
+  tags), `panels.js` (the code page, sections, cards and settings screens), `settings.js` (a settings screen with a choice that
+is searched for or a file of the library), `password.js` (the page behind the link
 of a lost password), `revisions.js` (the screen that compares two versions of a record), `frame.js` (a page with HTML
 of a package's own), `box.js` (a box another package has on a form) and `box-files.js` (the same for a box with a file of
-the library in it), each of the last nine built on its own so that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
+the library in it), each of the last ten built on its own so that no other page carries it, and the brand's pictures. All of it is committed, so an application builds the crate
 without Node; a change to `resources/` or `brand/` is committed with the `dist/` it builds. The published crate
 carries `resources/` and the files that build it beside `dist/`, so whoever has the built script has its source. The
 built files hold other people's code under their own licences (TinyMCE under the GPL, with what it carries inside it;
@@ -4993,7 +5052,7 @@ administrators acting at the same moment, on the three servers. What a change, a
 server is run on PostgreSQL 11 as well, and all of the Rust tests on MySQL 8.0.19 and MariaDB 10.6: the oldest versions
 the crate was run on. If a server ends in the middle of a step, the script says so as its reason, with the server's last
 words. The browser tests run in Chromium.
-Eighteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
+Nineteen files of them are about what a browser does, `e2e/places.spec.ts` with an answer that comes while it is sending
 a file, `e2e/pictures.spec.ts` with a page that is answered with a load of itself as a document, `e2e/adding.spec.ts`
 with the focus of someone who clicks a button, `e2e/library.spec.ts` with a file dropped on the library a form's field
 opened, `e2e/extensions.spec.ts` with a sign-in in two steps and what a package adds to a page,
@@ -5005,8 +5064,9 @@ it, or not at all, `e2e/dashboard.spec.ts` with an answer that is read a line at
 `e2e/boxes.spec.ts` with a box that a file of its own draws, `e2e/box-files.spec.ts` with a file of the library in
 one, which another file draws there, `e2e/unsaved.spec.ts` with a form that is left with words in it,
 `e2e/meanwhile.spec.ts` with two people at one record, `e2e/away.spec.ts` with a form that is answered while it is still
-on its way, since nobody is signed in any more, and `e2e/zone.spec.ts` with the days on which the clocks change. The
-whole script runs those eighteen in Firefox and WebKit as well (by
+on its way, since nobody is signed in any more, `e2e/zone.spec.ts` with the days on which the clocks change, and
+`e2e/settings-fields.spec.ts` with a settings screen that takes a picture and a choice that is searched for. The
+whole script runs those nineteen in Firefox and WebKit as well (by
 hand, with each file's path: `E2E_ENGINES=all npx playwright test e2e/adding.spec.ts e2e/lost-password.spec.ts`). It also
 checks the crate and the application in `site/` with the oldest Rust that `Cargo.toml` promises (`tests/oldest-rust.sh`),
 builds the crate under another brand, packs the crate as it would be published and builds it from the packed files alone, and

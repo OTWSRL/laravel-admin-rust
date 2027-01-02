@@ -998,6 +998,10 @@ impl Field {
     ///   plain text within [`max`](Self::max) characters, 255 unless set, and then asks the
     ///   resource, in [`allows_choice`](Resource::allows_choice), whether it is a choice of this
     ///   person's. Until the resource answers that, every value is refused.
+    ///
+    /// On a settings screen both are the screen's: see
+    /// [`SettingsScreen::groups`](crate::SettingsScreen::groups) and
+    /// [`allows_choice`](crate::SettingsScreen::allows_choice).
     pub fn lookup<V: Into<String>, L: Into<String>>(
         key: impl Into<String>,
         label: impl Into<String>,
@@ -1210,6 +1214,10 @@ impl Field {
     /// refused beside the field, and nothing is stored. A value sent back as
     /// [`find`](Resource::find) gave it is not asked about, so a record keeps a file that whoever
     /// saves it could not choose.
+    ///
+    /// On a [settings screen](crate::SettingsScreen::groups) and in a
+    /// [box on another's form](crate::Extension::fields) the admin does all of that by itself: who has the
+    /// field, and which file it shows.
     pub fn attachment(key: impl Into<String>, label: impl Into<String>) -> Self {
         Self::new(key, label, FieldKind::Attachment, MAX_ID)
     }
@@ -1728,7 +1736,9 @@ const MAX_SEARCHED: usize = 100;
 ///
 /// The box asks the form's own address, `{admin}/{resource}/new` or `…/{id}/edit`, with two
 /// values in the query string: `lookup`, the field's key, and `s`, the text.
-/// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`.
+/// `/admin/pages/7/edit?lookup=parent&s=about` is a search for `about` in the field `parent`. On a
+/// [settings screen](crate::SettingsScreen) it is the screen's address, and the answer is from its
+/// [`groups`](crate::SettingsScreen::groups).
 ///
 /// The text is handed on trimmed, and only when it is one to a hundred characters of a plain
 /// line, by the rule a lookup's own value is held to. That refuses a control character (a line
@@ -1745,6 +1755,16 @@ const MAX_SEARCHED: usize = 100;
 /// character), and search only among what [`fields`](Resource::fields)' request may be shown.
 #[must_use]
 pub fn searched(request: &Request, key: &str) -> Option<String> {
+    let (_, text) = looked_up(request).filter(|(field, _)| field == key)?;
+    let text = text.trim();
+    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && crate::form::plain_line(text);
+
+    typed.then(|| text.to_owned())
+}
+
+/// The key of the [lookup](Field::lookup) whose search box sent `request`, and what stands in the box. `None` for a request
+/// that no search box sent, and where either is given twice: neither is the one that was meant.
+pub(crate) fn looked_up(request: &Request) -> Option<(String, String)> {
     let query = request.uri().query()?;
     let (mut field, mut text) = (None, None);
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
@@ -1753,16 +1773,12 @@ pub fn searched(request: &Request, key: &str) -> Option<String> {
             "s" => &mut text,
             _ => continue,
         };
-        // Said twice, neither is the one that was meant.
-        if said.replace(value).is_some() {
+        if said.replace(value.into_owned()).is_some() {
             return None;
         }
     }
-    let text = text.filter(|_| field.as_deref() == Some(key))?;
-    let text = text.trim();
-    let typed = !text.is_empty() && text.chars().count() <= MAX_SEARCHED && crate::form::plain_line(text);
 
-    typed.then(|| text.to_owned())
+    Some((field?, text.unwrap_or_default()))
 }
 
 /// What a form's [`fingerprint`] is made of: a value for each of the `fields` this person was given, from what
@@ -1791,15 +1807,22 @@ pub fn shown(fields: &[Field], found: &Values) -> Values {
 /// one. Whoever may set passwords here could tell by a longer mark when they have set the one that was there before,
 /// and find it by trying. By these they can't: many passwords have the same.
 fn mark(password: &str) -> String {
-    if password.is_empty() {
+    let mut mark = sealed(password);
+    mark.truncate(4);
+
+    mark
+}
+
+/// What stands for `text` where somebody may see that it changed and not what it is: the same for the same text, and nobody
+/// makes it without the application's key. Empty for no text.
+pub(crate) fn sealed(text: &str) -> String {
+    if text.is_empty() {
         return String::new();
     }
     // No page of the admin's is served without a key: the framework has none to seal the session's cookie with.
     let key = laravel::config().app.key.clone().unwrap_or_default();
-    let mut mark = checksum(&(checksum(&key) + password));
-    mark.truncate(4);
 
-    mark
+    checksum(&(checksum(&key) + text))
 }
 
 /// `values` as the page is sent them: with nothing for a password.

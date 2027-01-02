@@ -163,6 +163,9 @@ impl<'a> Browser<'a> {
     ///
     /// A field that takes a file of the library ([`Field::attachment`](crate::Field::attachment)) holds the file's id.
     ///
+    /// On a settings screen such a field, and one that is searched ([`Field::lookup`](crate::Field::lookup)), is empty when it
+    /// holds what this person isn't shown. Neither is sent unless the changes of the save name it, and what it holds stays.
+    ///
     /// # Panics
     ///
     /// When there is no form for this person.
@@ -187,6 +190,12 @@ impl<'a> Browser<'a> {
             .filter(|part| part["type"] == "box")
             .map(|drawn| (text(&drawn["key"]), texts(&drawn["first"])))
             .collect();
+        let sent_once_changed = parts_of(&drawn["groups"])
+            .flat_map(|group| parts_of(&group["fields"]))
+            .map(|shown| &shown["field"])
+            .filter(|field| field["type"] == "lookup" || field["type"] == "attachment")
+            .map(|field| text(&field["key"]))
+            .collect();
 
         OpenForm {
             address: self.address(list.unwrap_or(path)),
@@ -195,6 +204,7 @@ impl<'a> Browser<'a> {
             values: texts(&Value::Object(values)),
             boxes,
             secrets,
+            sent_once_changed,
         }
     }
 
@@ -214,6 +224,7 @@ impl<'a> Browser<'a> {
     /// saved.
     pub async fn sends(&mut self, form: &OpenForm, changes: &[(&str, &str)]) -> Reply {
         let mut values = form.values.clone();
+        values.retain(|key, _| !form.sent_once_changed.contains(key));
         let mut boxes: BTreeMap<&str, Values> = BTreeMap::new();
         for (key, value) in changes {
             if let Some((of, field)) = form.in_a_box(key) {
@@ -432,6 +443,8 @@ pub struct OpenForm {
     /// What stands in each box that a package adds, by the key of the box.
     boxes: BTreeMap<String, Values>,
     secrets: Vec<String>,
+    /// The fields of a settings screen that its page sends only once somebody has changed them.
+    sent_once_changed: Vec<String>,
 }
 
 impl OpenForm {

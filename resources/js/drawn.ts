@@ -28,6 +28,8 @@ export interface Drawn {
     root: HTMLElement;
     /** Whether it holds a password, whose value is a JSON string. */
     secret: boolean;
+    /** Whether nobody touched it, for a field that isn't sent then: the server takes it for what it has. */
+    isLeftOut?(): boolean;
     value(): string;
     says(problem: string): void;
     focus(): void;

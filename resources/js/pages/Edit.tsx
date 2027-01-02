@@ -7,6 +7,7 @@ import { AdminNotice, headed } from '../layout';
 import { keepsWords } from '../leaving';
 import { merge, type Merged } from '../meanwhile';
 import { usePreview } from '../preview';
+import { SEARCH_MAX, SEARCH_WAIT, choicesOf, saidOf, type Choice } from '../search';
 import { sure } from '../sure';
 import { type Action, type FormField, type Kept, type Library, type NewRecord, type OnSite, pageOf, type SharedProps } from '../types';
 import { holds } from '../when';
@@ -49,9 +50,6 @@ interface ControlProps {
     describedBy: string | undefined;
     onChange(value: string): void;
 }
-
-/** A choice of a lookup: the value, and the name it is shown by. */
-type Choice = [string, string];
 
 /** What the form remembers for a lookup: choices that it held before, which may be none of those that the server sent now. */
 interface Remembered {
@@ -165,17 +163,11 @@ function RichText({
     );
 }
 
-/** How long the search box waits after the last key before it asks, in milliseconds. */
-const SEARCH_WAIT = 250;
-/** The longest text the search box takes, and the most choices a lookup shows: the server's own two limits. */
-const SEARCH_MAX = 100;
-const CHOICES_MAX = 100;
-
 /**
  * The choices of the lookup field `key` in what the server answered a search with, or null when the answer
  * isn't this form's fields: a sign-in page, a refusal, another screen, or anything that isn't shaped as choices.
  */
-function choicesIn(answer: unknown, component: string, key: string): [string, string][] | null {
+function choicesIn(answer: unknown, component: string, key: string): Choice[] | null {
     if (typeof answer !== 'object' || answer === null) return null;
     const page = answer as { component?: unknown; props?: unknown };
     if (page.component !== component || typeof page.props !== 'object' || page.props === null) return null;
@@ -185,11 +177,8 @@ function choicesIn(answer: unknown, component: string, key: string): [string, st
         (one): one is { options: unknown[] } =>
             typeof one === 'object' && one !== null && one.key === key && one.type === 'lookup' && Array.isArray(one.options),
     );
-    if (!field) return null;
-    const pair = (one: unknown): one is [string, string] =>
-        Array.isArray(one) && one.length === 2 && typeof one[0] === 'string' && typeof one[1] === 'string';
 
-    return field.options.every(pair) ? field.options.slice(0, CHOICES_MAX) : null;
+    return field ? choicesOf(field.options) : null;
 }
 
 /**
@@ -252,21 +241,11 @@ function Lookup({ field, value, invalid, describedBy, onChange, known, remember 
             .then((answer: unknown) => {
                 if (mine !== turn.current) return;
                 const choices = choicesIn(answer, component, field.key);
-                if (choices === null) {
-                    setSaid('The search could not be run. Reload the page and try again.');
-                    return;
-                }
-                setFound(choices);
-                setSaid(
-                    choices.length === 0
-                        ? 'Nothing found.'
-                        : choices.length >= CHOICES_MAX
-                          ? `The first ${CHOICES_MAX} found. Type more to narrow them.`
-                          : `${choices.length} found.`,
-                );
+                if (choices !== null) setFound(choices);
+                setSaid(saidOf(choices));
             })
             .catch(() => {
-                if (mine === turn.current) setSaid('The search could not be run. Reload the page and try again.');
+                if (mine === turn.current) setSaid(saidOf(null));
             })
             .finally(() => {
                 if (mine === turn.current) flying.current = null;

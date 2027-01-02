@@ -295,7 +295,7 @@ impl Card {
     /// which starts with the field's [`initial`](Field::initial) value. Any button of the card
     /// brings what is in it: see [`Act::value`]. A card with a field of another kind isn't shown,
     /// and the log says which field it is: a [file of the library](Field::attachment), say, is
-    /// held to the library on a resource's form and nowhere else.
+    /// held to the library on a form, on a settings screen and in a box on another's form, and not here.
     #[must_use]
     pub fn field(self, field: Field) -> Self {
         let value = match field.kind {

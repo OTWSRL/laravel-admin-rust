@@ -3,7 +3,8 @@
 //
 // This file is built on its own, as dist/panels.js, and only the pages that show one of the four fetch it. It has no
 // part of the admin's script in it and the admin's script has no part of it: the page hands it an element and what to
-// show, as it hands the editor one.
+// show, as it hands the editor one. A settings screen with a field that is searched or takes a file has one of its own:
+// see settings.ts.
 //
 // Nothing here is what keeps a site safe. Who may see what, whether a password or a code is right, and what a value
 // may be are the server's to judge. Whatever a package says is drawn as text: none of it is ever read as HTML.
@@ -11,135 +12,14 @@
 import { firstOf, sayFirst } from './away';
 import { BARE, DRAWS_AGAIN, PRESSED, PRESSES, TOLD, TYPED, sure } from './sure';
 import { token } from './token';
-import type { FormField, When } from './types';
-import { holds } from './when';
+import type { FormField } from './types';
 import { drawn, element, line, own, row, type Drawn } from './drawn';
+import { ALWAYS, AT_ONCE, endOf, notice, room, say, style, table, written, type Mounted, type Notice, type Send } from './panel';
 
-interface Mounted<Options> {
-    update?(options: Options): void;
-    destroy(): void;
-}
-
-interface Notice {
-    kind: 'success' | 'error';
-    message: string;
-}
-
-/** Sends a form as the admin's own pages send theirs, and shows the page it is answered with. */
-type Send = (method: 'post' | 'put', url: string, data: object, done: () => void) => void;
-
-const STYLE = `
-.panel-section{max-width:800px}
-.panel-section .notice{margin:10px 0}
-.panel-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
-.panel-row span{overflow-wrap:anywhere}
-.panel-section .panel-ask{margin:16px 0;padding:12px 16px;border:1px solid #c3c4c7;background:#fff}
-.panel-section .panel-ask p{margin:0 0 10px}
-.panel-lines{max-height:480px;margin:12px 0;padding:12px 16px;border:1px solid #dcdcde;background:#fff;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
-.panel-piece{display:block;outline:0}
-.panel-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:16px 0}
-.panel-squares{display:block;width:220px;max-width:100%;height:auto;margin:12px 0;border:1px solid #dcdcde;background:#fff}
-.panel-codes{display:grid;grid-template-columns:repeat(2,max-content);gap:6px 28px;margin:12px 0;padding:14px 18px;border:1px solid #dcdcde;background:#fff;list-style:none;font:14px/1.6 Consolas,Monaco,monospace;width:max-content;max-width:100%;box-sizing:border-box}
-.panel-codes li{margin:0;user-select:all}
-.panel-choices{margin:0;padding:0;border:0}
-.cms-admin .form-table fieldset.panel-choices label{display:block;margin:0 0 6px}
-.cms-login .login-links form.login-plain .button-link{text-decoration:none}
-.form-table tr[hidden]{display:none!important}
-.panel-warns svg{color:#d63638!important}
-.at-a-glance li>*{display:inline-flex;align-items:center;gap:5px;overflow-wrap:anywhere}
-.at-a-glance svg{flex:none}
-.at-a-glance+.at-a-glance{margin-top:1em}
-.dashboard-widgets{orphans:1;widows:1}
-.dashboard-widgets .postbox{box-sizing:border-box}
-.dashboard-widgets h3{margin:12px 0 4px;font-size:14px}
-.cms-admin .dashboard-widgets .form-table{margin:0}
-.cms-admin .dashboard-widgets .form-table th{width:clamp(140px,calc(2vw + 120px),200px);padding:4px 10px 4px 0;font-weight:400}
-.cms-admin .dashboard-widgets .form-table td{padding:4px 0}
-`;
-
-/** To be called before a page is drawn. */
-function style() {
-    if (document.getElementById('admin-panels-style')) return;
-    document.head.append(element('style', { id: 'admin-panels-style' }, STYLE));
-}
-
-/**
- * How many letters of what a card says are drawn at first, and how many more for each press of "Show more". A stranger may
- * have written them, and some letters hold a browser: one that no font has, a word of some thousand, words both ways. No list
- * of those is ever whole, and what each costs grows with how many there are.
- */
-const AT_ONCE = 3_000;
-
-/** How many of each text are drawn whatever stands before it. How many texts a card has, a package says. */
-const ALWAYS = 200;
-
-/** How many the card that is drawn may still draw. */
-let room = { left: AT_ONCE };
-
-/** Where the first piece of `text` ends that is no longer than `most`: behind a line, or else a word, that ends in its second half. */
-function endOf(text: string, most: number): number {
-    if (text.length <= most) return text.length;
-    const half = text.slice(0, most);
-    for (const between of ['\n', ' ']) {
-        const end = half.lastIndexOf(between) + 1;
-        if (end > most / 2) return end;
-    }
-
-    // Between the two halves of one letter it ends nowhere.
-    return /[\ud800-\udbff]$/.test(half) ? most - 1 : most;
-}
-
-/** A text that somebody else may have written, for a place on the page: as it is, or its beginning with a button for more. */
-function written(text: string, card = room): (Node | string)[] {
-    const end = endOf(text, Math.max(card.left, ALWAYS));
-    card.left -= end;
-    if (end === text.length) return [text];
-
-    // Each piece is laid out by itself, or the time for it would be that of all of them.
-    const piece = (from: number, to: number) => element('span', { class: 'panel-piece', tabindex: '-1' }, text.slice(from, to));
-    let shown = end;
-    const more = element('button', { type: 'button', class: 'button button-small' }, 'Show more');
-    more.addEventListener('click', () => {
-        const next = piece(shown, (shown += endOf(text.slice(shown), AT_ONCE)));
-        more.before(next);
-        if (shown < text.length) return;
-        more.remove();
-        next.focus({ preventScroll: true });
-    });
-
-    return [piece(0, end), more];
-}
-
-function notice({ kind, message }: Notice): HTMLElement {
-    return element(
-        'div',
-        { class: `notice notice-${kind} inline`, role: kind === 'error' ? 'alert' : 'status' },
-        // The answer to a press says why, whatever stands in the card under it.
-        element('p', {}, ...written(message, { left: AT_ONCE })),
-    );
-}
+export { settings } from './settings';
 
 /** The key of a problem that belongs to a whole form and not to one field. */
 const FORM = '_form';
-
-/** Says what is wrong at the fields it is about, and hands back what is about none of them. */
-function say(fields: Map<string, Drawn>, errors: Record<string, string>): string {
-    let first: Drawn | undefined;
-    for (const [key, field] of fields) {
-        const problem = own(errors, key);
-        field.says(problem);
-        if (problem !== '') first ??= field;
-    }
-    first?.focus();
-
-    return Object.entries(errors)
-        .filter(([key]) => !fields.has(key))
-        .map(([, problem]) => problem)
-        .join(' ');
-}
-
-const table = (...rows: HTMLElement[]) =>
-    element('table', { class: 'form-table', role: 'presentation' }, element('tbody', {}, ...rows));
 
 // ── The page that asks for a code ──────────────────────────────────────────────────────────────────────────────────
 
@@ -546,7 +426,7 @@ function section({ at, to }: Sections, { id, title, label, card: first }: Sectio
 
     const draw = (card: Card | null, said?: Notice) => {
         isStripped = false;
-        room = { left: AT_ONCE };
+        room.left = AT_ONCE;
         fields = new Map();
         given = {};
         const top = element('div');
@@ -856,104 +736,5 @@ export function boxes(host: HTMLElement, options: Boxes, icons = shapes): Mounte
             end();
             host.replaceChildren();
         },
-    };
-}
-
-// ── A settings screen ──────────────────────────────────────────────────────────────────────────────────────────────
-
-interface Settings {
-    errors: Record<string, string>;
-    send: Send;
-    action: string;
-    groups: { title: string; text?: string; fields: { field: FormField; when?: When }[] }[];
-    values: Record<string, string>;
-    /** A fingerprint of what the form shows, which a save sends back. */
-    seen: string;
-    /** Whether every save takes the person's own password. */
-    password?: boolean;
-}
-
-/** Their own password's place among what is wrong: no field of a screen can have this name. See `OWN_PASSWORD` in settings.rs. */
-const OWN_PASSWORD = '_password';
-
-/** A package's settings: groups of fields under headings, each shown for the choices it is for. */
-export function settings(host: HTMLElement, first: Settings): Mounted<Settings> {
-    style();
-    let options = first;
-    let fields = new Map<string, Drawn>();
-    let top = element('div');
-
-    const problems = () => {
-        const rest = say(fields, options.errors);
-        top.replaceChildren(...(rest === '' ? [] : [notice({ kind: 'error', message: rest })]));
-    };
-    const draw = () => {
-        const { groups, values } = options;
-        fields = new Map();
-        top = element('div');
-        const save = element('button', { type: 'submit', class: 'button button-primary' }, 'Save Changes');
-        const form = element('form', { novalidate: '', 'data-words': '' });
-        for (const { title, text, fields: inside } of groups) {
-            const rows = inside.map(({ field }) => {
-                const made = drawn(field, `field-${field.key}`, own(values, field.key));
-                fields.set(field.key, made);
-
-                return made.row;
-            });
-            form.append(element('h2', {}, title), ...(text ? [element('p', {}, text)] : []), table(...rows));
-        }
-        let own_password: Drawn | undefined;
-        if (options.password) {
-            const box = element('input', { id: OWN_PASSWORD, type: 'password', class: 'regular-text', autocomplete: 'current-password' });
-            own_password = row('Your password', true, 'Saving these settings takes it each time.', box.id, {
-                root: box,
-                value: () => (box.value ? JSON.stringify(box.value) : ''),
-                clear: () => void (box.value = ''),
-            });
-            fields.set(OWN_PASSWORD, own_password);
-            form.append(table(own_password.row));
-        }
-        form.append(element('p', { class: 'submit' }, save));
-        const show = () => {
-            const showing = new Map<string, string>();
-            for (const { field, when } of groups.flatMap(({ fields }) => fields)) {
-                const made = fields.get(field.key)!;
-                const shows = holds(when, showing);
-                made.row.hidden = !shows;
-                if (shows) showing.set(field.key, made.value());
-            }
-        };
-        form.addEventListener('change', show);
-        form.addEventListener('submit', (event) => {
-            event.preventDefault();
-            if (save.disabled) return;
-            save.disabled = true;
-            // What was wrong with it as it was last sent is said until it is sent again.
-            options = { ...options, errors: {} };
-            problems();
-            const values = Object.fromEntries([...fields].filter(([, field]) => field !== own_password).map(([key, field]) => [key, field.value()]));
-            options.send('put', options.action, { seen: options.seen, values, ...(own_password && { password: own_password.value() }) }, () => {
-                save.disabled = false;
-                // Passwords leave the form once it is sent, whether or not it was accepted.
-                for (const field of fields.values()) field.clear();
-            });
-        });
-        show();
-        host.replaceChildren(top, form);
-        problems();
-    };
-    draw();
-
-    return {
-        update(now) {
-            // What was typed stays while the screen shows the settings it was typed over, and in a save that was refused, whatever
-            // the settings are by then: it goes on with the mark of those it was typed over.
-            const refused = now.action === options.action && Object.keys(now.errors).length > 0;
-            const fresh = !refused && (now.seen !== options.seen || now.action !== options.action);
-            options = refused ? { ...now, seen: options.seen } : now;
-            if (fresh) draw();
-            else problems();
-        },
-        destroy: () => host.replaceChildren(),
     };
 }

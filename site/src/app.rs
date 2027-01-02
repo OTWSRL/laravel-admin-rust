@@ -11,9 +11,11 @@ use crate::files::{self, Covers, Files, Scans};
 use crate::floor_plan;
 use crate::genres::Genres;
 use crate::keys::Keys;
+use crate::letterhead::{self, Letterhead};
 use crate::models::Account;
 use crate::notes::Notes;
 use crate::outbox::{self, Outbox};
+use crate::phone::{self, Phone};
 use crate::printing::{self, Drawer, Jobs, Printed, Printers};
 use crate::receipts::Receipts;
 use crate::reminders::{self, Reminders};
@@ -112,6 +114,16 @@ pub fn configure() -> ApplicationBuilder {
             app.admin().section(Signatures);
             app.admin().capability(reminders::MANAGE, "Change when notes remind");
             app.admin().settings(Reminders).under("notes");
+            // Two more that have nothing to do with each other: one with files of the library, and one with a choice that
+            // is searched for. An editor has both, and is shown less on each.
+            app.admin()
+                .capability(letterhead::MANAGE, "Change the letterhead")
+                .roles([otwdesign_admin::capability::EDITOR]);
+            app.admin().settings(Letterhead).under("settings");
+            app.admin()
+                .capability(phone::MANAGE, "Change who answers the phone")
+                .roles([otwdesign_admin::capability::EDITOR]);
+            app.admin().settings(Phone).under("settings");
             // Two pages of a package's own in the admin's frame: one that a card draws, and one with a view, a
             // stylesheet and a script of its own.
             app.admin()

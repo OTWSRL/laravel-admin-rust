@@ -57,10 +57,17 @@ use serde::Serialize;
 use crate::access::{Access, Room, actor_now, authorize, manager_now, to_the_end};
 use crate::behind::{FOR_A_PACKAGE, TookTooLong, at_most, one_after_another};
 use crate::confirm;
-use crate::form::{changed_since, clean, contained, misshapen, refuse, unreadable_choice};
-use crate::http::{NOTICE, PAGE_TIME, settings};
+use crate::form::{
+    Chooser, Chosen, UNCONFIRMED, changed_since, clean, contained, library_for, misshapen, no_such_choice,
+    no_such_file, not_of_the_library, refuse, refused, unreadable_choice,
+};
+use crate::http::{NOTICE, PAGE_TIME, local, settings};
+use crate::library::{Library, library_of, take_files};
+use crate::list::{as_a_document, pictures};
 use crate::registry::Admin;
-use crate::resource::{Field, FieldKind, Invalid, Notice, Values, fingerprint, for_the_page, is_key, shown};
+use crate::resource::{
+    Field, FieldKind, Invalid, Notice, Values, fingerprint, for_the_page, is_key, looked_up, sealed, shown,
+};
 use crate::section::{Asks as Password, password};
 use crate::sign_in::{Pending, Person};
 use crate::user::AdminUser;
@@ -110,12 +117,86 @@ pub trait SettingsScreen: Send + Sync + 'static {
     /// which counts until a value is stored. A choice of roles is a
     /// [`checklist`](Field::checklist) of [`role_choices`](crate::role_choices).
     ///
-    /// A field is a text, an address, a password, several lines, a drop-down, tick boxes or a
-    /// time: [`text`](Field::text), [`email`](Field::email), [`password`](Field::password),
-    /// [`textarea`](Field::textarea), [`select`](Field::select), [`checkbox`](Field::checkbox),
-    /// [`checklist`](Field::checklist) and [`date_time`](Field::date_time). The screen doesn't
-    /// open with another kind.
+    /// A field is a text, an address, a password, several lines, a number, a drop-down, tick boxes, a
+    /// time, a choice that is searched for or a file of the admin's library:
+    /// [`text`](Field::text), [`email`](Field::email), [`password`](Field::password),
+    /// [`textarea`](Field::textarea), [`number`](Field::number), [`select`](Field::select),
+    /// [`checkbox`](Field::checkbox), [`checklist`](Field::checklist),
+    /// [`date_time`](Field::date_time), [`lookup`](Field::lookup) and
+    /// [`attachment`](Field::attachment). The screen doesn't open with another kind.
+    ///
+    /// **A [`lookup`](Field::lookup)** is given the choices for this request: what
+    /// [`searched`](crate::searched) says was typed into its box, or the first few. Only choices that
+    /// this person may see are offered, by value and by name. The one that is stored has to be among
+    /// them to be shown by its name. Where it isn't, the page says that there is one that isn't in this
+    /// person's list, and nothing else of it. [`allows_choice`](Self::allows_choice) is asked about what
+    /// is chosen.
+    ///
+    /// **An [`attachment`](Field::attachment)** is an id of the library's, as text, and empty for none.
+    /// The admin finds the file behind it and shows it: neither [`Library`](crate::Library) nor
+    /// [`shows`](Field::shows) is needed here. Whoever may not see the library has no such field.
+    ///
+    /// ```
+    /// # use laravel::prelude::Request;
+    /// # use otwdesign_admin::{Invalid, Person, SettingsScreen, Values};
+    /// use otwdesign_admin::{Field, Group, searched};
+    ///
+    /// # struct Site;
+    /// # impl Site {
+    /// #     async fn pages_for(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<(String, String)>> { Ok(vec![]) }
+    /// #     async fn is_offered(&self, _: &Request, _: &str) -> laravel::Result<bool> { Ok(true) }
+    /// # }
+    /// # impl SettingsScreen for Site {
+    /// #     fn slug(&self) -> &str { "site" }
+    /// #     fn label(&self) -> &str { "Site" }
+    /// #     fn capability(&self) -> &str { "manage_site" }
+    /// async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
+    ///     // The pages this person may see: the one that is stored first, then up to a hundred by what was typed.
+    ///     let pages = self.pages_for(request, searched(request, "home").as_deref()).await?;
+    ///
+    ///     Ok(vec![
+    ///         Group::new("Your site")
+    ///             .field(Field::attachment("logo", "Logo").pictures())
+    ///             .field(Field::lookup("home", "Homepage", pages)),
+    ///     ])
+    /// }
+    ///
+    /// async fn allows_choice(&self, request: &Request, _key: &str, value: &str) -> laravel::Result<bool> {
+    ///     self.is_offered(request, value).await
+    /// }
+    /// #     async fn load(&self) -> laravel::Result<Values> { Ok(Values::new()) }
+    /// #     async fn save(&self, _: Values, _: &Person) -> laravel::Result<Result<(), Invalid>> { Ok(Ok(())) }
+    /// # }
+    /// ```
     fn groups(&self, request: &Request) -> impl Future<Output = laravel::Result<Vec<Group>>> + Send;
+
+    /// Whether `value` is a choice this person may make in the [lookup](Field::lookup) field `key`.
+    ///
+    /// A lookup's page is sent some of its choices, so the admin can't hold the value that comes back
+    /// to them as it holds a drop-down's. It asks here instead, before [`check`](Self::check), for each
+    /// lookup in which somebody chose, and a no goes back to the screen as that field's problem with
+    /// nothing stored. **The answer is no until the screen says otherwise**: one that has a lookup and
+    /// leaves this out can store no choice at all, which shows the first time it is saved.
+    ///
+    /// Answer from what [`groups`](Self::groups) would offer this person: look the value up with the
+    /// same condition, as this request, by its exact value. `value` is a line of plain text within the
+    /// field's length and nothing more is known about it. A choice that is left as it is stored isn't
+    /// asked about, unless this person wasn't shown which it is: then an answer of its own would tell
+    /// them.
+    ///
+    /// The answer is for the moment the admin asks. A screen whose choices can be taken away looks
+    /// again in [`save`](Self::save), and answers [`Invalid::field`] for the same field when the choice
+    /// is gone.
+    fn allows_choice(
+        &self,
+        request: &Request,
+        key: &str,
+        value: &str,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let _ = (request, key, value);
+
+        async { Ok(false) }
+    }
 
     /// The stored values, by field. A field without one has its default.
     fn load(&self) -> impl Future<Output = laravel::Result<Values>> + Send;
@@ -141,6 +222,11 @@ pub trait SettingsScreen: Send + Sync + 'static {
     /// left on "none", which is the empty text here. A field that doesn't show for the
     /// choices made ([`Group::field_when`]) is not judged and comes as it is stored. A password
     /// is never sent to the page: left empty it is missing here, which means "as it was".
+    ///
+    /// A file of the library and a lookup's choice come as they are stored too, unless somebody chose
+    /// another or none. So all of `values` can be stored, also when whoever saves wasn't shown one of
+    /// them: a message that goes back to them doesn't name such a value. Whoever chose a file may see the
+    /// library still, behind the lock.
     ///
     /// It runs inside a transaction of the admin's, which is undone when this fails or refuses. A
     /// save that was kept is a line in the log, with who made it and the screen, and no value.
@@ -271,6 +357,7 @@ pub(crate) trait AnyScreen: Send + Sync {
     fn managers_only(&self) -> bool;
     fn asks(&self) -> Password;
     fn groups<'a>(&'a self, request: &'a Request) -> Pending<'a, Vec<Group>>;
+    fn allows_choice<'a>(&'a self, request: &'a Request, key: &'a str, value: &'a str) -> Pending<'a, bool>;
     fn load(&self) -> Pending<'_, Values>;
     fn check<'a>(&'a self, values: &'a Values, by: &'a Person) -> Pending<'a, Result<(), Invalid>>;
     fn save<'a>(&'a self, values: Values, by: &'a Person) -> Pending<'a, Result<(), Invalid>>;
@@ -301,6 +388,10 @@ impl<S: SettingsScreen> AnyScreen for S {
         Box::pin(SettingsScreen::groups(self, request))
     }
 
+    fn allows_choice<'a>(&'a self, request: &'a Request, key: &'a str, value: &'a str) -> Pending<'a, bool> {
+        Box::pin(SettingsScreen::allows_choice(self, request, key, value))
+    }
+
     fn load(&self) -> Pending<'_, Values> {
         Box::pin(SettingsScreen::load(self))
     }
@@ -328,10 +419,7 @@ fn problem(groups: &[Group]) -> Option<String> {
         if !keys.insert(key) {
             return Some(format!("two fields named `{key}`"));
         }
-        if matches!(
-            field.kind,
-            FieldKind::Lookup(_) | FieldKind::Tags(_) | FieldKind::RichText | FieldKind::Attachment
-        ) {
+        if matches!(field.kind, FieldKind::Tags(_) | FieldKind::RichText) {
             return Some(format!("the field `{key}`, of a kind a settings screen doesn't draw"));
         }
         if let Some((_, value)) = unreadable_choice(std::slice::from_ref(field)) {
@@ -355,21 +443,55 @@ fn problem(groups: &[Group]) -> Option<String> {
     None
 }
 
+/// The fields of all `groups`.
+fn each(groups: &[Group]) -> impl Iterator<Item = &Field> {
+    groups
+        .iter()
+        .flat_map(|group| group.fields.iter().map(|shows| &shows.field))
+}
+
 /// What was stored, with the default of every field that has nothing stored.
 fn with_defaults(groups: &[Group], mut stored: Values) -> Values {
-    for Shows { field, .. } in groups.iter().flat_map(|group| &group.fields) {
+    for field in each(groups) {
         stored.entry(field.key.clone()).or_insert_with(|| field.initial.clone());
     }
 
     stored
 }
 
+/// Whether the page names what `field` holds to the person it is for: a lookup's `value` is named by the choices they were
+/// given. Of one that isn't among them they are told that there is one, and no more.
+fn is_named(field: &Field, value: &str) -> bool {
+    match &field.kind {
+        FieldKind::Lookup(options) => value.is_empty() || options.iter().any(|(option, _)| option == value),
+        _ => true,
+    }
+}
+
+/// What a form was judged to.
+struct Judged {
+    /// A value for every field.
+    values: Values,
+    /// The keys of the fields in which somebody chose a file of the library, or searched and chose.
+    chosen: BTreeSet<String>,
+}
+
 /// Judges what was typed, and answers with a value for every field: what was typed in the ones
 /// that show, and what is stored in the others.
-fn judged(groups: &[Group], mut sent: BTreeMap<String, Option<String>>, stored: &Values) -> Result<Values, Invalid> {
+///
+/// A file and a searched choice that the form doesn't send are the ones that are stored: every save is one of the whole
+/// screen, and the page sends neither where nobody touched it. For whoever may not see the library (`sees_files`) there is no
+/// field for a file. An id that they send is refused, also the one that is stored: another answer would tell them which that is.
+fn judged(
+    groups: &[Group],
+    mut sent: BTreeMap<String, Option<String>>,
+    stored: &Values,
+    sees_files: bool,
+) -> Result<Judged, Invalid> {
     // What shows so far, for the conditions of what comes after.
     let mut showing = Values::new();
     let mut values = Values::new();
+    let mut chosen = BTreeSet::new();
     let mut invalid = Invalid::default();
     for Shows { field, when } in groups.iter().flat_map(|group| &group.fields) {
         let held = || stored.get(&field.key).cloned().unwrap_or_default();
@@ -384,13 +506,31 @@ fn judged(groups: &[Group], mut sent: BTreeMap<String, Option<String>>, stored: 
             values.insert(field.key.clone(), held());
             continue;
         }
-        let typed = BTreeMap::from([(field.key.clone(), sent.remove(&field.key).flatten())]);
-        match clean(std::slice::from_ref(field), typed, false, Some(stored), false) {
+        // A field that was emptied is there, and holds nothing.
+        let typed = sent.remove(&field.key);
+        let is_chosen = matches!(field.kind, FieldKind::Attachment | FieldKind::Lookup(_));
+        let is_theirs = sees_files || field.kind != FieldKind::Attachment;
+        if !is_theirs && typed.iter().flatten().any(|typed| !typed.trim().is_empty()) {
+            invalid = invalid.and(&field.key, no_such_file(field));
+            continue;
+        }
+        if !is_theirs || (is_chosen && typed.is_none() && !held().is_empty()) {
+            values.insert(field.key.clone(), held());
+            continue;
+        }
+        // A value this person wasn't shown is judged as any other, also when it is the one that is stored.
+        let known = is_named(field, &held()).then_some(stored);
+        let typed = BTreeMap::from([(field.key.clone(), typed.flatten())]);
+        match clean(std::slice::from_ref(field), typed, false, known, false) {
             Ok(cleaned) => {
                 let mut value = cleaned.get(&field.key).cloned().unwrap_or_default();
                 // Nothing typed is no password: it stays as it was.
                 if field.kind == FieldKind::Password && value.is_empty() {
                     continue;
+                }
+                let is_asked_about = field.kind == FieldKind::Attachment || known.is_none() || value != held();
+                if is_chosen && !value.is_empty() && is_asked_about {
+                    chosen.insert(field.key.clone());
                 }
                 showing.insert(field.key.clone(), value.clone());
                 values.insert(field.key.clone(), std::mem::take(&mut value));
@@ -404,7 +544,41 @@ fn judged(groups: &[Group], mut sent: BTreeMap<String, Option<String>>, stored: 
         }
     }
 
-    if invalid.0.is_empty() { Ok(values) } else { Err(invalid) }
+    if invalid.0.is_empty() {
+        Ok(Judged { values, chosen })
+    } else {
+        Err(invalid)
+    }
+}
+
+/// What is wrong with what somebody `chosen` in `typed`: each that isn't theirs to choose. The library is asked once for all
+/// of its files, and the screen for each of the others.
+async fn not_theirs(
+    screen: &dyn AnyScreen,
+    request: &Request,
+    typed: &Typed,
+    judged: &Judged,
+) -> laravel::Result<Invalid> {
+    let (files, choices): (Vec<&Field>, Vec<&Field>) = typed
+        .chosen(judged)
+        .partition(|field| field.kind == FieldKind::Attachment);
+    let files: Vec<Chosen<'_>> = files
+        .into_iter()
+        .map(|field| Chosen {
+            name: field.key.clone(),
+            field,
+            id: &judged.values[&field.key],
+        })
+        .collect();
+    let mut invalid = not_of_the_library(request, &files).await?;
+    for field in choices {
+        let value = &judged.values[&field.key];
+        if !screen.allows_choice(request, &field.key, value).await? {
+            invalid = invalid.and(&field.key, no_such_choice(field));
+        }
+    }
+
+    Ok(invalid)
 }
 
 fn address(slug: &str) -> String {
@@ -447,15 +621,98 @@ fn settled(groups: &mut [Group]) {
 
 /// What a form's mark is made of: the settings it was drawn from, and for a password that is stored what stands for
 /// it, though the page never shows one, so that of two people who change one the second is told.
-fn drawn_from(groups: &[Group], stored: &Values) -> Values {
-    shown(&fields_of(groups), stored)
+///
+/// The mark goes to the browser, where anyone who has it can try values against it. So a file is in it by what stands for its
+/// id, since the library may not show it to this person, and not at all where they don't see the library. A lookup's choice
+/// that they weren't given is in it as one that there is.
+fn drawn_from(groups: &[Group], stored: &Values, sees_files: bool) -> Values {
+    let fields = fields_of(groups);
+    let mut drawn = shown(&fields, stored);
+    for field in &fields {
+        let Some(held) = drawn.get_mut(&field.key) else {
+            continue;
+        };
+        if field.kind == FieldKind::Attachment {
+            if sees_files {
+                *held = sealed(held);
+            } else {
+                drawn.remove(&field.key);
+            }
+        } else if !is_named(field, held) {
+            drawn.remove(&field.key);
+            drawn.insert(format!("{}-kept", field.key), String::new());
+        }
+    }
+
+    drawn
+}
+
+/// Has the fields show what is `stored`, as far as it is this person's to see: each file of the `library` is asked for, all in
+/// one question. What they aren't shown is taken out of `stored`, and the keys of those fields are the answer: a file that is
+/// gone, out of reach or kept from them, and a choice that wasn't among theirs.
+async fn show_held(
+    request: &Request,
+    library: Option<&Library>,
+    groups: &mut [Group],
+    stored: &mut Values,
+) -> laravel::Result<Vec<String>> {
+    let held = |field: &Field, stored: &Values| stored.get(&field.key).filter(|held| !held.is_empty()).cloned();
+    let files = match library {
+        Some(library) => {
+            let ids: Vec<String> = each(groups)
+                .filter(|field| field.kind == FieldKind::Attachment)
+                .filter_map(|field| held(field, stored))
+                .collect();
+
+            library.attachments(request, &ids).await?
+        }
+        None => BTreeMap::new(),
+    };
+    let mut kept = Vec::new();
+    for Shows { field, .. } in groups.iter_mut().flat_map(|group| &mut group.fields) {
+        let Some(value) = held(field, stored) else {
+            field.attachment = None;
+            continue;
+        };
+        let is_shown = if field.kind == FieldKind::Attachment {
+            field.attachment = files.get(&value).cloned();
+            field.attachment.is_some()
+        } else {
+            is_named(field, &value)
+        };
+        if !is_shown {
+            stored.insert(field.key.clone(), String::new());
+            kept.push(field.key.clone());
+        }
+    }
+
+    Ok(kept)
+}
+
+/// The groups as they are for whoever may not see the library: without its files, and without a group that has nothing else.
+fn without_files(groups: &mut Vec<Group>) {
+    groups.retain_mut(|group| {
+        let had = group.fields.len();
+        group.fields.retain(|shows| shows.field.kind != FieldKind::Attachment);
+
+        !group.fields.is_empty() || had == 0
+    });
+}
+
+/// The file that draws a screen of these `groups`. One with a field that is searched or takes a file of the library has a file
+/// of its own, so that no other pays for what those need. Everybody who opens the screen gets the same one, also who may not
+/// see the library: what is typed in a form that is open would be gone with another.
+fn drawn_by(groups: &[Group]) -> String {
+    let needs_more = each(groups).any(|field| matches!(field.kind, FieldKind::Lookup(_) | FieldKind::Attachment));
+    if needs_more {
+        local(&laravel::url::vendor_asset("admin", "settings.js")).to_owned()
+    } else {
+        crate::code::panels()
+    }
 }
 
 fn fields_of(groups: &[Group]) -> Vec<Field> {
-    groups
-        .iter()
-        .flat_map(|group| group.fields.iter().map(|shows| shows.field.clone()))
-        .collect()
+    each(groups).cloned().collect()
 }
 
 /// What the page is told, for the file that draws it.
@@ -468,6 +725,12 @@ struct Asks {
     /// Whether the form has a box for the person's own password.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     password: bool,
+    /// The library, for a screen with a file of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Chooser>,
+    /// The fields that hold what this person isn't shown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kept: Vec<String>,
 }
 
 /// What the form sends: its fields' values, by field key.
@@ -480,35 +743,78 @@ pub struct Sent {
     password: Option<String>,
 }
 
-/// `GET {admin}/settings/{slug}`: a settings screen.
+/// `GET {admin}/settings/{slug}`: a settings screen. A script that asks for JSON with `?lookup={key}&s={text}` is the search
+/// box of a lookup on it, and is answered with the choices alone.
 pub async fn show(Params(slug): Params<String>, request: Request) -> laravel::Result<Response> {
-    let (screen, _) = screen(&request, &slug).await?;
+    let (screen, access) = screen(&request, &slug).await?;
+    if request.expects_json()
+        && let Some((key, _)) = looked_up(&request)
+    {
+        return choices(&*screen, &request, &key).await;
+    }
     let action = address(&slug);
     if screen.asks() != Password::Never
         && let Some(confirm) = confirm::required(&request, &action)?
     {
         return Ok(confirm.into_response());
     }
-    let groups = groups_of(&*screen, &request).await?;
-    let drawn = drawn_from(&groups, &with_defaults(&groups, screen.load().await?));
+    let mut groups = groups_of(&*screen, &request).await?;
+    let src = drawn_by(&groups);
+    let library = library_of(each(&groups), &access).await?;
+    if let Some(library) = &library
+        && let Some(document) = as_a_document(&request, library.as_resource()).await?
+    {
+        return Ok(document);
+    }
+    if library.is_none() {
+        without_files(&mut groups);
+    }
+    let mut stored = with_defaults(&groups, screen.load().await?);
+    let seen = fingerprint(&drawn_from(&groups, &stored, library.is_some()));
+    let kept = show_held(&request, library.as_ref(), &mut groups, &mut stored).await?;
+    let fields = fields_of(&groups);
     let title = screen.label().to_owned();
-
-    Ok(inertia::render(
+    let page = inertia::render(
         "Panel",
         props! {
-            src => crate::code::panels(),
+            src => src,
             draw => "settings",
             title => title,
             options => Asks {
                 action,
-                seen: fingerprint(&drawn),
-                values: for_the_page(&fields_of(&groups), drawn),
+                seen,
+                values: for_the_page(&fields, shown(&fields, &stored)),
+                files: library_for(&request, &fields).await?,
+                kept,
                 groups,
                 password: screen.asks() == Password::EachTime,
             },
         },
     )
-    .into_response())
+    .into_response();
+
+    match &library {
+        Some(library) => pictures(page, &request, library.as_resource(), None).await,
+        None => Ok(page),
+    }
+}
+
+/// What the search box of the lookup `key` is answered with: this person's choices for what they typed, as pairs of a value and
+/// a name. It stands behind all that the screen stands behind, and asks for no settings.
+async fn choices(screen: &dyn AnyScreen, request: &Request, key: &str) -> laravel::Result<Response> {
+    if screen.asks() != Password::Never && confirm::asks(request) {
+        return Ok(refused(403, UNCONFIRMED));
+    }
+    let fields = fields_of(&groups_of(screen, request).await?);
+    let found = fields.into_iter().find_map(|field| match field.kind {
+        FieldKind::Lookup(options) if field.key == key => Some(options),
+        _ => None,
+    });
+    let Some(found) = found else {
+        laravel::abort!(404);
+    };
+
+    Ok(laravel::http::Json(found).into_response())
 }
 
 /// `PUT {admin}/settings/{slug}`: saves it, and shows it again.
@@ -537,18 +843,25 @@ pub async fn update<U: AdminUser>(
         laravel::abort!(403);
     };
     let groups = groups_of(&*screen, &request).await?;
-    let (values, seen) = (sent.values.unwrap_or_default(), sent.seen.unwrap_or_default());
+    let typed = Typed {
+        sees_files: library_of(each(&groups), &access).await?.is_some(),
+        groups,
+        values: sent.values.unwrap_or_default(),
+        seen: sent.seen.unwrap_or_default(),
+    };
     let label = screen.label().to_owned();
     let saved = async {
-        let checked = judge(&*screen, &groups, values.clone(), &seen).await?;
+        let judged = judge(&*screen, &typed).await?;
+        let invalid = not_theirs(&*screen, &request, &typed, &judged).await?;
+        if !invalid.0.is_empty() {
+            return Err(invalid.into());
+        }
         let by = Person::of(&me).await?;
-        at_most(CHECK_TAKES, screen.check(&checked, &by)).await??;
+        at_most(CHECK_TAKES, screen.check(&judged.values, &by)).await??;
 
         to_the_end(Room::Settings(access.clone()), |allowed| async move {
-            let saved = one_after_another(&allowed, async || {
-                save::<U>(&*screen, &access, &groups, values, &seen).await
-            })
-            .await?;
+            let saved =
+                one_after_another(&allowed, async || save::<U>(&*screen, &access, &typed, judged).await).await?;
 
             saved.said(|(), kept| {
                 tracing::info!(
@@ -571,30 +884,41 @@ pub async fn update<U: AdminUser>(
     Ok(Redirect::to(form))
 }
 
+/// A form that was sent, by somebody who was let in.
+struct Typed {
+    /// What the screen shows them.
+    groups: Vec<Group>,
+    /// Whether they may see the library, where the screen has a file of it.
+    sees_files: bool,
+    values: BTreeMap<String, Option<String>>,
+    seen: String,
+}
+
+impl Typed {
+    /// The fields in which somebody chose, by what the form was `judged` to.
+    fn chosen<'a>(&'a self, judged: &'a Judged) -> impl Iterator<Item = &'a Field> {
+        each(&self.groups).filter(|field| judged.chosen.contains(&field.key))
+    }
+}
+
 /// Judges what a form sent against what is stored now. A form drawn before somebody else saved is
 /// refused: it would put back what they changed.
-async fn judge(
-    screen: &dyn AnyScreen,
-    groups: &[Group],
-    sent: BTreeMap<String, Option<String>>,
-    seen: &str,
-) -> laravel::Result<Values> {
-    let stored = with_defaults(groups, screen.load().await?);
-    if seen != fingerprint(&drawn_from(groups, &stored)) {
+async fn judge(screen: &dyn AnyScreen, typed: &Typed) -> laravel::Result<Judged> {
+    let stored = with_defaults(&typed.groups, screen.load().await?);
+    if typed.seen != fingerprint(&drawn_from(&typed.groups, &stored, typed.sees_files)) {
         return Err(Invalid::stale().into());
     }
 
-    Ok(judged(groups, sent, &stored)?)
+    Ok(judged(&typed.groups, typed.values.clone(), &stored, typed.sees_files)?)
 }
 
-/// Saves behind the locks. A refusal is an error here, so that whatever the screen had written
-/// before it is undone.
+/// Saves behind the locks what was judged and `checked` in front of them. A refusal is an error here, so that whatever the
+/// screen had written before it is undone.
 async fn save<U: AdminUser>(
     screen: &dyn AnyScreen,
     access: &Access,
-    groups: &[Group],
-    sent: BTreeMap<String, Option<String>>,
-    seen: &str,
+    typed: &Typed,
+    checked: Judged,
 ) -> laravel::Result<()> {
     let (actor, now) = if screen.managers_only() {
         manager_now::<U>(access).await?
@@ -604,10 +928,18 @@ async fn save<U: AdminUser>(
     if !now.can(screen.capability()).await? {
         laravel::abort!(403);
     }
+    // Whoever chose a file could see the library when it was judged, and may not be able to any more.
+    if take_files(typed.chosen(&checked)) && Library::of(&now).await?.is_none() {
+        laravel::abort!(403);
+    }
     let by = Person::of(&actor).await?;
     let stored = async {
-        // The settings are still the ones the form showed, so these are the values that were checked.
-        let values = judge(screen, groups, sent, seen).await?;
+        // The settings are still the ones the form showed. What it doesn't show may have changed: then these aren't the
+        // values that were checked.
+        let Judged { values, .. } = judge(screen, typed).await?;
+        if values != checked.values {
+            return Err(Invalid::stale().into());
+        }
 
         Ok::<_, laravel::Error>(screen.save(values, &by).await??)
     };
@@ -654,12 +986,8 @@ mod tests {
             &groups,
             Values::from([("address".to_owned(), "https://a.test".to_owned())]),
         );
-        let values = judged(
-            &groups,
-            sent(&[("by", "mail"), ("address", "typed all the same")]),
-            &stored,
-        )
-        .unwrap();
+        let typed = sent(&[("by", "mail"), ("address", "typed all the same")]);
+        let values = judged(&groups, typed, &stored, true).unwrap().values;
 
         assert_eq!(values["by"], "mail");
         assert_eq!(values["address"], "https://a.test");
@@ -670,7 +998,10 @@ mod tests {
     fn a_field_that_shows_is_judged() {
         let groups = groups();
         let stored = with_defaults(&groups, Values::new());
-        let invalid = judged(&groups, sent(&[("by", "http"), ("signs", "1")]), &stored).unwrap_err();
+        let typed = sent(&[("by", "http"), ("signs", "1")]);
+        let Err(invalid) = judged(&groups, typed, &stored, true) else {
+            panic!("neither was filled in");
+        };
 
         assert_eq!(invalid.0.keys().collect::<Vec<_>>(), ["address", "key_name"]);
     }
@@ -686,8 +1017,8 @@ mod tests {
         ];
         let stored = with_defaults(&groups, Values::from([("signs".to_owned(), "1".to_owned())]));
 
-        assert!(judged(&groups, sent(&[("signs", "1")]), &stored).is_ok());
-        assert!(judged(&groups, sent(&[("on", "1"), ("signs", "1")]), &stored).is_err());
+        assert!(judged(&groups, sent(&[("signs", "1")]), &stored, true).is_ok());
+        assert!(judged(&groups, sent(&[("on", "1"), ("signs", "1")]), &stored, true).is_err());
     }
 
     #[test]
@@ -695,7 +1026,7 @@ mod tests {
         let groups = groups();
         let stored = with_defaults(&groups, Values::new());
 
-        assert!(judged(&groups, sent(&[("by", "pigeon")]), &stored).is_err());
+        assert!(judged(&groups, sent(&[("by", "pigeon")]), &stored, true).is_err());
     }
 
     #[test]
@@ -703,15 +1034,13 @@ mod tests {
         let groups = vec![Group::new("").field(Field::password("secret", "Secret").optional())];
         let stored = Values::from([("secret".to_owned(), "kept".to_owned())]);
 
-        assert!(
-            !judged(&groups, sent(&[("secret", "")]), &stored)
+        let values = |typed: &str| {
+            judged(&groups, sent(&[("secret", typed)]), &stored, true)
                 .unwrap()
-                .contains_key("secret")
-        );
-        assert_eq!(
-            judged(&groups, sent(&[("secret", "\" new \"")]), &stored).unwrap()["secret"],
-            " new "
-        );
+                .values
+        };
+        assert!(!values("").contains_key("secret"));
+        assert_eq!(values("\" new \"")["secret"], " new ");
         let page = for_the_page(&fields_of(&groups), stored);
         assert_eq!(page, Values::from([("secret".to_owned(), String::new())]));
     }
