@@ -1179,6 +1179,91 @@ pub fn ends_inside_a_tag(html: &str) -> bool {
     read.open.is_some() || (read.in_two_ways && End::of(html, Reading::Picture).open.is_some())
 }
 
+/// One piece of a text in HTML, in the order they stand in it: see [`read_html`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlPiece<'a> {
+    /// Text between tags, as it is written: an `&amp;` is still one. There is no `<` in it, so any number of these printed one
+    /// behind the other make no tag: a `<` that begins none is handed out as `&lt;`, a piece of its own.
+    Text(&'a str),
+    /// Where an element begins: `<h2 class="lead">`.
+    Start(HtmlTag<'a>),
+    /// Where one ends, with the name that is written there: `</h2>`.
+    End(&'a str),
+}
+
+/// A tag that begins an element: see [`HtmlPiece::Start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlTag<'a> {
+    name: &'a str,
+    rest: &'a str,
+}
+
+impl<'a> HtmlTag<'a> {
+    /// The element's name as it is written, in small letters or others.
+    #[must_use]
+    pub const fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// Whether it begins an element of this name, in whatever letters it is written.
+    #[must_use]
+    pub fn is(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// Its attributes, each with its value as it is written, without the quotes: an `&amp;` in it is still one. An attribute
+    /// without a value has an empty one. Of two with one name a browser takes the first.
+    pub fn attributes(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+        Attributes::of(self.rest)
+    }
+
+    /// What is written for the attribute `name`.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&'a str> {
+        self.attributes()
+            .find(|(written, _)| written.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+}
+
+/// What a text in HTML is made of, as a browser reads it: its tags, and the text between them. It is the reader
+/// [`filter_html`] is built on.
+///
+/// A page that looks for the headings of a text, that wants its words without the tags or that writes addresses anew reads it
+/// with this, and not with a search for `<h2`: that is found in a comment, in a script and in the `alt` of a picture too.
+///
+/// ```
+/// use otwdesign_admin::{HtmlPiece, read_html};
+///
+/// let html = "<h2>Why?</h2><!-- <h2>No</h2> --><p title='<h2>'>Because &amp; so.</p>";
+/// let words: String = read_html(html)
+///     .filter_map(|piece| match piece {
+///         HtmlPiece::Text(text) => Some(text),
+///         _ => None,
+///     })
+///     .collect();
+///
+/// assert_eq!(words, "Why?Because &amp; so.");
+/// ```
+///
+/// Comments are left out, and so is what stands inside a `<script>`, a `<style>`, a `<textarea>` and the other elements whose
+/// content is no markup. So is a tag that the text ends in.
+///
+/// Names, values and texts are pieces of `html` itself, so where one stands can be told by where it begins. It builds nothing
+/// and filters nothing: what it reads may have any tag and any attribute. Inside an `<svg>`, a `<math>`, a `<template>`, a
+/// `<select>` or a `<frameset>` a browser reads a few elements by other rules, which this doesn't know.
+#[must_use = "it reads as it is asked"]
+pub fn read_html(html: &str) -> impl Iterator<Item = HtmlPiece<'_>> {
+    Pieces::read(html, Reading::Html).map(|piece| match piece {
+        Piece::Text(text) => HtmlPiece::Text(text),
+        Piece::Less => HtmlPiece::Text("&lt;"),
+        Piece::Tag {
+            name, closing: true, ..
+        } => HtmlPiece::End(name),
+        Piece::Tag { name, rest, .. } => HtmlPiece::Start(HtmlTag { name, rest }),
+    })
+}
+
 /// The elements inside which a browser doesn't switch to [reading a content as no
 /// markup](Reading::Html) at each start tag it otherwise does so at: in the standard's tree
 /// construction, foreign content, a template's own insertion modes, a select's, a frameset's.
@@ -1257,6 +1342,84 @@ pub(crate) fn bare(html: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_handed_out_as_a_browser_reads_it() {
+        let html = "<H2 class=lead ID='a&amp;b' hidden>Why &amp; how</H2><!-- <h2>No</h2> --><p title=\"<h2>\">2 < 3\
+                    <script>document.write('<h2>No</h2>')</script><br/>Done</p ><h3";
+        let mut said = Vec::new();
+        for piece in read_html(html) {
+            said.push(match piece {
+                HtmlPiece::Text(text) => text.to_owned(),
+                HtmlPiece::Start(tag) => format!("<{} {:?}>", tag.name(), tag.attributes().collect::<Vec<_>>()),
+                HtmlPiece::End(name) => format!("</{name}>"),
+            });
+        }
+
+        assert_eq!(
+            said,
+            [
+                r#"<H2 [("class", "lead"), ("ID", "a&amp;b"), ("hidden", "")]>"#,
+                "Why &amp; how",
+                "</H2>",
+                r#"<p [("title", "<h2>")]>"#,
+                "2 ",
+                "&lt;",
+                " 3",
+                "<script []>",
+                "</script>",
+                "<br []>",
+                "Done",
+                "</p>",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tag_says_what_it_is_and_the_first_of_two_attributes() {
+        let Some(HtmlPiece::Start(tag)) = read_html("<h2 id=one Id=two>").next() else {
+            panic!("a tag");
+        };
+
+        assert!(tag.is("h2") && tag.is("H2") && !tag.is("h"));
+        assert_eq!(tag.attribute("ID"), Some("one"));
+        assert_eq!(tag.attribute("class"), None);
+    }
+
+    #[test]
+    fn words_without_their_tags_never_make_a_tag() {
+        for html in [
+            "<<b>script>alert(1)</script>",
+            "<<i></i>img src=x onerror=alert(1)>",
+            "<",
+            "</",
+            "a <<<b>b</b>",
+        ] {
+            let words: String = read_html(html)
+                .filter_map(|piece| match piece {
+                    HtmlPiece::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(!words.contains('<'), "{html}: {words}");
+        }
+    }
+
+    #[test]
+    fn a_name_and_a_value_are_pieces_of_the_text_itself() {
+        let html = "<p>x</p><a href=\"/about\">y</a>";
+        let within = html.as_bytes().as_ptr_range();
+        let tag = read_html(html)
+            .find_map(|piece| match piece {
+                HtmlPiece::Start(tag) if tag.is("a") => Some(tag),
+                _ => None,
+            })
+            .unwrap();
+
+        for part in [tag.name(), tag.attribute("href").unwrap()] {
+            assert!(within.contains(&part.as_ptr()), "{part}");
+        }
+    }
 
     #[test]
     fn the_lists_are_in_order_and_share_nothing() {

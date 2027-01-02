@@ -86,7 +86,7 @@ pub use dashboard::DashboardBox;
 pub use extension::{Boxes, Cells, Extension};
 pub use form::takes_files;
 pub use history::{AnyHistory, Autosaved, History, KeptBeside, Version, Versions, Which};
-pub use html::{ends_inside_a_tag, filter_html};
+pub use html::{HtmlPiece, HtmlTag, ends_inside_a_tag, filter_html, read_html};
 pub use install::{AlreadyThere, Existing, Installed, install, install_with};
 pub use library::Library;
 pub use on_site::{AnyOnSite, OnSite, SiteAddress};

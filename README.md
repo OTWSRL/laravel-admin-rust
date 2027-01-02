@@ -4029,6 +4029,10 @@ or written by the filter. Print the title beside it escaped, like any text.
   trust, such as an import or a comment form. It is safe to call on text of any size. Its answer is safe only
   as it was written, like any formatted text: whatever stores it calls `stored_as_written` after the write, in
   the same transaction, as a resource does ("Checking what was stored" above).
+- `otwdesign_admin::read_html(html)` hands out a text's tags and the words between them as a browser reads them,
+  for a page that lists a text's headings, sums it up in its first words or writes its addresses anew. A search for
+  `<h2` finds one in a comment, in a script and in the text of a picture too. It filters nothing: what it hands out is
+  as safe as the text was.
 - **The editor is a file of its own**, `editor.js` (1.55 MB; 457 KB once a proxy in front of the application
   compresses it, which the framework itself doesn't), with TinyMCE, its skin and its icons inside. Only a form
   with a formatted-text field fetches it, once, and a browser keeps it; every other page of the admin loads what
