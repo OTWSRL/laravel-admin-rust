@@ -8,7 +8,22 @@
     <li><button type="button" class="button" data-who="{{ desk.who }}" onclick="document.title = 'taken over'">Desk {{ loop.index }}</button> {{ desk.who or "Free" }}</li>
     {%- endfor %}
 </ol>
+<p><button type="button" class="button floor-clear" data-floor="{{ floor }}">Clear the floor</button></p>
 <p class="floor-said" role="status"></p>
+<dialog class="floor-password" aria-labelledby="floor-why">
+    <form method="dialog">
+        <p id="floor-why"></p>
+        <p>
+            <label for="floor-password">Your password</label>
+            <input id="floor-password" type="password" class="regular-text" autocomplete="current-password" required>
+        </p>
+        <p class="floor-wrong" role="alert"></p>
+        <p>
+            <button type="submit" class="button button-primary">Continue</button>
+            <button type="button" class="button floor-cancel">Cancel</button>
+        </p>
+    </form>
+</dialog>
 <form method="post" action="/admin/floor-plan/{{ floor }}">
     {{ csrf_field() }}
     <table class="form-table" role="presentation">

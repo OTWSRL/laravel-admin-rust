@@ -156,6 +156,77 @@ test('a page with HTML of its own: its styles, its script, its form and its plac
     expect(heard).toEqual([]);
 });
 
+test('a script of such a page has the password typed where the page stands', async ({ page, context, browserName }) => {
+    const heard = errors(page);
+    await page.goto('/admin/login');
+    await page.getByLabel('Email Address').fill('admin@example.test');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByLabel('Remember Me').check();
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page).toHaveURL('/admin');
+    // The browser comes back another day, to a session that never typed the password.
+    const remembered = (await context.cookies()).filter((cookie) => cookie.name.startsWith('remember_'));
+    expect(remembered).toHaveLength(1);
+    await context.clearCookies();
+    await context.addCookies(remembered);
+
+    await page.goto('/admin/floor-plan/2');
+    const desk = page.locator('.floor-desks li').nth(3);
+    const name = page.getByLabel('Name', { exact: true });
+    await name.fill(`Nils ${browserName}`);
+    await page.getByLabel('Desk', { exact: true }).fill('4');
+    await page.getByRole('button', { name: 'Give them this desk' }).click();
+    await expect(desk).toContainText(`Nils ${browserName}`);
+
+    // It takes more than an open session, and asks on the page. What is half typed there stays, whatever is answered.
+    await name.fill('Half a na');
+    const posted: string[] = [];
+    page.on('request', (request) => {
+        if (request.method() === 'POST') posted.push(new URL(request.url()).pathname);
+    });
+    const clear = page.getByRole('button', { name: 'Clear the floor' });
+    const asks = page.getByRole('dialog', { name: 'Type your password to clear the floor.' });
+    const field = asks.getByLabel('Your password');
+    const said = page.locator('.floor-said');
+    await clear.click();
+    await expect(field).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(asks).toHaveCount(0);
+    await expect(said).toHaveText('Nothing was changed.');
+    await expect(desk).toContainText(`Nils ${browserName}`);
+
+    await clear.click();
+    await field.fill('not it');
+    await asks.getByRole('button', { name: 'Continue' }).click();
+    await expect(asks.getByRole('alert')).toHaveText("That isn't your password.");
+    await expect(field).toHaveValue('');
+    await field.fill(PASSWORD);
+    await field.press('Enter');
+    await expect(said).toHaveText('The floor is empty.');
+    await expect(asks).toHaveCount(0);
+    await expect(desk).toHaveText('Desk 4 Free');
+    await expect(name).toHaveValue('Half a na');
+    await expect(page).toHaveURL('/admin/floor-plan/2');
+    const clearing = '/admin/floor-plan/2/clear';
+    expect(posted).toEqual([clearing, clearing, '/admin/confirm', '/admin/confirm', clearing]);
+
+    // It counts as one typed on the admin's own page: here, and wherever else it is asked for.
+    await desk.getByRole('button').click();
+    await expect(said).toHaveText('Nobody sits there.');
+    await clear.click();
+    await expect(said).toHaveText('The floor is empty.');
+    expect(posted.slice(5)).toEqual([clearing]);
+    // What can't be had is said as well.
+    await page.route(`**${clearing}`, (route) => route.abort());
+    await clear.click();
+    await expect(said).toHaveText('Nothing was changed.');
+    await page.reload();
+    await expect(page.locator('.floor-desks li', { hasText: 'Free' })).toHaveCount(6);
+    await page.goto('/admin/users/new');
+    await expect(page.getByRole('heading', { name: 'Add User', level: 1 })).toBeVisible();
+    expect(heard).toEqual([]);
+});
+
 test('a page whose files do not come is shown without them', async ({ page }) => {
     await signIn(page, 'admin@example.test');
     await page.route(/plan\.(css|js)/, (route) => route.abort());

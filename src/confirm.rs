@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 use laravel::auth::Auth;
 use laravel::hash::Password;
+use laravel::http::NoContent;
 use laravel::inertia::{self, Page};
 use laravel::prelude::*;
 use laravel::validation::{InvalidInput, ValidRequest};
@@ -311,6 +312,10 @@ fn refused(message: &str) -> laravel::Error {
 /// `POST {admin}/confirm`: checks the password and goes back to the page that asked.
 ///
 /// A try here is a try at the sign-in page: the same count, the same answer when it is used up.
+///
+/// A script that asks for JSON has the password typed on the page it belongs to, which stays as it is. It is answered
+/// with `204`, or with `422` and what is wrong with the password, and is led nowhere: the way back that is kept is that
+/// of a page that was sent here.
 pub async fn confirm<U: AdminUser>(
     auth: Auth<U>,
     session: Session,
@@ -332,6 +337,9 @@ pub async fn confirm<U: AdminUser>(
         laravel::abort!(403);
     };
     typed_now(&session, &user);
+    if request.wants_json() {
+        return Ok(NoContent.into_response());
+    }
     let back = session
         .pull::<String>(BACK)
         .filter(|path| inside_admin(path, &settings));

@@ -1,14 +1,17 @@
 //! Who sits where: the example of a page of a package's own that a card can't draw ([`framed`]).
 //! It has a view, a stylesheet and a script of its own, an address below its own for each floor,
-//! and a form. It is kept in memory, and has nothing to do with the cupboard.
+//! and a form. A button of its script's asks for the password where the page stands. It is kept in
+//! memory, and has nothing to do with the cupboard.
 
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use laravel::http::{NoContent, StatusCode};
 use laravel::prelude::*;
 use laravel::routing::Router;
 use laravel::view::{data, view};
-use otwdesign_admin::{Framed, Notice, authorize, framed};
+use otwdesign_admin::{Framed, Notice, authorize, confirm, framed};
 use serde::Serialize;
+use serde_json::json;
 
 use crate::models::Account;
 
@@ -43,6 +46,7 @@ pub fn routes(route: &mut Router) {
         async |Params(floor): Params<usize>, request: Request| plan(&request, floor).await,
     );
     route.post("/floor-plan/{floor}", seat);
+    route.post("/floor-plan/{floor}/clear", clear);
 }
 
 async fn plan(request: &Request, floor: usize) -> laravel::Result<Framed> {
@@ -92,4 +96,27 @@ async fn seat(Params(floor): Params<usize>, request: Request) -> laravel::Result
     Notice::success(format!("{who} has desk {desk}.")).on_next_page(&request)?;
 
     Ok(Redirect::to(request.path()))
+}
+
+/// Takes everybody off a floor, which an open session alone isn't enough for. The page's script asks for it, and where the
+/// password wasn't typed lately has it typed right there: what stands in the form beside it isn't lost.
+async fn clear(Params(floor): Params<usize>, request: Request) -> laravel::Result<Response> {
+    let access = authorize(&request, SEE).await?;
+    if !confirm::is_typed(&request) {
+        let why = json!({ "message": "Type your password to clear the floor." });
+        return Ok(Json(why).into_response().with_status(StatusCode::LOCKED));
+    }
+    // Asked again right before it is done.
+    if !access.now::<Account>().await?.can(SEE).await? {
+        laravel::abort!(403);
+    }
+    {
+        let mut floors = FLOORS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(desks) = floor.checked_sub(1).and_then(|at| floors.get_mut(at)) else {
+            laravel::abort!(404);
+        };
+        desks.fill(Desk::default());
+    }
+
+    Ok(NoContent.into_response())
 }
