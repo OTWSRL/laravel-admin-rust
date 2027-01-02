@@ -231,6 +231,28 @@ test('a screen with a title is laid out as WordPress lays out a post', async ({ 
     await expect(page.locator('#submitdiv').getByRole('button', { name: 'Save Draft' })).toBeVisible();
 });
 
+test('the Visual tab warns of a handler however it is written, and not of a text that only names one', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/admin/notes/new');
+    await expect(visualOf(page)).toBeVisible();
+    const warning = page.locator('.admin-editor-note');
+    for (const [html, warns] of [
+        ['<p onclick="a()">x</p>', true],
+        ['<p\nONCLICK = a()>x</p>', true],
+        ['<p><a href="/x"onclick="a()">x</a></p>', true],
+        ["<p><a href='/x'onclick='a()'>x</a></p>", true],
+        ['<p><a/onclick=a()>x</a></p>', true],
+        ['<pre><code>let once = true;</code></pre>', false],
+        ['<p title="write onclick=1 here">x</p>', false],
+        ['<p>"on" = 1, "only"/once=2</p>', false],
+    ] as const) {
+        await page.getByRole('tab', { name: 'Text' }).click();
+        await sourceOf(page).fill(html);
+        await page.getByRole('tab', { name: 'Visual' }).click();
+        await expect(warning, html).toBeVisible({ visible: warns });
+    }
+});
+
 test('the editor runs nothing of the text it is given, with or without the page\'s policy', async ({ page }) => {
     // The page's policy would stop a script in the text from running. The editor must not need it to: here the
     // policy is taken off the answers, and anything in the text that ran would say so.

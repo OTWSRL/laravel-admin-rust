@@ -4,7 +4,7 @@ import { defineConfig } from '@playwright/test';
 export const PASSWORD = 'e2e-only-password-1';
 
 /**
- * The tests run in Chromium. Twenty files of them are about what each browser engine does: with an answer that comes
+ * The tests run in Chromium. Twenty-one files of them are about what each browser engine does: with an answer that comes
  * while it is still sending a file (e2e/places.spec.ts), with a page that is answered with a load of itself as
  * a document, whose pictures its policy then lets through or refuses (e2e/pictures.spec.ts), with the focus of
  * someone who clicks a button (e2e/adding.spec.ts), with a file dropped on the library a form's field opened
@@ -21,13 +21,14 @@ export const PASSWORD = 'e2e-only-password-1';
  * else wrote, or goes on with what stands in it (e2e/meanwhile.spec.ts), and with a form that is answered while it is still on
  * its way, since nobody is signed in any more (e2e/away.spec.ts). And with
  * the days on which the clocks change, in a zone that isn't the browser's own (e2e/zone.spec.ts), with a settings screen
- * that takes a picture and a choice that is searched for, by the keys alone (e2e/settings-fields.spec.ts), and with the
- * browser's own picker for a colour beside the box it is typed in (e2e/color.spec.ts).
- * With E2E_ENGINES=all those twenty also run in Firefox and in WebKit, and fail where one of those is not installed.
+ * that takes a picture and a choice that is searched for, by the keys alone (e2e/settings-fields.spec.ts), with the
+ * browser's own picker for a colour beside the box it is typed in (e2e/color.spec.ts), and with the HTML that the editor's
+ * buttons for a table, a code sample and a note write (e2e/editor-blocks.spec.ts).
+ * With E2E_ENGINES=all those twenty-one also run in Firefox and in WebKit, and fail where one of those is not installed.
  * ./test-all.sh runs them that way, and says first how to install an engine that is missing. E2E_FIREFOX names a
  * Firefox to start when the installed build isn't the one this version of Playwright looks for.
  */
-const everyEngine = /(adding|away|box-files|boxes|color|dashboard|extensions|history|leaving|library|lost-password|meanwhile|on-site|own-page|places|pictures|printing|settings-fields|unsaved|zone)\.spec\.ts/;
+const everyEngine = /(adding|away|box-files|boxes|color|dashboard|editor-blocks|extensions|history|leaving|library|lost-password|meanwhile|on-site|own-page|places|pictures|printing|settings-fields|unsaved|zone)\.spec\.ts/;
 const others =
     process.env.E2E_ENGINES === 'all'
         ? [

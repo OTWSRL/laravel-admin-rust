@@ -1623,6 +1623,19 @@ mod tests {
         }
     }
 
+    /// The README says to whoever makes a theme what the editor writes, and that the filter keeps
+    /// it for everyone. (e2e/editor-blocks.spec.ts holds the editor to the same lines.)
+    #[test]
+    fn what_the_readme_gives_to_a_theme_is_kept_to_the_letter() {
+        let (_, part) = include_str!("../README.md")
+            .split_once("#### Tables, code samples and notes")
+            .expect("the README has the part");
+        let (_, html) = part.split_once("```html\n").expect("and its sample");
+        let (html, _) = html.split_once("```").expect("which ends");
+        assert!(html.contains("<aside class=\"note is-tip\">"), "{html}");
+        assert_eq!(filter_html(html), html);
+    }
+
     /// A page prints a filtered text inside an element of its own. An item, a term or a part
     /// of a table that the text wrote with no list or table of its own round it would be the
     /// page's: the next item of its list, the next cell or row of its table.
